@@ -121,6 +121,39 @@ static wchar_t *wide(const char *path)
     return w;
 }
 
+/* The UTF-16 form of a WTF-8 path for a file system call, which the
+ * caller frees, or 0. A path whose full form reaches MAX_PATH - 12
+ * characters, the limit of CreateDirectoryW, is given in the \\?\ form,
+ * which the system takes up to 32767 characters long whatever its long
+ * path setting. That form is not normalized, so it is made from the
+ * full path GetFullPathNameW makes; a shorter path is left as it is. */
+static wchar_t *wide_path(const char *path)
+{
+    wchar_t *w = wide(path), *full = 0, *verbatim = 0;
+    DWORD n = w && wcsncmp(w, L"\\\\?\\", 4) != 0 ? GetFullPathNameW(w, 0, 0, 0) : 0;
+    DWORD m = 0;
+
+    if (n >= MAX_PATH - 12 && (full = malloc(n * sizeof *full)) != 0) {
+        m = GetFullPathNameW(w, n, full, 0);
+    }
+    if (m > 0 && m < n) {
+        /* \\server\share\x becomes \\?\UNC\server\share\x. */
+        int unc = full[0] == L'\\' && full[1] == L'\\';
+        const wchar_t *prefix = unc ? L"\\\\?\\UNC" : L"\\\\?\\";
+        size_t p = wcslen(prefix), skip = unc ? 1 : 0;
+
+        verbatim = malloc((p + m - skip + 1) * sizeof *verbatim);
+        if (verbatim) {
+            memcpy(verbatim, prefix, p * sizeof *verbatim);
+            memcpy(verbatim + p, full + skip, (m - skip + 1) * sizeof *verbatim);
+            free(w);
+            w = verbatim;
+        }
+    }
+    free(full);
+    return w;
+}
+
 /* The WTF-8 form of a UTF-16 string, which the caller frees, or 0. */
 static char *narrow(const wchar_t *w)
 {
@@ -135,7 +168,7 @@ static char *narrow(const wchar_t *w)
 
 static HANDLE open_file(const char *path, DWORD access, DWORD disposition)
 {
-    wchar_t *w = wide(path);
+    wchar_t *w = wide_path(path);
     HANDLE h = INVALID_HANDLE_VALUE;
 
     if (w) {
@@ -739,7 +772,7 @@ static int64_t filetime_seconds(FILETIME t)
 
 long os_stat(const char *path, struct os_stat *st)
 {
-    wchar_t *w = wide(path);
+    wchar_t *w = wide_path(path);
     /* Opening the file follows links, as stat does on POSIX. */
     HANDLE h = w ? CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
@@ -779,7 +812,7 @@ long os_stat(const char *path, struct os_stat *st)
 /* Apply the function of one path to path. */
 static long by_name(BOOL (WINAPI *f)(LPCWSTR), const char *path)
 {
-    wchar_t *w = wide(path);
+    wchar_t *w = wide_path(path);
     long code = !w ? os_invalid() : f(w) ? 0 : fail();
 
     free(w);
@@ -1074,7 +1107,7 @@ static long delete_entry(HANDLE parent, const wchar_t *name)
 
 long os_delete_tree(const char *path)
 {
-    wchar_t *w = wide(path);
+    wchar_t *w = wide_path(path);
     size_t n = w ? wcslen(w) : 0;
     long code;
 
@@ -1096,8 +1129,8 @@ long os_set_current_directory(const char *path)
 
 long os_rename_file(const char *from, const char *to)
 {
-    wchar_t *a = wide(from);
-    wchar_t *b = wide(to);
+    wchar_t *a = wide_path(from);
+    wchar_t *b = wide_path(to);
     long code = !a || !b ? os_invalid() : MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : fail();
 
     free(a);
@@ -1107,8 +1140,8 @@ long os_rename_file(const char *from, const char *to)
 
 long os_replace_file(const char *from, const char *to)
 {
-    wchar_t *a = wide(from);
-    wchar_t *b = wide(to);
+    wchar_t *a = wide_path(from);
+    wchar_t *b = wide_path(to);
     long code;
 
     if (!a || !b) {
@@ -1144,7 +1177,7 @@ long os_list_directory(const char *path, char ***names, size_t *count)
     memcpy(pattern, path, length);
     suffix = length && strchr("/\\:", path[length - 1]) ? "*" : "\\*";
     memcpy(pattern + length, suffix, strlen(suffix) + 1);
-    w = wide(pattern);
+    w = wide_path(pattern);
     free(pattern);
     find = w ? FindFirstFileW(w, &entry) : INVALID_HANDLE_VALUE;
     status = !w ? os_invalid() : find != INVALID_HANDLE_VALUE ? 0
@@ -1189,7 +1222,7 @@ long os_current_directory(char **name)
 
 long os_truename(const char *path, char **name)
 {
-    wchar_t *w = wide(path);
+    wchar_t *w = wide_path(path);
     HANDLE h = w ? CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
                  : INVALID_HANDLE_VALUE;
