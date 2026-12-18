@@ -151,6 +151,31 @@
       (setf (slot-value object 'tag) 'new)
       (check (eq 'new (extended-record-tag object)))))
 
+  (deftest built-in-structure-classes
+    ;; The kernel makes these objects as structures, but they are instances of
+    ;; the built-in classes of their names, so methods on those classes apply.
+    (defgeneric built-in-kind (object)
+      (:method ((object package)) (declare (ignore object)) 'package)
+      (:method ((object hash-table)) (declare (ignore object)) 'hash-table)
+      (:method ((object pathname)) (declare (ignore object)) 'pathname)
+      (:method ((object readtable)) (declare (ignore object)) 'readtable)
+      (:method ((object random-state)) (declare (ignore object)) 'random-state)
+      (:method ((object restart)) (declare (ignore object)) 'restart)
+      (:method ((object stream)) (declare (ignore object)) 'stream)
+      (:method (object) (declare (ignore object)) 'other))
+    (dolist (object (list *package* (make-hash-table) *readtable* *random-state*
+                          (make-pathname :name "x")
+                          (restart-case (find-restart 'built-in-kind)
+                            (built-in-kind () nil))))
+      (check (eq (class-of object) (find-class (type-of object))))
+      (check (eq (type-of object) (built-in-kind object))))
+    (let ((source "build/lisp-test-clos/built-in-kind.lisp"))
+      (ensure-directories-exist source)
+      (with-open-file (file source :direction ':output :if-exists ':supersede)
+        (dolist (stream (list file (make-string-output-stream)))
+          (check (subclassp (class-of stream) (find-class 'stream)))
+          (check (eq 'stream (built-in-kind stream)))))))
+
   (deftest printing-instances
     (defclass printable () ())
     (defclass printable-function () () (:metaclass mop:funcallable-standard-class))

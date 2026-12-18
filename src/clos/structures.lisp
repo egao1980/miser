@@ -30,6 +30,11 @@
                           (eq (c-name class) name))
                      (cond ((%realizes-p class layout) class)
                            (t (%realize-layout layout class t))))
+                    ;; The kernel's structures, such as packages and hash tables, are
+                    ;; instances of the built-in classes of their names.
+                    ((and (eq (class-of class) (find-class 'built-in-class))
+                          (eq (c-name class) name))
+                     class)
                     (t (%realize-layout layout nil nil)))))))
 
 (defun %realizes-p (class layout)
