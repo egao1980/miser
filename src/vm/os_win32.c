@@ -161,6 +161,7 @@ int os_error_kind(long code)
     case ERROR_INVALID_DRIVE:
     case ERROR_BAD_NETPATH:
     case ERROR_BAD_NET_NAME:
+    case ERROR_INVALID_NAME:
         return OS_ERROR_MISSING;
     case ERROR_FILE_EXISTS:
     case ERROR_ALREADY_EXISTS:
