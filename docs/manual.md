@@ -255,6 +255,32 @@ declared special, redefined as a constant or symbol macro, or made
 unbound. Accessing a global variable reads or writes its value slot
 directly.
 
+**Atomic updates.** These three macros return the value the place held
+before the operation:
+
+```lisp
+(require "miser-thread")
+
+(let ((cell (list 0)))
+  (miser-thread:atomic-incf (car cell) 3)            ; returns 0, stores 3
+  (miser-thread:atomic-decf (car cell))              ; returns 3, stores 2
+  (miser-thread:compare-and-swap (car cell) 2 'done) ; returns 2, stores DONE
+  (car cell))                                       ; => DONE
+```
+
+`atomic-incf` and `atomic-decf` require a fixnum counter and a fixnum
+delta (default `1`). The result wraps around at the fixnum limits.
+
+`compare-and-swap` can store any Lisp object. It replaces the value only
+if it is `eq` to the expected value. For example, two distinct lists
+don't match even if they are `equal`. The update is atomic for one
+place, not for the contents of the object it holds.
+
+All three macros accept `car` or `first`, `cdr` or `rest`, `svref`,
+`symbol-value` (the current thread's binding, if any, otherwise the
+global value), a writable structure slot accessor, or `slot-value` for
+a CLOS instance or class slot.
+
 **Floating point.** Each thread starts with overflow, invalid operation,
 and division by zero traps enabled. Rounding is to nearest, ties to even.
 
