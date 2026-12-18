@@ -529,13 +529,17 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
       (unless *tokens* (return))
       (let ((word (%word (car *tokens*))))
         (cond
-          ((member word '("FOR" "AS" "WITH" "REPEAT") :test 'equal)
+          ((member word '("FOR" "AS" "WITH") :test 'equal)
            (when main-p
              (error "LOOP variable clauses must precede main clauses."))
            (%take)
            (cond ((equal word "WITH") (%with))
-                 ((equal word "REPEAT") (%repeat))
                  (t (%for))))
+          ;; REPEAT is a termination test, which may follow main clauses. Its
+          ;; count is still tested with the drivers, so the body runs N times.
+          ((equal word "REPEAT")
+           (%take)
+           (%repeat))
           ((member word '("INITIALLY" "FINALLY") :test 'equal)
            (%take)
            (cond ((equal word "INITIALLY")

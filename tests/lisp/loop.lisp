@@ -102,7 +102,15 @@
                 '(:before 1 :before 2 :before)))
   (check (= (loop :with count = 0 :while (progn (incf count) t) :repeat 2
                   :finally (return count))
-             3)))
+             3))
+  (check (null (loop :thereis nil :repeat 3)))
+  (check (null (loop :collect (error "A zero repeat must not run.") :repeat 0)))
+  (check (equal (loop :count t :into a :repeat 3 :count t :into b
+                      :finally (return (list a b)))
+                '(3 3)))
+  (check (= (loop :for x :in '(1 2 3 4) :thereis nil :repeat 2
+                  :finally (return x))
+            3)))
 
 (deftest loop-iterators
   (let ((table (make-hash-table)))

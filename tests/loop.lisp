@@ -185,6 +185,18 @@
   :until (= x y) :finally (return (nreverse trace)))
 (check '(0 1 2 3) :for i :from 0 :collect i :until (= i 3))
 
+(check nil :thereis nil :repeat 3)
+(check '(1 1) :collect 1 :repeat 2)
+(check nil :collect (error "No iteration") :repeat 0)
+(check '(3 3) :count t :into a :repeat 3 :count t :into b
+  :finally (return (list a b)))
+(check '(:count :body :body)
+  :with trace = nil :do (push ':body trace)
+  :repeat (progn (push ':count trace) 2)
+  :finally (return (nreverse trace)))
+(check 3 :for x :in '(1 2 3 4) :thereis nil :repeat 2 :finally (return x))
+(check '(1 1) :repeat 3 :collect 1 :repeat 2)
+
 (let ((trace '()))
   (eval `(let ((trace ',trace))
            ,(miser-internal/loop/loop:expand-loop
