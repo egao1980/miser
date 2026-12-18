@@ -14,6 +14,7 @@
 #include <mswsock.h>
 #include <windows.h>
 #include <shellapi.h>
+#include <psapi.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2440,10 +2441,44 @@ void *os_library_open(const char *path, char **why)
     return library;
 }
 
+/* NAME in any module loaded in the process, as dlsym finds it in the
+ * program and the libraries it loaded on POSIX systems, or 0. The
+ * program's own module exports nothing, so without this the process
+ * handle would find neither the C runtime nor the system's functions. */
+static FARPROC process_symbol(const char *name)
+{
+    HMODULE some[64], *modules = some;
+    HANDLE self = GetCurrentProcess();
+    DWORD bytes = 0, room = sizeof some, i;
+    FARPROC f = 0;
+
+    while (K32EnumProcessModules(self, modules, room, &bytes) && bytes > room) {
+        if (modules != some) {
+            free(modules);
+        }
+        room = bytes;
+        modules = malloc(room);
+        if (!modules) {
+            return 0;
+        }
+    }
+    for (i = 0; !f && i < bytes / sizeof *modules && i < room / sizeof *modules; i++) {
+        f = GetProcAddress(modules[i], name);
+    }
+    if (modules != some) {
+        free(modules);
+    }
+    return f;
+}
+
 void *os_library_symbol(void *library, const char *name)
 {
     FARPROC f = GetProcAddress(library, name);
     void *address;
+
+    if (!f && library == (void *)GetModuleHandleW(0)) {
+        f = process_symbol(name);
+    }
 
     /* ISO C has no conversion from a function pointer to void *. */
     memcpy(&address, &f, sizeof address);
