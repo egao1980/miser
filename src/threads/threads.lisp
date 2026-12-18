@@ -883,12 +883,15 @@ the value of the form DELTA to PLACE."
               (t `(%add-symbol-value ,symbol ,delta)))))))
 
 (defmacro compare-and-swap (place old new)
-  "If PLACE holds an object EQ to OLD, set it to NEW, atomically, and return the
-object it held, which is OLD if PLACE was set. PLACE is (CAR form),
-(FIRST form), (CDR form), (REST form), (SVREF form form), (SYMBOL-VALUE form),
-which is the symbol's value in the current thread, or (ACCESSOR form), where
-ACCESSOR reads a slot of a structure that is not read-only. The subforms of
-PLACE, OLD, and NEW are evaluated in order."
+  "If PLACE holds an object EQ to OLD, set it to NEW atomically. Return the
+previous value of PLACE whether or not it was set. OLD and NEW may be any
+Lisp objects.
+
+PLACE is (CAR form), (FIRST form), (CDR form), (REST form), (SVREF form form),
+(SYMBOL-VALUE form) for the symbol's value in the current thread, or
+(ACCESSOR form) for a writable structure slot. With CLOS, PLACE may also be
+(SLOT-VALUE instance slot-name) for an instance or class slot. The subforms
+of PLACE, OLD, and NEW are evaluated in order."
   (multiple-value-bind (word symbol) (%atomic-place place 'compare-and-swap)
     (let ((object (gensym "OBJECT"))
           (index (gensym "INDEX")))
@@ -897,15 +900,15 @@ PLACE, OLD, and NEW are evaluated in order."
             (t `(%cas-symbol-value ,symbol ,old ,new))))))
 
 (defmacro atomic-incf (place &optional (delta 1))
-  "Add DELTA, a fixnum, to the fixnum in PLACE, atomically, wrapping around if
-the sum is not a fixnum, and return the fixnum that PLACE held before. PLACE is
-one of the places of COMPARE-AND-SWAP."
+  "Atomically add DELTA (a fixnum, default 1) to the fixnum in PLACE and return
+the previous value. The sum wraps around at the fixnum limits. PLACE is one
+of the places of COMPARE-AND-SWAP."
   (%atomic-add-form place delta 'atomic-incf))
 
 (defmacro atomic-decf (place &optional (delta 1))
-  "Subtract DELTA, a fixnum, from the fixnum in PLACE, atomically, wrapping
-around if the difference is not a fixnum, and return the fixnum that PLACE
-held before. PLACE is one of the places of COMPARE-AND-SWAP."
+  "Atomically subtract DELTA (a fixnum, default 1) from the fixnum in PLACE and
+return the previous value. The difference wraps around at the fixnum limits.
+PLACE is one of the places of COMPARE-AND-SWAP."
   (%atomic-add-form place `(%negate-delta ,delta) 'atomic-decf))
 
 (defun %negate-delta (delta)
