@@ -19,13 +19,13 @@
 (deftest character-names
   ;; NAME-CHAR, CHAR-NAME, and the reader's #\ share one table of names, and
   ;; Uxxxx and U+xxxx name a character by its code in hexadecimal.
-  (dolist (name '("Nul" "Null" "Bell" "Backspace" "Bs" "Tab" "Newline" "Linefeed" "Lf" "Vt" "Page"
+  (dolist (name '("Nul" "Null" "Bell" "Bel" "Backspace" "Bs" "Tab" "Newline" "Linefeed" "Lf" "Vt" "Page"
                   "Ff" "Return" "Cr" "Escape" "Esc" "Space" "Sp" "Rubout" "Delete" "Del"
                   "UFFFD" "U+FFFD" "u+41" "U41"))
     (check (eql (name-char name) (read-from-string (concatenate 'string "#\\" name)))))
-  (check (equal (mapcar 'name-char '("LF" "vt" "cr" "Esc" "NUL" "Del" "Bell" "UFFFD" "U+41"))
+  (check (equal (mapcar 'name-char '("LF" "vt" "cr" "Esc" "NUL" "Del" "Bell" "bel" "UFFFD" "U+41"))
                 (list (code-char 10) (code-char 11) (code-char 13) (code-char 27) (code-char 0)
-                      (code-char 127) (code-char 7) (code-char #xFFFD) #\A)))
+                      (code-char 127) (code-char 7) (code-char 7) (code-char #xFFFD) #\A)))
   (check (equal (mapcar 'char-name (list (code-char 0) (code-char 27) (code-char 127)
                                          (code-char 1) (code-char 128)))
                 '("Nul" "Escape" "Rubout" "U+01" "U+80")))
