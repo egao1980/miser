@@ -131,6 +131,10 @@ the rest of the system interface."))
     (check (equal (pathname-name old) "a"))
     (check (equal (pathname-name truename) "b")))
   (check (null (probe-file (%file "sub/a.lisp"))))
+  ;; A name the file system rejects names no file: on Windows "<" and ">"
+  ;; make a name invalid.
+  (check (null (probe-file (%file "sub/a<b>.lisp"))))
+  (check (null (file-write-date (%file "sub/a<b>.lisp"))))
   (check (equal (mapcar 'pathname-name (directory (%file "sub/*.lisp"))) '("b")))
   (check (= (length (directory (%file "**/*.lisp"))) 1))
   (dolist (directory '((:absolute :up) (:absolute :back) (:absolute :wild-inferiors :up)
