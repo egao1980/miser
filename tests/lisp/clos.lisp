@@ -54,6 +54,7 @@
 
 (defstruct record value)
 (defstruct (extended-record (:include record)) tag)
+(defstruct aliased-record)
 
 (define-condition %made-condition (error) ((a :initarg :a :reader %made-condition-a)))
 
@@ -175,6 +176,18 @@
         (dolist (stream (list file (make-string-output-stream)))
           (check (subclassp (class-of stream) (find-class 'stream)))
           (check (eq 'stream (built-in-kind stream)))))))
+
+  (deftest structure-class-aliased-to-built-in
+    (let ((object (make-aliased-record))
+          (package-class (find-class 'package)))
+      (unwind-protect
+           (progn
+             (setf (find-class 'aliased-record) package-class)
+             (let ((class (class-of object)))
+               (check (typep class 'structure-class))
+               (check (eq 'aliased-record (class-name class)))
+               (check (eq package-class (find-class 'aliased-record)))))
+        (setf (find-class 'aliased-record) nil))))
 
   (deftest printing-instances
     (defclass printable () ())
