@@ -458,6 +458,41 @@ int test_os_delete_tree(void)
     return 0;
 }
 
+/* Files whose names are longer than MAX_PATH, 260 characters, which
+ * Windows takes only in the \\?\ form unless the program says it is long
+ * path aware. */
+#define LONG_ROOT "miser-test-long"
+#define SEGMENT "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define LONG_DIRECTORY LONG_ROOT "/" SEGMENT "/" SEGMENT "/" SEGMENT
+
+int test_os_long_paths(void)
+{
+    value fd, v;
+
+    test_vm_init(&th, 1 << 20);
+    P(MISER_PRIM_OS_DELETE_TREE, 1, S(LONG_ROOT));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT "/" SEGMENT)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT "/" SEGMENT "/" SEGMENT)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_DIRECTORY)) == FIX(0));
+    fd = P(MISER_PRIM_OS_OPEN, 2, S(LONG_DIRECTORY "/a.txt"),
+           FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE));
+    CHECK(is_fixnum(fd) && fixnum_value(fd) > 2);
+    CHECK(P(MISER_PRIM_WRITE_BYTES, 4, fd, S("long"), FIX(0), FIX(4)) == FIX(4));
+    CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
+    v = P(MISER_PRIM_OS_STAT, 1, S(LONG_DIRECTORY "/a.txt"));
+    CHECK(v && obj(v)[1] == FIX(0) && obj(v)[2] == FIX(4));
+    CHECK(P(MISER_PRIM_OS_RENAME_FILE, 2, S(LONG_DIRECTORY "/a.txt"),
+            S(LONG_DIRECTORY "/b.txt")) == FIX(0));
+    v = P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(LONG_DIRECTORY));
+    CHECK(v && header_info(obj(v)[0]) == 1 && text_is(obj(v)[1], "b.txt"));
+    CHECK(ends_with(P(MISER_PRIM_OS_TRUENAME, 1, S(LONG_DIRECTORY "/b.txt")), "b.txt"));
+    CHECK(P(MISER_PRIM_OS_DELETE_TREE, 1, S(LONG_ROOT)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_STAT, 1, S(LONG_ROOT)) == vm.nil);
+    test_vm_free(&th);
+    return 0;
+}
+
 /* The port of the socket fd. */
 static value port_of(value fd)
 {
