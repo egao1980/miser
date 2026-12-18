@@ -794,6 +794,17 @@ int test_foreign(void)
                   MISER_WIDETAG_STRING));
 #if defined(__GLIBC__) || defined(__APPLE__) || defined(_WIN32)
     CHECK(is_type(lib, MISER_WIDETAG_FOREIGN_POINTER));
+    {
+        /* The process finds the C library and the system's functions
+         * with no library named, as FOREIGN-SYMBOL-POINTER searches it. */
+        value self = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, vm.nil));
+
+        CHECK(is_type(self, MISER_WIDETAG_FOREIGN_POINTER));
+        CHECK(is_type(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("strlen")),
+                      MISER_WIDETAG_FOREIGN_POINTER));
+        CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("miser_no_such_symbol")) ==
+              vm.nil);
+    }
 #endif
     /* A fully static build loads no libraries. */
     if (is_type(lib, MISER_WIDETAG_FOREIGN_POINTER)) {
