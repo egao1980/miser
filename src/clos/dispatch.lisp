@@ -2,7 +2,8 @@
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
   (:import-from #:miser-ext #:make-weak-pointer #:weak-pointer-value #:simple-program-error
                 #:make-weak-vector #:weak-vector-ref)
-  (:import-from #:miser-internal/kernel/hash-tables #:make-ephemeron #:object-definition-source)
+  (:import-from #:miser-internal/kernel/hash-tables #:make-ephemeron #:object-definition-source #:published)
+  (:import-from #:miser-internal/kernel/locks #:cas-car)
   (:import-from #:miser-internal/conditions/types #:*condition-class-names* #:find-condition-class)
   (:import-from #:miser-internal/clos/syntax #:required-args #:section-parameters #:install-method
                 #:define-generic #:clos-program-error #:cached-slot-value #:direct-method-arity-p)
@@ -397,9 +398,14 @@ of those that lost methods or dispatched on EQL specializers."
          (%kernel-call-p #'shared-initialize class symbol))))
 
 (defun %invalidate (gf &optional all-positions)
-  ;; Empty the old cell too: the old discriminator runs until the new one is installed.
-  (let ((cell (g-cache gf))) (when cell (setf (car cell) nil)))
-  (setf (g-profile gf) (%profile gf all-positions) (g-cache gf) nil)
+  ;; Stamp the old cell with a fresh epoch so any in-flight %RECORD on it aborts
+  ;; and the old discriminator misses until the new one is installed.
+  (let ((epoch (next-dispatch-epoch))
+        (cell (g-cache gf)))
+    (when cell
+      (setf (car cell) epoch))
+    (setf (g-profile gf) (%profile gf all-positions)
+          (g-cache gf) nil))
   (when (or (eq (g-name gf) 'mop:compute-discriminating-function)
             (member (g-name gf) *fast-meta-names*))
     (flush-dispatch-caches))
@@ -581,7 +587,7 @@ of those that lost methods or dispatched on EQL specializers."
               (if (wrapper-p key) (current-wrapper arg) key)))
           profile))
 
-(defconstant +max-cache-size+ 128)
+(defconstant +max-cache-size+ 1024)
 
 (declaim (inline %key-hash))
 (defun %key-hash (key)
@@ -602,12 +608,30 @@ of those that lost methods or dispatched on EQL specializers."
 
 (defun %probe (cache k1 k2 rest)
   ;; The effective method function of the entry of CACHE, a vector, for the keys.
-  (let ((mask (1- (prim:%header-info cache))) (i (%hash k1 k2 rest)))
-    (dotimes (n (1+ mask))
-      (let ((entry (svref cache (setf i (logand mask i)))))
-        (cond ((null entry) (return nil))
-              ((%match-p entry k1 k2 rest) (return (cdr entry)))))
-      (incf i))))
+  (let* ((mask (1- (prim:%header-info cache)))
+         (start (logand mask (%hash k1 k2 rest)))
+         (entry (svref cache start)))
+    (cond ((null entry) nil)
+          ((null rest)
+           (let ((keys (car entry)))
+             (cond ((and (eq (car keys) k1) (eq (cadr keys) k2)) (cdr entry))
+                   (t (let ((i start))
+                        (loop
+                          (setq i (logand mask (1+ i)))
+                          (when (= i start) (return nil))
+                          (setq entry (svref cache i))
+                          (cond ((null entry) (return nil))
+                                (t (let ((keys (car entry)))
+                                     (when (and (eq (car keys) k1) (eq (cadr keys) k2))
+                                       (return (cdr entry))))))))))))
+          ((%match-p entry k1 k2 rest) (cdr entry))
+          (t (let ((i start))
+               (loop
+                 (setq i (logand mask (1+ i)))
+                 (when (= i start) (return nil))
+                 (setq entry (svref cache i))
+                 (cond ((null entry) (return nil))
+                       ((%match-p entry k1 k2 rest) (return (cdr entry))))))))))
 
 (defun %place (cache entry)
   (let* ((mask (1- (length cache))) (keys (car entry))
@@ -617,22 +641,35 @@ of those that lost methods or dispatched on EQL specializers."
         (return (setf (svref cache i) entry)))
       (incf i))))
 
-(defun %record (gf keys function)
-  "Cache FUNCTION as GF's effective method for KEYS, and return FUNCTION."
-  (let* ((cell (or (g-cache gf) (setf (g-cache gf) (list nil))))
-         (cache (car cell))
-         (entries (cons (cons keys function)
-                        (remove keys (if (consp cache) (list cache) (coerce (remove nil cache) 'list))
-                                :key #'car :test #'equal))))
-    ;; At most half full, except at the size limit, where entries that find
-    ;; no bucket are dropped: the newest comes first and always stays.
-    (setf (car cell)
-          (if (cdr entries)
-              (let ((size (min +max-cache-size+ (ash 1 (integer-length (1- (* 2 (length entries))))))))
-                (let ((table (make-array size :initial-element nil)))
-                  (dolist (entry entries table) (%place table entry))))
-              (car entries)))
-    function))
+(defun %record (gf cell expected-epoch keys function)
+  "Publish FUNCTION as GF's cached effective method for KEYS into CELL via
+compare-and-swap, aborting if CELL or EXPECTED-EPOCH has been invalidated.
+Return FUNCTION."
+  (loop
+    (unless (and (eq cell (g-cache gf))
+                 (eql *dispatch-epoch* expected-epoch))
+      (return function))
+    (let ((cache (published (car cell))))
+      (when (and (integerp cache) (> cache expected-epoch))
+        (return function))
+      (let* ((existing (cond ((consp cache) (list cache))
+                             ((simple-vector-p cache) (coerce (remove nil cache) 'list))
+                             (t nil)))
+             (entries (cons (cons keys function)
+                            (remove keys existing :key #'car :test #'equal)))
+             ;; At most half full, except at the size limit, where entries that find
+             ;; no bucket are dropped: the newest comes first and always stays.
+             (new (cond ((cdr entries)
+                         (let ((size (min +max-cache-size+
+                                          (ash 1 (integer-length (1- (* 2 (length entries))))))))
+                           (let ((table (make-array size :initial-element nil)))
+                             (dolist (entry entries table) (%place table entry)))))
+                        (t (car entries)))))
+        (unless (and (eq cell (g-cache gf))
+                     (eql *dispatch-epoch* expected-epoch))
+          (return function))
+        (when (eq (cas-car cell cache new) cache)
+          (return function))))))
 
 (defun %check-keys (name plist keys)
   (when (oddp (length plist))
@@ -698,56 +735,122 @@ of those that lost methods or dispatched on EQL specializers."
   ;; Ground the recursive link, and the exact standard protocol when no
   ;; overrides apply. Only a customized generic pays for meta-dispatch.
   (let* ((recursive (member gf *computing*))
-         (ground (or *booting* recursive (%standard-protocol-p gf)))
          (*computing* (cons gf *computing*)))
-    (multiple-value-bind (methods cacheable)
-        (cond (ground (values (applicable gf args) (not recursive)))
-              (t (multiple-value-bind (methods certain)
-                     (mop:compute-applicable-methods-using-classes
-                      gf (mapcar 'class-of (subseq args 0 (length (g-indices gf)))))
-                   (if certain (values methods t) (values (compute-applicable-methods gf args) nil)))))
-      (let ((fn (%effective gf methods ground)))
-        (when cacheable
-          ;; A custom class-based protocol can inspect even positions whose methods all specialize on T.
-          (when (and (not ground) (< (length (g-profile gf)) (length (g-indices gf))))
-            (%invalidate gf t))
-          (%record gf (%keys (g-profile gf) args)
-                   (or (and ground fixed-cell (eq fixed-cell (g-cache gf))
-                            (%direct-target gf methods))
-                       fn)))
-        fn))))
+    ;; Migrate all obsolete instances on specialized positions BEFORE deciding
+    ;; whether the standard protocol applies or snapshotting keys/cell/epoch:
+    ;; UPDATE-INSTANCE-FOR-REDEFINED-CLASS can change another argument's class,
+    ;; add methods to GF, or install a MOP dispatch override.
+    (unless recursive
+      (loop
+        (let ((profile (g-profile gf)))
+          (dolist (desc profile)
+            (%key (nth (car desc) args) (cdr desc)))
+          (when (eq profile (g-profile gf))
+            (return)))))
+    (let* ((ground (or *booting* recursive (%standard-protocol-p gf)))
+           (profile (g-profile gf))
+           (keys (unless recursive (%keys profile args)))
+           (cell (g-cache gf))
+           (epoch *dispatch-epoch*))
+      (multiple-value-bind (methods cacheable)
+          (cond (ground (values (applicable gf args) (not recursive)))
+                (t (multiple-value-bind (methods certain)
+                       (mop:compute-applicable-methods-using-classes
+                        gf (mapcar 'class-of (subseq args 0 (length (g-indices gf)))))
+                     (if certain (values methods t) (values (compute-applicable-methods gf args) nil)))))
+        (let ((fn (%effective gf methods ground)))
+          (when (and cacheable
+                     cell
+                     (eq cell (g-cache gf))
+                     (eql epoch *dispatch-epoch*)
+                     (every (lambda (desc key)
+                              (eq key (%key (nth (car desc) args) (cdr desc))))
+                            profile keys))
+            ;; A custom class-based protocol can inspect even positions whose methods all specialize on T.
+            (cond ((and (not ground) (< (length (g-profile gf)) (length (g-indices gf))))
+                   (%invalidate gf t)
+                   (let ((new-cell (g-cache gf))
+                         (new-epoch *dispatch-epoch*)
+                         (new-keys (%keys (g-profile gf) args)))
+                     (when new-cell
+                       (%record gf new-cell new-epoch new-keys fn))))
+                  ((or (null fixed-cell) (eq fixed-cell cell))
+                   (%record gf cell epoch keys
+                            (or (and ground fixed-cell (%direct-target gf methods))
+                                fn)))))
+          fn)))))
 
 (declaim (inline %arg))
 (defun %arg (position args)
   (case position (0 (car args)) (1 (cadr args)) (otherwise (nth position args))))
 
-(declaim (inline %single-key-hit))
+(declaim (inline %unspecialized-hit %single-key-hit %two-key-hit))
+(defun %unspecialized-hit (cell)
+  (let ((cache (published (car cell))))
+    (and (consp cache) (cdr cache))))
+
 (defun %single-key-hit (key cache)
   (cond ((consp cache) (and (eq key (caar cache)) (cdr cache)))
-        (cache (%probe-single-key cache key))))
+        ((simple-vector-p cache) (%probe-single-key cache key))))
+
+(defun %two-key-hit (k1 k2 cache)
+  (cond ((consp cache)
+         (let ((keys (car cache)))
+           (and (eq (car keys) k1) (eq (cadr keys) k2) (cdr cache))))
+        ((simple-vector-p cache) (%probe cache k1 k2 nil))))
+
+(defun %fixed-lookup-1 (gf cell arg)
+  ;; Slow-path lookup for fixed 1-key discriminators when CLOS-LOOKUP-1
+  ;; cannot read a current native wrapper (array headers, conditions,
+  ;; obsolete instances, uncached built-ins).
+  (let ((key (%key arg nil)))
+    (when (eq cell (g-cache gf))
+      (%single-key-hit key (published (car cell))))))
+
+(defun %fixed-lookup-2 (gf cell a1 a2)
+  ;; Slow-path lookup for fixed 2-key discriminators. Revalidate A1 after A2
+  ;; in case migrating A2 changed A1's class via UPDATE-INSTANCE-FOR-REDEFINED-CLASS.
+  (let ((k1 (%key a1 nil))
+        (k2 (%key a2 nil)))
+    (when (and (eq k1 (%key a1 nil))
+               (eq cell (g-cache gf)))
+      (%two-key-hit k1 k2 (published (car cell))))))
 
 (defun %probe-single-key (cache key)
   ;; With only one key, %HASH is just %KEY-HASH. The cache can be full.
-  (let* ((size (prim:%header-info cache))
-         (mask (1- size))
-         (i (logand mask (%key-hash key))))
-    (dotimes (n size)
-      (let ((entry (svref cache i)))
-        (cond ((null entry) (return nil))
-              ((eq key (caar entry)) (return (cdr entry)))))
-      (setq i (logand mask (1+ i))))))
+  (let* ((mask (1- (prim:%header-info cache)))
+         (start (logand mask (%key-hash key)))
+         (entry (svref cache start)))
+    (cond ((null entry) nil)
+          ((eq key (caar entry)) (cdr entry))
+          (t (let ((i start))
+               (loop
+                 (setq i (logand mask (1+ i)))
+                 (when (= i start) (return nil))
+                 (setq entry (svref cache i))
+                 (cond ((null entry) (return nil))
+                       ((eq key (caar entry)) (return (cdr entry))))))))))
 
 (defun %dispatch (gf profile cell args)
-  ;; Compute each key once, find the effective method, and tail-call it.
+  ;; Compute each key once, revalidate earlier keys if multiple arguments were
+  ;; migrated, find the effective method, and tail-call it.
   (let* ((d1 (car profile)) (d2 (cadr profile))
          (k1 (and d1 (%key (%arg (car d1) args) (cdr d1))))
          (k2 (and d2 (%key (%arg (car d2) args) (cdr d2))))
          (rest (and (cddr profile)
                     (mapcar (lambda (desc) (%key (nth (car desc) args) (cdr desc))) (cddr profile))))
-         (cache (car cell)))
-    (funcall (or (if (consp cache)
-                     (and (%match-p cache k1 k2 rest) (cdr cache))
-                     (and cache (%probe cache k1 k2 rest)))
+         (stable (or (null d2)
+                     (and (eq k1 (%key (%arg (car d1) args) (cdr d1)))
+                          (or (null rest)
+                              (and (eq k2 (%key (%arg (car d2) args) (cdr d2)))
+                                   (every (lambda (desc key)
+                                            (eq key (%key (nth (car desc) args) (cdr desc))))
+                                          (cddr profile) rest))))))
+         (cache (and stable (eq cell (g-cache gf)) (published (car cell)))))
+    (funcall (or (cond ((consp cache)
+                        (and (%match-p cache k1 k2 rest) (cdr cache)))
+                       ((simple-vector-p cache)
+                        (%probe cache k1 k2 rest)))
                  (%miss gf args))
              args)))
 
@@ -757,38 +860,75 @@ of those that lost methods or dispatched on EQL specializers."
   ;; Read the cell on every call: a method change can empty it.
   (if profile
       (%dispatch gf profile cell args)
-      (funcall (or (cdar cell) (%miss gf args)) args)))
-
-(declaim (inline %fixed-hit))
-(defun %fixed-hit (arg cell)
-  ;; A fixnum's built-in wrapper is never obsolete. Do not bypass an EQL
-  ;; specializer, an obsolete instance, or the usual miss protocol.
-  (let ((key (if (typep arg 'fixnum) (fixnum-wrapper) (%key arg nil))))
-    (and key (%single-key-hit key (car cell)))))
+      (funcall (or (and (eq cell (g-cache gf)) (%unspecialized-hit cell))
+                   (%miss gf args))
+               args)))
 
 (defun %fixed-discriminator (gf min profile cell)
   "Pass ordinary arguments on a direct hit. The miss and every other
 effective method still use a list."
-  (let ((pos (caar profile)))
-    (macrolet ((fixed (parameters argument)
+  (let ((pos (caar profile))
+        (builtins *built-in-wrappers*))
+    (macrolet ((fixed-none (parameters)
                  `(lambda ,parameters
-                    (let ((hit (if pos (%fixed-hit ,argument cell) (cdar cell))))
+                    (let ((hit (and (eq cell (g-cache gf)) (%unspecialized-hit cell))))
+                      (cond ((consp hit)
+                             (let ((context (cdr hit)))
+                               (funcall (car hit) ,@parameters (cddr context) (cadr context) context)))
+                            (t (let ((args (list ,@parameters)))
+                                 (funcall (or hit (%miss gf args cell)) args)))))))
+               (fixed (parameters argument)
+                 `(lambda ,parameters
+                    (let ((hit (prim:%primitive 'clos-lookup-1 cell builtins ,argument)))
+                      (when (eq hit t)
+                        (setq hit (%fixed-lookup-1 gf cell ,argument)))
                       (cond ((consp hit)
                              (let ((context (cdr hit)))
                                (funcall (car hit) ,@parameters (cddr context) (cadr context) context)))
                             (t (let ((args (list ,@parameters)))
                                  (funcall (or hit (%miss gf args cell)) args))))))))
       (ecase min
-        ((1) (fixed (x) x))
-        ((2) (fixed (x y) (if (eql pos 0) x y)))
-        ((3) (fixed (x y z) (case pos ((0) x) ((1) y) (otherwise z))))))))
+        ((1) (if pos (fixed (x) x) (fixed-none (x))))
+        ((2) (case pos
+               ((nil) (fixed-none (x y)))
+               ((0) (fixed (x y) x))
+               (otherwise (fixed (x y) y))))
+        ((3) (case pos
+               ((nil) (fixed-none (x y z)))
+               ((0) (fixed (x y z) x))
+               ((1) (fixed (x y z) y))
+               (otherwise (fixed (x y z) z))))))))
+
+(defun %fixed-discriminator-2 (gf min profile cell)
+  "Pass ordinary arguments on a direct hit for 2-key generic functions without
+EQL specializers, avoiding &REST list consing on every dispatch."
+  (let ((pos1 (caar profile))
+        (pos2 (caadr profile))
+        (builtins *built-in-wrappers*))
+    (macrolet ((fixed2 (parameters a1 a2)
+                 `(lambda ,parameters
+                    (let ((hit (prim:%primitive 'clos-lookup-2 cell builtins ,a1 ,a2)))
+                      (when (eq hit t)
+                        (setq hit (%fixed-lookup-2 gf cell ,a1 ,a2)))
+                      (cond ((consp hit)
+                             (let ((context (cdr hit)))
+                               (funcall (car hit) ,@parameters (cddr context) (cadr context) context)))
+                            (t (let ((args (list ,@parameters)))
+                                 (funcall (or hit (%miss gf args cell)) args))))))))
+      (ecase min
+        ((2) (if (eql pos1 0)
+                 (fixed2 (x y) x y)
+                 (fixed2 (x y) y x)))
+        ((3) (fixed2 (x y z)
+                     (case pos1 ((0) x) ((1) y) (otherwise z))
+                     (case pos2 ((0) x) ((1) y) (otherwise z))))))))
 
 (defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
   (let* ((ll (g-lambda-list gf)) (min (length (g-indices gf)))
          (max (and (not (%restp ll)) (+ min (length (section-parameters ll '&optional)))))
          (profile (g-profile gf))
-         (cell (or (g-cache gf) (setf (g-cache gf) (list nil)))))
+         (cell (or (g-cache gf) (setf (g-cache gf) (list *dispatch-epoch*)))))
     (flet ((count-error (args)
              (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                     :format-arguments (list (g-name gf) (length args)))))
@@ -796,22 +936,32 @@ effective method still use a list."
                   (null (cdr profile)) (null (cdar profile))
                   (some #'direct-entry (g-methods gf)))
              (%fixed-discriminator gf min profile cell))
+            ((and (eql min max) (or (= min 2) (= min 3))
+                  (consp profile) (consp (cdr profile)) (null (cddr profile))
+                  (null (cdar profile)) (null (cdadr profile))
+                  (some #'direct-entry (g-methods gf)))
+             (%fixed-discriminator-2 gf min profile cell))
             ;; With one required argument only the first position can contribute a key.
             ((and (= min 1) (or (null max) (= max 1)))
              (lambda (&rest args)
                (unless (and args (or (null max) (null (cdr args)))) (count-error args))
-               (funcall (or (if profile
-                                (%single-key-hit (%key (car args) (cdar profile)) (car cell))
-                                (cdar cell))
+               (funcall (or (cond (profile
+                                   (let ((key (%key (car args) (cdar profile))))
+                                     (and (eq cell (g-cache gf))
+                                          (%single-key-hit key (published (car cell))))))
+                                  ((eq cell (g-cache gf))
+                                   (%unspecialized-hit cell)))
                             (%miss gf args))
                         args)))
             ((and (= min 2) (eql max 2) profile (null (cdr profile)))
              (let ((firstp (zerop (caar profile))) (eqls (cdar profile)))
                (lambda (&rest args)
                  (unless (and (cdr args) (null (cddr args))) (count-error args))
-                 (funcall (or (%single-key-hit (%key (if firstp (car args) (cadr args)) eqls) (car cell))
-                              (%miss gf args))
-                          args))))
+                 (let ((key (%key (if firstp (car args) (cadr args)) eqls)))
+                   (funcall (or (and (eq cell (g-cache gf))
+                                     (%single-key-hit key (published (car cell))))
+                                (%miss gf args))
+                            args)))))
             ((and (eql max 2) (= min 2))
              (lambda (&rest args)
                (unless (and (cdr args) (null (cddr args))) (count-error args))
@@ -830,13 +980,16 @@ effective method still use a list."
 
 (defun warm-dispatch (gf)
   "Seed class-only cache entries directly, without calling a kernel generic function."
-  (dolist (m (g-methods gf))
-    (let ((classes (m-specializers m)))
-      (unless (some (lambda (s) (instance-of-p s 'mop:eql-specializer)) classes)
-        (multiple-value-bind (methods certain) (applicable-classes gf classes)
-          (when certain
-            (%record gf (mapcar (lambda (desc) (c-wrapper (nth (car desc) classes))) (g-profile gf))
-                     (%effective gf methods t))))))))
+  (let ((cell (or (g-cache gf) (setf (g-cache gf) (list *dispatch-epoch*))))
+        (epoch *dispatch-epoch*))
+    (dolist (m (g-methods gf))
+      (let ((classes (m-specializers m)))
+        (unless (some (lambda (s) (instance-of-p s 'mop:eql-specializer)) classes)
+          (multiple-value-bind (methods certain) (applicable-classes gf classes)
+            (when certain
+              (%record gf cell epoch
+                       (mapcar (lambda (desc) (c-wrapper (nth (car desc) classes))) (g-profile gf))
+                       (%effective gf methods t)))))))))
 
 (defun %accessor (class slot name writer)
   (let* ((ll (if writer '(value object) '(object)))

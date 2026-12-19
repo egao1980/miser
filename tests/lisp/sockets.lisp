@@ -650,6 +650,141 @@ in the runtime socket test package."
                (check (not (open-stream-p cs))))
           (sock:socket-close client :abort t)
           (sock:socket-close server :abort t)))
+      ;; interrupt-thread and with-timeout wake blocked TCP socket-stream reads
+      ;; while leaving the stream open and usable afterwards.
+      (sock:with-socket (client (sock:tcp-connect \"127.0.0.1\" port
+                                                  :element-type '(unsigned-byte 8)))
+        (sock:with-socket (server (sock:tcp-accept listener :timeout 2
+                                                   :element-type '(unsigned-byte 8)))
+          (let* ((cs (sock:socket-stream client))
+                 (ss (sock:socket-stream server))
+                 (interrupted nil)
+                 (worker (th:make-thread
+                          (lambda ()
+                            (let ((buf (make-array 4 :element-type '(unsigned-byte 8))))
+                              (setq interrupted
+                                    (handler-case
+                                        (progn (read-sequence buf cs) ':returned)
+                                      (miser-sys:interactive-interrupt () ':interrupted))))))))
+            (sleep 0.04)
+            (th:interrupt-thread worker
+                                 (lambda () (error 'miser-sys:interactive-interrupt)))
+            (th:join-thread worker)
+            (check (eq interrupted ':interrupted))
+            ;; with-timeout must also wake a blocked socket-stream read promptly.
+            (let ((timed-out
+                    (handler-case
+                        (th:with-timeout 0.08
+                          (let ((buf (make-array 4 :element-type '(unsigned-byte 8))))
+                            (read-sequence buf cs)
+                            ':returned))
+                      (th:timeout () ':timeout))))
+              (check (eq timed-out ':timeout)))
+            ;; The stream remains intact after both interruptions.
+            (write-byte 42 ss)
+            (finish-output ss)
+            (check (= (read-byte cs) 42)))))
+      ;; Concurrent readers on the same socket do not lose interruptibility or
+      ;; block indefinitely past SO_RCVTIMEO when only 1 byte arrives.
+      (sock:with-socket (client (sock:tcp-connect \"127.0.0.1\" port
+                                                  :element-type '(unsigned-byte 8)
+                                                  :receive-timeout 0.12))
+        (sock:with-socket (server (sock:tcp-accept listener :timeout 2
+                                                   :element-type '(unsigned-byte 8)))
+          (let* ((cs (sock:socket-stream client))
+                 (ss (sock:socket-stream server))
+                 (r1 nil) (r2 nil)
+                 (t0 (get-internal-real-time))
+                 (th1 (th:make-thread
+                       (lambda ()
+                         (setq r1 (handler-case (read-byte cs)
+                                    (sock:socket-timeout-error () ':timeout))))))
+                 (th2 (th:make-thread
+                       (lambda ()
+                         (setq r2 (handler-case (read-byte cs)
+                                    (sock:socket-timeout-error () ':timeout)))))))
+            (sleep 0.02)
+            (write-byte 77 ss)
+            (finish-output ss)
+            (th:join-thread th1)
+            (th:join-thread th2)
+            (check (or (and (eql r1 77) (eq r2 ':timeout))
+                       (and (eql r2 77) (eq r1 ':timeout))))
+            (check (< (/ (- (get-internal-real-time) t0) internal-time-units-per-second) 1.0))
+            ;; Two bytes delivered to two concurrent stream readers must reach both without stranding.
+            (let* ((a nil) (b nil)
+                   (ta (th:make-thread (lambda () (setq a (read-byte cs)))))
+                   (tb (th:make-thread (lambda () (setq b (read-byte cs))))))
+              (sleep 0.02)
+              (write-byte 17 ss)
+              (write-byte 42 ss)
+              (finish-output ss)
+              (th:join-thread ta)
+              (th:join-thread tb)
+              (check (or (and (eql a 17) (eql b 42))
+                         (and (eql a 42) (eql b 17))))))))
+      ;; SO_RCVTIMEO deadline is preserved across returning interrupt handlers
+      ;; even when handlers perform locally caught throws or duplex writes.
+      (sock:with-socket (client (sock:tcp-connect \"127.0.0.1\" port
+                                                  :element-type '(unsigned-byte 8)
+                                                  :receive-timeout 0.15))
+        (sock:with-socket (server (sock:tcp-accept listener :timeout 2
+                                                   :element-type '(unsigned-byte 8)))
+          (let* ((cs (sock:socket-stream client))
+                 (outcome nil)
+                 (irqs 0)
+                 (t0 (get-internal-real-time))
+                 (worker (th:make-thread
+                          (lambda ()
+                            (setq outcome
+                                  (handler-case (progn (read-byte cs) ':data)
+                                    (sock:socket-timeout-error () ':timeout)))))))
+            (dotimes (i 6)
+              (sleep 0.035)
+              (when (th:thread-alive-p worker)
+                (ignore-errors
+                  (th:interrupt-thread worker
+                                       (lambda ()
+                                         (catch 'local (throw 'local nil))
+                                         (write-byte 1 cs)
+                                         (finish-output cs)
+                                         (incf irqs))))))
+            (th:join-thread worker)
+            (check (eq outcome ':timeout))
+            (check (> irqs 0))
+            (check (< (/ (- (get-internal-real-time) t0) internal-time-units-per-second) 0.6)))))
+      ;; wait-for-input with one shutdown-receive socket and one readable socket
+      ;; reports BOTH sockets as ready.
+      (sock:with-socket (c1 (sock:tcp-connect \"127.0.0.1\" port :element-type '(unsigned-byte 8)))
+        (sock:with-socket (s1 (sock:tcp-accept listener :timeout 2 :element-type '(unsigned-byte 8)))
+          (sock:with-socket (c2 (sock:tcp-connect \"127.0.0.1\" port :element-type '(unsigned-byte 8)))
+            (sock:with-socket (s2 (sock:tcp-accept listener :timeout 2 :element-type '(unsigned-byte 8)))
+              (sock:socket-shutdown c1 ':input)
+              (write-byte 99 (sock:socket-stream s2))
+              (finish-output (sock:socket-stream s2))
+              (sleep 0.02)
+              (let ((ready (sock:wait-for-input (list c1 c2) :timeout 1)))
+                (check (member c1 ready))
+                (check (member c2 ready)))))))
+      ;; with-timeout interrupts blocking reads on subprocess stdout pipes.
+      (let* ((cmd (if (member ':windows *features*)
+                      \"ping -n 6 127.0.0.1 >nul\"
+                      \"sleep 5\"))
+             (proc (miser-sys:run-program cmd :output ':stream :wait nil)))
+        (unwind-protect
+             (let ((t0 (get-internal-real-time))
+                   (res (handler-case
+                            (th:with-timeout 0.1
+                              (read-line (miser-sys:process-output proc) nil ':eof))
+                          (th:timeout () ':timeout))))
+               (check (eq res ':timeout))
+               (check (< (/ (- (get-internal-real-time) t0) internal-time-units-per-second) 1.5)))
+          (ignore-errors (miser-sys:process-kill proc))
+          (ignore-errors (miser-sys:process-wait proc))
+          (ignore-errors (miser-sys:process-close proc))))
+      ;; Stop the idle timeout timer thread before later thread-snapshot tests.
+      (when miser-internal/kernel/system:*other-threads-hook*
+        (funcall miser-internal/kernel/system:*other-threads-hook*))
       ;; Nested clear-output / finish-output during %flush-buffer error handling
       ;; must not resurrect stale buffered bytes on unwind.
       (sock:with-socket (client (sock:tcp-connect \"127.0.0.1\" port

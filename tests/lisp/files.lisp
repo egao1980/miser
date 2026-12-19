@@ -1,8 +1,9 @@
 (defpackage #:miser-internal/tests/lisp/files
   (:use #:cl #:miser-internal/tests/lisp/harness)
   (:import-from #:miser-internal/kernel/primitives #:%primitive)
-  (:import-from #:miser-sys #:getenv #:*command-line* #:delete-directory #:native-namestring
-                #:run-program #:process-exit-code #:os-random-bytes #:fill-random-bytes)
+  (:import-from #:miser-sys #:getenv #:*command-line* #:delete-directory #:replace-file
+                #:native-namestring #:run-program #:process-exit-code
+                #:os-random-bytes #:fill-random-bytes)
   (:documentation
    "Tests of file streams and the file system, in build/lisp-test-files/, and of
 the rest of the system interface."))
@@ -130,6 +131,10 @@ the rest of the system interface."))
     (check (equal (pathname-name old) "a"))
     (check (equal (pathname-name truename) "b")))
   (check (null (probe-file (%file "sub/a.lisp"))))
+  ;; A name the file system rejects names no file: on Windows "<" and ">"
+  ;; make a name invalid.
+  (check (null (probe-file (%file "sub/a<b>.lisp"))))
+  (check (null (file-write-date (%file "sub/a<b>.lisp"))))
   (check (equal (mapcar 'pathname-name (directory (%file "sub/*.lisp"))) '("b")))
   (check (= (length (directory (%file "**/*.lisp"))) 1))
   (dolist (directory '((:absolute :up) (:absolute :back) (:absolute :wild-inferiors :up)
@@ -157,6 +162,42 @@ the rest of the system interface."))
           (t (%primitive 'os-delete-file link))))
   (check (delete-directory *directory* :recursive t))
   (check (null (probe-file *directory*))))
+
+(deftest atomic-replace-file
+  (ensure-directories-exist (%file "replace/"))
+  (let ((src (%file "replace/src.tmp"))
+        (dst (%file "replace/dst.txt"))
+        (fresh (%file "replace/fresh.txt")))
+    (flet ((write-text (path text)
+             (with-open-file (out path :direction ':output :if-exists ':supersede)
+               (write-string text out)))
+           (read-text (path)
+             (with-open-file (in path :direction ':input)
+               (read-line in nil ""))))
+      ;; :IF-EXISTS :ERROR succeeds when target does not exist and removes source.
+      (write-text src "initial")
+      (let ((true (replace-file src fresh :if-exists ':error)))
+        (check (equal true (truename fresh)))
+        (check (null (probe-file src)))
+        (check (string= (read-text fresh) "initial")))
+      ;; :IF-EXISTS :ERROR fails without touching target or source if target exists.
+      (write-text src "clobber")
+      (check (handler-case (progn (replace-file src fresh :if-exists ':error) nil)
+               (file-error () t)))
+      (check (string= (read-text fresh) "initial"))
+      (check (string= (read-text src) "clobber"))
+      ;; :IF-EXISTS :SUPERSEDE (default) atomically replaces existing target.
+      (write-text dst "old")
+      (let ((true (replace-file src dst)))
+        (check (equal true (truename dst)))
+        (check (null (probe-file src)))
+        (check (string= (read-text dst) "clobber")))
+      ;; Invalid :IF-EXISTS signals TYPE-ERROR; wild pathnames signal FILE-ERROR.
+      (check (handler-case (progn (replace-file fresh dst :if-exists ':overwrite) nil)
+               (type-error () t)))
+      (check (handler-case (progn (replace-file (%file "replace/*.tmp") dst) nil)
+               (file-error () t)))))
+  (check (delete-directory *directory* :recursive t)))
 
 (deftest system-interface
   (check (equal (multiple-value-list (decode-universal-time 0 0)) '(0 0 0 1 1 1900 0 nil 0)))

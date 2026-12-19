@@ -1068,7 +1068,16 @@ a list of ready sockets in input order, and the remaining timeout in seconds
              (flet ((check-live ()
                       (dolist (sock list)
                         (unless (%handle-live-p (%socket-handle sock))
-                          (%closed-socket-error sock "wait-for-input")))))
+                          (%closed-socket-error sock "wait-for-input"))))
+                    (refresh-buffered ()
+                      (let ((found nil))
+                        (loop :for sock :in list
+                              :for i :from 0
+                              :when (and (not (svref buffered-vec i))
+                                         (%socket-buffered-p sock))
+                                :do (setf (svref buffered-vec i) t
+                                          found t))
+                        found)))
                (let ((ready-vec
                        (cond (any-buffered
                               (let ((res (%primitive 'os-poll fd-vec 0)))
@@ -1079,15 +1088,23 @@ a list of ready sockets in input order, and the remaining timeout in seconds
                              (t
                               (loop
                                 (check-live)
-                                (let* ((rem (cond ((null timeout-us) 50000)
+                                (when (refresh-buffered)
+                                  (let ((res (%primitive 'os-poll fd-vec 0)))
+                                    (check-live)
+                                    (when (and (integerp res) (< res 0))
+                                      (signal-os-socket-error res :operation "wait-for-input"))
+                                    (return res)))
+                                (let* ((rem (cond ((null timeout-us) 20000)
                                                   ((= timeout-us 0) 0)
-                                                  (t (min 50000
+                                                  (t (min 20000
                                                           (max 0 (- deadline (get-internal-real-time)))))))
                                        (res (%primitive 'os-poll fd-vec rem)))
                                   (check-live)
                                   (cond ((and (integerp res) (< res 0))
                                          (signal-os-socket-error res :operation "wait-for-input"))
                                         ((and res (%any-true-p res))
+                                         (return res))
+                                        ((refresh-buffered)
                                          (return res))
                                         ((and timeout-us
                                               (or (= timeout-us 0)

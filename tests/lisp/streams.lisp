@@ -407,3 +407,39 @@
       (loop :for form := (read stream nil stream)
             :until (eq form stream)
             :do (eval form)))))
+
+(deftest string-octet-conversions
+  ;; UTF-8 ASCII and multi-byte round-trip, including slices
+  (let* ((text (concatenate 'string "hi " (string (code-char #x03BB)) " "
+                            (string (code-char #x4E2D)) " " (string (code-char #x1F600))))
+         (bytes (miser-ext:string-to-octets text)))
+    (check (typep bytes '(simple-array (unsigned-byte 8) (*))))
+    (check (= (length bytes) (+ 3 2 1 3 1 4)))
+    (check (string= (miser-ext:octets-to-string bytes) text))
+    ;; Substring slice
+    (let ((slice (miser-ext:string-to-octets text :start 3 :end 6)))
+      (check (string= (miser-ext:octets-to-string slice) (subseq text 3 6))))
+    ;; Non-simple string and non-simple octet vector
+    (let ((adj (make-array 5 :element-type 'character :fill-pointer 0 :adjustable t)))
+      (dolist (ch '(#\a #\b #\c)) (vector-push-extend ch adj))
+      (check (equalp (miser-ext:string-to-octets adj) #(97 98 99))))
+    (let ((adj-u8 (make-array 3 :element-type '(unsigned-byte 8)
+                              :initial-contents '(104 105 33) :adjustable t)))
+      (check (string= (miser-ext:octets-to-string adj-u8 :start 1) "i!"))))
+  ;; CRLF and external formats
+  (check (equalp (miser-ext:string-to-octets (format nil "a~%b")
+                                             :external-format '(:utf-8 :newline :crlf))
+                 #(97 13 10 98)))
+  (check (string= (miser-ext:octets-to-string #(97 13 10 98)
+                                              :external-format '(:utf-8 :newline :crlf))
+                  (format nil "a~%b")))
+  (check (equalp (miser-ext:string-to-octets "AB" :external-format ':utf-16le) #(65 0 66 0)))
+  (check (string= (miser-ext:octets-to-string #(65 0 66 0) :external-format ':utf-16le) "AB"))
+  (check (equalp (miser-ext:string-to-octets (string (code-char #xE9)) :external-format ':latin-1)
+                 #(#xE9)))
+  ;; Invalid UTF-8 errors by default and substitutes with :REPLACEMENT
+  (check (handler-case (progn (miser-ext:octets-to-string #(#xFF #xFE)) nil)
+           (error () t)))
+  (check (string= (miser-ext:octets-to-string #(#x61 #xFF #x62)
+                                              :external-format '(:utf-8 :replacement #\?))
+                  "a?b")))

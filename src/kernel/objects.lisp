@@ -31,7 +31,9 @@ incompatible DEFSTRUCT redefinition."))
 (defun equal (a b)
   "True if A and B are EQL, or conses with EQUAL cars and cdrs, or strings or bit
 vectors with the same elements, or pathnames with EQUAL components."
-  (cond ((eql a b) t)
+  (cond ((eq a b) t)
+        ((and (%typep a ':fixnum) (%typep b ':fixnum)) nil)
+        ((eql a b) t)
         ((consp a) (and (consp b) (equal (car a) (car b)) (equal (cdr a) (cdr b))))
         ((%string-p a) (and (%string-p b) (string= a b)))
         ((bit-vector-p a) (and (bit-vector-p b) (%equal-elements-p a b 'eql)))
@@ -47,7 +49,9 @@ vectors with the same elements, or pathnames with EQUAL components."
   "True if A and B are EQUAL ignoring the case of characters, numbers of equal
 value, or conses, arrays of the same dimensions, structures, or hash tables
 with EQUALP elements; pathnames are EQUALP if they are EQUAL."
-  (cond ((eql a b) t)
+  (cond ((eq a b) t)
+        ((and (%typep a ':fixnum) (%typep b ':fixnum)) nil)
+        ((eql a b) t)
         ((characterp a) (and (characterp b) (char-equal a b)))
         ((numberp a) (and (numberp b) (= a b)))
         ((consp a) (and (consp b) (equalp (car a) (car b)) (equalp (cdr a) (cdr b))))

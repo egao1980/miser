@@ -14,7 +14,6 @@
 #include <mswsock.h>
 #include <windows.h>
 #include <shellapi.h>
-#include <psapi.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -122,37 +121,58 @@ static wchar_t *wide(const char *path)
     return w;
 }
 
-/* The UTF-16 form of a WTF-8 path for a file system call, which the
- * caller frees, or 0. A path whose full form reaches MAX_PATH - 12
- * characters, the limit of CreateDirectoryW, is given in the \\?\ form,
- * which the system takes up to 32767 characters long whatever its long
- * path setting. That form is not normalized, so it is made from the
- * full path GetFullPathNameW makes; a shorter path is left as it is. */
-static wchar_t *wide_path(const char *path)
+static int device_path(const wchar_t *w)
 {
-    wchar_t *w = wide(path), *full = 0, *verbatim = 0;
-    DWORD n = w && wcsncmp(w, L"\\\\?\\", 4) != 0 ? GetFullPathNameW(w, 0, 0, 0) : 0;
-    DWORD m = 0;
+    return wcsncmp(w, L"\\\\?\\", 4) == 0 || wcsncmp(w, L"\\\\.\\", 4) == 0;
+}
 
-    if (n >= MAX_PATH - 12 && (full = malloc(n * sizeof *full)) != 0) {
-        m = GetFullPathNameW(w, n, full, 0);
+/* Like wide, for file operations that need room for EXTRA more UTF-16
+ * units. Only use \\?\ when necessary: it disables Win32 normalization,
+ * so it must be applied to the full path, not to the caller's spelling. */
+static wchar_t *wide_path(const char *path, DWORD extra)
+{
+    wchar_t *w = wide(path), *full;
+    DWORD limit = MAX_PATH - extra, room, length;
+
+    if (!w || device_path(w)) {
+        return w;
     }
-    if (m > 0 && m < n) {
-        /* \\server\share\x becomes \\?\UNC\server\share\x. */
-        int unc = full[0] == L'\\' && full[1] == L'\\';
-        const wchar_t *prefix = unc ? L"\\\\?\\UNC" : L"\\\\?\\";
-        size_t p = wcslen(prefix), skip = unc ? 1 : 0;
-
-        verbatim = malloc((p + m - skip + 1) * sizeof *verbatim);
-        if (verbatim) {
-            memcpy(verbatim, prefix, p * sizeof *verbatim);
-            memcpy(verbatim + p, full + skip, (m - skip + 1) * sizeof *verbatim);
+    /* The required size includes the terminator; the length does not.
+     * Leave names that cannot be expanded to the file call to diagnose. */
+    room = GetFullPathNameW(w, 0, 0, 0);
+    if (room <= limit) {
+        return w;
+    }
+    for (;;) {
+        /* Replacing the leading \\ of a UNC name by \\?\UNC\ adds six. */
+        full = malloc(((size_t)room + 6) * sizeof *full);
+        if (!full) {
             free(w);
-            w = verbatim;
+            return 0;
         }
+        length = GetFullPathNameW(w, room, full, 0);
+        if (length < room) {
+            break;
+        }
+        /* Another thread may have changed the current directory. */
+        free(full);
+        room = length;
     }
-    free(full);
-    return w;
+    if (!length) {
+        free(full);
+        return w;
+    }
+    free(w);
+    /* Resolving . and .. can bring the name back under the limit. */
+    if (length >= limit && !device_path(full)) {
+        int unc = full[0] == L'\\' && full[1] == L'\\';
+        const wchar_t *prefix = unc ? L"\\\\?\\UNC\\" : L"\\\\?\\";
+        size_t p = wcslen(prefix), skip = unc ? 2 : 0;
+
+        memmove(full + p, full + skip, (length + 1 - skip) * sizeof *full);
+        memcpy(full, prefix, p * sizeof *full);
+    }
+    return full;
 }
 
 /* The WTF-8 form of a UTF-16 string, which the caller frees, or 0. */
@@ -169,13 +189,15 @@ static char *narrow(const wchar_t *w)
 
 static HANDLE open_file(const char *path, DWORD access, DWORD disposition)
 {
-    wchar_t *w = wide_path(path);
-    HANDLE h = INVALID_HANDLE_VALUE;
+    wchar_t *w = wide_path(path, 0);
+    HANDLE h;
 
-    if (w) {
-        h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
-                        disposition, FILE_ATTRIBUTE_NORMAL, 0);
+    if (!w) {
+        SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
     }
+    h = CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
+                    disposition, FILE_ATTRIBUTE_NORMAL, 0);
     free(w);
     return h;
 }
@@ -195,6 +217,7 @@ int os_error_kind(long code)
     case ERROR_INVALID_DRIVE:
     case ERROR_BAD_NETPATH:
     case ERROR_BAD_NET_NAME:
+    case ERROR_INVALID_NAME:
         return OS_ERROR_MISSING;
     case ERROR_FILE_EXISTS:
     case ERROR_ALREADY_EXISTS:
@@ -318,12 +341,16 @@ void os_error_message(long code, char *buf, size_t size)
 static struct file {
     HANDLE handle;
     int socket;
+    int shutdown_read;
+    uint64_t gen;
 } *files;
 static long nfiles;
+static uint64_t std_gen[3] = {1, 1, 1};
 
 /* Threads open, close, and look up descriptors, and start and wait for
- * processes, at once. */
+ * processes, at once. Lock order is always fd_read_locks[stripe] -> tables. */
 static SRWLOCK tables = SRWLOCK_INIT;
+static SRWLOCK fd_read_locks[64];
 
 static HANDLE std_handle(long fd)
 {
@@ -365,6 +392,20 @@ static SOCKET socket_of(long fd)
     return s;
 }
 
+static int socket_shutdown_read(long fd)
+{
+    int shut = 0;
+
+    if (fd > 2) {
+        AcquireSRWLockShared(&tables);
+        if (fd < nfiles && files[fd].handle && files[fd].socket && files[fd].shutdown_read) {
+            shut = 1;
+        }
+        ReleaseSRWLockShared(&tables);
+    }
+    return shut;
+}
+
 static int is_datagram_socket(long fd)
 {
     int datagram = 0;
@@ -403,6 +444,10 @@ static long new_descriptor(HANDLE h, int socket)
     if (ok) {
         files[fd].handle = h;
         files[fd].socket = socket;
+        files[fd].shutdown_read = 0;
+        if (++files[fd].gen == 0) {
+            files[fd].gen = 1;
+        }
     }
     ReleaseSRWLockExclusive(&tables);
     if (!ok) {
@@ -453,14 +498,23 @@ long os_close(long fd)
     int socket = 0;
 
     if (fd > 2) {
-        /* Empty the slot first, so that no other thread uses the handle. */
+        SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
+
+        /* Hold the descriptor's read stripe while clearing the slot so no
+         * concurrent nonblocking read can operate on a closed or reused handle. */
+        AcquireSRWLockExclusive(lock);
         AcquireSRWLockExclusive(&tables);
         if (fd < nfiles) {
             h = files[fd].handle;
             socket = files[fd].socket;
             files[fd].handle = 0;
+            files[fd].shutdown_read = 0;
+            if (++files[fd].gen == 0) {
+                files[fd].gen = 1;
+            }
         }
         ReleaseSRWLockExclusive(&tables);
+        ReleaseSRWLockExclusive(lock);
         if (!h) {
             SetLastError(ERROR_INVALID_HANDLE);
             return fail();
@@ -468,12 +522,28 @@ long os_close(long fd)
         return socket ? (closesocket((SOCKET)h) == 0 ? 0 : -(long)WSAGetLastError())
                       : (CloseHandle(h) != 0 ? 0 : fail());
     }
-    h = handle_of(fd);
-    if (!h || !CloseHandle(h)) {
-        return fail();
+    if (fd >= 0 && fd <= 2) {
+        SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
+
+        AcquireSRWLockExclusive(lock);
+        AcquireSRWLockExclusive(&tables);
+        if (++std_gen[fd] == 0) {
+            std_gen[fd] = 1;
+        }
+        ReleaseSRWLockExclusive(&tables);
+        h = std_handle(fd);
+        if (!h || h == INVALID_HANDLE_VALUE || !CloseHandle(h)) {
+            long code = fail();
+
+            ReleaseSRWLockExclusive(lock);
+            return code;
+        }
+        SetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, 0);
+        ReleaseSRWLockExclusive(lock);
+        return 0;
     }
-    SetStdHandle(fd == 0 ? STD_INPUT_HANDLE : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE, 0);
-    return 0;
+    SetLastError(ERROR_INVALID_HANDLE);
+    return fail();
 }
 
 /* A console is written and read in UTF-16 with WriteConsoleW and
@@ -651,8 +721,12 @@ long os_read(long fd, void *buf, size_t bytes)
         return fail();
     }
     if (s != INVALID_SOCKET) {
-        int got = recv(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0);
+        int got;
 
+        if (socket_shutdown_read(fd)) {
+            return 0;
+        }
+        got = recv(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0);
         return got < 0 ? -(long)WSAGetLastError() : got;
     }
     if (fd != 0 || !GetConsoleMode(h, &mode)) {
@@ -773,12 +847,12 @@ static int64_t filetime_seconds(FILETIME t)
 
 long os_stat(const char *path, struct os_stat *st)
 {
-    wchar_t *w = wide_path(path);
+    wchar_t *w = wide_path(path, 0);
     /* Opening the file follows links, as stat does on POSIX. */
     HANDLE h = w ? CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
                  : INVALID_HANDLE_VALUE;
-    long code = !w ? os_invalid() : h == INVALID_HANDLE_VALUE ? fail() : 0;
+    long code = !w ? os_no_memory() : h == INVALID_HANDLE_VALUE ? fail() : 0;
     BY_HANDLE_FILE_INFORMATION info;
     WIN32_FIND_DATAW entry;
     HANDLE find;
@@ -810,11 +884,10 @@ long os_stat(const char *path, struct os_stat *st)
     return code;
 }
 
-/* Apply the function of one path to path. */
-static long by_name(BOOL (WINAPI *f)(LPCWSTR), const char *path)
+/* Apply the function to the name, then free it. */
+static long by_name(BOOL (WINAPI *f)(LPCWSTR), wchar_t *w)
 {
-    wchar_t *w = wide_path(path);
-    long code = !w ? os_invalid() : f(w) ? 0 : fail();
+    long code = !w ? os_no_memory() : f(w) ? 0 : fail();
 
     free(w);
     return code;
@@ -827,7 +900,7 @@ static BOOL WINAPI create_directory(LPCWSTR path)
 
 long os_delete_file(const char *path)
 {
-    return by_name(DeleteFileW, path);
+    return by_name(DeleteFileW, wide_path(path, 0));
 }
 
 /* Windows runs a file for its name, not for a mode of the file. */
@@ -838,17 +911,18 @@ static BOOL WINAPI file_exists(LPCWSTR path)
 
 long os_make_executable(const char *path)
 {
-    return by_name(file_exists, path);
+    return by_name(file_exists, wide_path(path, 0));
 }
 
 long os_make_directory(const char *path)
 {
-    return by_name(create_directory, path);
+    /* CreateDirectoryW reserves room for an 8.3 file name. */
+    return by_name(create_directory, wide_path(path, 12));
 }
 
 long os_delete_directory(const char *path)
 {
-    return by_name(RemoveDirectoryW, path);
+    return by_name(RemoveDirectoryW, wide_path(path, 0));
 }
 
 /* Whether a file with the attributes and reparse tag is a link: a
@@ -1108,12 +1182,12 @@ static long delete_entry(HANDLE parent, const wchar_t *name)
 
 long os_delete_tree(const char *path)
 {
-    wchar_t *w = wide_path(path);
+    wchar_t *w = wide_path(path, 0);
     size_t n = w ? wcslen(w) : 0;
     long code;
 
     if (!w) {
-        return os_invalid();
+        return os_no_memory();
     }
     /* A final separator would make the system follow a link. */
     while (n > 1 && (w[n - 1] == L'\\' || w[n - 1] == L'/') && w[n - 2] != L':') {
@@ -1123,37 +1197,169 @@ long os_delete_tree(const char *path)
     free(w);
     return code;
 }
+
 long os_set_current_directory(const char *path)
 {
-    return by_name(SetCurrentDirectoryW, path);
+    return by_name(SetCurrentDirectoryW, wide(path));
 }
 
 long os_rename_file(const char *from, const char *to)
 {
-    wchar_t *a = wide_path(from);
-    wchar_t *b = wide_path(to);
-    long code = !a || !b ? os_invalid() : MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : fail();
+    wchar_t *a = wide_path(from, 0);
+    wchar_t *b = wide_path(to, 0);
+    long code = !a || !b ? os_no_memory()
+                : MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : fail();
 
     free(a);
     free(b);
     return code;
 }
 
+static long check_regular_source(const wchar_t *a)
+{
+    DWORD attr = GetFileAttributesW(a);
+
+    if (attr == INVALID_FILE_ATTRIBUTES) {
+        return fail();
+    }
+    if (attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) {
+        return -(long)ERROR_ACCESS_DENIED;
+    }
+    return 0;
+}
+
+static volatile LONG replace_backup_seq;
+
+static const wchar_t replace_prefix[] = L".miser-bak.";
+/* The prefix, the process ID, a dot, and the sequence number. */
+#define REPLACE_PREFIX_LENGTH (sizeof replace_prefix / sizeof *replace_prefix - 1)
+#define REPLACE_BACKUP_MAX (REPLACE_PREFIX_LENGTH + 10 + 1 + 10)
+
+static wchar_t *append_ulong_w(wchar_t *p, unsigned long v)
+{
+    wchar_t tmp[32];
+    size_t n = 0;
+
+    do {
+        tmp[n++] = (wchar_t)(L'0' + (v % 10u));
+        v /= 10u;
+    } while (v > 0);
+    while (n > 0) {
+        *p++ = tmp[--n];
+    }
+    *p = 0;
+    return p;
+}
+
+/* Keep the drive and directory, but not the target's last component:
+ * it may already be as long as the file system permits. */
+static long make_replace_backup_name(const wchar_t *target, wchar_t **name)
+{
+    size_t directory = 0, i;
+    wchar_t *backup, *sequence;
+    long code = -(long)ERROR_FILE_EXISTS;
+    int attempt;
+
+    for (i = 0; target[i]; i++) {
+        if (target[i] == L'\\' || target[i] == L'/' || (i == 1 && target[i] == L':')) {
+            directory = i + 1;
+        }
+    }
+    backup = malloc((directory + REPLACE_BACKUP_MAX + 1) * sizeof *backup);
+    if (!backup) {
+        return os_no_memory();
+    }
+    memcpy(backup, target, directory * sizeof *backup);
+    memcpy(backup + directory, replace_prefix, sizeof replace_prefix);
+    sequence = append_ulong_w(backup + directory + REPLACE_PREFIX_LENGTH, GetCurrentProcessId());
+    *sequence++ = L'.';
+    for (attempt = 0; attempt < 16; attempt++) {
+        append_ulong_w(sequence, (unsigned long)InterlockedIncrement(&replace_backup_seq));
+        if (GetFileAttributesW(backup) == INVALID_FILE_ATTRIBUTES) {
+            code = fail();
+            if (code == -(long)ERROR_FILE_NOT_FOUND) {
+                *name = backup;
+                return 0;
+            }
+            break;
+        }
+    }
+    free(backup);
+    return code;
+}
+
+static long replace_with_backup(const wchar_t *a, const wchar_t *b)
+{
+    wchar_t *backup;
+    long code = make_replace_backup_name(b, &backup);
+
+    if (code) {
+        return code;
+    }
+    if (ReplaceFileW(b, a, backup, 0, 0, 0)) {
+        DeleteFileW(backup);
+        code = 0;
+    } else {
+        DWORD err = GetLastError();
+
+        /* If ReplaceFileW failed mid-swap (e.g. ERROR_UNABLE_TO_MOVE_REPLACEMENT),
+         * restore the original target from its backup so neither file is lost. */
+        if (GetFileAttributesW(b) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(backup) != INVALID_FILE_ATTRIBUTES) {
+            MoveFileExW(backup, b, 0);
+        }
+        code = -(long)err;
+    }
+    free(backup);
+    return code;
+}
+
 long os_replace_file(const char *from, const char *to)
 {
-    wchar_t *a = wide_path(from);
-    wchar_t *b = wide_path(to);
+    wchar_t *a = wide_path(from, 0);
+    wchar_t *b = wide_path(to, REPLACE_BACKUP_MAX);
     long code;
 
     if (!a || !b) {
-        code = os_invalid();
-    } else if (ReplaceFileW(b, a, 0, REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS,
-                            0, 0)) {
-        code = 0;
+        code = os_no_memory();
+    } else if ((code = check_regular_source(a)) != 0) {
+        /* Reject missing, directory, or symlink/reparse-point sources. */
     } else {
-        /* ReplaceFileW can fail where a rename does not, as on some
-         * network file systems, and can leave the file to replace gone. */
-        code = MoveFileExW(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : fail();
+        code = replace_with_backup(a, b);
+        /* If the target did not yet exist, install atomically on the same
+         * volume; if a concurrent creator appeared first, retry ReplaceFileW. */
+        if (code == -(long)ERROR_FILE_NOT_FOUND &&
+            GetFileAttributesW(b) == INVALID_FILE_ATTRIBUTES &&
+            GetLastError() == ERROR_FILE_NOT_FOUND) {
+            if (MoveFileExW(a, b, 0)) {
+                code = 0;
+            } else if (GetLastError() == ERROR_ALREADY_EXISTS) {
+                code = replace_with_backup(a, b);
+            } else {
+                code = fail();
+            }
+        }
+    }
+    free(a);
+    free(b);
+    return code;
+}
+
+long os_install_file(const char *from, const char *to)
+{
+    wchar_t *a = wide_path(from, 0);
+    wchar_t *b = wide_path(to, 0);
+    long code;
+
+    if (!a || !b) {
+        code = os_no_memory();
+    } else if ((code = check_regular_source(a)) != 0) {
+        /* Reject missing, directory, or symlink/reparse-point sources. */
+    } else {
+        /* MoveFileExW with flags 0 performs a same-volume atomic move and fails
+         * with ERROR_ALREADY_EXISTS if target exists or ERROR_NOT_SAME_DEVICE
+         * across volumes, leaving both source and target untouched. */
+        code = MoveFileExW(a, b, 0) ? 0 : fail();
     }
     free(a);
     free(b);
@@ -1178,10 +1384,10 @@ long os_list_directory(const char *path, char ***names, size_t *count)
     memcpy(pattern, path, length);
     suffix = length && strchr("/\\:", path[length - 1]) ? "*" : "\\*";
     memcpy(pattern + length, suffix, strlen(suffix) + 1);
-    w = wide_path(pattern);
+    w = wide_path(pattern, 0);
     free(pattern);
     find = w ? FindFirstFileW(w, &entry) : INVALID_HANDLE_VALUE;
-    status = !w ? os_invalid() : find != INVALID_HANDLE_VALUE ? 0
+    status = !w ? os_no_memory() : find != INVALID_HANDLE_VALUE ? 0
              : GetLastError() == ERROR_FILE_NOT_FOUND ? 1 : fail();
     free(w);
     while (status == 0) {
@@ -1223,13 +1429,13 @@ long os_current_directory(char **name)
 
 long os_truename(const char *path, char **name)
 {
-    wchar_t *w = wide_path(path);
+    wchar_t *w = wide_path(path, 0);
     HANDLE h = w ? CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, 0,
                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, 0)
                  : INVALID_HANDLE_VALUE;
     DWORD n = h != INVALID_HANDLE_VALUE ? GetFinalPathNameByHandleW(h, 0, 0, 0) : 0;
     wchar_t *full = n ? malloc((n + 1) * sizeof *full) : 0;
-    long code = !w ? os_invalid() : !n ? fail() : !full ? -(long)ERROR_NOT_ENOUGH_MEMORY
+    long code = !w ? os_no_memory() : !n ? fail() : !full ? os_no_memory()
                 : GetFinalPathNameByHandleW(h, full, n + 1, 0) ? 0 : fail();
 
     if (code == 0) {
@@ -2037,7 +2243,32 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
         p[i].revents = 0;
         count = p[i].fd == INVALID_SOCKET ? NOT_SOCKET : count;
     }
-    /* Wait in slices, so that Ctrl-C can end the wait. */
+    if (count == 0) {
+        long ready_shut = 0;
+
+        for (i = 0; i < n; i++) {
+            ready[i] = (unsigned char)(socket_shutdown_read(fds[i]) ? 1 : 0);
+            ready_shut += ready[i];
+        }
+        if (ready_shut > 0) {
+            int pr = WSAPoll(p, (ULONG)n, 0);
+            long merged = 0;
+
+            for (i = 0; i < n; i++) {
+                if (pr > 0 && (p[i].revents & POLLNVAL)) {
+                    free(p);
+                    return -(long)WSAEBADF;
+                }
+                if (pr > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR))) {
+                    ready[i] = 1;
+                }
+                merged += ready[i];
+            }
+            free(p);
+            return merged;
+        }
+    }
+    /* Wait in slices, so that Ctrl-C and local shutdown can end the wait. */
     while (count == 0) {
         int slice;
 
@@ -2053,21 +2284,56 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
         count = WSAPoll(p, (ULONG)n, slice);
         if (count < 0) {
             count = net_fail();
-        } else if (count == 0 && my_interrupt() &&
-                   WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
-            count = -(long)ERROR_OPERATION_ABORTED;
-        } else if (count == 0 && microseconds >= 0 &&
-                   (microseconds == 0 || os_real_time() >= deadline)) {
-            break;
+        } else if (count == 0) {
+            long ready_shut = 0;
+
+            for (i = 0; i < n; i++) {
+                ready[i] = (unsigned char)(socket_shutdown_read(fds[i]) ? 1 : 0);
+                ready_shut += ready[i];
+            }
+            if (ready_shut > 0) {
+                int pr = WSAPoll(p, (ULONG)n, 0);
+                long merged = 0;
+
+                for (i = 0; i < n; i++) {
+                    if (pr > 0 && (p[i].revents & POLLNVAL)) {
+                        free(p);
+                        return -(long)WSAEBADF;
+                    }
+                    if (pr > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR))) {
+                        ready[i] = 1;
+                    }
+                    merged += ready[i];
+                }
+                free(p);
+                return merged;
+            }
+            if (my_interrupt() && WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
+                count = -(long)ERROR_OPERATION_ABORTED;
+            } else if (microseconds >= 0 && (microseconds == 0 || os_real_time() >= deadline)) {
+                break;
+            }
         }
     }
-    for (i = 0; count > 0 && i < n; i++) {
-        if (p[i].revents & POLLNVAL) {
-            count = -(long)WSAEBADF;
+    if (count > 0) {
+        long merged = 0;
+
+        for (i = 0; i < n; i++) {
+            if (p[i].revents & POLLNVAL) {
+                free(p);
+                return -(long)WSAEBADF;
+            }
+            ready[i] = (unsigned char)(((p[i].revents & (POLLRDNORM | POLLHUP | POLLERR)) ||
+                                        socket_shutdown_read(fds[i]))
+                                           ? 1
+                                           : 0);
+            merged += ready[i];
         }
+        free(p);
+        return merged;
     }
     for (i = 0; i < n; i++) {
-        ready[i] = count > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR));
+        ready[i] = 0;
     }
     free(p);
     return count;
@@ -2209,12 +2475,185 @@ long os_shutdown(long fd, int how)
         return NOT_SOCKET;
     }
     code = shutdown(s, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) == 0 ? 0 : net_fail();
+    if (code == 0 && (how == 0 || how == 2)) {
+        AcquireSRWLockExclusive(&tables);
+        if (fd > 2 && fd < nfiles && files[fd].handle == (HANDLE)s && files[fd].socket) {
+            files[fd].shutdown_read = 1;
+        }
+        ReleaseSRWLockExclusive(&tables);
+    }
     /* On Winsock, shutdown(SD_BOTH) alone does not wake a thread already
      * blocked in recv() or send(); cancel pending I/O on the overlapped socket. */
-    if (how == 2) {
+    if (code == 0 && how == 2) {
         CancelIoEx((HANDLE)s, 0);
     }
     return code;
+}
+
+int os_fd_kind(long fd)
+{
+    HANDLE h;
+
+    if (socket_of(fd) != INVALID_SOCKET) {
+        return OS_FD_SOCKET;
+    }
+    h = handle_of(fd);
+    if (h && GetFileType(h) == FILE_TYPE_PIPE) {
+        return OS_FD_PIPE;
+    }
+    return OS_FD_OTHER;
+}
+
+uint64_t os_fd_generation(long fd)
+{
+    uint64_t gen = 0;
+
+    if (fd >= 0 && fd <= 2) {
+        HANDLE h = std_handle(fd);
+
+        if (h && h != INVALID_HANDLE_VALUE) {
+            AcquireSRWLockShared(&tables);
+            gen = std_gen[fd];
+            ReleaseSRWLockShared(&tables);
+        }
+    } else if (fd > 2) {
+        AcquireSRWLockShared(&tables);
+        if (fd < nfiles && files[fd].handle) {
+            gen = files[fd].gen;
+        }
+        ReleaseSRWLockShared(&tables);
+    }
+    return gen;
+}
+
+long os_timeout_error(void)
+{
+    return -(long)WSAETIMEDOUT;
+}
+
+long os_interrupted_error(void)
+{
+    return -(long)ERROR_OPERATION_ABORTED;
+}
+
+long os_bad_fd_error(void)
+{
+    return -(long)ERROR_INVALID_HANDLE;
+}
+
+long os_socket_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block)
+{
+    SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
+    SOCKET s = INVALID_SOCKET;
+    WSAPOLLFD pfd;
+    int r, got;
+    long code;
+
+    *would_block = 0;
+    if (fd <= 2) {
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    /* Serialize generation check + readiness check + recv per descriptor stripe
+     * so concurrent readers cannot race with close/reuse or block in recv,
+     * while leaving FIONBIO untouched so duplex sends stay blocking. */
+    AcquireSRWLockExclusive(lock);
+    AcquireSRWLockShared(&tables);
+    if (fd < nfiles && files[fd].handle && files[fd].socket && files[fd].gen == gen) {
+        s = (SOCKET)files[fd].handle;
+    }
+    ReleaseSRWLockShared(&tables);
+    if (s == INVALID_SOCKET) {
+        ReleaseSRWLockExclusive(lock);
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    if (socket_shutdown_read(fd)) {
+        ReleaseSRWLockExclusive(lock);
+        return 0;
+    }
+    pfd.fd = s;
+    pfd.events = POLLRDNORM;
+    pfd.revents = 0;
+    r = WSAPoll(&pfd, 1, 0);
+    if (r < 0) {
+        code = net_fail();
+        ReleaseSRWLockExclusive(lock);
+        return code;
+    }
+    if (r == 0) {
+        ReleaseSRWLockExclusive(lock);
+        *would_block = 1;
+        return 0;
+    }
+    if (pfd.revents & POLLNVAL) {
+        ReleaseSRWLockExclusive(lock);
+        return -(long)WSAEBADF;
+    }
+    got = recv(s, buf, bytes > INT_MAX ? INT_MAX : (int)bytes, 0);
+    code = got < 0 ? net_fail() : got;
+    ReleaseSRWLockExclusive(lock);
+    return code;
+}
+
+long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block)
+{
+    SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
+    HANDLE h = 0;
+    DWORD avail = 0, want, got = 0;
+
+    *would_block = 0;
+    if (fd < 0) {
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    AcquireSRWLockExclusive(lock);
+    if (fd <= 2) {
+        AcquireSRWLockShared(&tables);
+        if (std_gen[fd] == gen) {
+            h = std_handle(fd);
+        }
+        ReleaseSRWLockShared(&tables);
+        if (h == INVALID_HANDLE_VALUE) {
+            h = 0;
+        }
+    } else {
+        AcquireSRWLockShared(&tables);
+        if (fd < nfiles && files[fd].handle && !files[fd].socket && files[fd].gen == gen) {
+            h = files[fd].handle;
+        }
+        ReleaseSRWLockShared(&tables);
+    }
+    if (!h) {
+        ReleaseSRWLockExclusive(lock);
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    if (!PeekNamedPipe(h, 0, 0, 0, &avail, 0)) {
+        DWORD err = GetLastError();
+
+        ReleaseSRWLockExclusive(lock);
+        if (err == ERROR_BROKEN_PIPE) {
+            return 0;
+        }
+        return -(long)err;
+    }
+    if (avail == 0) {
+        ReleaseSRWLockExclusive(lock);
+        *would_block = 1;
+        return 0;
+    }
+    want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
+    if (avail < want) {
+        want = avail;
+    }
+    if (!ReadFile(h, buf, want, &got, 0)) {
+        DWORD err = GetLastError();
+
+        ReleaseSRWLockExclusive(lock);
+        if (err == ERROR_BROKEN_PIPE) {
+            return 0;
+        }
+        return -(long)err;
+    }
+    ReleaseSRWLockExclusive(lock);
+    return (long)got;
 }
 
 /* Threads. */
@@ -2441,32 +2880,29 @@ void *os_library_open(const char *path, char **why)
     return library;
 }
 
-/* NAME in any module loaded in the process, as dlsym finds it in the
- * program and the libraries it loaded on POSIX systems, or 0. The
- * program's own module exports nothing, so without this the process
- * handle would find neither the C runtime nor the system's functions. */
+/* The static VM need not already have the Universal CRT loaded. Keep
+ * one reference for the process lifetime, independent of Lisp handles. */
+static BOOL CALLBACK load_ucrt(PINIT_ONCE once, void *arg, void **module)
+{
+    (void)once;
+    (void)arg;
+    *module = LoadLibraryExW(L"ucrtbase.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return *module != 0;
+}
+
+static HMODULE kernel32;
+
+/* GetProcAddress on the program does not search its imports. Kernel32
+ * is linked into the VM and cannot go away. Search it and the UCRT,
+ * not arbitrary DLLs that happen to export the same name. */
 static FARPROC process_symbol(const char *name)
 {
-    HMODULE some[64], *modules = some;
-    HANDLE self = GetCurrentProcess();
-    DWORD bytes = 0, room = sizeof some, i;
-    FARPROC f = 0;
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    FARPROC f = kernel32 ? GetProcAddress(kernel32, name) : 0;
+    void *ucrt;
 
-    while (K32EnumProcessModules(self, modules, room, &bytes) && bytes > room) {
-        if (modules != some) {
-            free(modules);
-        }
-        room = bytes;
-        modules = malloc(room);
-        if (!modules) {
-            return 0;
-        }
-    }
-    for (i = 0; !f && i < bytes / sizeof *modules && i < room / sizeof *modules; i++) {
-        f = GetProcAddress(modules[i], name);
-    }
-    if (modules != some) {
-        free(modules);
+    if (!f && InitOnceExecuteOnce(&once, load_ucrt, 0, &ucrt)) {
+        f = GetProcAddress(ucrt, name);
     }
     return f;
 }
@@ -2641,7 +3077,483 @@ void os_init(void)
 {
     WSADATA data;
 
+    kernel32 = GetModuleHandleW(L"kernel32.dll");
     WSAStartup(MAKEWORD(2, 2), &data);
+}
+
+/* Terminal control and raw byte input. */
+
+#ifndef ENABLE_VIRTUAL_TERMINAL_INPUT
+#define ENABLE_VIRTUAL_TERMINAL_INPUT 0x0200
+#endif
+#ifndef ENABLE_VIRTUAL_TERMINAL_PROCESSING
+#define ENABLE_VIRTUAL_TERMINAL_PROCESSING 0x0004
+#endif
+
+static SRWLOCK term_lock = SRWLOCK_INIT;
+static SRWLOCK term_read_lock = SRWLOCK_INIT;
+static int term_raw_active;
+static int term_is_pipe;
+static DWORD saved_in_mode;
+static DWORD saved_out_mode;
+static int term_last_rows;
+static int term_last_cols;
+static char term_utf8[4096];
+static size_t term_utf8_start;
+static size_t term_utf8_end;
+static wchar_t term_held_high;
+static wchar_t term_repeat_char;
+static DWORD term_repeat_left;
+
+static void reset_term_input_buffer(void)
+{
+    AcquireSRWLockExclusive(&term_read_lock);
+    term_utf8_start = term_utf8_end = 0;
+    term_held_high = 0;
+    term_repeat_char = 0;
+    term_repeat_left = 0;
+    ReleaseSRWLockExclusive(&term_read_lock);
+}
+
+static long drain_term_buffered(void *buf, size_t bytes, int *event);
+
+long os_term_size(int *rows, int *cols)
+{
+    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
+    CONSOLE_SCREEN_BUFFER_INFO info;
+
+    if (!hout || hout == INVALID_HANDLE_VALUE || !GetConsoleScreenBufferInfo(hout, &info)) {
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    {
+        int r = (int)(info.srWindow.Bottom - info.srWindow.Top + 1);
+        int c = (int)(info.srWindow.Right - info.srWindow.Left + 1);
+
+        if (r <= 0 || c <= 0) {
+            return -(long)ERROR_INVALID_HANDLE;
+        }
+        *rows = r;
+        *cols = c;
+    }
+    return 0;
+}
+
+long os_term_enable_raw(void)
+{
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
+
+    AcquireSRWLockExclusive(&term_lock);
+    if (term_raw_active) {
+        ReleaseSRWLockExclusive(&term_lock);
+        return 0;
+    }
+    if (!hin || hin == INVALID_HANDLE_VALUE) {
+        ReleaseSRWLockExclusive(&term_lock);
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    if (GetFileType(hin) == FILE_TYPE_PIPE) {
+        term_is_pipe = 1;
+        term_raw_active = 1;
+        ReleaseSRWLockExclusive(&term_lock);
+        reset_term_input_buffer();
+        return 0;
+    }
+    term_is_pipe = 0;
+    if (!GetConsoleMode(hin, &saved_in_mode)) {
+        long code = fail();
+
+        ReleaseSRWLockExclusive(&term_lock);
+        return code;
+    }
+    if (hout && hout != INVALID_HANDLE_VALUE) {
+        GetConsoleMode(hout, &saved_out_mode);
+    }
+    if (!SetConsoleMode(hin, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT)) {
+        long code = fail();
+
+        ReleaseSRWLockExclusive(&term_lock);
+        return code;
+    }
+    if (hout && hout != INVALID_HANDLE_VALUE) {
+        SetConsoleMode(hout, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+    }
+    if (os_term_size(&term_last_rows, &term_last_cols) != 0) {
+        term_last_rows = term_last_cols = 0;
+    }
+    term_raw_active = 1;
+    ReleaseSRWLockExclusive(&term_lock);
+    reset_term_input_buffer();
+    return 0;
+}
+
+long os_term_disable_raw(void)
+{
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
+
+    AcquireSRWLockExclusive(&term_lock);
+    if (!term_raw_active) {
+        ReleaseSRWLockExclusive(&term_lock);
+        return 0;
+    }
+    if (!term_is_pipe) {
+        if (hin && hin != INVALID_HANDLE_VALUE) {
+            SetConsoleMode(hin, saved_in_mode);
+        }
+        if (hout && hout != INVALID_HANDLE_VALUE) {
+            SetConsoleMode(hout, saved_out_mode);
+        }
+    }
+    term_raw_active = 0;
+    term_is_pipe = 0;
+    ReleaseSRWLockExclusive(&term_lock);
+    reset_term_input_buffer();
+    return 0;
+}
+
+static long drain_term_utf8(void *buf, size_t bytes, int *event)
+{
+    size_t avail = term_utf8_end - term_utf8_start;
+    size_t take = avail < bytes ? avail : bytes;
+
+    if (take > 0) {
+        memcpy(buf, term_utf8 + term_utf8_start, take);
+        term_utf8_start += take;
+        if (term_utf8_start == term_utf8_end) {
+            term_utf8_start = term_utf8_end = 0;
+        }
+        *event = OS_TERM_DATA;
+        return (long)take;
+    }
+    return 0;
+}
+
+/* Drain buffered UTF-8 bytes or pending overflow key repeats under term_read_lock. */
+static long drain_term_buffered(void *buf, size_t bytes, int *event)
+{
+    if (term_utf8_start < term_utf8_end) {
+        return drain_term_utf8(buf, bytes, event);
+    }
+    if (term_repeat_left > 0) {
+        wchar_t units[1025];
+        DWORD got = 0;
+        DWORD take;
+
+        if (term_held_high) {
+            units[got++] = term_held_high;
+            term_held_high = 0;
+        }
+        take = term_repeat_left > (1024u - got) ? (1024u - got) : term_repeat_left;
+        term_repeat_left -= take;
+        while (take-- > 0) {
+            units[got++] = term_repeat_char;
+        }
+        if (got > 0 && units[got - 1] >= 0xD800 && units[got - 1] < 0xDC00) {
+            term_held_high = units[--got];
+        }
+        if (got > 0) {
+            term_utf8_start = 0;
+            term_utf8_end = to_wtf8(units, got, term_utf8);
+            return drain_term_utf8(buf, bytes, event);
+        }
+    }
+    return 0;
+}
+
+static long term_read_pipe(HANDLE hin, void *buf, size_t bytes, int64_t microseconds, int *event)
+{
+    int64_t deadline = microseconds < 0 ? 0 : os_real_time() + microseconds;
+
+    for (;;) {
+        DWORD avail = 0;
+
+        /* Serialize PeekNamedPipe + ReadFile under fd_read_locks[0] (shared
+         * with ordinary stdin pipe reads) so competing readers cannot both see
+         * avail > 0 and block past their timeout. */
+        AcquireSRWLockExclusive(&fd_read_locks[0]);
+        if (!PeekNamedPipe(hin, 0, 0, 0, &avail, 0)) {
+            DWORD err = GetLastError();
+
+            ReleaseSRWLockExclusive(&fd_read_locks[0]);
+            if (err == ERROR_BROKEN_PIPE) {
+                *event = OS_TERM_EOF;
+                return 0;
+            }
+            return -(long)err;
+        }
+        if (avail > 0) {
+            DWORD want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
+            DWORD got = 0;
+
+            if (want == 0) {
+                ReleaseSRWLockExclusive(&fd_read_locks[0]);
+                *event = OS_TERM_DATA;
+                return 0;
+            }
+            if (avail < want) {
+                want = avail;
+            }
+            if (!ReadFile(hin, buf, want, &got, 0)) {
+                DWORD err = GetLastError();
+
+                ReleaseSRWLockExclusive(&fd_read_locks[0]);
+                if (err == ERROR_BROKEN_PIPE) {
+                    *event = OS_TERM_EOF;
+                    return 0;
+                }
+                return -(long)err;
+            }
+            ReleaseSRWLockExclusive(&fd_read_locks[0]);
+            if (got > 0) {
+                *event = OS_TERM_DATA;
+                return (long)got;
+            }
+            *event = OS_TERM_EOF;
+            return 0;
+        }
+        ReleaseSRWLockExclusive(&fd_read_locks[0]);
+        if (my_interrupt() && WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
+            return -(long)ERROR_OPERATION_ABORTED;
+        }
+        if (microseconds == 0 || (microseconds > 0 && os_real_time() >= deadline)) {
+            *event = OS_TERM_TIMEOUT;
+            return 0;
+        }
+        {
+            DWORD slice = 5;
+
+            if (microseconds > 0) {
+                int64_t rem_ms = (deadline - os_real_time() + 999) / 1000;
+
+                if (rem_ms <= 0) {
+                    *event = OS_TERM_TIMEOUT;
+                    return 0;
+                }
+                if (rem_ms < (int64_t)slice) {
+                    slice = (DWORD)rem_ms;
+                }
+            }
+            if (my_interrupt()) {
+                if (WaitForSingleObject(my_interrupt(), slice) == WAIT_OBJECT_0) {
+                    return -(long)ERROR_OPERATION_ABORTED;
+                }
+            } else {
+                Sleep(slice);
+            }
+        }
+    }
+}
+
+static long term_read_console(HANDLE hin, void *buf, size_t bytes, int64_t microseconds, int *event)
+{
+    int64_t deadline = microseconds < 0 ? 0 : os_real_time() + microseconds;
+
+    for (;;) {
+        int rows = 0, cols = 0;
+        HANDLE waits[2];
+        DWORD nwaits = 1;
+        DWORD wait_ms;
+        DWORD r;
+
+        if (os_term_size(&rows, &cols) == 0) {
+            int resized = 0;
+
+            AcquireSRWLockExclusive(&term_lock);
+            if (term_raw_active && term_last_rows > 0 && term_last_cols > 0 &&
+                (rows != term_last_rows || cols != term_last_cols)) {
+                term_last_rows = rows;
+                term_last_cols = cols;
+                resized = 1;
+            }
+            ReleaseSRWLockExclusive(&term_lock);
+            if (resized) {
+                *event = OS_TERM_RESIZE;
+                return 0;
+            }
+        }
+        waits[0] = hin;
+        if (my_interrupt()) {
+            waits[1] = my_interrupt();
+            nwaits = 2;
+        }
+        if (microseconds < 0) {
+            wait_ms = INFINITE;
+        } else if (microseconds == 0) {
+            wait_ms = 0;
+        } else {
+            int64_t rem = deadline - os_real_time();
+
+            if (rem <= 0) {
+                wait_ms = 0;
+            } else if (rem / 1000 >= INFINITE - 1) {
+                wait_ms = INFINITE - 1;
+            } else {
+                wait_ms = (DWORD)((rem + 999) / 1000);
+            }
+        }
+        r = WaitForMultipleObjects(nwaits, waits, FALSE, wait_ms);
+        if (r == WAIT_FAILED) {
+            return fail();
+        }
+        if (r == WAIT_TIMEOUT) {
+            *event = OS_TERM_TIMEOUT;
+            return 0;
+        }
+        if (nwaits == 2 && r == WAIT_OBJECT_0 + 1) {
+            return -(long)ERROR_OPERATION_ABORTED;
+        }
+        /* Consume already-queued console input records under term_read_lock
+         * without ever calling blocking ReadConsoleW or holding term_lock. */
+        {
+            wchar_t units[1025];
+            DWORD got = 0;
+            int have_keys = 0;
+            int saw_resize = 0;
+
+            AcquireSRWLockExclusive(&term_read_lock);
+            {
+                long buffered = drain_term_buffered(buf, bytes, event);
+
+                if (buffered > 0) {
+                    ReleaseSRWLockExclusive(&term_read_lock);
+                    return buffered;
+                }
+            }
+            for (;;) {
+                INPUT_RECORD rec;
+                DWORD count = 0;
+
+                if (!PeekConsoleInputW(hin, &rec, 1, &count) || count == 0) {
+                    break;
+                }
+                if (rec.EventType == WINDOW_BUFFER_SIZE_EVENT) {
+                    if (have_keys) {
+                        /* Deliver collected keys first; leave resize queued. */
+                        break;
+                    }
+                    ReadConsoleInputW(hin, &rec, 1, &count);
+                    saw_resize = 1;
+                    break;
+                }
+                if (rec.EventType == KEY_EVENT && rec.Event.KeyEvent.bKeyDown &&
+                    rec.Event.KeyEvent.uChar.UnicodeChar != 0) {
+                    DWORD rep = rec.Event.KeyEvent.wRepeatCount ? rec.Event.KeyEvent.wRepeatCount : 1;
+                    DWORD room;
+
+                    if (have_keys && got + rep > 1024) {
+                        break;
+                    }
+                    if (!ReadConsoleInputW(hin, &rec, 1, &count) || count == 0) {
+                        break;
+                    }
+                    if (!have_keys) {
+                        have_keys = 1;
+                        if (term_held_high) {
+                            units[got++] = term_held_high;
+                            term_held_high = 0;
+                        }
+                    }
+                    room = 1024 - got;
+                    if (rep > room) {
+                        term_repeat_char = rec.Event.KeyEvent.uChar.UnicodeChar;
+                        term_repeat_left = rep - room;
+                        rep = room;
+                    }
+                    while (rep-- > 0) {
+                        units[got++] = rec.Event.KeyEvent.uChar.UnicodeChar;
+                    }
+                    if (term_repeat_left > 0) {
+                        break;
+                    }
+                    continue;
+                }
+                /* Discard key-up, modifier-only, focus, or menu records so waits don't spin. */
+                if (!ReadConsoleInputW(hin, &rec, 1, &count) || count == 0) {
+                    break;
+                }
+            }
+            if (have_keys) {
+                if (got > 0 && units[got - 1] >= 0xD800 && units[got - 1] < 0xDC00) {
+                    term_held_high = units[--got];
+                }
+                if (got > 0) {
+                    term_utf8_start = 0;
+                    term_utf8_end = to_wtf8(units, got, term_utf8);
+                    {
+                        long n = drain_term_utf8(buf, bytes, event);
+
+                        ReleaseSRWLockExclusive(&term_read_lock);
+                        return n;
+                    }
+                }
+            }
+            ReleaseSRWLockExclusive(&term_read_lock);
+            if (saw_resize) {
+                if (os_term_size(&rows, &cols) == 0) {
+                    AcquireSRWLockExclusive(&term_lock);
+                    term_last_rows = rows;
+                    term_last_cols = cols;
+                    ReleaseSRWLockExclusive(&term_lock);
+                }
+                *event = OS_TERM_RESIZE;
+                return 0;
+            }
+        }
+        if (microseconds == 0 || (microseconds > 0 && os_real_time() >= deadline)) {
+            *event = OS_TERM_TIMEOUT;
+            return 0;
+        }
+    }
+}
+
+long os_term_read(void *buf, size_t bytes, int64_t microseconds, int *event)
+{
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode;
+    DWORD type;
+
+    if (!hin || hin == INVALID_HANDLE_VALUE) {
+        return -(long)ERROR_INVALID_HANDLE;
+    }
+    if (bytes == 0) {
+        *event = OS_TERM_DATA;
+        return 0;
+    }
+    AcquireSRWLockExclusive(&term_read_lock);
+    {
+        long buffered = drain_term_buffered(buf, bytes, event);
+
+        ReleaseSRWLockExclusive(&term_read_lock);
+        if (buffered > 0) {
+            return buffered;
+        }
+    }
+    type = GetFileType(hin);
+    if (type == FILE_TYPE_PIPE) {
+        return term_read_pipe(hin, buf, bytes, microseconds, event);
+    }
+    if (GetConsoleMode(hin, &mode)) {
+        return term_read_console(hin, buf, bytes, microseconds, event);
+    }
+    {
+        DWORD want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
+        DWORD got = 0;
+
+        if (!ReadFile(hin, buf, want, &got, 0)) {
+            if (GetLastError() == ERROR_BROKEN_PIPE) {
+                *event = OS_TERM_EOF;
+                return 0;
+            }
+            return fail();
+        }
+        if (got > 0) {
+            *event = OS_TERM_DATA;
+            return (long)got;
+        }
+        *event = OS_TERM_EOF;
+        return 0;
+    }
 }
 
 #else

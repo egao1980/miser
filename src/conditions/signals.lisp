@@ -6,6 +6,7 @@
   (:import-from #:miser-internal/conditions/restarts)
   (:export
    #:*handler-clusters*
+   #:*warning-observers*
    #:read-evaluated-form
    #:%read-values)
   (:documentation
@@ -115,10 +116,19 @@ other handlers of its HANDLER-BIND are then not considered."
         (let ((*handler-clusters* (cdr clusters)))
           (funcall (cdr binding) condition))))))
 
+(defvar *warning-observers* '()
+  "Functions invoked by SIGNAL with each warning condition when all handlers
+decline without transferring control (such as via MUFFLE-WARNING).")
+
 (defun signal (datum &rest arguments)
   "Signal the condition that DATUM and ARGUMENTS designate, of default type
 SIMPLE-CONDITION, and return NIL if no handler transfers control."
-  (%signal (coerce-to-condition datum arguments 'simple-condition 'signal)))
+  (let ((condition (coerce-to-condition datum arguments 'simple-condition 'signal)))
+    (%signal condition)
+    (when (and *warning-observers* (condition-of-type-p condition 'warning))
+      (dolist (observer *warning-observers*)
+        (funcall observer condition)))
+    nil))
 
 (defun error (datum &rest arguments)
   "Signal the condition that DATUM and ARGUMENTS designate, of default type

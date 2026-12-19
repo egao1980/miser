@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/clos/classes
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
   (:import-from #:miser-internal/clos/syntax #:clos-program-error #:note-class #:set-class-source)
-  (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
+  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%set-object-source)
   (:local-nicknames (#:mop #:miser-mop))
   (:export #:bootstrap-classes #:standard-cpl #:effective-slot #:effective-slots #:assign-slot-locations
            #:effective-defaults #:finalize-class #:obsolete-class #:ensure-class-definition #:initialize-class
@@ -152,7 +152,9 @@
                     (mop:compute-slots class)))
          (old (c-wrapper class))
          (new (make-wrapper class slots (%size slots))))
-    (when old (setf (wrapper-successor old) new))
+    (when old
+      (%primitive 'memory-barrier)
+      (setf (wrapper-successor old) new))
     (setf (c-wrapper class) new
           (c-defaults class) (if *booting* (effective-defaults class)
                                  (mop:compute-default-initargs class))

@@ -742,6 +742,27 @@ slot where the search ended, valid until the index changes."
       (%register-address-table table))
     value))
 
+(defun %string-probe (vector index mask key hash)
+  "Return the word of VECTOR, the simple vector of pairs of a non-weak EQUAL
+table, that holds simple string KEY (whose FNV-1a hash is HASH), or NIL and
+the empty slot for it."
+  (let ((slot (%home hash mask))
+        (n (%byte-length key)))
+    (loop
+      (let ((entry (%aref1 index slot)))
+        (when (eql entry 0)
+          (return (values nil slot)))
+        (let* ((word (- (* 2 entry) 1))
+               (other (%object-ref-x vector word)))
+          (when (or (eq other key)
+                    (and (simple-string-p other)
+                         (= (%byte-length other) n)
+                         (= (%primitive 'compare-bytes key 0 n other 0 n) 0))
+                    (and (non-simple-string-p other)
+                         (equal key other)))
+            (return word))))
+      (setq slot (logand (+ slot 1) mask)))))
+
 (defun gethash (key table &optional default)
   "Return the value of KEY in TABLE and true, or DEFAULT and NIL."
   (%check-table table)
@@ -752,6 +773,12 @@ slot where the search ended, valid until the index changes."
           ((%eq-key-p table key)
            (let ((word (%eq-probe vector (%slot table index) (- (%slot table size) 1) key
                                   (%eq-hash key))))
+             (cond (word (values (%object-ref-x vector (+ word 1)) t))
+                   (t (values default nil)))))
+          ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
+           (let ((word (%string-probe vector (%slot table index) (- (%slot table size) 1) key
+                                      (logand (%primitive 'fnv1a-bytes key 0 (%byte-length key))
+                                              #xFFFFFFF))))
              (cond (word (values (%object-ref-x vector (+ word 1)) t))
                    (t (values default nil)))))
           (t (let* ((word (%find table vector key (%hash table key)))
@@ -771,6 +798,13 @@ slot where the search ended, valid until the index changes."
                (cond (word (%object-set-x vector (+ word 1) value)
                            value)
                      (t (%insert table key value hash address slot))))))
+          ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
+           (let ((hash (logand (%primitive 'fnv1a-bytes key 0 (%byte-length key)) #xFFFFFFF)))
+             (multiple-value-bind (word slot)
+                 (and vector (%string-probe vector (%slot table index) (- (%slot table size) 1) key hash))
+               (cond (word (%object-set-x vector (+ word 1) value)
+                           value)
+                     (t (%insert table key value hash nil slot))))))
           (t (multiple-value-bind (hash address) (%hash table key)
                (multiple-value-bind (word slot) (and vector (%find table vector key hash))
                  (cond (word (%object-set-x vector (+ word 1) value)

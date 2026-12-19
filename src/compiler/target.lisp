@@ -206,7 +206,7 @@ OBJECT."
 
 (defglobal *cl-type-classes*
   '(t fixnum cons list null symbol function character single-float double-float integer
-    simple-vector simple-string)
+    simple-vector simple-string number)
   "The type classes that are also type specifiers of COMMON-LISP.")
 
 (defun type-specifier-class (type)
@@ -218,7 +218,8 @@ OBJECT."
        (%keyword type)))
 
 (defglobal *subclasses*
-  '((:fixnum :integer) (:cons :list) (:null :list :symbol))
+  '((:fixnum :integer :number) (:integer :number) (:single-float :number)
+    (:double-float :number) (:cons :list) (:null :list :symbol))
   "Type classes and the other type classes that include them, besides T.")
 
 (defun subclass-p (class superclass)

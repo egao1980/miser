@@ -5,6 +5,7 @@
                     (#:reader #:miser-internal/reader/reader))
   (:import-from #:miser-ext
                 #:concatenate-tapes #:invalid-tape #:abi-fingerprint #:defglobal #:definition-source
+                #:compiler-source-location
                 #:*source-tracking-translations* #:*source-lookup-translations*
                 #:resolve-source-pathname
                 #:*module-provider-functions* #:*module-directories*)
@@ -1126,6 +1127,15 @@ RESOLVE-SOURCE-PATHNAME to apply *SOURCE-LOOKUP-TRANSLATIONS*."
                 (%definition-source-by-kind object ':macro))
                (t (values nil nil))))
         (t (values nil nil))))
+
+#-miser-xc-host
+(defun compiler-source-location ()
+  "Return the source file string and byte file position of the form currently
+being compiled or loaded, or (VALUES NIL NIL) if none is active.
+
+The returned file path reflects any active *SOURCE-TRACKING-TRANSLATIONS*; pass
+it to RESOLVE-SOURCE-PATHNAME to apply *SOURCE-LOOKUP-TRANSLATIONS*."
+  (values prim:*source-file* prim:*source-position*))
 
 #-miser-xc-host
 (defun %function-documentation (function)

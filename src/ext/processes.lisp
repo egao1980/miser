@@ -2,6 +2,7 @@
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
   (:import-from #:miser-internal/streams/streams #:make-fd-stream #:file-stream-fd)
+  (:import-from #:miser-internal/pathnames/files #:*supersede-in-place*)
   (:import-from #:miser-ext #:finalize #:cancel-finalization #:simple-file-error
                 #:stream-encoding-error #:stream-decoding-error)
   (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock)
@@ -142,8 +143,9 @@ copy to or from through a pipe."
          (let ((stream (cond ((= index 0)
                               (open spec :element-type '(unsigned-byte 8)
                                          :if-does-not-exist if-does-not-exist))
-                             (t (open spec :direction ':output :element-type '(unsigned-byte 8)
-                                           :if-exists if-exists :if-does-not-exist ':create)))))
+                             (t (let ((*supersede-in-place* t))
+                                  (open spec :direction ':output :element-type '(unsigned-byte 8)
+                                             :if-exists if-exists :if-does-not-exist ':create))))))
            (cond (stream (values (file-stream-fd stream) stream))
                  (t +spawn-null+))))
         (t (error 'type-error :datum spec

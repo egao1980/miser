@@ -1,8 +1,13 @@
 (defpackage #:miser-internal/streams/external-formats
   (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-internal/kernel/widetags #:+widetag-u8-vector+)
+  (:import-from #:miser-internal/kernel/strings
+                #:ensure-simple-string #:char-offset #:make-builder #:builder-add-char
+                #:builder-string)
   (:import-from #:miser-ext
                 #:stream-encoding-error #:stream-encoding-error-code
-                #:stream-decoding-error #:stream-decoding-error-octets)
+                #:stream-decoding-error #:stream-decoding-error-octets
+                #:string-to-octets #:octets-to-string)
   (:export
    #:parse-external-format
    #:external-format-designator
@@ -220,3 +225,136 @@ needed to decide, if more may follow."
      (cond ((< (- end start) 4) (%short (- end start) 4 eof))
            (t (let ((code (%get-unit codec buffer start 4)))
                 (values (cond ((< code char-code-limit) code) (t -1)) 4)))))))
+
+;;;; String and octet conversion
+
+(defun %ensure-u8-slice (octets start end)
+  "Return a simple u8-vector and bounds (VALUES VECTOR START END) covering
+elements START to END of OCTETS."
+  (unless (vectorp octets)
+    (error 'type-error :datum octets :expected-type '(vector (unsigned-byte 8))))
+  (let* ((length (length octets))
+         (end (or end length)))
+    (unless (and (integerp start) (<= 0 start length))
+      (error 'type-error :datum start :expected-type `(integer 0 ,length)))
+    (unless (and (integerp end) (<= start end length))
+      (error 'type-error :datum end :expected-type `(integer ,start ,length)))
+    (cond ((= (%type-code octets) +widetag-u8-vector+)
+           (values octets start end))
+          (t (let* ((count (- end start))
+                    (copy (%allocate-vector ':u8-vector count)))
+               (dotimes (i count (values copy 0 count))
+                 (let ((byte (aref octets (+ start i))))
+                   (unless (and (integerp byte) (<= 0 byte 255))
+                     (error 'type-error :datum byte :expected-type '(unsigned-byte 8)))
+                   (%byte-set copy i byte))))))))
+
+(defun %grow-u8 (buffer needed)
+  (let ((capacity (%header-info buffer)))
+    (cond ((<= needed capacity) buffer)
+          (t (let ((new (%allocate-vector ':u8-vector (max (* 2 capacity) needed))))
+               (%primitive 'replace-vector new 0 buffer 0 capacity)
+               new)))))
+
+(defun %append-code (codec code buffer fill replacement)
+  (let ((size (code-size codec code)))
+    (cond (size
+           (let ((out (%grow-u8 buffer (+ fill size))))
+             (values out (encode-code codec code out fill))))
+          ((characterp replacement)
+           (%append-code codec (char-code replacement) buffer fill nil))
+          ((stringp replacement)
+           (let ((out buffer)
+                 (pos fill))
+             (dotimes (i (length replacement) (values out pos))
+               (multiple-value-setq (out pos)
+                 (%append-code codec (char-code (char replacement i)) out pos nil)))))
+          (t (error "Character code ~D cannot be encoded in ~S." code codec)))))
+
+(defun string-to-octets (string &key (external-format ':utf-8) (start 0) end)
+  "Encode characters START to END of STRING in EXTERNAL-FORMAT (default :UTF-8),
+returning a (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (*))."
+  (unless (stringp string)
+    (error 'type-error :datum string :expected-type 'string))
+  (let* ((s (ensure-simple-string string))
+         (length (%header-info s))
+         (end (or end length)))
+    (unless (and (integerp start) (<= 0 start length))
+      (error 'type-error :datum start :expected-type `(integer 0 ,length)))
+    (unless (and (integerp end) (<= start end length))
+      (error 'type-error :datum end :expected-type `(integer ,start ,length)))
+    (multiple-value-bind (codec newline replacement) (parse-external-format external-format)
+      (cond ((and (eq codec ':utf-8) (eq newline ':lf))
+             (let* ((bstart (char-offset s start))
+                    (bend (char-offset s end))
+                    (count (- bend bstart))
+                    (result (%allocate-vector ':u8-vector count)))
+               (when (> count 0)
+                 (%primitive 'replace-bytes result 0 s bstart bend))
+               result))
+            (t (let ((buffer (%allocate-vector ':u8-vector (max 16 (- end start))))
+                     (fill 0))
+                 (do ((i start (1+ i)))
+                     ((>= i end))
+                   (let ((code (char-code (schar s i))))
+                     (when (and (= code 10) (eq newline ':crlf))
+                       (multiple-value-setq (buffer fill)
+                         (%append-code codec 13 buffer fill replacement)))
+                     (multiple-value-setq (buffer fill)
+                       (%append-code codec code buffer fill replacement))))
+                 (cond ((= fill (%header-info buffer)) buffer)
+                       (t (let ((result (%allocate-vector ':u8-vector fill)))
+                            (when (> fill 0)
+                              (%primitive 'replace-vector result 0 buffer 0 fill))
+                            result)))))))))
+
+(defun %valid-utf-8-p (buffer start end)
+  "True if bytes START to END of the simple u8-vector BUFFER are valid WTF-8."
+  (let ((pos start))
+    (loop
+      (when (>= pos end)
+        (return t))
+      (multiple-value-bind (code consumed) (%decode-utf-8 buffer pos end t)
+        (when (< code 0)
+          (return nil))
+        (setq pos (+ pos consumed))))))
+
+(defun octets-to-string (octets &key (external-format ':utf-8) (start 0) end)
+  "Decode bytes START to END of OCTETS, a vector of (UNSIGNED-BYTE 8), in
+EXTERNAL-FORMAT (default :UTF-8), returning a simple string."
+  (multiple-value-bind (buffer bstart bend) (%ensure-u8-slice octets start end)
+    (multiple-value-bind (codec newline replacement) (parse-external-format external-format)
+      (cond ((and (eq codec ':utf-8) (eq newline ':lf) (%valid-utf-8-p buffer bstart bend))
+             (%primitive 'string-from-bytes buffer bstart bend))
+            (t (let ((builder (make-builder (max 16 (- bend bstart))))
+                     (pos bstart)
+                     (pending-cr nil))
+                 (loop
+                   (when (>= pos bend)
+                     (when pending-cr
+                       (builder-add-char builder #\Return))
+                     (return (builder-string builder)))
+                   (multiple-value-bind (code consumed) (decode-code codec buffer pos bend t)
+                     (cond ((< code 0)
+                            (when pending-cr
+                              (builder-add-char builder #\Return)
+                              (setq pending-cr nil))
+                            (cond ((characterp replacement)
+                                   (builder-add-char builder replacement))
+                                  ((stringp replacement)
+                                   (dotimes (i (length replacement))
+                                     (builder-add-char builder (char replacement i))))
+                                  (t (error "Invalid ~S byte sequence at offset ~D." codec pos))))
+                           ((and (eq newline ':crlf) (= code 13))
+                            (when pending-cr
+                              (builder-add-char builder #\Return))
+                            (setq pending-cr t))
+                           ((and pending-cr (= code 10))
+                            (setq pending-cr nil)
+                            (builder-add-char builder #\Newline))
+                           (t
+                            (when pending-cr
+                              (builder-add-char builder #\Return)
+                              (setq pending-cr nil))
+                            (builder-add-char builder (code-char code))))
+                     (setq pos (+ pos consumed))))))))))

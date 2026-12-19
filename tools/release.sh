@@ -197,6 +197,13 @@ package() {
         cat build/package/thread.log >&2
         die "cannot compile MISER-THREAD"
     fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-concurrency.tape" \
+           src/ext/miser-concurrency.lisp src/concurrency/mailbox.lisp \
+           > build/package/concurrency.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-concurrency.tape" ]; then
+        cat build/package/concurrency.log >&2
+        die "cannot compile MISER-CONCURRENCY"
+    fi
     if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-prof.tape" \
            modules/miser-prof.lisp > build/package/prof.log 2>&1 \
        || [ ! -f "$directory/modules/miser-prof.tape" ]; then
@@ -217,6 +224,13 @@ package() {
        || [ ! -f "$directory/modules/miser-socket.tape" ]; then
         cat build/package/socket.log >&2
         die "cannot compile MISER-SOCKET"
+    fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-term.tape" \
+           src/ext/miser-term.lisp src/term/term.lisp \
+           > build/package/term.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-term.tape" ]; then
+        cat build/package/term.log >&2
+        die "cannot compile MISER-TERM"
     fi
     case "$platform" in
         linux-*-musl) libc=musl ;;
@@ -247,7 +261,7 @@ check() {
     mkdir -p build/check
     miser=build/check/miser
     expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape "
-    for module in miser-ffi miser-gray miser-prof miser-socket miser-thread; do
+    for module in miser-concurrency miser-ffi miser-gray miser-prof miser-socket miser-term miser-thread; do
         expected="${expected}modules/$module.asd modules/$module.tape "
     done
     expected="${expected}toolkit/cl.mir toolkit/miser-vm$exe "
@@ -283,19 +297,23 @@ check() {
     mkdir -p build/check/system
     cat > build/check/system/hello.asd <<'EOF'
 (asdf:defsystem "hello"
-  :depends-on ("miser-ffi" "miser-gray" "miser-prof" "miser-socket")
+  :depends-on ("miser-concurrency" "miser-ffi" "miser-gray" "miser-prof" "miser-socket" "miser-term")
   :components ((:file "hello")))
 EOF
     cat > build/check/system/hello.lisp <<'EOF'
 (defpackage #:hello (:use #:cl) (:export #:greet))
 (in-package #:hello)
 (defun greet ()
+  (let ((mb (miser-concurrency:make-mailbox :name "hello")))
+    (miser-concurrency:send-message mb 7)
+    (assert (= 7 (miser-concurrency:receive-message-no-hang mb))))
   (assert (= 4 (miser-ffi:foreign-type-size ':int32)))
   (assert (typep (make-instance 'miser-gray:fundamental-stream) 'stream))
   (assert (fboundp 'miser-prof:make-recording))
   (assert (= 42 (miser-thread:join-thread (miser-thread:make-thread (lambda () 42)))))
   (assert (string= "127.0.0.1" (miser-socket:format-address
                                 (miser-socket:parse-address "127.0.0.1"))))
+  (assert (= 2 (miser-term:char-display-width (code-char #x4E2D))))
   (format t "~&Hello from ASDF ~A!~%" (asdf:asdf-version)))
 EOF
     if ! transcript=$(cd build/check/system \
@@ -323,6 +341,9 @@ EOF
     got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-thread")' \
               -e '(princ (miser-thread:join-thread (miser-thread:make-thread (lambda () 42))))')
     expect "$got" 42
+    got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-concurrency")' \
+              -e '(let ((mb (miser-concurrency:make-mailbox))) (miser-concurrency:send-message mb 9) (princ (miser-concurrency:receive-message-no-hang mb)))')
+    expect "$got" 9
     got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-ffi")' \
               -e '(princ (miser-ffi:foreign-type-size :int32))')
     expect "$got" 4

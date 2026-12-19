@@ -16,6 +16,7 @@
    #:native-namestring
    #:parse-native-namestring
    #:delete-directory
+   #:replace-file
    #:run-program
    #:process
    #:processp

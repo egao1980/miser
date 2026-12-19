@@ -381,20 +381,30 @@
 (kernel-generic make-instances-obsolete (class)
   ((symbol) (make-instances-obsolete (find-class class)) class)
   ((standard-class) (classes:obsolete-class class)))
+
+(defun %print-instance (object stream)
+  (when *print-readably* (error 'print-not-readable :object object))
+  (write-string "#<" stream)
+  (princ (c-name (class-of object)) stream)
+  (write-char #\> stream)
+  object)
+
 (kernel-generic print-object (object stream)
   ((condition t) (ct:print-condition object stream))
   ((structure-object t)
    (miser-internal/kernel/printer:output-structure-default object stream)
    object)
-  ((standard-object t)
-   (when *print-readably* (error 'print-not-readable :object object))
-   (write-string "#<" stream)
-   (princ (c-name (class-of object)) stream)
-   (write-char #\> stream)
-   object))
-;; Print structures through PRINT-OBJECT, so that methods on structure classes
-;; apply. Built-in types made by DEFSTRUCT, such as READTABLE, are not
-;; STRUCTURE-OBJECTs and have no method; they print as before.
+  ((standard-object t) (%print-instance object stream))
+  ((t t)
+   ;; The kernel prints built-ins directly, but would send a native instance
+   ;; whose class inherits directly from T right back to this method.
+   (if (instance-kind object)
+       (%print-instance object stream)
+       #+miser-no-pretty-printer (write object :stream stream :pretty nil)
+       #-miser-no-pretty-printer (miser-internal/pprint/pprint:%plain-write stream object))))
+
+;; Only dispatch on STRUCTURE-OBJECTs. Built-ins made by DEFSTRUCT, such as
+;; READTABLE, would otherwise reenter the kernel printer via the T method.
 (defun %print-structure (structure stream)
   (if (typep structure 'structure-object)
       (print-object structure stream)

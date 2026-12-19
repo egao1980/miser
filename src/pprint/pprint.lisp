@@ -14,7 +14,7 @@
    #:copy-pprint-dispatch #:set-pprint-dispatch #:pprint-dispatch
    #:dispatch-table-p #:dispatch-table-entries
    #:call-with-logical-block #:block-check #:block-consumed #:block-pop
-   #:write-object #:pretty-stream-p #:stream-column #:call-with-output-column)
+   #:write-object #:%plain-write #:pretty-stream-p #:stream-column #:call-with-output-column)
   (:documentation
    "A buffered, portable pretty printer implementing CLHS 22.2.
 
@@ -451,13 +451,16 @@ PER-LINE-PREFIX-P is true, PREFIX is repeated after every newline."
 ;;;; Dispatch and standard printers
 
 (defun %plain-write (stream object)
+  "Print OBJECT on STREAM without pretty dispatch and return OBJECT. A pretty
+printer can delegate to PRINT-OBJECT after WRITE-OBJECT checked for sharing."
   (let ((*print-pretty* nil))
     #+miser-xc-host (write object :stream stream)
     #-miser-xc-host
     (cond
-      ((eq object *checked-object*)
+      ((and object (eq object *checked-object*))
        (setq *checked-object* nil)
-       (miser-internal/kernel/printer:output-ugly-object object stream))
+       (miser-internal/kernel/printer:output-ugly-object object stream)
+       object)
       (t (miser-internal/kernel/printer:output-object object stream)))))
 
 (defvar *standard-dispatch* (%dispatch-table))

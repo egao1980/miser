@@ -267,6 +267,12 @@
 #define MISER_LAYOUT_INHERITS_SLOT 2
 /* The slot of a structure's layout that holds the number of slots of the structure's instances. */
 #define MISER_LAYOUT_LENGTH_SLOT 4
+/* The slot of a structure's layout that holds its CLOS wrapper, or NIL. */
+#define MISER_LAYOUT_WRAPPER_SLOT 9
+/* The slot of a CLOS wrapper that holds its replacement wrapper, or NIL. */
+#define MISER_WRAPPER_SUCCESSOR_SLOT 3
+/* The slot of a CLOS wrapper that holds its dispatch hash fixnum. */
+#define MISER_WRAPPER_HASH_SLOT 4
 
 /* Widetags. */
 #define MISER_WIDETAG_SYMBOL 1
@@ -643,7 +649,9 @@
 #define MISER_CLASS_VECTOR 18
 /* An object with a header: neither a cons nor an immediate. */
 #define MISER_CLASS_HEADERED 19
-#define MISER_CLASS_COUNT 20
+/* A number: fixnum, bignum, ratio, float, or complex. */
+#define MISER_CLASS_NUMBER 20
+#define MISER_CLASS_COUNT 21
 
 /* Traps. */
 /* An operand is not of the expected type class. */
@@ -1106,7 +1114,25 @@
 #define MISER_PRIM_OS_ENVIRON 159
 /* Return the current Unix time in microseconds since 1970 began, GMT. */
 #define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS 160
-#define MISER_PRIM_COUNT 161
+/* Save the current terminal mode and enable raw virtual-terminal mode on standard input and output, installing a SIGWINCH resize watcher on POSIX. Return 0, or a negative error code. */
+#define MISER_PRIM_OS_TERM_ENABLE_RAW 161
+/* Restore the terminal mode saved by OS-TERM-ENABLE-RAW and clean up its resize watcher. Return 0, or a negative error code. */
+#define MISER_PRIM_OS_TERM_DISABLE_RAW 162
+/* Return #(rows cols) for the current terminal size in character cells, or NIL if not a terminal. */
+#define MISER_PRIM_OS_TERM_SIZE 163
+/* Wait up to TIMEOUT microseconds (NIL to wait indefinitely, 0 to poll) for raw terminal input into bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF, NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code. */
+#define MISER_PRIM_OS_TERM_READ 164
+/* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. */
+#define MISER_PRIM_COMPARE_BYTES 165
+/* Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT. */
+#define MISER_PRIM_FNV1A_BYTES 166
+/* Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL. */
+#define MISER_PRIM_CLOS_LOOKUP_1 167
+/* Look up ARG1 and ARG2's current wrappers in the 2-key CLOS dispatch cache held in CELL; return the entry's value, T if either argument needs the Lisp wrapper fallback, or NIL. */
+#define MISER_PRIM_CLOS_LOOKUP_2 168
+/* Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0. */
+#define MISER_PRIM_OS_INSTALL_FILE 169
+#define MISER_PRIM_COUNT 170
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1268,6 +1294,15 @@
 #define MISER_PRIM_OS_RANDOM_BYTES_ARGS 3
 #define MISER_PRIM_OS_ENVIRON_ARGS 0
 #define MISER_PRIM_OS_UNIX_TIME_MICROSECONDS_ARGS 0
+#define MISER_PRIM_OS_TERM_ENABLE_RAW_ARGS 0
+#define MISER_PRIM_OS_TERM_DISABLE_RAW_ARGS 0
+#define MISER_PRIM_OS_TERM_SIZE_ARGS 0
+#define MISER_PRIM_OS_TERM_READ_ARGS 4
+#define MISER_PRIM_COMPARE_BYTES_ARGS 6
+#define MISER_PRIM_FNV1A_BYTES_ARGS 3
+#define MISER_PRIM_CLOS_LOOKUP_1_ARGS 3
+#define MISER_PRIM_CLOS_LOOKUP_2_ARGS 4
+#define MISER_PRIM_OS_INSTALL_FILE_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1431,7 +1466,16 @@
     X(SET_SYMBOL_GLOBAL, "set-symbol-global", 2) \
     X(OS_RANDOM_BYTES, "os-random-bytes", 3) \
     X(OS_ENVIRON, "os-environ", 0) \
-    X(OS_UNIX_TIME_MICROSECONDS, "os-unix-time-microseconds", 0)
+    X(OS_UNIX_TIME_MICROSECONDS, "os-unix-time-microseconds", 0) \
+    X(OS_TERM_ENABLE_RAW, "os-term-enable-raw", 0) \
+    X(OS_TERM_DISABLE_RAW, "os-term-disable-raw", 0) \
+    X(OS_TERM_SIZE, "os-term-size", 0) \
+    X(OS_TERM_READ, "os-term-read", 4) \
+    X(COMPARE_BYTES, "compare-bytes", 6) \
+    X(FNV1A_BYTES, "fnv1a-bytes", 3) \
+    X(CLOS_LOOKUP_1, "clos-lookup-1", 3) \
+    X(CLOS_LOOKUP_2, "clos-lookup-2", 4) \
+    X(OS_INSTALL_FILE, "os-install-file", 2)
 
 /* Image roots. */
 /* The symbol NIL. */

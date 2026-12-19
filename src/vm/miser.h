@@ -98,6 +98,17 @@ struct thread {
      * and finalizers pending. */
     size_t cleanup_depth;
     int exit_code;
+    /* Per-frame SO_RCVTIMEO deadlines carried across interrupted socket reads
+     * that resume without unwinding past their calling frame. */
+#define THREAD_READ_DEADLINES 8
+    struct read_deadline {
+        int64_t fp_offset;
+        const unsigned char *pc;
+        long fd;
+        int64_t rcvtimeo;
+        int64_t deadline;
+    } read_deadlines[THREAD_READ_DEADLINES];
+    unsigned nread_deadlines;
     /* The last characters found in non-ASCII strings, most recent first,
      * as (string, layout, character index, byte offset), where layout is
      * the string's layout word when it was found; a string of 0 is unused. */

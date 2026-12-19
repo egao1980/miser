@@ -428,30 +428,41 @@ current process) and return a FOREIGN-LIBRARY handle."
           (cond ((stringp result) nil)
                 (t (setq *process-library* result)))))))
 
+(defun %process-symbol (name)
+  (let ((self (%process-handle)))
+    (and self (prim:%primitive 'foreign-library-symbol self name))))
+
+(defun %named-library-symbol (name)
+  ;; A process handle in *OPEN-LIBRARIES* must not take a DLL's place.
+  (with-lock (*library-lock*)
+    (dolist (library *open-libraries*)
+      (when (%foreign-library-path library)
+        (let ((found (prim:%primitive 'foreign-library-symbol
+                                      (%foreign-library-handle library) name)))
+          (when found
+            (return found)))))))
+
 (defun foreign-symbol-pointer (name &key library)
   "Return a foreign pointer to the symbol named by the string NAME, or NIL if
-not found. If LIBRARY is given, search only that FOREIGN-LIBRARY; otherwise
-search the current process and then all currently open libraries."
+not found. With LIBRARY, search only that FOREIGN-LIBRARY. Otherwise search
+named libraries most recently opened first, and the process before them on
+POSIX or after them on Windows. The Windows process handle also searches
+Kernel32 and the system Universal CRT."
   (unless (stringp name)
     (error 'type-error :datum name :expected-type 'string))
   (let ((simple (ensure-simple-string name)))
     (cond (library
            (unless (foreign-library-p library)
              (error 'type-error :datum library :expected-type 'foreign-library))
-           (unless (%foreign-library-open-p library)
-             (error 'foreign-library-error :path (%foreign-library-path library)
-                                           :message "library is closed"))
-           (prim:%primitive 'foreign-library-symbol (%foreign-library-handle library) simple))
+           (with-lock (*library-lock*)
+             (unless (%foreign-library-open-p library)
+               (error 'foreign-library-error :path (%foreign-library-path library)
+                                             :message "library is closed"))
+             (prim:%primitive 'foreign-library-symbol (%foreign-library-handle library) simple)))
+          ((member ':win32 *features*)
+           (or (%named-library-symbol simple) (%process-symbol simple)))
           (t
-           (let ((self (%process-handle)))
-             (or (and self (prim:%primitive 'foreign-library-symbol self simple))
-                 (let ((handles (with-lock (*library-lock*)
-                                  (mapcar '%foreign-library-handle *open-libraries*))))
-                   (dolist (handle handles nil)
-                     (when handle
-                       (let ((found (prim:%primitive 'foreign-library-symbol handle simple)))
-                         (when found
-                           (return found))))))))))))
+           (or (%process-symbol simple) (%named-library-symbol simple))))))
 
 ;;;; Signatures, calls, errors, and callbacks
 

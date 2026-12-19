@@ -535,6 +535,16 @@ static int typep_class(value v, unsigned class)
                (is_type(v, MISER_WIDETAG_ARRAY_HEADER) && header_info(obj(v)[0]) == 1);
     case MISER_CLASS_HEADERED:
         return is_headered(v);
+    case MISER_CLASS_NUMBER:
+        if (is_fixnum(v) || is_single_float(v) || is_flonum(v)) {
+            return 1;
+        }
+        if (is_headered(v)) {
+            unsigned tag = widetag_of(v);
+            return tag >= MISER_WIDETAG_DOUBLE_FLOAT &&
+                   tag <= MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT;
+        }
+        return 0;
     default:
         return 0;
     }
@@ -1392,6 +1402,17 @@ static int run(struct thread *th, value fn)
             }
             pc = code + fixnum_value(fp[MISER_FRAME_RETURN_PC]);
             fp = base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
+            if (th->nread_deadlines != 0) {
+                int64_t new_fp = (int64_t)(fp - base);
+                unsigned kept = 0, i;
+
+                for (i = 0; i < th->nread_deadlines; i++) {
+                    if (th->read_deadlines[i].fp_offset <= new_fp) {
+                        th->read_deadlines[kept++] = th->read_deadlines[i];
+                    }
+                }
+                th->nread_deadlines = kept;
+            }
             RAISE_SP(fp + template_frame_size(tp));
             FOLLOW(JUMP_IF_NIL, conditional_jump);
             FOLLOW(STLD4, stld4);
@@ -2303,6 +2324,17 @@ static int run(struct thread *th, value fn)
         }
     frame:
         if (tail) {
+            if (th->nread_deadlines != 0) {
+                int64_t cur_fp = (int64_t)(fp - base);
+                unsigned kept = 0, i;
+
+                for (i = 0; i < th->nread_deadlines; i++) {
+                    if (th->read_deadlines[i].fp_offset < cur_fp) {
+                        th->read_deadlines[kept++] = th->read_deadlines[i];
+                    }
+                }
+                th->nread_deadlines = kept;
+            }
             memmove(fp, fp + first, count * sizeof *fp);
             th->sp = fp + count;
         } else {
@@ -2336,6 +2368,17 @@ static int run(struct thread *th, value fn)
          * values, running the cleanups of unwind-protects on the way.
          * The target's own entry stays; the landing code removes it. */
         entry = ctl_base + target * ENTRY_WORDS;
+        {
+            int64_t target_fp = fixnum_value(entry[ENTRY_FP]);
+            unsigned kept = 0, i;
+
+            for (i = 0; i < th->nread_deadlines; i++) {
+                if (th->read_deadlines[i].fp_offset <= target_fp) {
+                    th->read_deadlines[kept++] = th->read_deadlines[i];
+                }
+            }
+            th->nread_deadlines = kept;
+        }
         while ((size_t)(th->csp - entry) > ENTRY_WORDS) {
             th->csp -= ENTRY_WORDS;
             if (th->csp[ENTRY_KIND] == make_fixnum(KIND_PROTECT)) {

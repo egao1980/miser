@@ -134,6 +134,10 @@ int test_os_files(void)
            FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE));
     CHECK(P(MISER_PRIM_WRITE_BYTES, 4, fd, S("new"), FIX(0), FIX(3)) == FIX(3));
     CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
+    /* A missing target directory must be reported as such, leaving the
+     * source available for the subsequent replacement. */
+    code = P(MISER_PRIM_OS_REPLACE_FILE, 2, S(names[0]), S(DIRECTORY "/missing/target"));
+    CHECK(is_code(code) && os_error_kind((long)fixnum_value(code)) == OS_ERROR_MISSING);
 #ifndef _WIN32
     CHECK(chmod(names[1], 0640) == 0);
 #endif
@@ -458,12 +462,11 @@ int test_os_delete_tree(void)
     return 0;
 }
 
-/* Files whose names are longer than MAX_PATH, 260 characters, which
- * Windows takes only in the \\?\ form unless the program says it is long
- * path aware. */
+/* A relative path longer than MAX_PATH, with ordinary-sized components. */
 #define LONG_ROOT "miser-test-long"
-#define SEGMENT "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-#define LONG_DIRECTORY LONG_ROOT "/" SEGMENT "/" SEGMENT "/" SEGMENT
+#define SEGMENT "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" \
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+#define LONG_DIRECTORY LONG_ROOT "/" SEGMENT "/" SEGMENT
 
 int test_os_long_paths(void)
 {
@@ -473,20 +476,39 @@ int test_os_long_paths(void)
     P(MISER_PRIM_OS_DELETE_TREE, 1, S(LONG_ROOT));
     CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT "/" SEGMENT)) == FIX(0));
-    CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT "/" SEGMENT "/" SEGMENT)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_DIRECTORY)) == FIX(0));
     fd = P(MISER_PRIM_OS_OPEN, 2, S(LONG_DIRECTORY "/a.txt"),
            FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE));
     CHECK(is_fixnum(fd) && fixnum_value(fd) > 2);
     CHECK(P(MISER_PRIM_WRITE_BYTES, 4, fd, S("long"), FIX(0), FIX(4)) == FIX(4));
     CHECK(P(MISER_PRIM_OS_CLOSE, 1, fd) == FIX(0));
-    v = P(MISER_PRIM_OS_STAT, 1, S(LONG_DIRECTORY "/a.txt"));
-    CHECK(v && obj(v)[1] == FIX(0) && obj(v)[2] == FIX(4));
     CHECK(P(MISER_PRIM_OS_RENAME_FILE, 2, S(LONG_DIRECTORY "/a.txt"),
             S(LONG_DIRECTORY "/b.txt")) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_INSTALL_FILE, 2, S(LONG_DIRECTORY "/b.txt"),
+            S(LONG_DIRECTORY "/c.txt")) == FIX(0));
+    CHECK(touch(LONG_DIRECTORY "/b.txt"));
+    CHECK(P(MISER_PRIM_OS_REPLACE_FILE, 2, S(LONG_DIRECTORY "/c.txt"),
+            S(LONG_DIRECTORY "/b.txt")) == FIX(0));
     v = P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(LONG_DIRECTORY));
-    CHECK(v && header_info(obj(v)[0]) == 1 && text_is(obj(v)[1], "b.txt"));
-    CHECK(ends_with(P(MISER_PRIM_OS_TRUENAME, 1, S(LONG_DIRECTORY "/b.txt")), "b.txt"));
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(v)[0]) == 1 &&
+          text_is(obj(v)[1], "b.txt"));
+    v = P(MISER_PRIM_OS_TRUENAME, 1, S(LONG_DIRECTORY "/./b.txt"));
+    CHECK(ends_with(v, "b.txt"));
+    v = P(MISER_PRIM_OS_STAT, 1, v);
+    CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(0) && obj(v)[2] == FIX(4));
+#ifdef _WIN32
+    {
+        /* A full-length NTFS component leaves no room for a backup suffix. */
+        char target[sizeof(LONG_DIRECTORY "/") + 255] = LONG_DIRECTORY "/";
+
+        memset(target + strlen(target), 'x', 255);
+        CHECK(touch(target));
+        CHECK(P(MISER_PRIM_OS_REPLACE_FILE, 2, S(LONG_DIRECTORY "/b.txt"), S(target)) == FIX(0));
+        v = P(MISER_PRIM_OS_STAT, 1, S(target));
+        CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[2] == FIX(4));
+    }
+#endif
+    CHECK(P(MISER_PRIM_OS_DELETE_TREE, 1, S(LONG_DIRECTORY)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_DELETE_TREE, 1, S(LONG_ROOT)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_STAT, 1, S(LONG_ROOT)) == vm.nil);
     test_vm_free(&th);
@@ -676,7 +698,7 @@ int test_os_threads(void)
 /* Foreign libraries, memory, and functions. */
 
 #ifdef _WIN32
-/* Windows programs link the C library statically, without its exports. */
+/* Name the UCRT explicitly on Windows, even in a statically linked VM. */
 #define C_LIBRARY S("ucrtbase.dll")
 #else
 #define C_LIBRARY vm.nil
@@ -824,22 +846,26 @@ int test_foreign(void)
     value lib, p, q, s, buffer;
 
     test_vm_init(&th, 1 << 20);
-    lib = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, C_LIBRARY));
-    CHECK(is_type(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, S("miser-no-such-library")),
-                  MISER_WIDETAG_STRING));
-#if defined(__GLIBC__) || defined(__APPLE__) || defined(_WIN32)
-    CHECK(is_type(lib, MISER_WIDETAG_FOREIGN_POINTER));
+#ifdef _WIN32
     {
-        /* The process finds the C library and the system's functions
-         * with no library named, as FOREIGN-SYMBOL-POINTER searches it. */
+        /* Look up both kinds of process symbol before opening any DLL. */
         value self = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, vm.nil));
 
         CHECK(is_type(self, MISER_WIDETAG_FOREIGN_POINTER));
         CHECK(is_type(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("strlen")),
                       MISER_WIDETAG_FOREIGN_POINTER));
-        CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("miser_no_such_symbol")) ==
-              vm.nil);
+        p = kept(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("GetCurrentProcessId")));
+        CHECK(is_type(p, MISER_WIDETAG_FOREIGN_POINTER));
+        CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, p, TYPES(1, F(U32)), VALUES(0)) == FIX(os_process_id()));
+        CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("miser_no_such_symbol")) == vm.nil);
+        CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_CLOSE, 1, self) == vm.t);
     }
+#endif
+    lib = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, C_LIBRARY));
+    CHECK(is_type(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, S("miser-no-such-library")),
+                  MISER_WIDETAG_STRING));
+#if defined(__GLIBC__) || defined(__APPLE__) || defined(_WIN32)
+    CHECK(is_type(lib, MISER_WIDETAG_FOREIGN_POINTER));
 #endif
     /* A fully static build loads no libraries. */
     if (is_type(lib, MISER_WIDETAG_FOREIGN_POINTER)) {

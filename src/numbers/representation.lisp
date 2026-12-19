@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/numbers/representation
   (:use #:cl)
+  (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:tags #:miser-internal/kernel/widetags))
   (:export
@@ -14,7 +15,7 @@ complex 4/5/6; -1 is not a number. Only this file inspects numeric widetags."))
 
 (in-package #:miser-internal/numbers/representation)
 
-(defparameter *kinds*
+(defglobal *kinds*
   (let ((table (prim:%allocate-vector ':s8-vector 256)))
     (dotimes (i 256)
       (prim:%set-aref1 table i -1))
@@ -30,6 +31,7 @@ complex 4/5/6; -1 is not a number. Only this file inspects numeric widetags."))
     table)
   "The numeric kind of each type code, including both representations of a double.")
 
+(declaim (inline kind))
 (defun kind (x)
   "Return the representation kind of X, or -1 for a non-number."
   (prim:%aref1 *kinds* (prim:%type-code x)))
@@ -153,7 +155,7 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
 
 (defun numberp (x)
   "Return true if X is a number."
-  (not (eql (kind x) -1)))
+  (prim:%typep x ':number))
 
 (defun integerp (x)
   "Return true if X is an integer."

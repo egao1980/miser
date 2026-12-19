@@ -407,9 +407,7 @@ to DOCUMENTATION, a string or NIL, and return DOCUMENTATION."
 (defun name-hash (name)
   "Return the 32-bit FNV-1a hash of the UTF-8 bytes of the string NAME, which a
 symbol's header holds."
-  (let ((hash 2166136261))
-    (dotimes (i (%byte-length name) hash)
-      (setq hash (logand (* (logxor hash (%byte-ref name i)) 16777619) #xFFFFFFFF)))))
+  (%primitive 'fnv1a-bytes name 0 (%byte-length name)))
 
 (defun make-symbol (name)
   "Return a new uninterned symbol named NAME, or a simple string of its
