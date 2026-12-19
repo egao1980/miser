@@ -1113,7 +1113,10 @@ at relative byte offset k, or +(k + 1) if A > B at relative byte offset k.")
     (clos-lookup-2 (cell builtins arg1 arg2)
      "Look up ARG1 and ARG2's current wrappers in the 2-key CLOS dispatch cache held in CELL; return the entry's value, T if either argument needs the Lisp wrapper fallback, or NIL.")
     (os-install-file (from to)
-     "Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0."))
+     "Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0.")
+    (os-native-handle (fd)
+                      "Return the operating system's own handle for descriptor FD: the file descriptor itself on
+POSIX, the HANDLE or SOCKET as an integer on Windows; or a negative error code."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

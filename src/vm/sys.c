@@ -80,6 +80,7 @@ static const char *signature(unsigned prim)
     case MISER_PRIM_OS_ERROR_MESSAGE:
     case MISER_PRIM_OS_SOCKET_ERROR_KIND:
     case MISER_PRIM_OS_LOCAL_TIME_ZONE:
+    case MISER_PRIM_OS_NATIVE_HANDLE:
         return "f";
     case MISER_PRIM_OS_UNIVERSAL_TIME:
     case MISER_PRIM_OS_UNIX_TIME_MICROSECONDS:
@@ -1000,6 +1001,9 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
         break;
     case MISER_PRIM_OS_SOCKET_ERROR_KIND:
         *result = make_fixnum(os_socket_error_kind((long)fixnum_value(args[0])));
+        break;
+    case MISER_PRIM_OS_NATIVE_HANDLE:
+        *result = make_fixnum(os_native_handle(small(args[0])));
         break;
     case MISER_PRIM_OS_LOCAL_TIME_ZONE: {
         int64_t west = 0;

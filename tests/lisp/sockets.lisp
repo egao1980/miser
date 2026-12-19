@@ -198,6 +198,19 @@ in the runtime socket test package."
             (check (= (read-byte cs) (char-code #\\A)))
             (check (= (read-byte cs) (char-code #\\B))))))))"))
 
+(deftest socket-descriptor
+  (%eval-socket-forms "
+  (let ((a (sock:tcp-listen \"127.0.0.1\" 0))
+        (b (sock:tcp-listen \"127.0.0.1\" 0)))
+    (let ((d (sock:socket-descriptor a)))
+      (check (and (integerp d) (>= d 0)))
+      (check (eql d (sock:socket-descriptor a)))
+      (check (/= d (sock:socket-descriptor b))))
+    (sock:socket-close a)
+    (sock:socket-close b)
+    (check (handler-case (progn (sock:socket-descriptor a) nil)
+             (sock:socket-error () t))))"))
+
 (deftest tcp-ipv6-loopback
   (%eval-socket-forms "
   (let ((listener (handler-case (sock:tcp-listen \"::1\" 0 :ipv6-only t)
