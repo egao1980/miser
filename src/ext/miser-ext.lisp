@@ -64,10 +64,14 @@
    #:with-locked-hash-table
    #:function-lambda-list
    #:definition-source
+   #:compiler-source-location
    #:*source-tracking-policy*
    #:*source-tracking-translations*
    #:*source-lookup-translations*
    #:resolve-source-pathname
+   #:map-readtable
+   #:string-to-octets
+   #:octets-to-string
    #:*module-provider-functions*
    #:*module-directories*
    #:defglobal

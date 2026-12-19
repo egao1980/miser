@@ -2,7 +2,7 @@
   (:use #:cl)
   (:import-from #:miser-internal/kernel/defstruct #:structure-constructor)
   (:import-from #:miser-internal/kernel/character-names #:name-code)
-  (:import-from #:miser-ext #:simple-reader-error)
+  (:import-from #:miser-ext #:simple-reader-error #:map-readtable)
   (:export #:*source-positions* #:*source-stream* #:*form-position*)
   (:documentation
    "The Lisp reader (CLHS chapter 2).
@@ -226,6 +226,51 @@ non-terminating."
     (when dispatch
       (push (cons to-char (%copy-dispatch-table dispatch)) (readtable-dispatch to-readtable)))
     t))
+
+(defun %dispatch-alist (table)
+  "Return an alist of (SUB-CHAR . FUNCTION) entries for dispatch TABLE."
+  (let ((entries '())
+        (ascii (car table))
+        (others (cdr table)))
+    (dotimes (code 128)
+      (let ((fn (%standard-macro (svref ascii code))))
+        (when fn
+          (push (cons (code-char code) fn) entries))))
+    (when others
+      (maphash (lambda (char fn)
+                 (let ((resolved (%standard-macro fn)))
+                   (when resolved
+                     (push (cons char resolved) entries))))
+               others))
+    (nreverse entries)))
+
+(defun map-readtable (function readtable)
+  "Call FUNCTION on every macro character in READTABLE, passing five arguments:
+CHAR, MACRO-FUNCTION, NON-TERMINATING-P, DISPATCH-P, and DISPATCH-ALIST.
+DISPATCH-ALIST is an alist of (SUB-CHAR . FUNCTION) pairs when DISPATCH-P is
+true, or NIL otherwise. Return NIL."
+  (unless (readtablep readtable)
+    (error 'type-error :datum readtable :expected-type 'readtable))
+  (let* ((syntax (readtable-syntax readtable))
+         (macros (readtable-macros readtable))
+         (others (readtable-others readtable))
+         (dispatch (readtable-dispatch readtable)))
+    (flet ((visit (char raw-fn syn)
+             (let ((fn (%standard-macro raw-fn)))
+               (when fn
+                 (let ((disp (assoc char dispatch)))
+                   (funcall function char fn (eq syn ':non-terminating)
+                            (and disp t) (and disp (%dispatch-alist (cdr disp)))))))))
+      (dotimes (code 128)
+        (let ((raw-fn (svref macros code)))
+          (when raw-fn
+            (visit (code-char code) raw-fn (svref syntax code)))))
+      (when others
+        (maphash (lambda (char entry)
+                   (when (cdr entry)
+                     (visit char (cdr entry) (car entry))))
+                 others)))
+    nil))
 
 ;;;; Reading objects
 

@@ -246,7 +246,13 @@ the image to the trailer.")
      "The slot of a structure's layout that holds a simple vector of the layouts of the structures it
 includes, and itself.")
     (layout-length-slot 4
-     "The slot of a structure's layout that holds the number of slots of the structure's instances."))
+     "The slot of a structure's layout that holds the number of slots of the structure's instances.")
+    (layout-wrapper-slot 9
+     "The slot of a structure's layout that holds its CLOS wrapper, or NIL.")
+    (wrapper-successor-slot 3
+     "The slot of a CLOS wrapper that holds its replacement wrapper, or NIL.")
+    (wrapper-hash-slot 4
+     "The slot of a CLOS wrapper that holds its dispatch hash fixnum."))
   "Named integer constants, in order, as (name value docstring).")
 
 ;;;; Widetags and object layouts
@@ -374,7 +380,8 @@ Kinds: :tagged words are traced by the collector, :raw words and
     (u8-vector "A simple vector of (unsigned-byte 8).")
     (array "An array: a simple vector, string, specialized vector, or array header.")
     (vector "A vector: a simple vector, string, specialized vector, or array header of rank 1.")
-    (headered "An object with a header: neither a cons nor an immediate."))
+    (headered "An object with a header: neither a cons nor an immediate.")
+    (number "A number: fixnum, bignum, ratio, float, or complex."))
   "Type classes for the TYPEP-CLASS and CHECK-CLASS instructions, as (name doc).
 A class's number is its position.")
 
@@ -1082,7 +1089,31 @@ from the operating system, and return 0, or a negative error code.")
     (os-environ ()
      "Return a simple vector of NAME=VALUE strings of the process environment, or a negative error code.")
     (os-unix-time-microseconds ()
-     "Return the current Unix time in microseconds since 1970 began, GMT."))
+     "Return the current Unix time in microseconds since 1970 began, GMT.")
+    (os-term-enable-raw ()
+     "Save the current terminal mode and enable raw virtual-terminal mode on standard input and output,
+installing a SIGWINCH resize watcher on POSIX. Return 0, or a negative error code.")
+    (os-term-disable-raw ()
+     "Restore the terminal mode saved by OS-TERM-ENABLE-RAW and clean up its resize watcher. Return 0,
+or a negative error code.")
+    (os-term-size ()
+     "Return #(rows cols) for the current terminal size in character cells, or NIL if not a terminal.")
+    (os-term-read (object start end timeout)
+     "Wait up to TIMEOUT microseconds (NIL to wait indefinitely, 0 to poll) for raw terminal input into
+bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF,
+NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code.")
+    (compare-bytes (a a-start a-end b b-start b-end)
+     "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
+string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B
+at relative byte offset k, or +(k + 1) if A > B at relative byte offset k.")
+    (fnv1a-bytes (object start end)
+     "Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT.")
+    (clos-lookup-1 (cell builtins arg)
+     "Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL.")
+    (clos-lookup-2 (cell builtins arg1 arg2)
+     "Look up ARG1 and ARG2's current wrappers in the 2-key CLOS dispatch cache held in CELL; return the entry's value, T if either argument needs the Lisp wrapper fallback, or NIL.")
+    (os-install-file (from to)
+     "Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

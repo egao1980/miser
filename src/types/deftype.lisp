@@ -227,6 +227,7 @@ there DEFTYPE is MISER-XC's, which leaves the types of COMMON-LISP alone."
     (function . :function) (compiled-function . :function) (character . :character)
     (base-char . :character) (single-float . :single-float) (short-float . :single-float)
     (double-float . :double-float) (long-float . :double-float) (integer . :integer)
+    (number . :number)
     (simple-vector . :simple-vector) (simple-string . :simple-string)
     (simple-base-string . :simple-string) (array . :array) (vector . :vector))
   "The types that the TYPEP-CLASS instruction tests, as (type . type class).")

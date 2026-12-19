@@ -64,10 +64,12 @@
       (format t "~&; wrote build/test.mir~%")
       (%build-module build "miser-gray" "src/ext/miser-gray.lisp" "src/gray/streams.lisp")
       (%build-module build "miser-thread" "src/ext/miser-thread.lisp" "src/threads/threads.lisp")
+      (%build-module build "miser-concurrency" "src/ext/miser-concurrency.lisp" "src/concurrency/mailbox.lisp")
       (%build-module build "miser-ffi" "src/ext/miser-ffi.lisp" "src/ext/ffi.lisp")
       (%build-module build "miser-socket" "src/ext/miser-socket.lisp"
                      "src/sockets/conditions.lisp" "src/sockets/addresses.lisp"
-                     "src/sockets/sockets.lisp"))
+                     "src/sockets/sockets.lisp")
+      (%build-module build "miser-term" "src/ext/miser-term.lisp" "src/term/term.lisp"))
   (error (condition)
     (format *error-output* "~&error: ~A~%" condition)
     (funcall (find-symbol "EXIT" '#:sb-ext) :code 1 :abort t)))

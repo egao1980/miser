@@ -9,7 +9,17 @@
 (defun %find (predicate sequence from-end start end key)
   "Return the first element of SEQUENCE from START to END, or the last if FROM-END,
 whose key satisfies PREDICATE, and its index; or NIL and NIL."
-  (cond ((listp sequence)
+  (cond ((and (listp sequence) (null from-end) (eql start 0) (null end) (null key))
+         (do ((tail sequence (cdr tail))
+              (index 0 (1+ index)))
+             ((atom tail)
+              (when tail
+                (check-list-end tail index nil))
+              (values nil nil))
+           (let ((element (car tail)))
+             (when (funcall predicate element)
+               (return (values element index))))))
+        ((listp sequence)
          (let ((found nil)
                (found-index nil))
            (do ((tail (list-start sequence start end) (cdr tail))
@@ -38,6 +48,65 @@ whose key satisfies PREDICATE, and its index; or NIL and NIL."
                    (return (values element index))))))))
         (t (sequence-error sequence))))
 
+(defun %find-list-eq (item list key)
+  (cond (key
+         (do ((tail list (cdr tail)))
+             ((atom tail) (when tail (check-list-end tail 0 nil)) nil)
+           (let ((element (car tail)))
+             (when (eq item (funcall key element))
+               (return element)))))
+        (t
+         (do ((tail list (cdr tail)))
+             ((atom tail) (when tail (check-list-end tail 0 nil)) nil)
+           (let ((element (car tail)))
+             (when (eq item element)
+               (return element)))))))
+
+(defun %find-list-eql (item list key)
+  (cond (key
+         (do ((tail list (cdr tail)))
+             ((atom tail) (when tail (check-list-end tail 0 nil)) nil)
+           (let ((element (car tail)))
+             (when (eql item (funcall key element))
+               (return element)))))
+        (t
+         (do ((tail list (cdr tail)))
+             ((atom tail) (when tail (check-list-end tail 0 nil)) nil)
+           (let ((element (car tail)))
+             (when (eql item element)
+               (return element)))))))
+
+(defun %find-list-test (item list key test)
+  (cond (key
+         (do ((tail list (cdr tail)))
+             ((atom tail) (when tail (check-list-end tail 0 nil)) nil)
+           (let ((element (car tail)))
+             (when (funcall test item (funcall key element))
+               (return element)))))
+        (t
+         (do ((tail list (cdr tail)))
+             ((atom tail) (when tail (check-list-end tail 0 nil)) nil)
+           (let ((element (car tail)))
+             (when (funcall test item element)
+               (return element)))))))
+
+(defun %position-list-item (item list test key)
+  (cond ((or (eq test 'eq) (eq test #'eq))
+         (do ((tail list (cdr tail)) (index 0 (1+ index)))
+             ((atom tail) (when tail (check-list-end tail index nil)) nil)
+           (when (eq item (if key (funcall key (car tail)) (car tail)))
+             (return index))))
+        ((or (null test) (eq test 'eql) (eq test #'eql))
+         (do ((tail list (cdr tail)) (index 0 (1+ index)))
+             ((atom tail) (when tail (check-list-end tail index nil)) nil)
+           (when (eql item (if key (funcall key (car tail)) (car tail)))
+             (return index))))
+        (t
+         (do ((tail list (cdr tail)) (index 0 (1+ index)))
+             ((atom tail) (when tail (check-list-end tail index nil)) nil)
+           (when (funcall test item (if key (funcall key (car tail)) (car tail)))
+             (return index))))))
+
 (defun %find-item (item sequence from-end test test-not start end key)
   "Return the element and index as in %FIND. For a character in a simple string,
 EQL and CHAR= agree, so the scan needs no predicate closure or indirect calls."
@@ -60,7 +129,12 @@ EQL and CHAR= agree, so the scan needs no predicate closure or indirect calls."
 (defun find (item sequence &key from-end test test-not (start 0) end key)
   "Return the first element of SEQUENCE from START to END, or the last if FROM-END,
 whose key satisfies the test against ITEM, or NIL."
-  (values (%find-item item sequence from-end test test-not start end key)))
+  (cond ((and (listp sequence) (null from-end) (eql start 0) (null end) (null test-not))
+         (cond ((null sequence) nil)
+               ((or (eq test 'eq) (eq test #'eq)) (%find-list-eq item sequence key))
+               ((or (null test) (eq test 'eql) (eq test #'eql)) (%find-list-eql item sequence key))
+               (t (%find-list-test item sequence key test))))
+        (t (values (%find-item item sequence from-end test test-not start end key)))))
 
 (defun find-if (predicate sequence &key from-end (start 0) end key)
   "Return the first element of SEQUENCE from START to END, or the last if FROM-END,
@@ -75,7 +149,9 @@ whose key does not satisfy PREDICATE, or NIL."
 (defun position (item sequence &key from-end test test-not (start 0) end key)
   "Return the index of the first element of SEQUENCE from START to END, or the last
 if FROM-END, whose key satisfies the test against ITEM, or NIL."
-  (nth-value 1 (%find-item item sequence from-end test test-not start end key)))
+  (cond ((and (listp sequence) (null from-end) (eql start 0) (null end) (null test-not))
+         (and sequence (%position-list-item item sequence test key)))
+        (t (nth-value 1 (%find-item item sequence from-end test test-not start end key)))))
 
 (defun position-if (predicate sequence &key from-end (start 0) end key)
   "Return the index of the first element of SEQUENCE from START to END, or the last

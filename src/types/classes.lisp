@@ -28,6 +28,8 @@
    #:symbol-class-typep
    #:class-specifier-p
    #:normalize-class-specifier
+   #:pure-struct-layout
+   #:non-structure-layout-p
    #:structure-type-p
    #:class-subtype-p
    #:classes-disjoint-p
@@ -263,7 +265,7 @@ precedence over a class. Most class names have no properties at all."
      t)
     (otherwise nil)))
 
-(defun %non-structure-layout-p (layout)
+(defun non-structure-layout-p (layout)
   "True if LAYOUT belongs to a non-STRUCTURE-OBJECT system class or condition."
   (loop
     (cond ((null layout) (return nil))
@@ -271,6 +273,24 @@ precedence over a class. Most class names have no properties at all."
              (or (eq name 'conditions::%condition) (%non-structure-root-name-p name)))
            (return t))
           (t (setq layout (defstruct:layout-parent layout))))))
+
+(defun pure-struct-layout (symbol)
+  "Return SYMBOL's structure layout in a single plist pass if SYMBOL is a plain
+DEFSTRUCT class name (not a DEFTYPE, condition, built-in class, or RESTART);
+otherwise return NIL."
+  (when (and (%typep symbol ':symbol) (not (eq symbol 'restart)))
+    (let ((layout nil))
+      (do ((plist (%object-ref symbol ':symbol ':plist) (cddr plist)))
+          ((null plist) layout)
+        (let ((key (car plist)))
+          (cond ((eq key 'defstruct::layout) (setq layout (cadr plist)))
+                ((or (eq key 'miser-internal/types/deftype::%type-expander)
+                     (eq key 'conditions::condition-class)
+                     (eq key '%builtin-class-parents))
+                 (return nil))))))))
+
+(defun %non-structure-layout-p (layout)
+  (non-structure-layout-p layout))
 
 (defun structure-type-p (spec)
   "True if SPEC names STRUCTURE-OBJECT or a known structure type."

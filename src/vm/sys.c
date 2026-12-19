@@ -50,8 +50,11 @@ static const char *signature(unsigned prim)
         return "..";
     case MISER_PRIM_OS_RANDOM_BYTES:
         return "...";
+    case MISER_PRIM_OS_TERM_READ:
+        return "....";
     case MISER_PRIM_OS_RENAME_FILE:
     case MISER_PRIM_OS_REPLACE_FILE:
+    case MISER_PRIM_OS_INSTALL_FILE:
         return "ss";
     case MISER_PRIM_OS_SETENV:
         return "sn";
@@ -89,6 +92,9 @@ static const char *signature(unsigned prim)
     case MISER_PRIM_OS_EXECUTABLE_PATH:
     case MISER_PRIM_OS_PROCESS_ID:
     case MISER_PRIM_IMAGE_ARGUMENTS:
+    case MISER_PRIM_OS_TERM_ENABLE_RAW:
+    case MISER_PRIM_OS_TERM_DISABLE_RAW:
+    case MISER_PRIM_OS_TERM_SIZE:
         return "";
     default:
         return 0;
@@ -437,7 +443,42 @@ static int wait_for_input(struct thread *th, value *args, value *result)
         list[i] = small(obj(fds)[1 + i]);
     }
     enter_safe(th);
-    count = os_poll(list, n, timeout == vm.nil ? -1 : fixnum_value(timeout), ready);
+    {
+        int64_t timeout_us = timeout == vm.nil ? -1 : fixnum_value(timeout);
+
+        if (timeout_us == 0) {
+            count = os_poll(list, n, 0, ready);
+        } else {
+            int64_t deadline = timeout_us < 0 ? 0 : os_real_time() + timeout_us;
+
+            for (;;) {
+                int64_t slice = 20000;
+
+                if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+                    count = os_interrupted_error();
+                    break;
+                }
+                if (timeout_us >= 0) {
+                    int64_t rem = deadline - os_real_time();
+
+                    if (rem <= 0) {
+                        count = 0;
+                        break;
+                    }
+                    if (rem < slice) {
+                        slice = rem;
+                    }
+                }
+                count = os_poll(list, n, slice, ready);
+                if (count != 0) {
+                    break;
+                }
+                if (timeout_us >= 0 && os_real_time() >= deadline) {
+                    break;
+                }
+            }
+        }
+    }
     leave_safe(th);
     /* Made after the wait, during which a collection may run. */
     v = count < 0 ? 0 : alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, n);
@@ -465,6 +506,8 @@ static long by_path(unsigned prim, const char *path, const char *other)
         return os_rename_file(path, other);
     case MISER_PRIM_OS_REPLACE_FILE:
         return os_replace_file(path, other);
+    case MISER_PRIM_OS_INSTALL_FILE:
+        return os_install_file(path, other);
     case MISER_PRIM_OS_MAKE_DIRECTORY:
         return os_make_directory(path);
     case MISER_PRIM_OS_MAKE_EXECUTABLE:
@@ -645,9 +688,19 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
             *result = vm.nil;
         }
         break;
-    case MISER_PRIM_OS_CLOSE:
-        *result = make_fixnum(os_close(small(args[0])));
+    case MISER_PRIM_OS_CLOSE: {
+        long fd = small(args[0]);
+        unsigned kept = 0, i;
+
+        for (i = 0; i < th->nread_deadlines; i++) {
+            if (th->read_deadlines[i].fd != fd) {
+                th->read_deadlines[kept++] = th->read_deadlines[i];
+            }
+        }
+        th->nread_deadlines = kept;
+        *result = make_fixnum(os_close(fd));
         break;
+    }
     case MISER_PRIM_OS_SEEK:
         n = fixnum_value(args[2]);
         *result = make_fixnum(n < 0 || n > 2 ? os_invalid()
@@ -677,6 +730,7 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_OS_DELETE_FILE:
     case MISER_PRIM_OS_RENAME_FILE:
     case MISER_PRIM_OS_REPLACE_FILE:
+    case MISER_PRIM_OS_INSTALL_FILE:
     case MISER_PRIM_OS_MAKE_DIRECTORY:
     case MISER_PRIM_OS_DELETE_DIRECTORY:
     case MISER_PRIM_OS_DELETE_TREE:
@@ -905,6 +959,17 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
             n == MISER_SOCKET_EXCLUSIVE_ADDRESS) {
             *result = make_fixnum(os_socket_option(small(args[0]), (int)n, args[2] != vm.nil));
         } else if (n >= MISER_SOCKET_RECEIVE_TIMEOUT && n <= MISER_SOCKET_SEND_BUFFER) {
+            if (n == MISER_SOCKET_RECEIVE_TIMEOUT) {
+                long fd = small(args[0]);
+                unsigned kept = 0, i;
+
+                for (i = 0; i < th->nread_deadlines; i++) {
+                    if (th->read_deadlines[i].fd != fd) {
+                        th->read_deadlines[kept++] = th->read_deadlines[i];
+                    }
+                }
+                th->nread_deadlines = kept;
+            }
             if (args[2] == vm.nil &&
                 (n == MISER_SOCKET_RECEIVE_TIMEOUT || n == MISER_SOCKET_SEND_TIMEOUT)) {
                 *result = make_fixnum(os_socket_option(small(args[0]), (int)n, 0));
@@ -957,6 +1022,106 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
         os_error_message((long)fixnum_value(args[0]), machine[0], sizeof machine[0]);
         status = string_result(th, machine[0], result);
         break;
+    case MISER_PRIM_OS_TERM_ENABLE_RAW:
+        *result = make_fixnum(os_term_enable_raw());
+        break;
+    case MISER_PRIM_OS_TERM_DISABLE_RAW:
+        *result = make_fixnum(os_term_disable_raw());
+        break;
+    case MISER_PRIM_OS_TERM_SIZE: {
+        int rows = 0, cols = 0;
+
+        code = os_term_size(&rows, &cols);
+        if (code < 0) {
+            *result = vm.nil;
+        } else {
+            *result = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2);
+            if (!*result) {
+                status = prim_heap_error(th, 3 * WORD_BYTES);
+                break;
+            }
+            obj(*result)[1] = make_fixnum(rows);
+            obj(*result)[2] = make_fixnum(cols);
+        }
+        break;
+    }
+    case MISER_PRIM_OS_TERM_READ: {
+        unsigned char *bytes;
+        size_t length;
+        value holder;
+        int64_t timeout_us = -1;
+        int event = OS_TERM_TIMEOUT;
+
+        if (args[3] != vm.nil) {
+            if (!is_fixnum(args[3]) || fixnum_value(args[3]) < 0) {
+                status = prim_type_error(th, args[3], MISER_CLASS_FIXNUM);
+                break;
+            }
+            timeout_us = fixnum_value(args[3]);
+        }
+        status = byte_range(th, args[0], args[1], args[2], 1, &bytes, &length, &holder);
+        if (status == PRIM_OK) {
+            status = enter_safe_holding(th, holder);
+        }
+        if (status != PRIM_OK) {
+            break;
+        }
+        if (timeout_us == 0) {
+            code = os_term_read(bytes, length, 0, &event);
+        } else {
+            int64_t deadline = timeout_us < 0 ? 0 : os_real_time() + timeout_us;
+
+            code = 0;
+            event = OS_TERM_TIMEOUT;
+            for (;;) {
+                int64_t slice = 20000;
+
+                if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+                    code = os_interrupted_error();
+                    break;
+                }
+                if (timeout_us > 0) {
+                    int64_t rem = deadline - os_real_time();
+
+                    if (rem <= 0) {
+                        code = 0;
+                        event = OS_TERM_TIMEOUT;
+                        break;
+                    }
+                    if (rem < slice) {
+                        slice = rem;
+                    }
+                }
+                code = os_term_read(bytes, length, slice, &event);
+                if (code != 0 || event != OS_TERM_TIMEOUT) {
+                    break;
+                }
+                if (timeout_us > 0 && os_real_time() >= deadline) {
+                    break;
+                }
+            }
+        }
+        leave_safe_holding(th);
+        if (code < 0) {
+            if (os_error_kind(code) == OS_ERROR_INTERRUPTED) {
+                *result = make_cons(th, vm.nil, vm.nil);
+                if (!*result) {
+                    status = prim_heap_error(th, 2 * WORD_BYTES);
+                }
+            } else {
+                *result = make_fixnum(code);
+            }
+        } else if (event == OS_TERM_DATA) {
+            *result = make_fixnum(code);
+        } else if (event == OS_TERM_EOF) {
+            *result = make_fixnum(0);
+        } else if (event == OS_TERM_RESIZE) {
+            *result = vm.t;
+        } else {
+            *result = vm.nil;
+        }
+        break;
+    }
     }
     free(path);
     free(other);

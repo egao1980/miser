@@ -94,9 +94,9 @@ Common Lisp don't yet have upstream support for Miser.
 
 ASDF finds the shipped [extension systems](#extensions) automatically.
 In an `.asd` file, name them in `:depends-on`, for example
-`:depends-on ("miser-socket")`. The `miser-prof` system also loads
-`miser-thread`. Without ASDF, `(require "miser-socket")` still works.
-Load an extension before reading forms that refer to its package.
+`:depends-on ("miser-socket")`. The `miser-concurrency` and `miser-prof`
+systems also load `miser-thread`. Without ASDF, `(require "miser-socket")`
+still works. Load an extension before reading forms that refer to its package.
 
 If you move `miser`, keep the `modules` directory next to it. Release
 builds from source put the extension tapes and `.asd` files in
@@ -108,6 +108,29 @@ functions in `miser-ext:*module-provider-functions*` in order.
 The default provider searches `miser-ext:*module-directories*`, starting
 with `modules` next to the executable if present. In each directory it
 tries `name.tape` before `name.lisp`, using the lowercase module name.
+
+**Quicklisp.** The [client from Git](https://github.com/quicklisp/quicklisp-client)
+supports Miser, but the published installer and the client it downloads
+don't yet. With a Miser release, clone the client into a new directory
+and load it:
+
+```
+git clone -c core.autocrlf=false https://github.com/quicklisp/quicklisp-client.git quicklisp
+miser -i -l quicklisp/setup.lisp
+```
+
+The Git option keeps a stray carriage return out of Quicklisp's HTTP
+`User-Agent` header on Windows. The first load downloads the distribution
+indexes into the checkout. At the REPL, try `(ql:quickload "cl-ppcre")`.
+
+For later REPL sessions, repeat the `miser` command above.
+
+> [!IMPORTANT]
+> Miser does **not** automatically read the `.miserrc` file that
+> `(ql:add-to-init-file)` writes. To load Quicklisp whenever you start
+> the REPL, set `MISER_PRELOAD` to the absolute path of `quicklisp/setup.lisp`.
+> If you already ran `(ql:add-to-init-file)`, you can point `MISER_PRELOAD`
+> at `.miserrc` instead.
 
 ### Compiling files
 
@@ -204,12 +227,14 @@ for deviations from the standard and known issues.
 |---|---|---|
 | `MISER-EXE` | Built in | Saving, stripping, and running worlds and executables |
 | `MISER-SYS` | Built in | Processes, arguments, environment, native file names, cryptographic random bytes, interrupts, and hooks |
-| `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, weak objects, finalizers, hash tables, float modes, debugging, GC, tapes, and modules |
+| `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, weak objects, finalizers, hash tables, string/octet encoding, readtable iteration, float modes, compiler source locations, debugging, GC, tapes, and modules |
 | `MISER-DEBUG` | Built in | [Debugging](#debugging) and stack inspection |
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
 | `MISER-GRAY` | ASDF system `miser-gray` | User-defined streams |
 | `MISER-THREAD` | ASDF system `miser-thread` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
+| `MISER-CONCURRENCY` | ASDF system `miser-concurrency` | Concurrent data structures built on `MISER-THREAD`, including thread-safe FIFO mailboxes |
 | `MISER-SOCKET` | ASDF system `miser-socket` | [Sockets](#sockets), IPv4 and IPv6 addresses, DNS, TCP, UDP, and readiness polling |
+| `MISER-TERM` | ASDF system `miser-term` | [Terminal](#terminal) raw mode, dimensions, timed raw input with resize notification, and Unicode display widths |
 | `MISER-FFI` | ASDF system `miser-ffi` | [Foreign function interface](#foreign-function-interface), memory, shared libraries, calls, and callbacks |
 | `MISER-PROF` | ASDF system `miser-prof` | [Statistical profiling](#statistical-profiling) |
 
@@ -224,7 +249,15 @@ update it. Bind it to `#p""` to follow the process's current directory.
 - `truename`, `probe-file`, and `directory` resolve symbolic links.
 - `directory` with `:resolve-symlinks nil` returns the names as found.
 - `rename-file` replaces an existing destination.
+- `miser-sys:replace-file` atomically installs a regular source file at a target path
+  (`:if-exists :supersede` preserves existing mode/owner on POSIX and ACLs/attributes
+  on Windows; `:if-exists :error` fails without clobbering an existing target) and
+  never falls back to truncation.
 - `file-write-date` returns `nil` for a missing file.
+
+On Windows, you can use file paths of 260 characters or more without
+changing system settings. Windows still limits individual names in a path
+and the paths used to change directories, start programs, or load libraries.
 
 ### Subprocesses
 
@@ -249,11 +282,9 @@ Read any piped output before waiting so the child can't block on a full pipe.
 **Special variables.** New threads see global values, not their creator's
 dynamic bindings.
 
-**Global variables.** `miser-ext:defglobal` defines a global variable
-shared by all threads that cannot be locally or dynamically bound,
-declared special, redefined as a constant or symbol macro, or made
-unbound. Accessing a global variable reads or writes its value slot
-directly.
+**Global variables.** All threads share a variable defined with
+`miser-ext:defglobal`. You can't bind it locally or dynamically, declare
+it special, redefine it as a constant or symbol macro, or make it unbound.
 
 **Atomic updates.** These three macros return the value the place held
 before the operation:
@@ -308,6 +339,28 @@ port the operating system assigned:
 `miser-socket:tcp-accept` returns a socket with a character stream
 attached by default. Use `miser-socket:socket-stream` to get the stream.
 
+### Terminal
+
+`miser-term:with-raw-mode` puts standard input into raw mode and restores
+the previous terminal settings on unwind or exit. `miser-term:terminal-size`
+returns `(values rows cols)` or `nil` if there's no terminal.
+
+`miser-term:read-bytes` waits for input and returns a byte count and a
+status. You can limit the wait with `:timeout` in seconds. If you resize
+the terminal while it waits, it returns `0` and `:resize`.
+
+```lisp
+(require "miser-term")
+(miser-term:with-raw-mode ()
+  (let ((buf (make-array 64 :element-type '(unsigned-byte 8))))
+    (multiple-value-bind (n status) (miser-term:read-bytes buf :timeout 0.1)
+      (format t "status=~S bytes=~D~%" status n))))
+```
+
+`miser-term:combining-char-p`, `miser-term:char-display-width`, and
+`miser-term:string-display-width` report terminal cell widths for
+Unicode characters and strings.
+
 ### Foreign function interface
 
 `MISER-FFI` provides low-level foreign primitives for calling C libraries
@@ -334,6 +387,14 @@ directly or building higher-level interfaces such as CFFI.
   (struct return), or `miser-ffi:foreign-call-var`.
   `miser-ffi:foreign-last-error` reads or sets the per-thread `errno`
   (POSIX) or `GetLastError` (Windows) captured across calls.
+- **Symbol lookup.** Pass a handle as `:library` to search only that
+  library. Keep it open while using its pointers. Without a handle,
+  `miser-ffi:foreign-symbol-pointer` searches named libraries in reverse
+  order of opening. It searches the process's global scope first on POSIX.
+  On Windows it tries the process last: the executable, `kernel32.dll`,
+  then the system `ucrtbase.dll` if available. Use the same explicit
+  library for operations that share C runtime state, such as `fopen` and
+  `fclose`.
 - **Memory and pinning.** `miser-ffi:foreign-alloc`, `miser-ffi:foreign-free`,
   and `(setf) miser-ffi:foreign-ref` manage raw memory. On Windows (`/MT`),
   `foreign-free` must only be passed pointers returned by `foreign-alloc`.
@@ -401,10 +462,10 @@ and `eval` record definition source locations:
 To remove already-recorded source locations when saving a world or executable,
 use [stripping](#stripping) (`:level 1` or `:keep-source-locations nil`).
 
-**Portable source paths.** Two alists of `(from . to)` non-wild directory
-pathname designators translate recorded source paths using structured CL
-pathname components (longest matching directory prefix wins; case-insensitive
-on Windows):
+**Portable source paths.** Two alists control how Miser records and looks
+up source paths. Each entry is a `(from . to)` pair of directory pathname
+designators without wildcards. The longest matching directory prefix wins.
+On Windows, matching ignores case.
 
 - `miser-ext:*source-tracking-translations*` — rewrites paths as `compile-file`
   and `load` record them (for example, `(cons (truename ".") #P"myapp/")` or
@@ -496,9 +557,6 @@ carry over from the old world.*
 
 ### Making an executable
 
-Miser creates executables by bundling a Miser VM with a world, and
-optionally performing stripping to further reduce binary size.
-
 Put the following in `hello.lisp`:
 
 ```lisp
@@ -582,9 +640,6 @@ Stripping reduces the size of a world or executable. Levels are cumulative.
 
 `save-executable` always exits. `save-the-world` requires `:exit t` when
 stripping anything other than source locations, debug information, and `MISER-EXE`.
-Stripping docstrings, source locations, or debug information rebuilds the saved
-cold section from reachable templates without the omitted fields, and removing
-all three omits the cold section altogether.
 
 **Feature overrides.** Pass `t` to keep a feature or `nil` to remove it,
 regardless of level.
@@ -663,12 +718,13 @@ With the bare VM already built you can also run
 Only the bare VM and the chosen `.mir` are needed to run it. The build
 leaves the ordinary release alone.
 
-**Stripping is opt-in.** `--strip` drops documentation, debug records
-and `MISER-EXE`, **not** the compiler or interactive debugger. It uses
-`:keep-documentation nil :keep-debug-info nil :keep-exe nil`, not a
-numbered application stripping level. Omit `--strip` if you want to save
-another world, produce an executable or switch worlds. For example, run
-this in unstripped MicroCL:
+**Stripping is opt-in.** The subset builder's `--strip` doesn't select a
+numbered [stripping level](#stripping). It removes docstrings, source
+locations, debug information, and `MISER-EXE`, but you can still compile
+code and use the interactive debugger.
+
+Omit `--strip` if you want to save another world, produce an executable,
+or switch worlds. For example, run this in unstripped MicroCL:
 
 ```lisp
 (defun main () (write-line "Hello!"))
@@ -703,11 +759,13 @@ Reduced FORMAT and keeps every other feature of Miser Complete:
 
 ### Optional features
 
-In a development build, Complete took 2.916 MiB unstripped and 1.953 MiB
-stripped; MicroCL took 2.273 MiB and 1.472 MiB, respectively. These are
-`.mir` file sizes, excluding the VM and on-demand modules. The table shows
-**savings in KiB** from disabling one feature in Complete with the same
-stripping option. The savings overlap, so don't add the rows.
+In a December 2026 development build, Complete took 2.916 MiB unstripped
+and 1.953 MiB stripped. MicroCL took 2.273 MiB unstripped and 1.472 MiB
+stripped. These are `.mir` file sizes, excluding the VM and on-demand
+modules.
+
+The table shows **savings in KiB** from disabling one feature at a time in
+Complete. The savings overlap, so don't add the rows.
 
 | Feature | Unstripped | Stripped | What disabling it removes |
 |---|---:|---:|---|

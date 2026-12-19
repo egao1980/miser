@@ -190,12 +190,18 @@ callbacks, and world-save invalidation."))
            (and (equal (miser-ffi:foreign-library-error-path c) \"miser-no-such-library-xyz\")
                 (stringp (miser-ffi:foreign-library-error-message c))))))
 (when (member ':miser-ffi-libraries *features*)
-  (let ((lib (miser-ffi:open-foreign-library (%c-library-name))))
+  (let ((default-memcpy (and (member ':win32 *features*)
+                             (miser-ffi:foreign-symbol-pointer \"memcpy\")))
+        (lib (miser-ffi:open-foreign-library (%c-library-name))))
     (unwind-protect
          (progn
            (check (miser-ffi:foreign-library-p lib))
            (check (miser-ffi:foreign-library-open-p lib))
            (check (equal (miser-ffi:foreign-library-path lib) (%c-library-name)))
+           (when (member ':win32 *features*)
+             (check (miser-ffi:pointer-eq default-memcpy
+                                          (miser-ffi:foreign-symbol-pointer \"memcpy\" :library lib)))
+             (check (null (miser-ffi:foreign-symbol-pointer \"GetCurrentProcessId\" :library lib))))
            (let* ((varlib (cond ((member ':win32 *features*)
                                  (miser-ffi:open-foreign-library \"msvcrt.dll\"))
                                 (t nil)))
@@ -213,6 +219,9 @@ callbacks, and world-save invalidation."))
                   (progn
                     (check (miser-ffi:foreign-pointer-p fn-strlen))
                     (check (miser-ffi:foreign-pointer-p fn-atoi))
+                    (when varlib
+                      (check (miser-ffi:pointer-eq fn-atoi
+                                                   (miser-ffi:foreign-symbol-pointer \"atoi\" :library varlib))))
                     (check (miser-ffi:foreign-pointer-p fn-snprintf))
                     (check (null (miser-ffi:foreign-symbol-pointer \"miser_no_such_symbol_xyz\" :library lib)))
                     (let ((sig-strlen (miser-ffi:make-foreign-signature ':size-t '(:pointer)))

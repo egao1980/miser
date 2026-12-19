@@ -70,6 +70,27 @@ output, without carriage returns or a final newline."
     (check (handler-case (progn (setf (sys:current-directory) (%file "missing/")) nil)
              (file-error () t)))))
 
+(deftest long-relative-file-name
+  ;; The directory fits SetCurrentDirectoryW, but the file needs a long path.
+  (when (%windows-p)
+    (let* ((start (sys:current-directory))
+           (base (sys:native-namestring (%file "")))
+           (units (/ (length (miser-ext:string-to-octets base :external-format ':utf-16le)) 2)))
+      (when (< units 255)
+        (let* ((part (make-string (- 255 units) :initial-element #\a))
+               (directory (sys:parse-native-namestring (concatenate 'string base part "/"))))
+          (ensure-directories-exist directory)
+          (unwind-protect
+               (progn
+                 (setf (sys:current-directory) directory)
+                 (check (equal (sys:current-directory) directory))
+                 (let ((*default-pathname-defaults* (pathname "")))
+                   (with-open-file (out "relative.txt" :direction ':output :if-exists ':supersede)
+                     (write-line "long" out))
+                   (check (probe-file "relative.txt"))))
+            (setf (sys:current-directory) start)
+            (sys:delete-directory directory :recursive t)))))))
+
 (deftest native-namestrings
   (let ((name (sys:native-namestring (%file "a b/c.d.lisp"))))
     (check (search (cond ((%windows-p) "\\a b\\c.d.lisp") (t "/a b/c.d.lisp")) name))
@@ -160,4 +181,18 @@ output, without carriage returns or a final newline."
       (check (sys:process-kill process))
       (check (eql (sys:process-wait process) 15))
       (check (eq (sys:process-status process) ':signaled))
-      (check (sys:process-close process)))))
+      (check (sys:process-close process)))
+    ;; Redirecting :OUTPUT / :ERROR to an existing file with :SUPERSEDE and
+    ;; :WAIT NIL must truncate in place rather than staging a replacement that
+    ;; conflicts while the child still holds the descriptor open.
+    (let ((log (%file "existing-async.log")))
+      (with-open-file (out log :direction ':output :if-exists ':supersede)
+        (write-line "stale content" out))
+      (let* ((cmd (cond ((%windows-p) "ping -n 2 127.0.0.1 >nul & echo fresh 1>&2")
+                        (t "sleep 0.1; echo fresh 1>&2")))
+             (process (sys:run-program cmd :error log :if-error-exists ':supersede :wait nil)))
+        (check (eql (sys:process-wait process) 0))
+        (check (sys:process-close process)))
+      (with-open-file (in log)
+        (check (equal (string-trim '(#\Return #\Space) (read-line in)) "fresh")))
+      (check (delete-file log)))))

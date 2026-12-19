@@ -148,8 +148,10 @@ if /i "%2"=="release" (
   build\miser-vm.exe build\miser.mir tools\build-executable.lisp build\miser.exe build\miser.mir build\miser-vm.exe || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-gray.tape src\ext\miser-gray.lisp src\gray\streams.lisp || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-thread.tape src\ext\miser-thread.lisp src\threads\threads.lisp || exit /b 1
+  build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-concurrency.tape src\ext\miser-concurrency.lisp src\concurrency\mailbox.lisp || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-ffi.tape src\ext\miser-ffi.lisp src\ext\ffi.lisp || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-socket.tape src\ext\miser-socket.lisp src\sockets\conditions.lisp src\sockets\addresses.lisp src\sockets\sockets.lisp || exit /b 1
+  build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-term.tape src\ext\miser-term.lisp src\term\term.lisp || exit /b 1
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-prof.tape modules\miser-prof.lisp || exit /b 1
   copy /y modules\miser-*.asd build\modules\ >nul || exit /b 1
 )

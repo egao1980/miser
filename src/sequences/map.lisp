@@ -112,7 +112,10 @@ vector's fill pointer, which is ignored, then becomes the number stored."
 first true value, or, if EVERY, NIL at the first false value; else return EVERY."
   (cond ((and (null more) (listp first))
          (do ((tail first (cdr tail)))
-             ((atom tail) (check-list-end tail 0 nil) every)
+             ((atom tail)
+              (when tail
+                (check-list-end tail 0 nil))
+              every)
            (let ((value (funcall predicate (car tail))))
              (cond (every (unless value (return nil)))
                    (value (return value))))))

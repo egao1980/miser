@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/streams/fd
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/streams/base #:miser-internal/streams/external-formats)
   (:import-from #:miser-internal/kernel/strings #:decode-char)
+  (:import-from #:miser-internal/kernel/locks #:make-lock #:lock-owner #:try-grab-lock #:release-lock)
   (:export
    #:file-stream-p
    #:element-format
@@ -72,11 +73,60 @@ and by CLOSE."))
                         (:constructor %make-file-stream
                             (fd direction kind bytes signed element-type pathname buffering
                              buffer cleanup codec newline replacement error-handler out-buffer
-                             out-fill-box close-fd owner))
+                             out-fill-box close-fd owner input-lock))
                         (:copier nil) (:conc-name %file-) (:print-object %print-file-stream))
   fd direction kind bytes signed element-type pathname buffering buffer cleanup
-  codec newline replacement error-handler out-buffer out-fill-box close-fd owner
+  codec newline replacement error-handler out-buffer out-fill-box close-fd owner input-lock
   (start 0) (fill 0) (mode nil) (pending '()) (last 0) (saved nil))
+
+(defun %call-with-input-lock (lock function wait-p)
+  ;; Re-entrant, interrupt-safe acquisition: CAS + ownership recording run with
+  ;; interrupts deferred, while PARK waits with interrupts enabled.
+  (let ((self (%primitive 'current-thread)))
+    (cond ((eql (lock-owner lock) self) (funcall function))
+          ((not wait-p)
+           (let ((taken nil))
+             (unwind-protect
+                  (progn
+                    (let ((depth (%primitive 'cleanup-depth)))
+                      (unwind-protect
+                           (progn
+                             (%primitive 'set-cleanup-depth (+ depth 1))
+                             (setq taken (try-grab-lock lock self)))
+                        ;; CLEANUP-END decrements cleanup-depth by 1 afterward.
+                        (%primitive 'set-cleanup-depth (+ depth 1))))
+                    (when taken
+                      (funcall function)))
+               (when taken
+                 (release-lock lock self)))))
+          (t
+           (let ((taken nil))
+             (unwind-protect
+                  (progn
+                    (loop
+                      (let ((owner nil)
+                            (depth (%primitive 'cleanup-depth)))
+                        (unwind-protect
+                             (progn
+                               (%primitive 'set-cleanup-depth (+ depth 1))
+                               (setq owner (%primitive 'compare-and-swap lock 1 nil self))
+                               (when (null owner)
+                                 (setq taken t)))
+                          (%primitive 'set-cleanup-depth (+ depth 1)))
+                        (when taken (return))
+                        (%primitive 'atomic-add lock 2 1)
+                        (unwind-protect
+                             (%primitive 'park lock 1 owner nil)
+                          (%primitive 'atomic-add lock 2 -1))))
+                    (funcall function))
+               (when taken
+                 (release-lock lock self))))))))
+
+(defmacro %with-input-lock ((stream &key (wait-p t)) &body body)
+  (let ((lock (gensym "LOCK")))
+    `(let ((,lock (%file-input-lock ,stream)))
+       (cond (,lock (%call-with-input-lock ,lock (lambda () ,@body) ,wait-p))
+             (t ,@body)))))
 
 (defun %out-fill (stream)
   (car (%file-out-fill-box stream)))
@@ -192,7 +242,8 @@ governing shared descriptor lifetime and close serialization."
                            (and duplex (%allocate-vector ':u8-vector size))
                            (and duplex (cons 0 nil))
                            close-fd
-                           owner)))))
+                           owner
+                           (and duplex (make-lock)))))))
 
 (defun file-stream-fd (stream)
   "Return the descriptor of the file STREAM, or NIL if it is closed."
@@ -411,61 +462,64 @@ STREAM, or signal a STREAM-DECODING-ERROR."
 (defun fd-buffered-line (stream)
   "Read a complete ASCII line already in STREAM's input buffer, or return NIL
 without consuming input if the character decoder is needed."
-  (unless (and (or (eq (%file-mode stream) ':read)
-                   (and (%file-out-buffer stream) (fd-open-p stream)))
-               (null (%file-pending stream))
-               (member (%file-codec stream) '(:utf-8 :ascii :latin-1)))
-    (return-from fd-buffered-line nil))
-  (let ((buffer (%file-buffer stream))
-        (start (%file-start stream))
-        (end (%file-fill stream)))
-    (do ((i start (1+ i)))
-        ((= i end) nil)
-      (let ((byte (%byte-ref buffer i)))
-        (cond ((= byte 10)
-               (setf (%file-start stream) (1+ i)
-                     (%file-last stream) 1)
-               (return (%primitive 'string-from-bytes buffer start i)))
-              ((or (>= byte #x80) (= byte 13)) (return nil)))))))
+  (%with-input-lock (stream)
+    (unless (and (or (eq (%file-mode stream) ':read)
+                     (and (%file-out-buffer stream) (fd-open-p stream)))
+                 (null (%file-pending stream))
+                 (member (%file-codec stream) '(:utf-8 :ascii :latin-1)))
+      (return-from fd-buffered-line nil))
+    (let ((buffer (%file-buffer stream))
+          (start (%file-start stream))
+          (end (%file-fill stream)))
+      (do ((i start (1+ i)))
+          ((= i end) nil)
+        (let ((byte (%byte-ref buffer i)))
+          (cond ((= byte 10)
+                 (setf (%file-start stream) (1+ i)
+                       (%file-last stream) 1)
+                 (return (%primitive 'string-from-bytes buffer start i)))
+                ((or (>= byte #x80) (= byte 13)) (return nil))))))))
 
 (defun fd-read-char (stream)
   "Return the next character of the file STREAM, or NIL at end of file."
-  (%begin-input stream)
-  (let ((pending (%file-pending stream))
-        (start (%file-start stream))
-        (buffer (%file-buffer stream)))
-    (cond (pending
-           (setf (%file-pending stream) (cdr pending)
-                 (%file-last stream) -1)
-           (car pending))
-          ((and (< start (%file-fill stream))
-                (eq (%file-codec stream) ':utf-8)
-                (< (%byte-ref buffer start) #x80)
-                (not (= (%byte-ref buffer start) 13)))
-           ;; Most characters are ASCII, which UTF-8 encodes as themselves.
-           (setf (%file-start stream) (+ start 1)
-                 (%file-last stream) 1)
-           (code-char (%byte-ref buffer start)))
-          (t (multiple-value-bind (code size) (%decode-next stream 0)
-               (cond ((null code)
-                      (setf (%file-last stream) 0)
-                      nil)
-                     (t (when (and (eql code 13) (eq (%file-newline stream) ':crlf))
-                          (multiple-value-bind (next next-size) (%decode-next stream size)
-                            (when (eql next 10)
-                              (setq code 10
-                                    size (+ size next-size)))))
-                        (setf (%file-start stream) (+ (%file-start stream) size)
-                              (%file-last stream) size)
-                        (cond ((>= code 0) (code-char code))
-                              (t (%malformed stream size))))))))))
+  (%with-input-lock (stream)
+    (%begin-input stream)
+    (let ((pending (%file-pending stream))
+          (start (%file-start stream))
+          (buffer (%file-buffer stream)))
+      (cond (pending
+             (setf (%file-pending stream) (cdr pending)
+                   (%file-last stream) -1)
+             (car pending))
+            ((and (< start (%file-fill stream))
+                  (eq (%file-codec stream) ':utf-8)
+                  (< (%byte-ref buffer start) #x80)
+                  (not (= (%byte-ref buffer start) 13)))
+             ;; Most characters are ASCII, which UTF-8 encodes as themselves.
+             (setf (%file-start stream) (+ start 1)
+                   (%file-last stream) 1)
+             (code-char (%byte-ref buffer start)))
+            (t (multiple-value-bind (code size) (%decode-next stream 0)
+                 (cond ((null code)
+                        (setf (%file-last stream) 0)
+                        nil)
+                       (t (when (and (eql code 13) (eq (%file-newline stream) ':crlf))
+                            (multiple-value-bind (next next-size) (%decode-next stream size)
+                              (when (eql next 10)
+                                (setq code 10
+                                      size (+ size next-size)))))
+                          (setf (%file-start stream) (+ (%file-start stream) size)
+                                (%file-last stream) size)
+                          (cond ((>= code 0) (code-char code))
+                                (t (%malformed stream size)))))))))))
 
 (defun fd-unread-char (stream character)
   "Put CHARACTER, the character read last from the file STREAM, back."
-  (cond ((eql (%file-last stream) -1) (push character (%file-pending stream)))
-        (t (setf (%file-start stream) (- (%file-start stream) (%file-last stream))
-                 (%file-pending stream) '())))
-  (setf (%file-last stream) 0))
+  (%with-input-lock (stream)
+    (cond ((eql (%file-last stream) -1) (push character (%file-pending stream)))
+          (t (setf (%file-start stream) (- (%file-start stream) (%file-last stream))
+                   (%file-pending stream) '())))
+    (setf (%file-last stream) 0)))
 
 (defun %file-read-element (stream)
   "Return the next integer of the binary or bivalent file STREAM, or NIL at end
@@ -484,37 +538,39 @@ of file."
 (defun fd-read-byte (stream)
   "Return the next integer of the binary or bivalent file STREAM, or NIL at end
 of file."
-  (cond ((and (eql (%file-bytes stream) 1) (not (%file-signed stream))) (%file-read-byte stream))
-        (t (%file-read-element stream))))
+  (%with-input-lock (stream)
+    (cond ((and (eql (%file-bytes stream) 1) (not (%file-signed stream))) (%file-read-byte stream))
+          (t (%file-read-element stream)))))
 
 (defun fd-read-bytes (stream vector start end)
   "Read bytes of the file STREAM into elements START to END of the u8-vector
 VECTOR, and return the index after the last one read; or return NIL if the
 elements of STREAM are not bytes."
   (cond ((not (and (eql (%file-bytes stream) 1) (not (%file-signed stream)))) nil)
-        (t (%begin-input stream)
-           (setf (%file-last stream) 0)
-           (let ((buffer (%file-buffer stream))
-                 (index start))
-             (loop
-               (let ((buffered (min (- end index) (- (%file-fill stream) (%file-start stream)))))
-                 (when (> buffered 0)
-                   (%primitive 'replace-vector vector index buffer (%file-start stream)
-                               (+ (%file-start stream) buffered))
-                   (setf (%file-start stream) (+ (%file-start stream) buffered))
-                   (setq index (+ index buffered))))
-               (when (>= index end)
-                 (return index))
-               (cond ((>= (- end index) (%header-info buffer))
-                      (let ((count (%with-stream-fd (fd stream)
-                                     (%read-bytes fd vector index end))))
-                        (cond ((null count))
-                              ((< count 0) (%os-error stream count))
-                              ((= count 0)
-                               (%check-read-eof stream)
-                               (return index))
-                              (t (setq index (+ index count))))))
-                     ((not (%fill-buffer stream 1)) (return index))))))))
+        (t (%with-input-lock (stream)
+             (%begin-input stream)
+             (setf (%file-last stream) 0)
+             (let ((buffer (%file-buffer stream))
+                   (index start))
+               (loop
+                 (let ((buffered (min (- end index) (- (%file-fill stream) (%file-start stream)))))
+                   (when (> buffered 0)
+                     (%primitive 'replace-vector vector index buffer (%file-start stream)
+                                 (+ (%file-start stream) buffered))
+                     (setf (%file-start stream) (+ (%file-start stream) buffered))
+                     (setq index (+ index buffered))))
+                 (when (>= index end)
+                   (return index))
+                 (cond ((>= (- end index) (%header-info buffer))
+                        (let ((count (%with-stream-fd (fd stream)
+                                       (%read-bytes fd vector index end))))
+                          (cond ((null count))
+                                ((< count 0) (%os-error stream count))
+                                ((= count 0)
+                                 (%check-read-eof stream)
+                                 (return index))
+                                (t (setq index (+ index count))))))
+                       ((not (%fill-buffer stream 1)) (return index)))))))))
 
 (defun %input-waiting-p (stream)
   "True if the system says that the descriptor of the file STREAM can be read
@@ -554,25 +610,26 @@ decodable character (respecting CRLF lookahead and empty-string replacement)."
 (defun fd-input-buffered-p (stream)
   "True if the file STREAM already has at least one complete element buffered
 in memory."
-  (let ((kind (%file-kind stream))
-        (codec (%file-codec stream))
-        (crlf (eq (%file-newline stream) ':crlf))
-        (replacement (%file-replacement stream)))
-    (cond ((or (%file-out-buffer stream) (eq (%file-mode stream) ':read))
-           (cond ((eq kind ':binary)
-                  (>= (- (%file-fill stream) (%file-start stream)) (%file-bytes stream)))
-                 (t
-                  (or (and (%file-pending stream) t)
-                      (%buffer-has-char-p codec crlf replacement
-                                          (%file-buffer stream) (%file-start stream)
-                                          (%file-fill stream))))))
-          (t (let ((saved (%file-saved stream)))
-               (and saved
-                    (let ((buf (car saved))
-                          (len (%header-info (car saved))))
-                      (cond ((eq kind ':binary) (>= len (%file-bytes stream)))
-                            (t (or (and (cdr saved) t)
-                                   (%buffer-has-char-p codec crlf replacement buf 0 len)))))))))))
+  (%with-input-lock (stream :wait-p nil)
+    (let ((kind (%file-kind stream))
+          (codec (%file-codec stream))
+          (crlf (eq (%file-newline stream) ':crlf))
+          (replacement (%file-replacement stream)))
+      (cond ((or (%file-out-buffer stream) (eq (%file-mode stream) ':read))
+             (cond ((eq kind ':binary)
+                    (>= (- (%file-fill stream) (%file-start stream)) (%file-bytes stream)))
+                   (t
+                    (or (and (%file-pending stream) t)
+                        (%buffer-has-char-p codec crlf replacement
+                                            (%file-buffer stream) (%file-start stream)
+                                            (%file-fill stream))))))
+            (t (let ((saved (%file-saved stream)))
+                 (and saved
+                      (let ((buf (car saved))
+                            (len (%header-info (car saved))))
+                        (cond ((eq kind ':binary) (>= len (%file-bytes stream)))
+                              (t (or (and (cdr saved) t)
+                                     (%buffer-has-char-p codec crlf replacement buf 0 len))))))))))))
 
 (defun %compact-preserving-last (stream)
   "Shift unread input in STREAM's buffer toward 0 while preserving the bytes
@@ -691,40 +748,43 @@ complete character is available without blocking, else NIL."
 (defun fd-read-char-no-hang (stream)
   "Return the next character of the file STREAM without blocking, :EOF at end
 of file, or NIL if no complete character is available yet."
-  (%try-char-no-hang stream t))
+  (%with-input-lock (stream :wait-p nil)
+    (%try-char-no-hang stream t)))
 
 (defun fd-listen (stream)
   "True if a complete element is available on STREAM without waiting."
-  (cond ((eq (%file-kind stream) ':binary)
-         (%begin-input stream)
-         (let ((needed (%file-bytes stream))
-               (buffer (%file-buffer stream)))
-           (loop
-             (let ((start (%file-start stream))
-                   (fill (%file-fill stream)))
-               (when (>= (- fill start) needed)
-                 (return t))
-               (%compact-preserving-last stream)
-               (setq fill (%file-fill stream))
-               (unless (%input-waiting-p stream)
-                 (return nil))
-               (let ((count (%with-stream-fd (fd stream)
-                              (%read-bytes fd buffer fill (%header-info buffer)))))
-                 (cond ((null count))
-                       ((< count 0) (%os-error stream count))
-                       ((= count 0)
-                        (%check-read-eof stream)
-                        (return nil))
-                       (t (setf (%file-fill stream) (+ fill count)))))))))
-        (t (%try-char-no-hang stream nil))))
+  (%with-input-lock (stream :wait-p nil)
+    (cond ((eq (%file-kind stream) ':binary)
+           (%begin-input stream)
+           (let ((needed (%file-bytes stream))
+                 (buffer (%file-buffer stream)))
+             (loop
+               (let ((start (%file-start stream))
+                     (fill (%file-fill stream)))
+                 (when (>= (- fill start) needed)
+                   (return t))
+                 (%compact-preserving-last stream)
+                 (setq fill (%file-fill stream))
+                 (unless (%input-waiting-p stream)
+                   (return nil))
+                 (let ((count (%with-stream-fd (fd stream)
+                                (%read-bytes fd buffer fill (%header-info buffer)))))
+                   (cond ((null count))
+                         ((< count 0) (%os-error stream count))
+                         ((= count 0)
+                          (%check-read-eof stream)
+                          (return nil))
+                         (t (setf (%file-fill stream) (+ fill count)))))))))
+          (t (%try-char-no-hang stream nil)))))
 
 (defun fd-clear-input (stream)
   "Discard the buffered input of the file STREAM."
-  (setf (%file-saved stream) nil)
-  (when (or (%file-out-buffer stream) (eq (%file-mode stream) ':read))
-    (setf (%file-start stream) (%file-fill stream)
-          (%file-pending stream) '()
-          (%file-last stream) 0)))
+  (%with-input-lock (stream)
+    (setf (%file-saved stream) nil)
+    (when (or (%file-out-buffer stream) (eq (%file-mode stream) ':read))
+      (setf (%file-start stream) (%file-fill stream)
+            (%file-pending stream) '()
+            (%file-last stream) 0))))
 
 ;;;; Output
 
@@ -979,7 +1039,7 @@ and return true if that could be done."
 (defun %standard-stream (fd direction buffering)
   (%make-file-stream fd direction ':bivalent 1 nil 'character nil buffering
                      (%allocate-vector ':u8-vector 1024) nil ':utf-8 ':lf (code-char #xFFFD)
-                     nil nil nil t nil))
+                     nil nil nil t nil nil))
 
 (defvar *stdin* (%standard-stream 0 ':input ':full)
   "The file stream of standard input.")

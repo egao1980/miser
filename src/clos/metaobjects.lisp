@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/clos/metaobjects
   (:use #:cl #:miser-internal/clos/storage)
   (:import-from #:miser-ext #:make-weak-pointer #:weak-pointer-value #:with-locked-hash-table)
-  (:import-from #:miser-internal/kernel/primitives #:%object-ref)
+  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%object-ref)
   (:import-from #:miser-internal/kernel/symbols #:*cold-string-decoder*)
   (:import-from #:miser-internal/conditions/types #:conditionp #:condition-class-of
                 #:condition-class-clos-class #:condition-class-name)
@@ -10,7 +10,7 @@
    #:wrapper #:make-wrapper #:wrapper-p #:wrapper-class #:wrapper-slots #:wrapper-size
    #:wrapper-successor #:wrapper-hash #:wrapper-initargs
    #:*unbound* #:*booting* #:*classes* #:*compile-time-classes* #:*fixed-layouts* #:*structure-lookup*
-   #:*standard-class* #:*slot-epoch* #:*initarg-epoch*
+   #:*standard-class* #:*slot-epoch* #:*initarg-epoch* #:*dispatch-epoch* #:next-dispatch-epoch
    #:record-generic #:forget-generics #:map-generics #:flush-dispatch-caches
    #:class-for #:subclassp #:instance-of-p #:allocate-raw #:current-wrapper #:notify-dependents
    #:direct-methods #:c-name #:c-supers #:c-subs #:c-direct-slots #:c-wrapper #:c-cpl
@@ -53,7 +53,17 @@ time, as (name . class) entries. COMPILE-FILE binds it for each file.")
   "A number that changes whenever a method of ALLOCATE-INSTANCE, INITIALIZE-INSTANCE, or
 SHARED-INITIALIZE is added or removed, and so the initialization arguments that a
 wrapper remembers may have become wrong.")
+(defvar *dispatch-epoch* 0
+  "A number incremented atomically whenever dispatch caches are invalidated.")
 (defvar *updating* nil)
+
+(defun next-dispatch-epoch ()
+  "Atomically advance and return *DISPATCH-EPOCH*."
+  (loop
+    (let* ((old *dispatch-epoch*)
+           (new (1+ old)))
+      (when (eql (%primitive 'cas-symbol-value '*dispatch-epoch* old new) old)
+        (return new)))))
 
 (defun (setf raw-wrapper) (value instance) (replace-wrapper instance value))
 (defun (setf raw-slots) (value instance) (replace-slots instance value))
@@ -140,7 +150,12 @@ wrapper remembers may have become wrong.")
   "Discard derived effective methods, wrapper keys and slot locations after class or
 protocol changes. A discriminator shares its cache cell with its generic function."
   (incf *slot-epoch*)
-  (map-generics (lambda (gf) (let ((cell (g-cache gf))) (when cell (setf (car cell) nil))))))
+  (let ((epoch (next-dispatch-epoch)))
+    (map-generics (lambda (gf)
+                    (let ((cell (g-cache gf)))
+                      (when cell
+                        (setf (car cell) epoch)))))
+    (%primitive 'memory-barrier)))
 
 (defun find-class (symbol &optional (errorp t) environment)
   "Return the class named SYMBOL, or NIL if ERRORP is false and none exists. Given

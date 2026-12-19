@@ -253,6 +253,14 @@ build/lisp-test-compiler/."))
   (check (equal (%signs -1d0) '(nil nil t)))
   (check (equal (%compare-characters #\a #\b) '(nil t t nil t nil)))
   (check (equal (%compare-characters #\b #\b) '(t nil nil nil t t)))
+  (let ((fn (compile nil '(lambda (a b) (list (equal a b) (equalp a b)
+                                              (locally (declare (notinline equal equalp))
+                                                (list (equal a b) (equalp a b))))))))
+    (check (equal (funcall fn 5 5) '(t t (t t))))
+    (check (equal (funcall fn 5 6) '(nil nil (nil nil))))
+    (check (equal (funcall fn 0 0.0) '(nil t (nil t))))
+    (check (equal (funcall fn "ab" "AB") '(nil t (nil t))))
+    (check (equal (funcall fn "ab" (copy-seq "ab")) '(t t (t t)))))
   (check (handler-case (progn (%compare-characters #\a 1) nil)
            (type-error () t)))
   ;; A pair that fails early still leaves the numbers before it type-checked.
@@ -1394,12 +1402,12 @@ expand-to-var~%" #\Tab) out))
 (defun %compilation-warnings (form)
   "Return whether COMPILE of FORM warned, whether it failed, and whether every
 warning was a style warning."
-  (let ((style-p t))
+  (let ((style-p t)
+        (*error-output* (make-broadcast-stream)))
     (multiple-value-bind (function warnings-p failure-p)
         (handler-bind ((warning (lambda (condition)
                                   (unless (typep condition 'style-warning)
-                                    (setq style-p nil))
-                                  (muffle-warning condition))))
+                                    (setq style-p nil)))))
           (compile nil form))
       (declare (ignore function))
       (list (and warnings-p t) (and failure-p t) style-p))))
@@ -1417,13 +1425,13 @@ warning was a style warning."
           (%undefined-functions (lambda () (compile nil '(lambda (x) (%recursive-value x)))))
         (check (null names))
         (check (= 1 *a* (funcall (first results) 1))))))
-  (let ((cycles '()))
+  (let ((cycles '())
+        (*error-output* (make-broadcast-stream)))
     (multiple-value-bind (function warnings-p failure-p)
         (handler-bind ((miser-internal/compiler/ir:recursive-inlining-warning
                          (lambda (warning)
                            (push (miser-internal/compiler/ir:recursive-inlining-warning-names
-                                  warning) cycles)
-                           (muffle-warning warning))))
+                                  warning) cycles))))
           (compile nil '(lambda (n)
                           (labels ((even (n) (if (zerop n) t (odd (1- n))))
                                    (odd (n) (if (zerop n) nil (funcall #'even (1- n)))))
@@ -1458,15 +1466,15 @@ warning was a style warning."
     (check (equal warnings '((%undefined-variable))))))
 
 (defun %undefined-functions (function)
-  "Call FUNCTION, muffling the warnings it signals, and return the names of the
-undefined functions that they report, in order, and FUNCTION's values as a list."
+  "Call FUNCTION with silenced warning output, and return the names of the
+undefined functions that its warnings report, in order, and FUNCTION's values as a list."
   (let* ((names '())
+         (*error-output* (make-broadcast-stream))
          (values (handler-bind ((warning
                                   (lambda (condition)
                                     (when (typep condition 'miser-internal/compiler/ir:undefined-function-warning)
                                       (push (miser-internal/compiler/ir:undefined-function-warning-name condition)
-                                            names))
-                                    (muffle-warning condition))))
+                                            names)))))
                    (multiple-value-list (funcall function)))))
     (values (reverse names) values)))
 
@@ -2152,3 +2160,134 @@ TO."
     (check (handler-case (progn (load damaged) nil)
              (miser-ext:invalid-tape () t)))
     (check (not (fboundp '%damaged-tape)))))
+
+(defvar *%captured-source-loc* nil)
+
+(deftest compiler-source-location-and-map-readtable
+  ;; Outside compilation, compiler-source-location returns (values nil nil).
+  (check (equal (multiple-value-list (miser-ext:compiler-source-location)) '(nil nil)))
+  ;; Inside compile-file, compiler-source-location reports file and byte offset.
+  (let ((source (%write-source "src-loc.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(eval-when (:compile-toplevel)
+  (setq *%captured-source-loc* (multiple-value-list (miser-ext:compiler-source-location))))")))
+    (setq *%captured-source-loc* nil)
+    (compile-file source)
+    (check (stringp (first *%captured-source-loc*)))
+    (check (integerp (second *%captured-source-loc*)))
+    (check (> (second *%captured-source-loc*) 0)))
+  ;; Deferred undefined-function warnings also expose compiler-source-location.
+  (let ((source (%write-source "undef-loc.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(defun %undef-loc-target () (%definitely-missing-fn 1))"))
+        (captured nil))
+    (handler-bind ((style-warning
+                     (lambda (w)
+                       (setq captured (multiple-value-list (miser-ext:compiler-source-location)))
+                       (muffle-warning w))))
+      (compile-file source))
+    (check (stringp (first captured)))
+    (check (integerp (second captured)))
+    (check (> (second captured) 0)))
+  ;; dynamic-usage returns (values used held) with positive integers.
+  (multiple-value-bind (used held) (miser-ext:dynamic-usage)
+    (check (and (integerp used) (> used 0)))
+    (check (and (integerp held) (> held 0))))
+  ;; map-readtable enumerates macro and dispatch characters without groveling.
+  (let ((rt (copy-readtable nil))
+        (seen '())
+        (hash-entry nil))
+    (set-macro-character (code-char #x03BB) (lambda (s c) (declare (ignore s c)) 'lambda) nil rt)
+    (miser-ext:map-readtable
+     (lambda (ch fn ntp disp alist)
+       (declare (ignore fn ntp))
+       (push ch seen)
+       (when (char= ch #\#)
+         (setq hash-entry (list disp alist))))
+     rt)
+    (check (member #\( seen :test 'char=))
+    (check (member #\# seen :test 'char=))
+    (check (member (code-char #x03BB) seen :test 'char=))
+    (check (first hash-entry))
+    (check (assoc #\' (second hash-entry) :test 'char=))))
+
+(deftest sequence-scan-load-time-value
+  ;; Open-coded FIND-IF / SOME / EVERY must evaluate LOAD-TIME-VALUE inside a
+  ;; literal predicate exactly once, not once per branch.
+  (let ((*a* 0))
+    (let ((fn-find (compile nil '(lambda (seq)
+                                   (find-if (lambda (x) (eql x (load-time-value (incf *a*)))) seq))))
+          (fn-some (compile nil '(lambda (seq)
+                                   (some (lambda (x) (and (eql x (load-time-value (incf *a*))) x)) seq))))
+          (fn-every (compile nil '(lambda (seq)
+                                    (every (lambda (x) (eql x (load-time-value (incf *a*)))) seq)))))
+      (check (= *a* 3))
+      (check (eql (funcall fn-find '(0 1 2)) 1))
+      (check (eql (funcall fn-find #(0 1 2)) 1))
+      (check (eql (funcall fn-some '(0 2 3)) 2))
+      (check (eql (funcall fn-some #(0 2 3)) 2))
+      (check (funcall fn-every '(3 3)))
+      (check (funcall fn-every #(3 3)))
+      (check (not (funcall fn-every '(3 4))))
+      (check (= *a* 3)))
+    ;; Also inside globally inlined functions under (OPTIMIZE (DEBUG 3)).
+    ;; DEFUN evaluates once (4), and the inlined CALLER evaluates once (5) shared across both branches.
+    (eval '(declaim (inline %debug3-find-ltv)))
+    (eval '(defun %debug3-find-ltv (seq)
+             (declare (optimize (debug 3)))
+             (find-if (lambda (x) (eql x (load-time-value (incf *a*)))) seq)))
+    (let ((caller (compile nil '(lambda (seq)
+                                  (declare (optimize (debug 3)))
+                                  (%debug3-find-ltv seq)))))
+      (check (= *a* 5))
+      (check (eql (funcall caller '(0 4 5)) 5))
+      (check (eql (funcall caller #(0 4 5)) 5))
+      (check (= *a* 5)))))
+
+(deftest muffled-compiler-warnings
+  ;; Muffled warnings must not set WARNINGS-P or FAILURE-P in COMPILE or COMPILE-FILE.
+  (multiple-value-bind (fn warnings-p failure-p)
+      (handler-bind ((warning #'muffle-warning))
+        (compile nil '(lambda () (macrolet ((m () (warn "full") 1)) (m)))))
+    (check (functionp fn))
+    (check (null warnings-p))
+    (check (null failure-p)))
+  (let ((*error-output* (make-broadcast-stream)))
+    (multiple-value-bind (fn warnings-p failure-p)
+        (compile nil '(lambda () (macrolet ((m () (warn "full") 1)) (m))))
+      (check (functionp fn))
+      (check warnings-p)
+      (check failure-p)))
+  (let ((source (%write-source "muffle-warn.lisp"
+                               "(eval-when (:compile-toplevel) (warn \"compile-time-full\"))")))
+    (multiple-value-bind (out warnings-p failure-p)
+        (handler-bind ((warning #'muffle-warning))
+          (compile-file source :verbose nil :print nil))
+      (check (pathnamep out))
+      (check (null warnings-p))
+      (check (null failure-p)))
+    (let ((*error-output* (make-broadcast-stream)))
+      (multiple-value-bind (out warnings-p failure-p)
+          (compile-file source :verbose nil :print nil)
+        (check (pathnamep out))
+        (check warnings-p)
+        (check failure-p))))
+  ;; Directly SIGNAL-ed warnings (without WARN) also set WARNINGS-P / FAILURE-P
+  ;; unless a handler transfers control via MUFFLE-WARNING.
+  (multiple-value-bind (fn warnings-p failure-p)
+      (compile nil '(lambda () (macrolet ((m () (signal (make-condition 'simple-warning
+                                                                         :format-control "sig")) 1))
+                                 (m))))
+    (check (functionp fn))
+    (check warnings-p)
+    (check failure-p))
+  (multiple-value-bind (fn warnings-p failure-p)
+      (handler-bind ((warning #'muffle-warning))
+        (compile nil '(lambda () (macrolet ((m ()
+                                              (restart-case
+                                                  (signal (make-condition 'simple-warning
+                                                                          :format-control "sig"))
+                                                (muffle-warning () nil))
+                                              1))
+                                   (m)))))
+    (check (functionp fn))
+    (check (null warnings-p))
+    (check (null failure-p))))

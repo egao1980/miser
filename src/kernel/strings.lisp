@@ -227,15 +227,10 @@ byte at OFFSET, or the length of STRING if OFFSET is its byte length."
 simple STRING-2, which UTF-8 orders as it does their characters. Return -1, 0,
 or 1, and the offset in STRING-1 of the first byte that differs, or of the end
 of the shorter."
-  (loop
-    (cond ((>= i end-1) (return (values (cond ((>= j end-2) 0) (t -1)) i)))
-          ((>= j end-2) (return (values 1 i))))
-    (let ((a (%byte-ref string-1 i))
-          (b (%byte-ref string-2 j)))
-      (cond ((< a b) (return (values -1 i)))
-            ((> a b) (return (values 1 i)))))
-    (setq i (+ i 1)
-          j (+ j 1))))
+  (let ((r (%primitive 'compare-bytes string-1 i end-1 string-2 j end-2)))
+    (cond ((= r 0) (values 0 end-1))
+          ((< r 0) (values -1 (+ i (- (- r) 1))))
+          (t (values 1 (+ i (- r 1)))))))
 
 (defun %compare (string-1 string-2 start-1 end-1 start-2 end-2 fold)
   "Compare the substrings, ignoring case if FOLD. Return -1, 0, or 1, and the
@@ -263,18 +258,17 @@ index in STRING-1 of the first difference, or of the end of the shorter."
                                index (+ index 1))))))))))))
 
 (defun %equal-bytes-p (string-1 string-2 start-1 end-1 start-2 end-2)
-  (let ((string-1 (ensure-simple-string string-1))
-        (string-2 (ensure-simple-string string-2)))
-    (multiple-value-bind (i end-1) (%bounds string-1 start-1 end-1)
-      (multiple-value-bind (j end-2) (%bounds string-2 start-2 end-2)
-        (and (= (- end-1 i) (- end-2 j))
-             (loop
-               (when (>= i end-1)
-                 (return t))
-               (unless (= (%byte-ref string-1 i) (%byte-ref string-2 j))
-                 (return nil))
-               (setq i (+ i 1)
-                     j (+ j 1))))))))
+  (cond ((and (simple-string-p string-1) (simple-string-p string-2)
+              (eql start-1 0) (null end-1) (eql start-2 0) (null end-2))
+         (let ((n (%byte-length string-1)))
+           (and (= n (%byte-length string-2))
+                (= (%primitive 'compare-bytes string-1 0 n string-2 0 n) 0))))
+        (t (let ((string-1 (ensure-simple-string string-1))
+                 (string-2 (ensure-simple-string string-2)))
+             (multiple-value-bind (i end-1) (%bounds string-1 start-1 end-1)
+               (multiple-value-bind (j end-2) (%bounds string-2 start-2 end-2)
+                 (and (= (- end-1 i) (- end-2 j))
+                      (= (%primitive 'compare-bytes string-1 i end-1 string-2 j end-2) 0))))))))
 
 (defun string= (string-1 string-2 &key (start1 0) end1 (start2 0) end2)
   "True if the substrings are the same."
@@ -296,9 +290,24 @@ index in STRING-1 of the first difference, or of the end of the shorter."
 (macrolet ((define-comparison (name predicate fold documentation)
              `(defun ,name (string-1 string-2 &key (start1 0) end1 (start2 0) end2)
                 ,documentation
-                (multiple-value-bind (order index)
-                    (%compare string-1 string-2 start1 end1 start2 end2 ,fold)
-                  (and (,predicate order 0) index)))))
+                ,(cond
+                   ((not fold)
+                    `(cond ((and (simple-string-p string-1) (simple-string-p string-2)
+                                 (eql start1 0) (null end1) (eql start2 0) (null end2))
+                            (let ((r (%primitive 'compare-bytes
+                                                 string-1 0 (%byte-length string-1)
+                                                 string-2 0 (%byte-length string-2))))
+                              (and (,predicate r 0)
+                                   (cond ((= r 0) (%header-info string-1))
+                                         ((< r 0) (%char-index string-1 (- (- r) 1)))
+                                         (t (%char-index string-1 (- r 1)))))))
+                           (t (multiple-value-bind (order index)
+                                  (%compare string-1 string-2 start1 end1 start2 end2 nil)
+                                (and (,predicate order 0) index)))))
+                   (t
+                    `(multiple-value-bind (order index)
+                         (%compare string-1 string-2 start1 end1 start2 end2 t)
+                       (and (,predicate order 0) index)))))))
   (define-comparison string/= /= nil
     "Return the index of the first difference of the substrings, or NIL.")
   (define-comparison string< < nil

@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/clos/structures
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
   (:import-from #:miser-internal/kernel/objects #:allocate-structure)
-  (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
+  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%set-object-source)
   (:import-from #:miser-internal/kernel/hash-tables #:object-definition-source)
   (:local-nicknames (#:st #:miser-internal/kernel/defstruct) (#:classes #:miser-internal/clos/classes)
                     (#:mop #:miser-mop))
@@ -24,6 +24,13 @@
                    (class (and current-p (gethash name *classes*))))
               (cond ((not current-p) (%realize-layout layout nil nil))
                     ((null class) (%realize-layout layout nil t))
+                    ;; Built-in system classes backed by internal DEFSTRUCT layouts
+                    ;; (such as READTABLE, PACKAGE, HASH-TABLE, PATHNAME,
+                    ;; RANDOM-STATE, RESTART, and STREAM) keep their registered
+                    ;; BUILT-IN-CLASS.
+                    ((and (eq (class-of class) (find-class 'built-in-class))
+                          (eq (c-name class) name))
+                     class)
                     ;; A structure redefined with a new layout has the same
                     ;; class, made again from that layout, if NAME is its proper name.
                     ((and (eq (class-of class) (find-class 'structure-class))
@@ -87,6 +94,7 @@ Record the class's wrapper in OBJECT's layout, where CLASS-OF finds it next time
   (let* ((layout (if object (st:layout-of object) (st:find-layout name)))
          (class (and layout (%layout-class layout))))
     (when (and class object)
+      (%primitive 'memory-barrier)
       (setf (st:layout-wrapper layout) (c-wrapper class)))
     class))
 

@@ -1,14 +1,19 @@
 # ANSI conformance
 
-Miser is tested against the upstream [ansi-test](https://gitlab.common-lisp.net/ansi-test/ansi-test) suite. The runner, `tools/ansi-test.lisp`, fetches a pinned revision into the ignored `build/ansi-test/` directory; no suite code is vendored. Each test file runs in a separate Miser process. Run the suite with `make ansi-test`, or with `build.bat msvc ansi-test` on Windows.
+Run the upstream [`ansi-test`](https://gitlab.common-lisp.net/ansi-test/ansi-test)
+suite with `make ansi-test` or, on Windows, `build.bat msvc ansi-test`.
+Miser does not ship a copy of the suite. The runner, `tools/ansi-test.lisp`,
+fetches a pinned revision into `build/ansi-test/` (ignored by Git) and
+runs each test file in a separate Miser process.
 
 ## Results
 
-- Runtime: `53f22e6`.
-- Suite: ansi-test `941290a6`.
-- Budget: 60 seconds per file.
+- Miser revision: `53f22e6`
+- `ansi-test` revision: `941290a6`
+- Timeout: 60 seconds per file
 
-**21,821 passed and 50 failed: 99.77% of the 21,871 tests.** The runner attempted all 740 files, with no file-load errors, no crashes, and no file over the budget.
+**Miser passed 21,821 of 21,871 tests (99.77%).** The other 50 failed.
+All 740 files ran without load errors, crashes, or timeouts.
 
 | Chapter | Pass | Fail |
 |---|---:|---:|
@@ -40,66 +45,190 @@ Miser is tested against the upstream [ansi-test](https://gitlab.common-lisp.net/
 
 ## Deliberate deviations
 
-These two places depart from the standard on purpose. The runner disables the matching ansi-test notes, so the affected tests are not counted.
+Miser deliberately departs from the standard in two cases. The runner
+disables the corresponding `ansi-test` notes, so the totals above exclude
+the affected tests.
 
-- **`(vector nil)` is not a string.** By CLHS, STRING is the union of `(vector c)` over every subtype `c` of CHARACTER, and NIL is such a subtype, so `(make-array 0 :element-type nil)` would be a string. Miser keeps strings to its UTF-8 representations, so STRINGP, the STRING functions and the printer do not treat NIL vectors as strings. The disabled note is `:nil-vectors-are-strings`.
-- **MAKE-CONDITION takes only condition type names, not compound type specifiers.** `(make-condition '(or program-error type-error))` signals an error. ansi-test itself marks these tests as a likely problem in the specification. The disabled note is `:make-condition-with-compound-name`.
+- **A `(vector nil)` is not a string.** The Common Lisp HyperSpec (CLHS)
+  defines `string` as the union of `(vector c)` over all subtypes `c` of
+  `character`. Since `nil` is such a subtype, `(make-array 0 :element-type nil)`
+  would be a string. In Miser, `stringp`, the string functions, and the
+  printer recognize only strings stored as UTF-8, not vectors of element
+  type `nil`. The disabled note is `:nil-vectors-are-strings`.
+- **`make-condition` rejects compound type specifiers.** Miser accepts a
+  condition class or its name. A call such as
+  `(make-condition '(or program-error type-error))` signals a `type-error`.
+  The suite flags this case as a likely problem in the specification.
+  The disabled note is `:make-condition-with-compound-name`.
 
 ## Extensions
 
-These go beyond what the standard requires, without contradicting it.
+These extensions affect standard Common Lisp operators. For Gray streams,
+the CLOS metaobject protocol, threads, and the FFI, see the
+[manual](manual.md#extensions).
 
-- **Character names.** [CLHS 13.1.7](https://www.lispworks.com/documentation/HyperSpec/Body/13_ag.htm) requires `Newline` and `Space`. Miser also supports all six semi-standard names: `Backspace`, `Tab`, `Linefeed`, `Page`, `Return`, and `Rubout`. The reader and NAME-CHAR additionally accept `Nul`, `Null`, `Bell`, `Bs`, `Lf`, `Vt`, `Ff`, `Cr`, `Escape`, `Esc`, `Sp`, `Delete`, and `Del`, as well as hexadecimal codes in the forms `Uxxxx` and `U+xxxx`. For example, `#\Vt` and `#\U+0B` both denote vertical tab.
-- **MAKE-INSTANCE makes conditions.** `(make-instance 'some-condition :initarg value)` calls MAKE-CONDITION when the class is a condition class. The standard leaves this undefined; Coalton's DEFINE-EXCEPTION depends on it.
-- **SUBTYPEP accepts undefined types.** When an argument names no type, as when a macro asks about a type that its own file defines later, SUBTYPEP returns `NIL, NIL` unless the answer does not depend on that type, as for `(subtypep 'x 'x)` or `(subtypep 'x t)`. The standard leaves this undefined, since the arguments must be type specifiers; Coalton's match compiler depends on it. TYPEP still signals an error for an undefined type.
+- **Character names.** [CLHS 13.1.7](https://www.lispworks.com/documentation/HyperSpec/Body/13_ag.htm)
+  requires `Newline` and `Space`. Miser supports all six semi-standard
+  names: `Backspace`, `Tab`, `Linefeed`, `Page`, `Return`, and `Rubout`.
+  The reader and `name-char` also accept `Nul`, `Null`, `Bell`, `Bel`, `Bs`,
+  `Lf`, `Vt`, `Ff`, `Cr`, `Escape`, `Esc`, `Sp`, `Delete`, and `Del`, as
+  well as hexadecimal character codes prefixed with `U` or `U+`. For example,
+  `#\Vt` and `#\U+0B` both denote a vertical tab.
+- **Hash tables.** `make-hash-table` accepts custom tests registered with
+  `miser-ext:define-hash-table-test` or paired with `:hash-function`. It
+  also accepts `:weakness` for weak references and `:synchronized t` for
+  per-operation locking.
+- **`loop` clause order.** The [CLHS grammar](https://www.lispworks.com/documentation/HyperSpec/Body/m_loop.htm)
+  puts `for` clauses before termination tests. Miser also allows `while`,
+  `until`, and `repeat` before or between `for` clauses.
+- **`make-instance` accepts condition classes.** If `some-condition` names
+  a condition class, `(make-instance 'some-condition :initarg value)` calls
+  `make-condition`. The standard leaves this behavior undefined. Coalton's
+  `define-exception` depends on it.
+- **Non-finite floats.** Miser supports IEEE infinities and NaNs. A NaN
+  satisfies `float` but not `(float * *)`.
+- **Package-local nicknames.** `defpackage` accepts `:local-nicknames`.
+  `find-package` checks the local nicknames of `*package*` before global
+  names and nicknames.
+- **Slot access.** `slot-value` works on conditions and structure objects.
+  The [CLHS](https://www.lispworks.com/documentation/HyperSpec/Body/f_slt_va.htm)
+  leaves both cases unspecified.
+- **`subtypep` accepts undefined type names.** A macro can ask about a type
+  that the same file defines later. If the answer depends on the missing
+  definition, `subtypep` returns two values, both `nil`. Otherwise, it can
+  give a definite answer: `(subtypep 'x 'x)` and `(subtypep 'x t)` both
+  return two true values even if `x` is undefined. The standard requires
+  valid type specifiers. Coalton's match compiler relies on this extension.
+  `typep` still signals an error for an undefined type.
+- **Symbolic links.** `(directory pattern :resolve-symlinks nil)` returns
+  pathnames as found instead of resolving symbolic links.
 
 ## Implementation choices
 
-The standard leaves these behaviors to the implementation, or implementations differ on them. Miser makes the following choices.
+**Handler order.** When a handler declines, Miser tries the next applicable
+handler in the same `handler-bind` before looking outside it. This follows
+the [macro description](https://www.lispworks.com/documentation/HyperSpec/Body/m_handle.htm)
+rather than [CLHS 9.1.4](https://www.lispworks.com/documentation/HyperSpec/Body/09_ad.htm).
 
-- **An optimize proclamation in a file ends with the file.** COMPILE-FILE and LOAD restore the optimize policy when they return, as they restore `*package*` and `*readtable*`. A top-level `(declaim (optimize ...))` applies to the rest of its file, both when COMPILE-FILE compiles the file and when LOAD loads its tape or source. A library that proclaims `(optimize (debug 3))` therefore does not change how later files compile. CLHS leaves unspecified whether the compile-time side effects of DECLAIM persist after the file has been compiled. PROCLAIM establishes a declaration in the global environment. Restoring the policy after LOAD departs from a literal reading of that text, and SBCL makes the same choice. The other proclamations of a file, such as SPECIAL, INLINE, NOTINLINE and FTYPE, stay in effect after COMPILE-FILE and LOAD return. Outside a file, as at the REPL or with `-e`, PROCLAIM and DECLAIM change the global policy.
+**Structure redefinition.** An incompatible `defstruct` redefinition signals
+a continuable error. The `continue` restart installs a new layout, so existing
+instances no longer have that type. If the slot count is unchanged, Miser
+also offers `update-layout` to reuse the old layout in place.
+
+**Scope of `optimize` proclamations.** A top-level proclamation such as
+`(declaim (optimize (debug 3)))` applies to the rest of the file, not to
+files compiled afterward. Both `compile-file` and `load` restore the
+previous optimization policy when they return, just as they restore
+`*package*` and `*readtable*`. This holds whether `load` reads source
+or a compiled tape.
+
+Other proclamations, such as `special`, `inline`, `notinline`, and `ftype`,
+remain in effect after `compile-file` and `load` return. Outside a file,
+for example at the REPL or with `-e`, `proclaim` and `declaim` change the
+global optimization policy.
+
+The CLHS leaves it unspecified whether the compile-time effects of
+`declaim` persist after compilation. It says that `proclaim` establishes
+a declaration in the global environment. Restoring the policy after `load`
+departs from a literal reading of that rule. SBCL makes the same choice.
 
 ## Known issues
 
-All 50 failures, grouped by cause. Where the test asks for more than the standard requires, the item says so.
+These are the 50 failures at the revision above, grouped by cause. Names in
+parentheses identify the tests. Some tests require more than the standard does.
 
-**Evaluation and macros**
-- PSETQ and MULTIPLE-VALUE-SETQ on symbol macros evaluate the place's subforms after the value forms instead of in left-to-right order (PSETQ.7, MULTIPLE-VALUE-SETQ.5, .8).
-- `(values-list '(a b c . d))` signals a TYPE-ERROR whose datum, the whole list, satisfies its own expected type LIST (VALUES-LIST.ERROR.4).
-- A free SPECIAL declaration in DOLIST's body does not reach its result form (DOLIST.17).
-- The same holds for WITH-OUTPUT-TO-STRING's `:element-type` form (WITH-OUTPUT-TO-STRING.16).
+### Evaluation and macros
 
-**LOOP**
-- In `when x collect it and collect it`, the second IT refers to the loop's test value instead of a user variable named IT (LOOP.14.29).
-- After an arithmetic FOR clause such as `for x from 1 to 5` ends, FINALLY sees the stepped value 6 rather than 5, and an `of-type (integer 1 5)` declaration is violated on that last step (LOOP.1.39–43). The tests carry an upstream note.
+- When assigning to symbol macros, `psetq` and `multiple-value-setq` evaluate
+  the subforms of the places after the value forms instead of evaluating
+  everything from left to right (`psetq.7`, `multiple-value-setq.5`,
+  `multiple-value-setq.8`).
+- `(values-list '(a b c . d))` signals a `type-error` with `list` as the
+  expected type. The reported datum is the entire dotted list, which
+  satisfies that type (`values-list.error.4`).
+- A free `special` declaration in the body of `dolist` does not extend to
+  its result form (`dolist.17`). In `with-output-to-string`, it does not
+  extend to the `:element-type` form (`with-output-to-string.16`).
 
-**CLOS and compilation**
-- When COMPILE-FILE dumps objects that use MAKE-LOAD-FORM, it does not run their creation and initialization forms in the order the dependencies require (MAKE-LOAD-FORM.ORDER.8, .13, .14).
-- The MAX method combination returns a float-contagion result that the test does not expect. CLHS permits that result (DEFGENERIC-METHOD-COMBINATION.MAX.5).
-- `*compile-file-truename*` and related names are not absolute when the file is named by a relative pathname (COMPILE-FILE.16).
-- `(load stream :verbose t)` prints its message differently from what the test expects (LOAD.8).
+### `loop`
 
-**Types**
-- UPGRADED-ARRAY-ELEMENT-TYPE is not monotonic over the suite's list of types (UPGRADED-ARRAY-ELEMENT-TYPE.8).
-- SUBTYPEP of bounded complex types gives a wrong answer (SUBTYPEP-COMPLEX.8).
-- TYPE-OF of a positive bignum returns a type that is not a subtype of UNSIGNED-BYTE, although the bignum is one (TYPE-OF.1).
-- The built-in stream classes are STRUCTURE-CLASS metaobjects in CLOS, but the type system no longer places STREAM under STRUCTURE-OBJECT. The two views need to agree (ALL-STRUCTURE-CLASSES-ARE-SUBTYPES-OF-STRUCTURE-OBJECT, .2).
-- STRINGP and `(typep x 'string)` disagree on an empty `(vector nil)`; the deviation above should hold for both (STRINGP.1).
+- In `when x collect it and collect it`, the second `it` refers to the
+  value of the test rather than to a user variable named `it` (`loop.14.29`).
+- In `for x from 1 to 5`, Miser increments `x` once more before the loop
+  ends. The `finally` clause sees `6` rather than `5`. With
+  `of-type (integer 1 5)`, that last step takes `x` outside its declared
+  type. The suite flags these tests with a note (`loop.1.39` through
+  `loop.1.43`).
 
-**Sequences, arrays and streams with union result types**
-- MAKE-SEQUENCE, MAP, CONCATENATE and COERCE accept a result type like `(or (vector bit) (vector t))` and pick one representation; the tests expect an error (MAKE-SEQUENCE.ERROR.15, MAP.ERROR.10, CONCATENATE.ERROR.6, COERCE.ERROR.10).
-- This group needs a policy decision more than a fix.
+### CLOS and compilation
 
-**Streams**
-- READ-BYTE, WRITE-BYTE, CLEAR-INPUT, CLEAR-OUTPUT, FINISH-OUTPUT and FORCE-OUTPUT given a non-stream signal a "no applicable method" SIMPLE-ERROR instead of a TYPE-ERROR. The Gray-stream dispatch is reached before the type check (READ-BYTE.ERROR.5, WRITE-BYTE.ERROR.4, CLEAR-INPUT.ERROR.5, CLEAR-OUTPUT.ERROR.3, FINISH-OUTPUT.ERROR.3, FORCE-OUTPUT.ERROR.3).
-- PEEK-CHAR with a peek type of T skips a fixed set of whitespace characters instead of following the current readtable (PEEK-CHAR.20, .21).
-- FRESH-LINE on an empty broadcast stream returns T instead of NIL (MAKE-BROADCAST-STREAM.4).
-- LISTEN on a concatenated stream whose first component is exhausted returns NIL instead of looking at the next one (MAKE-CONCATENATED-STREAM.30).
+- When `compile-file` saves objects using `make-load-form`, the creation
+  and initialization forms do not run in the order their dependencies
+  require (`make-load-form.order.8`, `make-load-form.order.13`,
+  `make-load-form.order.14`).
+- Given a relative pathname, `compile-file` leaves `*compile-file-truename*`
+  and related pathnames relative (`compile-file.16`).
+- The message printed by `(load stream :verbose t)` differs from what the
+  test expects (`load.8`).
 
-**Pathnames**
-- Two pathnames in the suite print readably as `#P""` but read back as unequal pathnames (PATHNAMES-PRINT-AND-READ-PROPERLY).
+### Types
 
-**Numbers: where the test is stricter than the standard**
-- EXP and EXPT return zero on underflow instead of signaling FLOATING-POINT-UNDERFLOW (EXP.ERROR.8–11, EXPT.ERROR.8–11). CLHS leaves this to the implementation, and the tests carry an upstream note.
-- MAX and MIN apply float contagion to a mixed fixnum and float result. CLHS explicitly permits this (MAX.2, MIN.2).
-- VECTOR-PUSH-EXTEND grows a displaced vector to 10 elements where the test expects exactly 9. The extension is a minimum, so 10 is legal (VECTOR-PUSH-EXTEND.24).
+- `upgraded-array-element-type` does not preserve the subtype relationship
+  for some pairs of types in the suite (`upgraded-array-element-type.8`).
+- `subtypep` gives an incorrect answer for complex types with bounded
+  component types (`subtypep-complex.8`).
+- For a positive bignum, `type-of` returns a type that is not a subtype of
+  `unsigned-byte`, even though the number itself is an `unsigned-byte`
+  (`type-of.1`).
+- CLOS represents the built-in stream classes as instances of
+  `structure-class`, but the type system does not recognize `stream` as a
+  subtype of `structure-object`
+  (`all-structure-classes-are-subtypes-of-structure-object`,
+  `all-structure-classes-are-subtypes-of-structure-object.2`).
+- When `x` is an empty `(vector nil)`, `(stringp x)` and `(typep x 'string)`
+  disagree. Under Miser's policy, both should return `nil` (`stringp.1`).
+
+### Union result types
+
+`make-sequence`, `map`, `concatenate`, and `coerce` accept a result type
+such as `(or (vector bit) (vector t))` and choose one representation.
+The tests expect an error. Whether Miser should reject these result types
+remains an open policy question (`make-sequence.error.15`, `map.error.10`,
+`concatenate.error.6`, `coerce.error.10`).
+
+### Streams
+
+- Given a non-stream, `read-byte`, `write-byte`, `clear-input`, `clear-output`,
+  `finish-output`, and `force-output` dispatch to Gray stream methods before
+  checking the argument's type. When no method applies, they signal a
+  `simple-error` instead of a `type-error` (`read-byte.error.5`,
+  `write-byte.error.4`, `clear-input.error.5`, `clear-output.error.3`,
+  `finish-output.error.3`, `force-output.error.3`).
+- With a peek type of `t`, `peek-char` skips a fixed set of whitespace
+  characters instead of consulting the current readtable (`peek-char.20`,
+  `peek-char.21`).
+- On an empty broadcast stream, `fresh-line` returns `t` instead of `nil`
+  (`make-broadcast-stream.4`).
+- When the first component of a concatenated stream is exhausted, `listen`
+  returns `nil` instead of checking the next component
+  (`make-concatenated-stream.30`).
+
+### Pathnames
+
+Two pathnames in the suite print as `#P""` even with readable printing
+enabled. Neither is `equal` to the pathname obtained by reading it back
+(`pathnames-print-and-read-properly`).
+
+### Results the standard permits
+
+- On underflow, `exp` and `expt` return zero instead of signaling
+  `floating-point-underflow`. The CLHS leaves this choice to the
+  implementation. The suite flags these tests with a note (`exp.error.8`
+  through `exp.error.11`, `expt.error.8` through `expt.error.11`).
+- Given a fixnum and a float, `max` and `min` can return a float even when
+  the comparison selects the fixnum. The CLHS explicitly permits this
+  conversion (`max.2`, `min.2`). The `max` method combination also applies
+  float contagion (`defgeneric-method-combination.max.5`).
+- `vector-push-extend` grows a displaced vector to 10 elements where the
+  test expects exactly 9. The `extension` argument specifies a minimum
+  increase, not an exact one (`vector-push-extend.24`).

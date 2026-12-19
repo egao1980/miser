@@ -300,9 +300,10 @@ return from a nested argument expression."
     (progv-node (%gen-progv node context))
     (the-node (%gen-the node context))
     (ltv-node
-     (%emit ':lda-const (%constant (ltv-node-cell node)))
-     (%emit ':cell-ref)
-     (%single-value-done context))))
+     (let ((cell (ltv-node-cell node)))
+       (%emit ':lda-const (%constant (if (consp cell) (car cell) cell)))
+       (%emit ':cell-ref)
+       (%single-value-done context)))))
 
 (defun %global-call-p (node name count)
   (and (call-node-p node)
@@ -1399,6 +1400,7 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'symbolp 1 (%gen-class ':symbol)) (list 'functionp 1 (%gen-class ':function))
         (list 'characterp 1 (%gen-class ':character))
         (list 'integerp 1 (%gen-class ':integer))
+        (list 'numberp 1 (%gen-class ':number))
         (list 'simple-vector-p 1 (%gen-class ':simple-vector))
         (list 'simple-string-p 1 (%gen-class ':simple-string))
         (list 'atom 1 '%gen-atom)

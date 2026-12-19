@@ -7,7 +7,11 @@
   (:import-from #:miser-internal/types/classes
                 #:class-specifier-p
                 #:normalize-class-specifier
+                #:pure-struct-layout
+                #:non-structure-layout-p
                 #:class-subtype-p)
+  (:import-from #:miser-internal/kernel/defstruct
+                #:layout-includes-p)
   (:import-from #:miser-internal/types/ctype
                 #:parse-type
                 #:ctype-empty-p
@@ -52,6 +56,19 @@ the file being compiled defines, whose superclasses are not known yet."
 (defun target-subtypep (type-1 type-2 &optional environment)
   "Determine whether TYPE-1 is a recognizable subtype of TYPE-2.
 Return (values subtype-p valid-p)."
+  (when (and (null environment) (symbolp type-1) (symbolp type-2))
+    (when (or (eq type-1 type-2) (eq type-2 't) (eq type-1 'nil))
+      (return-from target-subtypep (values t t)))
+    (let ((l1 (pure-struct-layout type-1)))
+      (when l1
+        (cond ((eq type-2 'atom)
+               (return-from target-subtypep (values t t)))
+              ((eq type-2 'structure-object)
+               (return-from target-subtypep (values (not (non-structure-layout-p l1)) t)))
+              (t (let ((l2 (pure-struct-layout type-2)))
+                   (when l2
+                     (return-from target-subtypep
+                       (values (or (eq l1 l2) (layout-includes-p l1 l2)) t)))))))))
   (let ((exp1 (type-expand type-1 environment))
         (exp2 (type-expand type-2 environment)))
     (cond ((and (%pure-class-specifier-p exp1 environment)

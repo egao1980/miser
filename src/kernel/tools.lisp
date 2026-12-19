@@ -320,9 +320,11 @@ allocated to *TRACE-OUTPUT*, and return its values."
 
 (defun dynamic-usage ()
   "Return an approximation of the bytes of dynamic heap currently in use: the
-bytes live after the last collection plus the bytes allocated since."
+bytes live after the last collection plus the bytes allocated since; and as a
+second value, the total bytes of memory the heap currently holds."
   (let ((statistics (%primitive 'heap-statistics)))
-    (+ (svref statistics 2) (svref statistics 0))))
+    (values (+ (svref statistics 2) (svref statistics 0))
+            (svref statistics 5))))
 
 (defun room (&optional (x ':default))
   "Print how much memory is in use: the heap after the last collection and what

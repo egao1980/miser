@@ -147,10 +147,12 @@ unit, unless one is in progress, in which NAME counts as defined."
          (failure-p nil)
          (macrop (and name (symbolp name) (macro-function name)))
          (function
-           (handler-bind ((warning (lambda (condition)
-                                     (setf warnings-p t)
-                                     (unless (typep condition 'style-warning)
-                                       (setf failure-p t)))))
+           (let ((miser-internal/conditions/signals:*warning-observers*
+                   (cons (lambda (condition)
+                           (setf warnings-p t)
+                           (unless (typep condition 'style-warning)
+                             (setf failure-p t)))
+                         miser-internal/conditions/signals:*warning-observers*)))
              (compile-file:call-with-compilation-unit
               (lambda ()
                 (unless macrop

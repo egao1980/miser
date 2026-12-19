@@ -150,7 +150,24 @@
         (check (= 11 (slot-value fresh 'value))))
       (check (= 4 (slot-value object 'value)))
       (setf (slot-value object 'tag) 'new)
-      (check (eq 'new (extended-record-tag object)))))
+      (check (eq 'new (extended-record-tag object))))
+    ;; Structure-backed built-in system classes keep their registered BUILT-IN-CLASS.
+    (check (eq (class-of *readtable*) (find-class 'readtable)))
+    (check (eq (class-of *package*) (find-class 'package)))
+    (check (eq (class-of (make-hash-table)) (find-class 'hash-table)))
+    (check (eq (class-of (pathname "a")) (find-class 'pathname)))
+    (check (eq (class-of *random-state*) (find-class 'random-state)))
+    (restart-case
+        (check (eq (class-of (find-restart 'sys-class-probe)) (find-class 'restart)))
+      (sys-class-probe ()))
+    (check (member (find-class 'stream) (mop:class-precedence-list (class-of *standard-output*))))
+    (check (member (find-class 'stream)
+                   (mop:class-precedence-list (class-of (make-string-input-stream "")))))
+    (defgeneric sys-class-dispatch (x))
+    (defmethod sys-class-dispatch ((x readtable)) ':readtable)
+    (defmethod sys-class-dispatch ((x stream)) ':stream)
+    (check (eq ':readtable (sys-class-dispatch *readtable*)))
+    (check (eq ':stream (sys-class-dispatch *standard-output*))))
 
   (deftest built-in-structure-classes
     ;; The kernel makes these objects as structures, but they are instances of
@@ -198,6 +215,30 @@
       (write-string "callable" stream) object)
     (check (string= "ordinary" (prin1-to-string (make-instance 'printable))))
     (check (string= "callable" (prin1-to-string (make-instance 'printable-function)))))
+
+  (deftest print-object-on-built-ins
+    (let ((*print-circle* t)
+          (shared (list 'none)))
+      (dolist (object (list 'none nil '(some none) 42 #\a "abc" (vector shared shared)
+                            #'identity *package* *random-state* (pathname "a")))
+        (check (string= (write-to-string object :pretty nil)
+                        (with-output-to-string (stream)
+                          (check (eql object (print-object object stream)))))))))
+
+  (deftest pretty-printer-delegating-to-print-object
+    (let ((*print-pprint-dispatch* (copy-pprint-dispatch nil))
+          (cycle (list 1)))
+      (setf (cdr cycle) cycle)
+      (set-pprint-dispatch 'cons (lambda (stream object) (print-object object stream)))
+      (let ((back (read-from-string (write-to-string cycle :pretty t :circle t))))
+        (check (eql 1 (car back)))
+        (check (eq back (cdr back))))))
+
+  (deftest printing-direct-subclass-of-t
+    (defclass direct-subclass (t) ())
+    (let ((object (allocate-instance (find-class 'direct-subclass))))
+      (check (handler-case (progn (write-to-string object :readably t) nil)
+               (print-not-readable (c) (eq object (print-not-readable-object c)))))))
 
   (deftest generic-documentation
     (defclass documented () () (:documentation "Class"))
@@ -725,7 +766,43 @@
     (defmethod fixed-pair (x (y integer)) (list x y))
     (check (equal '(arg 8) (fixed-pair 'arg 8)))
     (check (equal '(arg 9) (fixed-pair 'arg 9)))
-    (check (handler-case (progn (funcall #'fixed-pair 'arg) nil) (program-error () t))))
+    (check (handler-case (progn (funcall #'fixed-pair 'arg) nil) (program-error () t)))
+    ;; 2-key direct dispatch across standard classes, structs, built-ins, array headers,
+    ;; reversed argument-precedence-order, 3-arg GFs, and class redefinition obsolescence.
+    (defclass fixed-2a () ((v :initarg :v :reader fixed-2a-v)))
+    (defclass fixed-2b () ((v :initarg :v :reader fixed-2b-v)))
+    (defstruct fixed-2s v)
+    (defgeneric fixed-2-bin (a b))
+    (defmethod fixed-2-bin ((a fixed-2a) (b fixed-2b)) (list 'ab (fixed-2a-v a) (fixed-2b-v b)))
+    (defmethod fixed-2-bin ((a fixed-2s) (b fixed-2s)) (list 'ss (fixed-2s-v a) (fixed-2s-v b)))
+    (defmethod fixed-2-bin ((a integer) (b string)) (list 'is a b))
+    (defmethod fixed-2-bin ((a array) (b array)) (list 'aa (array-dimensions a) (array-dimensions b)))
+    (let ((ia (make-instance 'fixed-2a :v 1))
+          (ib (make-instance 'fixed-2b :v 2))
+          (s1 (make-fixed-2s :v 3))
+          (s2 (make-fixed-2s :v 4))
+          (m (make-array '(2 2) :initial-element 0)))
+      (dotimes (i 3)
+        (check (equal '(ab 1 2) (fixed-2-bin ia ib)))
+        (check (equal '(ss 3 4) (fixed-2-bin s1 s2)))
+        (check (equal '(is 5 "ok") (fixed-2-bin 5 "ok")))
+        (check (equal '(aa (2 2) (2 2)) (fixed-2-bin m m))))
+      ;; Redefine FIXED-2A so IA carries an obsolete wrapper; lookup must miss into update.
+      (defclass fixed-2a () ((extra :initform 9) (v :initarg :v :reader fixed-2a-v)))
+      (check (equal '(ab 1 2) (fixed-2-bin ia ib)))
+      (check (equal '(ab 1 2) (fixed-2-bin ia ib))))
+    (defgeneric fixed-2-rev (x y) (:argument-precedence-order y x))
+    (defmethod fixed-2-rev ((x integer) (y number)) 'int-num)
+    (defmethod fixed-2-rev ((x number) (y integer)) 'num-int)
+    (dotimes (i 3)
+      (check (eq 'num-int (fixed-2-rev 1 2)))
+      (check (eq 'int-num (fixed-2-rev 1 2.0))))
+    (defgeneric fixed-2-tri (a b c))
+    (defmethod fixed-2-tri ((a integer) b (c string)) (list a b c))
+    (defmethod fixed-2-tri ((a string) b (c integer)) (list c b a))
+    (dotimes (i 3)
+      (check (equal '(1 mid "hi") (fixed-2-tri 1 'mid "hi")))
+      (check (equal '(2 mid "lo") (fixed-2-tri "lo" 'mid 2)))))
 
   (deftest generic-argument-count
     (let ((reader #'package-error-package)
@@ -1068,4 +1145,66 @@
           (check (= 3 (compiled-point-x point)))
           (check (compiled-point-p point))
           (check (not (compiled-point-p 3)))
-          (check (handler-case (progn (compiled-point-x 3) nil) (type-error () t))))))))
+          (check (handler-case (progn (compiled-point-x 3) nil) (type-error () t))))))
+
+    (deftest dispatch-obsolete-migration-and-non-native-wrappers
+      ;; Obsolete instance migration that installs a new method on the currently
+      ;; dispatching fixed generic function must take effect on the very first call.
+      (eval '(defclass mig-box () ((v :initarg :v :accessor mig-v))))
+      (eval '(defgeneric mig-op (x)))
+      (eval '(defmethod mig-op ((x mig-box)) (list ':old (mig-v x))))
+      (let ((inst (make-instance 'mig-box :v 10)))
+        (check (equal (mig-op inst) '(:old 10)))
+        (eval '(defclass mig-box () ((v :initarg :v :accessor mig-v)
+                                     (extra :initform 99 :accessor mig-extra))))
+        (eval '(defmethod update-instance-for-redefined-class :after
+                   ((x mig-box) added discarded plist &rest initargs)
+                 (declare (ignore added discarded plist initargs))
+                 (eval '(defmethod mig-op ((y mig-box))
+                          (list ':new (mig-v y) (mig-extra y))))))
+        (check (equal (mig-op inst) '(:new 10 99)))
+        (check (equal (mig-op inst) '(:new 10 99))))
+      ;; Migration of a later argument changing an earlier argument's class must
+      ;; not poison the dispatch cache with the earlier pre-migration class.
+      (eval '(defclass mig-a () ()))
+      (eval '(defclass mig-b () ()))
+      (eval '(defclass mig-trigger () ((target :initarg :target :accessor mig-target))))
+      (eval '(defgeneric mig-pair (x y)))
+      (eval '(defmethod mig-pair ((x mig-a) (y mig-trigger)) ':a))
+      (eval '(defmethod mig-pair ((x mig-b) (y mig-trigger)) ':b))
+      (let* ((a1 (make-instance 'mig-a))
+             (a2 (make-instance 'mig-a))
+             (trig (make-instance 'mig-trigger :target a1)))
+        ;; Warm cache before redefinition so the warm path is exercised too.
+        (check (eq (mig-pair a2 (make-instance 'mig-trigger :target a2)) ':a))
+        (eval '(defclass mig-trigger () ((target :initarg :target :accessor mig-target)
+                                         (pad :initform 1))))
+        (eval '(defmethod update-instance-for-redefined-class :after
+                   ((x mig-trigger) added discarded plist &rest initargs)
+                 (declare (ignore added discarded plist initargs))
+                 (change-class (mig-target x) 'mig-b)))
+        (check (eq (mig-pair a1 trig) ':b))
+        (check (eq (mig-pair a2 trig) ':a)))
+      ;; Direct 1-key and 2-key dispatch on array headers and conditions hits
+      ;; the cache on warm calls without re-running %MISS every call.
+      (eval '(defgeneric non-native-1 (x)))
+      (eval '(defmethod non-native-1 ((x string)) ':str))
+      (eval '(defmethod non-native-1 ((x simple-error)) ':err))
+      (eval '(defgeneric non-native-2 (x y)))
+      (eval '(defmethod non-native-2 ((x string) (y simple-error)) ':str-err))
+      (eval '(defmethod non-native-2 ((x simple-error) (y string)) ':err-str))
+      (let ((fp-str (make-array 4 :element-type 'character :fill-pointer 2
+                                  :adjustable t :initial-contents "abcd"))
+            (cond-obj (make-condition 'simple-error :format-control "boom")))
+        (check (eq (non-native-1 fp-str) ':str))
+        (check (eq (non-native-1 cond-obj) ':err))
+        (check (eq (non-native-2 fp-str cond-obj) ':str-err))
+        (check (eq (non-native-2 cond-obj fp-str) ':err-str))
+        (let ((before (miser-ext:get-bytes-consed)))
+          (dotimes (i 200)
+            (non-native-1 fp-str)
+            (non-native-1 cond-obj)
+            (non-native-2 fp-str cond-obj)
+            (non-native-2 cond-obj fp-str))
+          ;; Warm hits must not cons an effective method or arg list per call.
+          (check (< (- (miser-ext:get-bytes-consed) before) 16384)))))))

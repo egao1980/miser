@@ -106,8 +106,10 @@ converted, or NIL."
     (cond (entry (pushnew use (car entry)))
           (t (setf (gethash name (compilation-unit-references unit))
                    (list (list use) user
-                         (let ((file (or *compile-file-pathname* *load-pathname*)))
-                           (and file (namestring file)))))
+                         (or prim:*source-file*
+                             (let ((file (or *compile-file-pathname* *load-pathname*)))
+                               (and file (namestring file))))
+                         prim:*source-position*))
              (push name (compilation-unit-names unit))))))
 
 (defun note-function-reference (name use)
@@ -613,6 +615,189 @@ of one list, without making a closure, binding its parameter afresh for each."
                `(let ((,tail ,(second arguments)) (,result nil))
                   ,(%list-loop tail `(setq ,result (cons ,call ,result)))
                   (nreconc ,result nil)))))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %sequence-scan-safe-p (environment)
+    (notany (lambda (operator) (lookup-function environment operator))
+            '(function lambda flet locally let block return-from tagbody go when unless if progn setq
+              car cdr listp funcall))))
+
+(define-compiler-macro find-if (&whole form &rest arguments &environment environment)
+  "Open-code 2-argument FIND-IF on lists, avoiding closure and keyword overhead."
+  (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
+               (%sequence-scan-safe-p environment))
+    (return-from find-if form))
+  (let* ((expression (%mapping-lambda arguments environment))
+         (seq (make-symbol "SEQ"))
+         (tail (make-symbol "TAIL"))
+         (elt (make-symbol "ELT"))
+         (done (make-symbol "DONE"))
+         (next (make-symbol "NEXT")))
+    (cond (expression
+           (let ((pred (make-symbol "PRED"))
+                 (arg (make-symbol "ARG")))
+             `(flet ((,pred ,@(rest expression)))
+                (declare (inline ,pred))
+                (let ((,seq ,(second arguments)))
+                  (if (listp ,seq)
+                      (block ,done
+                        (let ((,tail ,seq))
+                          (tagbody
+                           ,next
+                             (when ,tail
+                               (let ((,elt (car ,tail)))
+                                 (when (,pred ,elt)
+                                   (return-from ,done ,elt)))
+                               (setq ,tail (cdr ,tail))
+                               (go ,next)))
+                          nil))
+                      (locally (declare (notinline find-if))
+                        (find-if (lambda (,arg) (,pred ,arg)) ,seq)))))))
+          (t
+           (let ((fn (make-symbol "FN")))
+             `(let ((,fn ,(first arguments))
+                    (,seq ,(second arguments)))
+                (if (listp ,seq)
+                    (block ,done
+                      (let ((,tail ,seq))
+                        (tagbody
+                         ,next
+                           (when ,tail
+                             (let ((,elt (car ,tail)))
+                               (when (funcall ,fn ,elt)
+                                 (return-from ,done ,elt)))
+                             (setq ,tail (cdr ,tail))
+                             (go ,next)))
+                        nil))
+                    (locally (declare (notinline find-if))
+                      (find-if ,fn ,seq)))))))))
+
+(define-compiler-macro some (&whole form &rest arguments &environment environment)
+  "Open-code 2-argument SOME on lists, avoiding closure and &REST overhead."
+  (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
+               (%sequence-scan-safe-p environment))
+    (return-from some form))
+  (let* ((expression (%mapping-lambda arguments environment))
+         (seq (make-symbol "SEQ"))
+         (tail (make-symbol "TAIL"))
+         (val (make-symbol "VAL"))
+         (done (make-symbol "DONE"))
+         (next (make-symbol "NEXT")))
+    (cond (expression
+           (let ((pred (make-symbol "PRED"))
+                 (arg (make-symbol "ARG")))
+             `(flet ((,pred ,@(rest expression)))
+                (declare (inline ,pred))
+                (let ((,seq ,(second arguments)))
+                  (if (listp ,seq)
+                      (block ,done
+                        (let ((,tail ,seq))
+                          (tagbody
+                           ,next
+                             (when ,tail
+                               (let ((,val (,pred (car ,tail))))
+                                 (when ,val
+                                   (return-from ,done ,val)))
+                               (setq ,tail (cdr ,tail))
+                               (go ,next)))
+                          nil))
+                      (locally (declare (notinline some))
+                        (some (lambda (,arg) (,pred ,arg)) ,seq)))))))
+          (t
+           (let ((fn (make-symbol "FN")))
+             `(let ((,fn ,(first arguments))
+                    (,seq ,(second arguments)))
+                (if (listp ,seq)
+                    (block ,done
+                      (let ((,tail ,seq))
+                        (tagbody
+                         ,next
+                           (when ,tail
+                             (let ((,val (funcall ,fn (car ,tail))))
+                               (when ,val
+                                 (return-from ,done ,val)))
+                             (setq ,tail (cdr ,tail))
+                             (go ,next)))
+                        nil))
+                    (locally (declare (notinline some))
+                      (some ,fn ,seq)))))))))
+
+(define-compiler-macro every (&whole form &rest arguments &environment environment)
+  "Open-code 2-argument EVERY on lists, avoiding closure and &REST overhead."
+  (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
+               (%sequence-scan-safe-p environment))
+    (return-from every form))
+  (let* ((expression (%mapping-lambda arguments environment))
+         (seq (make-symbol "SEQ"))
+         (tail (make-symbol "TAIL"))
+         (done (make-symbol "DONE"))
+         (next (make-symbol "NEXT")))
+    (cond (expression
+           (let ((pred (make-symbol "PRED"))
+                 (arg (make-symbol "ARG")))
+             `(flet ((,pred ,@(rest expression)))
+                (declare (inline ,pred))
+                (let ((,seq ,(second arguments)))
+                  (if (listp ,seq)
+                      (block ,done
+                        (let ((,tail ,seq))
+                          (tagbody
+                           ,next
+                             (when ,tail
+                               (unless (,pred (car ,tail))
+                                 (return-from ,done nil))
+                               (setq ,tail (cdr ,tail))
+                               (go ,next)))
+                          t))
+                      (locally (declare (notinline every))
+                        (every (lambda (,arg) (,pred ,arg)) ,seq)))))))
+          (t
+           (let ((fn (make-symbol "FN")))
+             `(let ((,fn ,(first arguments))
+                    (,seq ,(second arguments)))
+                (if (listp ,seq)
+                    (block ,done
+                      (let ((,tail ,seq))
+                        (tagbody
+                         ,next
+                           (when ,tail
+                             (unless (funcall ,fn (car ,tail))
+                               (return-from ,done nil))
+                             (setq ,tail (cdr ,tail))
+                             (go ,next)))
+                        t))
+                    (locally (declare (notinline every))
+                      (every ,fn ,seq)))))))))
+
+(define-compiler-macro equalp (&whole form &rest arguments &environment environment)
+  "Open-code EQUALP for identical objects and unequal fixnums."
+  (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
+               (notany (lambda (operator) (lookup-function environment operator))
+                       '(let cond eq typep and locally equalp)))
+    (return-from equalp form))
+  (let ((a (make-symbol "A"))
+        (b (make-symbol "B")))
+    `(let ((,a ,(first arguments))
+           (,b ,(second arguments)))
+       (cond ((eq ,a ,b) t)
+             ((and (typep ,a 'fixnum) (typep ,b 'fixnum)) nil)
+             (t (locally (declare (notinline equalp))
+                  (equalp ,a ,b)))))))
+
+(define-compiler-macro equal (&whole form &rest arguments &environment environment)
+  "Open-code EQUAL for identical objects and unequal fixnums."
+  (unless (and (consp arguments) (consp (rest arguments)) (null (cddr arguments))
+               (notany (lambda (operator) (lookup-function environment operator))
+                       '(let cond eq typep and locally equal)))
+    (return-from equal form))
+  (let ((a (make-symbol "A"))
+        (b (make-symbol "B")))
+    `(let ((,a ,(first arguments))
+           (,b ,(second arguments)))
+       (cond ((eq ,a ,b) t)
+             ((and (typep ,a 'fixnum) (typep ,b 'fixnum)) nil)
+             (t (locally (declare (notinline equal))
+                  (equal ,a ,b)))))))
 
 (defun %expand-compiler-macro (form name environment status)
   "Return the expansion of FORM by the compiler macro of the global function
@@ -1181,15 +1366,18 @@ tail position, if the policy is safe."
 (defun %convert-load-time-value (form environment)
   (cond ((null *load-time-value-hook*) (convert (second form) nil))
         ((null *inline-actions*) (funcall *load-time-value-hook* (second form) environment))
-        (t (let ((node (make-ltv-node nil)))
+        (t (let* ((box (list nil))
+                  (node (make-ltv-node box)))
              ;; Neither emit a tape operation nor evaluate FORM for an
-             ;; expansion that a later recursive call may discard.
+             ;; expansion that a later recursive call may discard. Share BOX
+             ;; across any COPY-STRUCTURE clones made under high DEBUG.
              (%after-inlining
               (lambda ()
                 (let ((value (funcall *load-time-value-hook* (second form) environment)))
-                  (setf (ltv-node-cell node)
+                  (setf (car box)
                         (etypecase value
-                          (ltv-node (ltv-node-cell value))
+                          (ltv-node (let ((cell (ltv-node-cell value)))
+                                      (if (consp cell) (car cell) cell)))
                           (constant-node (make-cell (constant-node-value value))))))))
              node))))
 

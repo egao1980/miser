@@ -40,6 +40,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #ifdef __linux__
@@ -48,6 +49,7 @@
 #include <sys/time.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
+#include <termios.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -310,6 +312,245 @@ int os_socket_error_kind(long code)
 
 /* Descriptors. */
 
+/* Cache descriptor kinds (0 = unknown, 1 = other, 2 = socket, 3 = pipe) so
+ * regular file reads pay no extra syscall while inherited sockets and pipes
+ * below 4096 are still classified lazily via fstat(). */
+#define FD_KIND_CACHE_SIZE 4096
+enum { FD_CACHE_UNKNOWN = 0, FD_CACHE_OTHER = 1, FD_CACHE_SOCKET = 2, FD_CACHE_PIPE = 3 };
+static atomic_uchar fd_kind_cache[FD_KIND_CACHE_SIZE];
+
+/* Two-level lock-free descriptor generation table covering up to 1,048,576
+ * descriptors (page 0 static; higher pages allocated lazily on demand). */
+#define FD_GEN_PAGE_SHIFT 10
+#define FD_GEN_PAGE_SIZE (1u << FD_GEN_PAGE_SHIFT)
+#define FD_GEN_PAGES 1024u
+#define FD_GEN_MAX (FD_GEN_PAGES * FD_GEN_PAGE_SIZE)
+static atomic_uint_least64_t fd_gen_page0[FD_GEN_PAGE_SIZE];
+static _Atomic(atomic_uint_least64_t *) fd_gen_pages[FD_GEN_PAGES];
+static pthread_mutex_t fd_gen_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static pthread_once_t fd_read_locks_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t fd_read_locks[64];
+
+static void init_fd_read_locks(void)
+{
+    size_t i;
+
+    for (i = 0; i < 64; i++) {
+        pthread_mutex_init(&fd_read_locks[i], 0);
+    }
+}
+
+static atomic_uint_least64_t *fd_gen_slot(long fd, int allocate)
+{
+    size_t page_idx, offset;
+    atomic_uint_least64_t *page;
+
+    if (fd < 0 || (uint64_t)fd >= FD_GEN_MAX) {
+        return 0;
+    }
+    page_idx = (size_t)fd >> FD_GEN_PAGE_SHIFT;
+    offset = (size_t)fd & (FD_GEN_PAGE_SIZE - 1u);
+    if (page_idx == 0) {
+        return &fd_gen_page0[offset];
+    }
+    page = atomic_load_explicit(&fd_gen_pages[page_idx], memory_order_acquire);
+    if (!page && allocate) {
+        pthread_mutex_lock(&fd_gen_lock);
+        page = atomic_load_explicit(&fd_gen_pages[page_idx], memory_order_relaxed);
+        if (!page) {
+            page = calloc(FD_GEN_PAGE_SIZE, sizeof *page);
+            if (page) {
+                atomic_store_explicit(&fd_gen_pages[page_idx], page, memory_order_release);
+            }
+        }
+        pthread_mutex_unlock(&fd_gen_lock);
+    }
+    return page ? &page[offset] : 0;
+}
+
+static void note_fd_kind(long fd, unsigned char kind)
+{
+    if (fd >= 0 && fd < FD_KIND_CACHE_SIZE) {
+        atomic_store_explicit(&fd_kind_cache[fd], kind, memory_order_relaxed);
+    }
+}
+
+static void bump_fd_generation(long fd)
+{
+    atomic_uint_least64_t *slot = fd_gen_slot(fd, 1);
+
+    if (slot) {
+        atomic_fetch_add_explicit(slot, 1, memory_order_acq_rel);
+    }
+}
+
+uint64_t os_fd_generation(long fd)
+{
+    atomic_uint_least64_t *slot;
+
+    if (fd < 0 || (uint64_t)fd >= FD_GEN_MAX) {
+        return 0;
+    }
+    slot = fd_gen_slot(fd, 0);
+    return slot ? (uint64_t)atomic_load_explicit(slot, memory_order_acquire) + 1u : 1u;
+}
+
+static int probe_fd_kind(long fd)
+{
+    struct stat st;
+
+    if (fstat((int)fd, &st) != 0) {
+        return OS_FD_OTHER;
+    }
+    if (S_ISSOCK(st.st_mode)) {
+        return OS_FD_SOCKET;
+    }
+    if (S_ISFIFO(st.st_mode)) {
+        return OS_FD_PIPE;
+    }
+    return OS_FD_OTHER;
+}
+
+int os_fd_kind(long fd)
+{
+    if (fd < 0) {
+        return OS_FD_OTHER;
+    }
+    if (fd < FD_KIND_CACHE_SIZE) {
+        unsigned char cached = atomic_load_explicit(&fd_kind_cache[fd], memory_order_relaxed);
+
+        if (cached != FD_CACHE_UNKNOWN) {
+            return (int)(cached - 1);
+        }
+        {
+            int kind = probe_fd_kind(fd);
+
+            atomic_store_explicit(&fd_kind_cache[fd], (unsigned char)(kind + 1),
+                                  memory_order_relaxed);
+            return kind;
+        }
+    }
+    return probe_fd_kind(fd);
+}
+
+long os_timeout_error(void)
+{
+    return -ETIMEDOUT;
+}
+
+long os_interrupted_error(void)
+{
+    return -EINTR;
+}
+
+long os_bad_fd_error(void)
+{
+    return -EBADF;
+}
+
+long os_socket_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block)
+{
+    ssize_t n;
+    int saved_errno = 0;
+    pthread_mutex_t *lock;
+
+    *would_block = 0;
+    if (fd < 0) {
+        return -EBADF;
+    }
+    pthread_once(&fd_read_locks_once, init_fd_read_locks);
+    lock = &fd_read_locks[(unsigned)fd & 63u];
+    pthread_mutex_lock(lock);
+    if (os_fd_generation(fd) != gen) {
+        pthread_mutex_unlock(lock);
+        return -EBADF;
+    }
+    n = recv((int)fd, buf, bytes, MSG_DONTWAIT);
+    saved_errno = errno;
+    pthread_mutex_unlock(lock);
+    if (n < 0) {
+        if (saved_errno == EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+            || saved_errno == EWOULDBLOCK
+#endif
+        ) {
+            *would_block = 1;
+            return 0;
+        }
+        if (saved_errno == ENOTSOCK) {
+            note_fd_kind(fd, FD_CACHE_UNKNOWN);
+        }
+        errno = saved_errno;
+        return fail();
+    }
+    return (long)n;
+}
+
+long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block)
+{
+    struct pollfd pfd;
+    int flags, changed = 0, saved_errno = 0, r;
+    ssize_t n;
+    pthread_mutex_t *lock;
+
+    *would_block = 0;
+    if (fd < 0) {
+        return -EBADF;
+    }
+    pthread_once(&fd_read_locks_once, init_fd_read_locks);
+    lock = &fd_read_locks[(unsigned)fd & 63u];
+    pthread_mutex_lock(lock);
+    if (os_fd_generation(fd) != gen) {
+        pthread_mutex_unlock(lock);
+        return -EBADF;
+    }
+    pfd.fd = (int)fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    r = poll(&pfd, 1, 0);
+    if (r < 0) {
+        saved_errno = errno;
+        pthread_mutex_unlock(lock);
+        errno = saved_errno;
+        return fail();
+    }
+    if (r == 0) {
+        pthread_mutex_unlock(lock);
+        *would_block = 1;
+        return 0;
+    }
+    if (pfd.revents & POLLNVAL) {
+        pthread_mutex_unlock(lock);
+        return -EBADF;
+    }
+    flags = fcntl((int)fd, F_GETFL, 0);
+    if (flags >= 0 && !(flags & O_NONBLOCK)) {
+        if (fcntl((int)fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+            changed = 1;
+        }
+    }
+    n = read((int)fd, buf, bytes);
+    saved_errno = errno;
+    if (changed) {
+        fcntl((int)fd, F_SETFL, flags);
+    }
+    pthread_mutex_unlock(lock);
+    if (n < 0) {
+        if (saved_errno == EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+            || saved_errno == EWOULDBLOCK
+#endif
+        ) {
+            *would_block = 1;
+            return 0;
+        }
+        errno = saved_errno;
+        return fail();
+    }
+    return (long)n;
+}
+
 long os_open(const char *path, unsigned flags)
 {
     int mode = flags & MISER_OPEN_OUTPUT ? (flags & MISER_OPEN_INPUT ? O_RDWR : O_WRONLY)
@@ -327,6 +568,10 @@ long os_open(const char *path, unsigned flags)
     } while (fd < 0 && errno == EINTR);
     if (fd >= 0 && (flags & MISER_OPEN_APPEND)) {
         lseek(fd, 0, SEEK_END);
+    }
+    if (fd >= 0) {
+        bump_fd_generation(fd);
+        note_fd_kind(fd, FD_CACHE_UNKNOWN);
     }
     return fd < 0 ? fail() : fd;
 }
@@ -346,12 +591,24 @@ static long make_null(int fd)
 
 long os_close(long fd)
 {
+    long code;
+
+    if (fd < 0) {
+        return -EBADF;
+    }
+    pthread_once(&fd_read_locks_once, init_fd_read_locks);
+    pthread_mutex_lock(&fd_read_locks[(unsigned)fd & 63u]);
+    bump_fd_generation(fd);
+    note_fd_kind(fd, FD_CACHE_UNKNOWN);
     /* Descriptors 0 to 2 stay open, on the null device, so that a file
      * opened later is not taken for standard input or output. */
-    if (fd >= 0 && fd <= 2) {
-        return make_null((int)fd);
+    if (fd <= 2) {
+        code = make_null((int)fd);
+    } else {
+        code = close((int)fd) == 0 ? 0 : fail();
     }
-    return close((int)fd) == 0 ? 0 : fail();
+    pthread_mutex_unlock(&fd_read_locks[(unsigned)fd & 63u]);
+    return code;
 }
 
 long os_read(long fd, void *buf, size_t bytes)
@@ -474,19 +731,148 @@ long os_rename_file(const char *from, const char *to)
 
 long os_replace_file(const char *from, const char *to)
 {
-    struct stat s;
+    struct stat fs, ls, s;
+    int fd = -1, modified = 0;
 
+    if (lstat(from, &fs) != 0) {
+        return fail();
+    }
+    if (S_ISLNK(fs.st_mode)) {
+        return -ELOOP;
+    }
+    if (!S_ISREG(fs.st_mode)) {
+        return -EINVAL;
+    }
+    if (lstat(to, &ls) == 0 && S_ISDIR(ls.st_mode)) {
+        return -EISDIR;
+    }
     if (stat(to, &s) == 0) {
-        /* Without the owner of the file replaced, the new file does not
-         * take its set-user-ID and set-group-ID bits. */
-        if (chown(from, s.st_uid, s.st_gid) != 0) {
-            s.st_mode &= ~(mode_t)(S_ISUID | S_ISGID);
+        mode_t target_mode = s.st_mode;
+
+        if (S_ISDIR(s.st_mode)) {
+            return -EISDIR;
         }
-        if (chmod(from, s.st_mode & 07777) != 0) {
+        fd = open(from, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) {
             return fail();
         }
+        if (fstat(fd, &fs) != 0) {
+            long code = fail();
+
+            close(fd);
+            return code;
+        }
+        if (!S_ISREG(fs.st_mode)) {
+            close(fd);
+            return -EINVAL;
+        }
+        /* Without the owner of the file replaced, the new file does not
+         * take its set-user-ID and set-group-ID bits. */
+        if (fchown(fd, s.st_uid, s.st_gid) != 0) {
+            target_mode &= ~(mode_t)(S_ISUID | S_ISGID);
+        }
+        if (fchmod(fd, target_mode & 07777) != 0) {
+            long code = fail();
+
+            if (fchown(fd, fs.st_uid, fs.st_gid) != 0) {
+            }
+            close(fd);
+            return code;
+        }
+        modified = 1;
     }
-    return rename(from, to) == 0 ? 0 : fail();
+    if (rename(from, to) != 0) {
+        long code = fail();
+
+        if (modified && fd >= 0) {
+            if (fchown(fd, fs.st_uid, fs.st_gid) != 0) {
+            }
+            if (fchmod(fd, fs.st_mode & 07777) != 0) {
+            }
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+        return code;
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+    return 0;
+}
+
+static atomic_uint_least64_t install_claim_seq;
+
+long os_install_file(const char *from, const char *to)
+{
+    struct stat before;
+    char *claim;
+    size_t flen;
+
+    if (lstat(from, &before) != 0) {
+        return fail();
+    }
+    if (S_ISLNK(before.st_mode)) {
+        return -ELOOP;
+    }
+    if (!S_ISREG(before.st_mode)) {
+        return -EINVAL;
+    }
+#if defined(__linux__) && defined(SYS_renameat2)
+    /* RENAME_NOREPLACE (1) atomically renames FROM to TO iff TO does not exist. */
+    if (syscall(SYS_renameat2, AT_FDCWD, from, AT_FDCWD, to, 1u) == 0) {
+        return 0;
+    }
+    if (errno != ENOSYS && errno != EINVAL
+#ifdef EOPNOTSUPP
+        && errno != EOPNOTSUPP
+#endif
+    ) {
+        return fail();
+    }
+#elif defined(__APPLE__) && defined(RENAME_EXCL)
+    if (renamex_np(from, to, RENAME_EXCL) == 0) {
+        return 0;
+    }
+    if (errno != ENOSYS && errno != ENOTSUP) {
+        return fail();
+    }
+#endif
+    /* Filesystem lacks RENAME_NOREPLACE/RENAME_EXCL (e.g., 9p/FUSE/NFSv3):
+     * atomically claim FROM under a private unique name first so concurrent
+     * installers cannot both link FROM and a newly created FROM is never unlinked. */
+    flen = strlen(from);
+    claim = malloc(flen + 64);
+    if (!claim) {
+        return -ENOMEM;
+    }
+    {
+        unsigned long long seq =
+            (unsigned long long)atomic_fetch_add_explicit(&install_claim_seq, 1, memory_order_relaxed) + 1u;
+
+        snprintf(claim, flen + 64, "%s.miser-inst.%lu.%llu", from, (unsigned long)getpid(), seq);
+    }
+    if (rename(from, claim) != 0) {
+        long code = fail();
+
+        free(claim);
+        return code;
+    }
+    if (link(claim, to) != 0) {
+        long code = fail();
+
+        /* Restore FROM without clobbering any file concurrently created at FROM. */
+        if (link(claim, from) == 0) {
+            unlink(claim);
+        } else if (errno != EEXIST) {
+            rename(claim, from);
+        }
+        free(claim);
+        return code;
+    }
+    unlink(claim);
+    free(claim);
+    return 0;
 }
 
 long os_make_directory(const char *path)
@@ -902,6 +1288,9 @@ long os_spawn(char **argv, char **env, int shell, int search, const char *direct
         }
         if (error && ours[i] >= 0) {
             close(ours[i]);
+        } else if (!error && ours[i] >= 0) {
+            bump_fd_generation(ours[i]);
+            note_fd_kind(ours[i], FD_CACHE_PIPE);
         }
         streams[i] = error ? -1 : ours[i];
     }
@@ -942,6 +1331,8 @@ long os_socket(int ipv6, int datagram)
         return fail();
     }
     close_on_exec(fd);
+    bump_fd_generation(fd);
+    note_fd_kind(fd, FD_CACHE_SOCKET);
     return fd;
 }
 
@@ -1055,6 +1446,8 @@ long os_accept(long fd)
     }
     close_on_exec(s);
 #endif
+    bump_fd_generation(s);
+    note_fd_kind(s, FD_CACHE_SOCKET);
     return s;
 }
 
@@ -1099,6 +1492,8 @@ long os_accept_nonblocking(long fd)
         close(s);
         return -(long)saved_errno;
     }
+    bump_fd_generation(s);
+    note_fd_kind(s, FD_CACHE_SOCKET);
     return s;
 }
 
@@ -1812,6 +2207,293 @@ void os_init(void)
     }
     /* A write to a closed pipe or socket returns EPIPE instead. */
     signal(SIGPIPE, SIG_IGN);
+}
+
+/* Terminal control and raw byte input. */
+
+static pthread_mutex_t term_lock = PTHREAD_MUTEX_INITIALIZER;
+static int term_raw_active;
+static struct termios saved_termios;
+static struct sigaction saved_winch_action;
+/* winch_pipe stays open for the lifetime of the process once created so
+ * neither the SIGWINCH handler nor a concurrent os_term_read can touch a
+ * closed or recycled descriptor. */
+static int winch_pipe[2] = {-1, -1};
+static atomic_int winch_write_fd = -1;
+static atomic_int winch_enabled;
+
+static void on_winch(int sig)
+{
+    int saved_errno = errno;
+
+    (void)sig;
+    if (atomic_load_explicit(&winch_enabled, memory_order_acquire)) {
+        int fd = atomic_load_explicit(&winch_write_fd, memory_order_relaxed);
+
+        if (fd >= 0) {
+            char b = 'w';
+            ssize_t r = write(fd, &b, 1);
+
+            (void)r;
+        }
+    }
+    errno = saved_errno;
+}
+
+static int set_nonblock_cloexec(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ||
+        fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static void drain_winch_pipe(int fd)
+{
+    char drain[64];
+
+    while (fd >= 0 && read(fd, drain, sizeof drain) > 0) {
+    }
+}
+
+long os_term_enable_raw(void)
+{
+    struct termios raw;
+    struct sigaction action;
+
+    pthread_mutex_lock(&term_lock);
+    if (term_raw_active) {
+        pthread_mutex_unlock(&term_lock);
+        return 0;
+    }
+    if (winch_pipe[0] < 0) {
+        int fds[2];
+
+        if (pipe(fds) < 0) {
+            long code = fail();
+
+            pthread_mutex_unlock(&term_lock);
+            return code;
+        }
+        if (set_nonblock_cloexec(fds[0]) < 0 || set_nonblock_cloexec(fds[1]) < 0) {
+            long code = fail();
+
+            close(fds[0]);
+            close(fds[1]);
+            pthread_mutex_unlock(&term_lock);
+            return code;
+        }
+        winch_pipe[0] = fds[0];
+        winch_pipe[1] = fds[1];
+        atomic_store_explicit(&winch_write_fd, fds[1], memory_order_release);
+    }
+    drain_winch_pipe(winch_pipe[0]);
+    if (tcgetattr(0, &saved_termios) < 0) {
+        long code = fail();
+
+        pthread_mutex_unlock(&term_lock);
+        return code;
+    }
+    /* Full cfmakeraw-equivalent flags so all control bytes pass through raw. */
+    raw = saved_termios;
+    raw.c_iflag &= ~(tcflag_t)(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+    raw.c_oflag &= ~(tcflag_t)(OPOST);
+    raw.c_lflag &= ~(tcflag_t)(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+    raw.c_cflag &= ~(tcflag_t)(CSIZE | PARENB);
+    raw.c_cflag |= (tcflag_t)(CS8);
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 0;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_winch;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = 0;
+    if (sigaction(SIGWINCH, &action, &saved_winch_action) < 0) {
+        long code = fail();
+
+        pthread_mutex_unlock(&term_lock);
+        return code;
+    }
+    if (tcsetattr(0, TCSAFLUSH, &raw) < 0) {
+        long code = fail();
+
+        sigaction(SIGWINCH, &saved_winch_action, 0);
+        pthread_mutex_unlock(&term_lock);
+        return code;
+    }
+    atomic_store_explicit(&winch_enabled, 1, memory_order_release);
+    term_raw_active = 1;
+    pthread_mutex_unlock(&term_lock);
+    return 0;
+}
+
+long os_term_disable_raw(void)
+{
+    long code = 0;
+
+    pthread_mutex_lock(&term_lock);
+    if (!term_raw_active) {
+        pthread_mutex_unlock(&term_lock);
+        return 0;
+    }
+    atomic_store_explicit(&winch_enabled, 0, memory_order_release);
+    sigaction(SIGWINCH, &saved_winch_action, 0);
+    drain_winch_pipe(winch_pipe[0]);
+    if (tcsetattr(0, TCSAFLUSH, &saved_termios) < 0) {
+        code = fail();
+    }
+    term_raw_active = 0;
+    pthread_mutex_unlock(&term_lock);
+    return code;
+}
+
+long os_term_size(int *rows, int *cols)
+{
+    struct winsize ws;
+
+    memset(&ws, 0, sizeof ws);
+    if (ioctl(0, TIOCGWINSZ, &ws) < 0 && ioctl(1, TIOCGWINSZ, &ws) < 0) {
+        return fail();
+    }
+    if (ws.ws_row == 0 || ws.ws_col == 0) {
+        return -ENOTTY;
+    }
+    *rows = (int)ws.ws_row;
+    *cols = (int)ws.ws_col;
+    return 0;
+}
+
+long os_term_read(void *buf, size_t bytes, int64_t microseconds, int *event)
+{
+    int64_t deadline = microseconds < 0 ? 0 : os_real_time() + microseconds;
+
+    for (;;) {
+        struct pollfd fds[2];
+        nfds_t nfds = 1;
+        int wfd = -1;
+        int timeout;
+        int r;
+
+        if (atomic_load_explicit(&winch_enabled, memory_order_acquire)) {
+            pthread_mutex_lock(&term_lock);
+            if (term_raw_active) {
+                wfd = winch_pipe[0];
+            }
+            pthread_mutex_unlock(&term_lock);
+        }
+        if (microseconds < 0) {
+            timeout = -1;
+        } else if (microseconds == 0) {
+            timeout = 0;
+        } else {
+            int64_t rem = deadline - os_real_time();
+
+            if (rem <= 0) {
+                *event = OS_TERM_TIMEOUT;
+                return 0;
+            }
+            timeout = rem / 1000 >= INT_MAX ? INT_MAX : (int)((rem + 999) / 1000);
+        }
+
+        fds[0].fd = 0;
+        fds[0].events = POLLIN;
+        fds[0].revents = 0;
+        if (wfd >= 0) {
+            fds[1].fd = wfd;
+            fds[1].events = POLLIN;
+            fds[1].revents = 0;
+            nfds = 2;
+        }
+        r = poll(fds, nfds, timeout);
+        if (r < 0) {
+            if (errno == EINTR && wfd >= 0) {
+                char drain[64];
+
+                if (read(wfd, drain, sizeof drain) > 0) {
+                    drain_winch_pipe(wfd);
+                    *event = OS_TERM_RESIZE;
+                    return 0;
+                }
+                errno = EINTR;
+            }
+            return fail();
+        }
+        if (r == 0) {
+            *event = OS_TERM_TIMEOUT;
+            return 0;
+        }
+        if (nfds == 2 && (fds[1].revents & POLLIN)) {
+            drain_winch_pipe(wfd);
+            *event = OS_TERM_RESIZE;
+            return 0;
+        }
+        if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+            struct pollfd check_fd;
+            int flags, changed = 0, saved_errno = 0, ready;
+            ssize_t n;
+
+            if (bytes == 0) {
+                *event = OS_TERM_DATA;
+                return 0;
+            }
+            pthread_once(&fd_read_locks_once, init_fd_read_locks);
+            pthread_mutex_lock(&fd_read_locks[0]);
+            check_fd.fd = 0;
+            check_fd.events = POLLIN;
+            check_fd.revents = 0;
+            ready = poll(&check_fd, 1, 0);
+            if (ready <= 0) {
+                saved_errno = errno;
+                pthread_mutex_unlock(&fd_read_locks[0]);
+                if (ready < 0) {
+                    errno = saved_errno;
+                    return fail();
+                }
+                if (microseconds == 0 || (microseconds > 0 && os_real_time() >= deadline)) {
+                    *event = OS_TERM_TIMEOUT;
+                    return 0;
+                }
+                continue;
+            }
+            flags = fcntl(0, F_GETFL, 0);
+            if (flags >= 0 && !(flags & O_NONBLOCK)) {
+                if (fcntl(0, F_SETFL, flags | O_NONBLOCK) == 0) {
+                    changed = 1;
+                }
+            }
+            n = read(0, buf, bytes);
+            saved_errno = errno;
+            if (changed) {
+                fcntl(0, F_SETFL, flags);
+            }
+            pthread_mutex_unlock(&fd_read_locks[0]);
+            if (n > 0) {
+                *event = OS_TERM_DATA;
+                return (long)n;
+            }
+            if (n == 0) {
+                *event = OS_TERM_EOF;
+                return 0;
+            }
+            if (saved_errno == EAGAIN
+#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
+                || saved_errno == EWOULDBLOCK
+#endif
+            ) {
+                if (microseconds == 0 || (microseconds > 0 && os_real_time() >= deadline)) {
+                    *event = OS_TERM_TIMEOUT;
+                    return 0;
+                }
+                continue;
+            }
+            errno = saved_errno;
+            return fail();
+        }
+        *event = OS_TERM_TIMEOUT;
+        return 0;
+    }
 }
 
 #else
