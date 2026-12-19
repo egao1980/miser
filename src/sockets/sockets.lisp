@@ -16,6 +16,7 @@
                 #:tcp-listener #:tcp-listener-p
                 #:udp-socket #:udp-socket-p
                 #:socket-open-p #:socket-family
+                #:socket-descriptor
                 #:socket-stream #:make-socket-stream #:udp-connected-p
                 #:socket-local-address #:socket-peer-address
                 #:socket-close #:socket-shutdown #:with-socket
@@ -458,6 +459,19 @@ closing it with SOCKET-CLOSE on exit."
        (unwind-protect (progn ,@forms)
          (when ,variable
            (socket-close ,variable :abort ,abort))))))
+
+(defun socket-descriptor (socket)
+  "Return the operating system's descriptor for SOCKET, an integer: the file
+descriptor on POSIX, the SOCKET handle on Windows. Use it to register SOCKET
+with an event loop or to call the system's socket functions through MISER-FFI.
+SOCKET still owns the descriptor: do not close it, and do not use it after
+SOCKET is closed. Signal SOCKET-ERROR if SOCKET is closed."
+  (%check-socket socket)
+  (%with-socket-fd (fd socket "socket-descriptor")
+    (let ((result (%primitive 'os-native-handle fd)))
+      (when (< result 0)
+        (signal-os-socket-error result :socket socket :operation "socket-descriptor"))
+      result)))
 
 (defun socket-local-address (socket)
   "Return the local IP address (as a 4- or 16-byte u8-vector) and local port

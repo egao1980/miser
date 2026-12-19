@@ -82,6 +82,9 @@ void os_error_message(long code, char *buf, size_t size);
  * of file. */
 long os_open(const char *path, unsigned flags);
 long os_close(long fd);
+/* The operating system's own handle for fd: fd itself on POSIX, the
+ * HANDLE or SOCKET on Windows; or a negative error code. */
+long os_native_handle(long fd);
 long os_read(long fd, void *buf, size_t bytes);
 long os_write(long fd, const void *buf, size_t bytes);
 /* Whence is 0 for the start, 1 for the current position, 2 for the
