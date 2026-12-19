@@ -339,6 +339,13 @@ port the operating system assigned:
 `miser-socket:tcp-accept` returns a socket with a character stream
 attached by default. Use `miser-socket:socket-stream` to get the stream.
 
+`miser-socket:socket-descriptor` returns the operating system's
+descriptor for a socket: the file descriptor on POSIX, the `SOCKET`
+handle on Windows. Use it to register the socket with an event loop
+or to call system socket functions through `miser-ffi`. The socket
+still owns the descriptor: do not close it, and do not use it after
+the socket is closed.
+
 ### Terminal
 
 `miser-term:with-raw-mode` puts standard input into raw mode and restores

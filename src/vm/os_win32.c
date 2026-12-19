@@ -491,6 +491,15 @@ long os_open(const char *path, unsigned flags)
     return new_descriptor(h, 0);
 }
 
+long os_native_handle(long fd)
+{
+    /* Handles and sockets fit in 32 bits, so in a long (Windows'
+     * 64-bit interop guidelines). */
+    HANDLE h = handle_of(fd);
+
+    return h ? (long)(intptr_t)h : fail();
+}
+
 long os_close(long fd)
 {
     HANDLE h = 0;

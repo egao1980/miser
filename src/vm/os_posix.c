@@ -589,6 +589,14 @@ static long make_null(int fd)
     return code;
 }
 
+long os_native_handle(long fd)
+{
+    if (fd < 0) {
+        return -EBADF;
+    }
+    return fcntl((int)fd, F_GETFD) < 0 ? fail() : fd;
+}
+
 long os_close(long fd)
 {
     long code;
