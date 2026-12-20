@@ -372,12 +372,28 @@ port the operating system assigned:
 `miser-socket:tcp-accept` returns a socket with a character stream
 attached by default. Use `miser-socket:socket-stream` to get the stream.
 
-`miser-socket:socket-descriptor` returns the operating system's
-descriptor for a socket: the file descriptor on POSIX, the `SOCKET`
-handle on Windows. Use it to register the socket with an event loop
-or to call system socket functions through `miser-ffi`. The socket
-still owns the descriptor: do not close it, and do not use it after
-the socket is closed.
+`miser-socket:with-socket-descriptor` binds the operating system's
+descriptor for a socket during its body: the file descriptor on POSIX,
+the `SOCKET` handle on Windows. Use it to call system socket functions
+through `miser-ffi`:
+
+```lisp
+(miser-socket:with-socket-descriptor (fd socket)
+  (use-descriptor fd))
+```
+
+The descriptor stays open and is not reused until the body exits, even
+if the socket is closed meanwhile: `socket-close` then shuts the
+connection down and the descriptor is closed on exit. The socket still
+owns the descriptor: do not close it, and restore whatever the body
+changed, such as non-blocking mode, before using the socket through
+`miser-socket` again.
+
+An event loop registers a descriptor in one place and removes it in
+another. For that, `miser-socket:acquire-socket-descriptor` returns
+the descriptor and holds it, with the same guarantee, until a matching
+`miser-socket:release-socket-descriptor`. Stop polling before the
+release.
 
 ### Terminal
 
