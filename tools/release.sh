@@ -210,6 +210,12 @@ package() {
         cat build/package/prof.log >&2
         die "cannot compile MISER-PROF"
     fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-deflate.tape" \
+           modules/miser-deflate.lisp > build/package/deflate.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-deflate.tape" ]; then
+        cat build/package/deflate.log >&2
+        die "cannot compile MISER-DEFLATE"
+    fi
     if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-ffi.tape" \
            src/ext/miser-ffi.lisp src/ext/ffi.lisp \
            > build/package/ffi.log 2>&1 \
@@ -261,7 +267,7 @@ check() {
     mkdir -p build/check
     miser=build/check/miser
     expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape "
-    for module in miser-concurrency miser-ffi miser-gray miser-prof miser-socket miser-term miser-thread; do
+    for module in miser-concurrency miser-deflate miser-ffi miser-gray miser-prof miser-socket miser-term miser-thread; do
         expected="${expected}modules/$module.asd modules/$module.tape "
     done
     expected="${expected}toolkit/cl.mir toolkit/miser-vm$exe "
@@ -291,13 +297,15 @@ check() {
     expect "$got" 11
 
     "./$miser/miser$exe" tests/profiler.lisp
+    "./$miser/miser$exe" tests/deflate.lisp
 
     # (require "asdf") loads modules/asdf.tape, next to the executable, and
     # ASDF builds a system that depends on shipped modules, from another directory.
     mkdir -p build/check/system
     cat > build/check/system/hello.asd <<'EOF'
 (asdf:defsystem "hello"
-  :depends-on ("miser-concurrency" "miser-ffi" "miser-gray" "miser-prof" "miser-socket" "miser-term")
+  :depends-on ("miser-concurrency" "miser-deflate" "miser-ffi" "miser-gray"
+               "miser-prof" "miser-socket" "miser-term")
   :components ((:file "hello")))
 EOF
     cat > build/check/system/hello.lisp <<'EOF'
@@ -307,6 +315,7 @@ EOF
   (let ((mb (miser-concurrency:make-mailbox :name "hello")))
     (miser-concurrency:send-message mb 7)
     (assert (= 7 (miser-concurrency:receive-message-no-hang mb))))
+  (assert (equalp #(42) (miser-deflate:inflate (miser-deflate:deflate #(42)))))
   (assert (= 4 (miser-ffi:foreign-type-size ':int32)))
   (assert (typep (make-instance 'miser-gray:fundamental-stream) 'stream))
   (assert (fboundp 'miser-prof:make-recording))

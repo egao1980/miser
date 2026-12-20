@@ -166,7 +166,7 @@ CONCURRENCY_SRC := src/ext/miser-concurrency.lisp src/concurrency/mailbox.lisp
 MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape \
            build/modules/miser-concurrency.tape build/modules/miser-ffi.tape \
            build/modules/miser-socket.tape build/modules/miser-term.tape \
-           build/modules/miser-prof.tape
+           build/modules/miser-prof.tape build/modules/miser-deflate.tape
 
 release: build/miser $(MODULES) $(MODULES:.tape=.asd)
 
@@ -197,6 +197,9 @@ build/modules/miser-term.tape: build/miser-vm build/miser.mir $(TERM_SRC) tools/
 
 build/modules/miser-prof.tape: build/miser-vm build/miser.mir build/modules/miser-thread.tape modules/miser-prof.lisp tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ modules/miser-prof.lisp
+
+build/modules/miser-deflate.tape: build/miser-vm build/miser.mir modules/miser-deflate.lisp tools/build-module.lisp
+	./build/miser-vm build/miser.mir tools/build-module.lisp $@ modules/miser-deflate.lisp
 
 # The same original Lisp workloads, with reading and compilation untimed.
 bench-lisp: release

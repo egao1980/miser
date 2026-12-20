@@ -110,6 +110,7 @@ and performance.
 - `MISER-MOP`: the metaobject protocol.
 - `MISER-GRAY`: Gray streams.
 - `MISER-SOCKET`: [TCP and UDP sockets](docs/manual.md#sockets) and DNS.
+- `MISER-DEFLATE`: [DEFLATE, zlib, and gzip compression](docs/manual.md#compression) in Common Lisp.
 - `MISER-PROF`: [statistical profiling](docs/manual.md#statistical-profiling).
 - `MISER-FFI`: foreign pointers, memory, shared libraries, calls, structs by value, and callbacks.
 - `MISER-SYS`: the command line and program arguments, environment variables,

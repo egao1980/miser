@@ -193,8 +193,12 @@ file (NOTE-CLASS)."
                           ,@(if (assoc ':default-initargs options) nil '(:direct-default-initargs nil)))
         ,(first args) ,(second args)))))
 
+(defun %quoted-symbol-p (form)
+  (and (consp form) (eq (car form) 'quote) (consp (cdr form)) (null (cddr form))
+       (symbolp (second form))))
+
 (defun %cached-slot-form (form function object name)
-  (cond ((and (consp name) (eq (car name) 'quote) (symbolp (second name)))
+  (cond ((%quoted-symbol-p name)
          `(,function ,object ,name (load-time-value (list nil))))
         (t form)))
 
@@ -205,16 +209,19 @@ file (NOTE-CLASS)."
   (%cached-slot-form form 'cached-slot-boundp object name))
 
 (define-compiler-macro make-instance (&whole form &optional class &rest args)
-  ;; Evaluate the values before looking up the class: they may redefine it.
-  (unless (and (consp class) (eq (car class) 'quote) (consp (cdr class)) (null (cddr class))
-               (second class) (symbolp (second class))
-               (evenp (length args))
-               (loop :for key :in args :by #'cddr
-                     :always (and (keywordp key) (not (eq key ':allow-other-keys)))))
+  "Cache a constructor for a quoted class name and literal symbol initargs."
+  (unless (and (%quoted-symbol-p class) (second class) (evenp (length args)))
     (return-from make-instance form))
-  (let* ((keys (loop :for key :in args :by #'cddr :collect key))
+  (let* ((key-forms (loop :for key :in args :by #'cddr :collect key))
+         (keys (loop :for arg :in key-forms
+                     :for key := (cond ((or (keywordp arg) (member arg '(t nil))) arg)
+                                       ((%quoted-symbol-p arg) (second arg))
+                                       (t (return-from make-instance form)))
+                     :when (eq key ':allow-other-keys) :do (return-from make-instance form)
+                     :collect key))
          (vars (loop :repeat (length keys) :collect (gensym "INITARG")))
          (object (gensym "INSTANCE")) (slots (gensym "SLOTS")) (locations (gensym "LOCATIONS")))
+    ;; Evaluate the values before looking up the class: they may redefine it.
     `(let ,(loop :for var :in vars :for value :in (cdr args) :by #'cddr :collect `(,var ,value))
        (multiple-value-bind (,object ,slots ,locations)
            (start-instance ,class ',keys (load-time-value (list nil)))
@@ -223,7 +230,7 @@ file (NOTE-CLASS)."
                 ,@(loop :for var :in vars :for i :from 0
                         :collect `(setf (svref ,slots (svref ,locations ,i)) ,var))
                 ,object)
-               (t (funcall 'make-instance ,class ,@(mapcan #'list keys vars))))))))
+               (t (funcall 'make-instance ,class ,@(mapcan #'list key-forms vars))))))))
 
 (defun mop:extract-specializer-names (ll)
   "Extract required parameter specializer names from a specialized lambda list."
