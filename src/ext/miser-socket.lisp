@@ -21,7 +21,9 @@
    #:udp-socket-p
    #:socket-open-p
    #:socket-family
-   #:socket-descriptor
+   #:with-socket-descriptor
+   #:acquire-socket-descriptor
+   #:release-socket-descriptor
    #:socket-stream
    #:make-socket-stream
    #:udp-connected-p

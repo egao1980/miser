@@ -200,16 +200,47 @@ in the runtime socket test package."
 
 (deftest socket-descriptor
   (%eval-socket-forms "
-  (let ((a (sock:tcp-listen \"127.0.0.1\" 0))
-        (b (sock:tcp-listen \"127.0.0.1\" 0)))
-    (let ((d (sock:socket-descriptor a)))
-      (check (and (integerp d) (>= d 0)))
-      (check (eql d (sock:socket-descriptor a)))
-      (check (/= d (sock:socket-descriptor b))))
-    (sock:socket-close a)
-    (sock:socket-close b)
-    (check (handler-case (progn (sock:socket-descriptor a) nil)
-             (sock:socket-error () t))))"))
+  (flet ((descriptor (socket)
+           (sock:with-socket-descriptor (d socket) d))
+         (errorp (thunk)
+           (handler-case (progn (funcall thunk) nil)
+             (sock:socket-error () t))))
+    ;; The scoped form.
+    (let ((a (sock:tcp-listen \"127.0.0.1\" 0))
+          (b (sock:tcp-listen \"127.0.0.1\" 0)))
+      (sock:with-socket-descriptor (d a)
+        (check (and (integerp d) (>= d 0)))
+        (check (eql d (descriptor a)))
+        (check (/= d (descriptor b)))
+        ;; Closed inside the scope: the descriptor is kept, so a new socket
+        ;; cannot get the same one.
+        (check (sock:socket-close a))
+        (check (not (sock:socket-open-p a)))
+        (let ((c (sock:tcp-listen \"127.0.0.1\" 0)))
+          (check (/= d (descriptor c)))
+          (sock:socket-close c)))
+      (sock:socket-close b)
+      (check (errorp (lambda () (descriptor a)))))
+    ;; The acquire and release pair.
+    (let* ((a (sock:tcp-listen \"127.0.0.1\" 0))
+           (d (sock:acquire-socket-descriptor a)))
+      (check (eql d (descriptor a)))
+      (check (eql d (sock:acquire-socket-descriptor a)))
+      (check (sock:socket-close a))
+      (check (errorp (lambda () (sock:acquire-socket-descriptor a))))
+      (check (null (sock:release-socket-descriptor a)))
+      (let ((c (sock:tcp-listen \"127.0.0.1\" 0)))
+        (check (/= d (descriptor c)))
+        (sock:socket-close c))
+      (check (null (sock:release-socket-descriptor a)))
+      (check (errorp (lambda () (sock:release-socket-descriptor a)))))
+    ;; Released before the close: the socket closes as usual.
+    (let ((a (sock:tcp-listen \"127.0.0.1\" 0)))
+      (sock:acquire-socket-descriptor a)
+      (sock:release-socket-descriptor a)
+      (check (sock:socket-open-p a))
+      (check (errorp (lambda () (sock:release-socket-descriptor a))))
+      (check (sock:socket-close a))))"))
 
 (deftest tcp-ipv6-loopback
   (%eval-socket-forms "

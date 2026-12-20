@@ -16,7 +16,9 @@
                 #:tcp-listener #:tcp-listener-p
                 #:udp-socket #:udp-socket-p
                 #:socket-open-p #:socket-family
-                #:socket-descriptor
+                #:with-socket-descriptor
+                #:acquire-socket-descriptor
+                #:release-socket-descriptor
                 #:socket-stream #:make-socket-stream #:udp-connected-p
                 #:socket-local-address #:socket-peer-address
                 #:socket-close #:socket-shutdown #:with-socket
@@ -59,8 +61,17 @@ attached stream, shallow structure copies, and garbage-collector finalization.")
 ;;; as already closed without touching their old OS descriptor numbers.
 (defvar *generation* 0)
 
+;;; Handles whose descriptor is held by ACQUIRE-SOCKET-DESCRIPTOR. The list
+;;; keeps such a handle reachable, so its finalizer cannot close a descriptor
+;;; that foreign code still uses after the program dropped the socket. Both the
+;;; list and the PINS count of a handle are guarded by *PINNED-HANDLES-LOCK*.
+(defvar *pinned-handles* '())
+
+(defvar *pinned-handles-lock* (make-lock))
+
 (defun %advance-generation ()
-  (setq *generation* (+ *generation* 1)))
+  (setq *generation* (+ *generation* 1)
+        *pinned-handles* '()))
 
 (pushnew '%advance-generation miser-internal/kernel/system:*system-init-functions*)
 
@@ -78,6 +89,7 @@ attached stream, shallow structure copies, and garbage-collector finalization.")
   generation
   (closed-p nil)
   (refs 0)
+  (pins 0)
   (stream nil)
   (closing-stream nil)
   (lock (make-lock)))
@@ -460,18 +472,75 @@ closing it with SOCKET-CLOSE on exit."
          (when ,variable
            (socket-close ,variable :abort ,abort))))))
 
-(defun socket-descriptor (socket)
-  "Return the operating system's descriptor for SOCKET, an integer: the file
-descriptor on POSIX, the SOCKET handle on Windows. Use it to register SOCKET
-with an event loop or to call the system's socket functions through MISER-FFI.
-SOCKET still owns the descriptor: do not close it, and do not use it after
-SOCKET is closed. Signal SOCKET-ERROR if SOCKET is closed."
+(defun %native-descriptor (fd socket operation)
+  (let ((result (%primitive 'os-native-handle fd)))
+    (when (< result 0)
+      (signal-os-socket-error result :socket socket :operation operation))
+    result))
+
+(defun %call-with-socket-descriptor (function socket)
   (%check-socket socket)
-  (%with-socket-fd (fd socket "socket-descriptor")
-    (let ((result (%primitive 'os-native-handle fd)))
-      (when (< result 0)
-        (signal-os-socket-error result :socket socket :operation "socket-descriptor"))
-      result)))
+  (%with-socket-fd (fd socket "with-socket-descriptor")
+    (funcall function (%native-descriptor fd socket "with-socket-descriptor"))))
+
+(defmacro with-socket-descriptor ((variable socket) &body body)
+  "Evaluate BODY with VARIABLE bound to the operating system's descriptor for
+SOCKET, an integer: the file descriptor on POSIX, the SOCKET handle on Windows.
+Use it to call the system's socket functions through MISER-FFI. The descriptor
+stays open and is not reused until BODY exits, even if SOCKET is closed or
+becomes garbage meanwhile: SOCKET-CLOSE then shuts the connection down and the
+descriptor is closed on exit. SOCKET still owns the descriptor: do not close
+it, and do not use it after BODY exits. Restore whatever BODY changed, such as
+non-blocking mode, before using SOCKET through MISER-SOCKET again. Signal
+SOCKET-ERROR if SOCKET is closed. For a use that does not fit a lexical scope,
+see ACQUIRE-SOCKET-DESCRIPTOR."
+  `(%call-with-socket-descriptor (lambda (,variable) ,@body) ,socket))
+
+(defun acquire-socket-descriptor (socket)
+  "Return the operating system's descriptor for SOCKET, as
+WITH-SOCKET-DESCRIPTOR binds it, and hold it until a matching
+RELEASE-SOCKET-DESCRIPTOR. Use the pair where the descriptor is registered
+with an event loop in one place and removed in another. While it is held the
+descriptor stays open and is not reused, even if SOCKET is closed or becomes
+garbage: SOCKET-CLOSE shuts the connection down, which wakes a poller, and the
+descriptor is closed by the last release. Each call needs its own release.
+Signal SOCKET-ERROR if SOCKET is closed."
+  (%check-socket socket)
+  (let* ((handle (%socket-handle socket))
+         (fd (%acquire-fd socket "acquire-socket-descriptor"))
+         (held nil))
+    (unwind-protect
+         (let ((descriptor (%native-descriptor fd socket "acquire-socket-descriptor")))
+           (with-lock (*pinned-handles-lock*)
+             (when (= (%handle-pins handle) 0)
+               (push handle *pinned-handles*))
+             (setf (%handle-pins handle) (+ (%handle-pins handle) 1)))
+           (setq held t)
+           descriptor)
+      (unless held
+        (%release-fd handle)))))
+
+(defun release-socket-descriptor (socket)
+  "Release one hold that ACQUIRE-SOCKET-DESCRIPTOR took on the descriptor of
+SOCKET and return NIL. Stop all foreign use of the descriptor first. SOCKET
+may already be closed: the last release then closes the descriptor. Signal
+SOCKET-ERROR if SOCKET has no hold to release."
+  (%check-socket socket)
+  (let ((handle (%socket-handle socket))
+        (held nil))
+    (with-lock (*pinned-handles-lock*)
+      (when (> (%handle-pins handle) 0)
+        (setq held t)
+        (setf (%handle-pins handle) (- (%handle-pins handle) 1))
+        (when (= (%handle-pins handle) 0)
+          (setq *pinned-handles* (delete handle *pinned-handles* :test #'eq)))))
+    (unless held
+      (%invalid-argument-error
+       "release-socket-descriptor"
+       (format nil "~S has no acquired descriptor to release." socket)
+       socket))
+    (%release-fd handle)
+    nil))
 
 (defun socket-local-address (socket)
   "Return the local IP address (as a 4- or 16-byte u8-vector) and local port
