@@ -237,6 +237,7 @@ for deviations from the standard and known issues.
 | `MISER-TERM` | ASDF system `miser-term` | [Terminal](#terminal) raw mode, dimensions, timed raw input with resize notification, and Unicode display widths |
 | `MISER-FFI` | ASDF system `miser-ffi` | [Foreign function interface](#foreign-function-interface), memory, shared libraries, calls, and callbacks |
 | `MISER-PROF` | ASDF system `miser-prof` | [Statistical profiling](#statistical-profiling) |
+| `MISER-DEFLATE` | ASDF system `miser-deflate` | [DEFLATE, zlib, and gzip compression](#compression) |
 
 These packages and `COMMON-LISP` are locked.
 
@@ -258,6 +259,38 @@ update it. Bind it to `#p""` to follow the process's current directory.
 On Windows, you can use file paths of 260 characters or more without
 changing system settings. Windows still limits individual names in a path
 and the paths used to change directories, start programs, or load libraries.
+
+### Compression
+
+`miser-deflate:deflate` compresses data and `miser-deflate:inflate`
+decompresses it. Both accept an octet vector or read a binary input stream
+to EOF. By default they return a new octet vector.
+
+All three formats use DEFLATE. Choose `:format` to match the file or
+protocol, and use the same setting in both directions.
+
+| `:format` | Use it for |
+|---|---|
+| `:raw` (default) | Bare DEFLATE data, as used inside ZIP entries (not whole `.zip` files). |
+| `:zlib` | HTTP responses with `Content-Encoding: deflate` and other data in zlib format. |
+| `:gzip` | `.gz` files and HTTP responses with `Content-Encoding: gzip`. |
+
+To process a large file without holding it all in memory, pass a binary
+output stream as `:destination`. Both functions leave your streams open.
+
+```lisp
+(require "miser-deflate")
+
+(with-open-file (in "notes.txt.gz" :element-type '(unsigned-byte 8))
+  (with-open-file (out "notes.txt" :direction ':output :element-type '(unsigned-byte 8))
+    (miser-deflate:inflate in :format ':gzip :destination out)))
+```
+
+You can also pass an octet vector as `:destination`. It must be large
+enough for the result. Both functions return the supplied destination and
+the number of octets written. To limit the total size of decompressed data,
+pass `:max-output-size` in octets to `inflate`. If an error occurs, discard
+any output already written.
 
 ### Subprocesses
 
@@ -339,12 +372,28 @@ port the operating system assigned:
 `miser-socket:tcp-accept` returns a socket with a character stream
 attached by default. Use `miser-socket:socket-stream` to get the stream.
 
-`miser-socket:socket-descriptor` returns the operating system's
-descriptor for a socket: the file descriptor on POSIX, the `SOCKET`
-handle on Windows. Use it to register the socket with an event loop
-or to call system socket functions through `miser-ffi`. The socket
-still owns the descriptor: do not close it, and do not use it after
-the socket is closed.
+`miser-socket:with-socket-descriptor` binds the operating system's
+descriptor for a socket during its body: the file descriptor on POSIX,
+the `SOCKET` handle on Windows. Use it to call system socket functions
+through `miser-ffi`:
+
+```lisp
+(miser-socket:with-socket-descriptor (fd socket)
+  (use-descriptor fd))
+```
+
+The descriptor stays open and is not reused until the body exits, even
+if the socket is closed meanwhile: `socket-close` then shuts the
+connection down and the descriptor is closed on exit. The socket still
+owns the descriptor: do not close it, and restore whatever the body
+changed, such as non-blocking mode, before using the socket through
+`miser-socket` again.
+
+An event loop registers a descriptor in one place and removes it in
+another. For that, `miser-socket:acquire-socket-descriptor` returns
+the descriptor and holds it, with the same guarantee, until a matching
+`miser-socket:release-socket-descriptor`. Stop polling before the
+release.
 
 ### Terminal
 

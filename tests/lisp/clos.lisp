@@ -904,6 +904,20 @@
           (check (= n (slot-value p 'x)))
           (check (not (slot-boundp p 'spare)))))))
 
+  (deftest constructor-symbol-initargs
+    (defclass two-names () ((local :initarg name) (public :initarg :name)))
+    (flet ((new (name) (make-instance 'two-names ':name 'shared 'name name)))
+      (dotimes (i 4)
+        (let ((object (new i)))
+          (check (eql i (slot-value object 'local)))
+          (check (eq 'shared (slot-value object 'public)))))
+      ;; A collection during the measurement would count unused region space.
+      (miser-ext:gc)
+      (let ((before (miser-ext:get-bytes-consed)))
+        (dotimes (i 200) (new i))
+        ;; A warm call needs only the instance and its slots, not initarg lists.
+        (check (< (- (miser-ext:get-bytes-consed) before) 16384)))))
+
   (deftest constructor-method-changes
     (defclass ticket () ((value :initarg :value)))
     (flet ((new () (make-instance 'ticket :value 7)))
