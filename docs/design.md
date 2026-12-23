@@ -2,7 +2,7 @@
 
 Miser is a self-hosting implementation of ANSI Common Lisp. Its compiler
 targets a single bytecode register machine, favoring code density and
-portability over execution speed. Compiling Lisp requires no executable
+portability over execution speed. Generating bytecode requires no executable
 memory.
 
 An executable consists of two parts:
@@ -60,6 +60,13 @@ in consecutive slots just above the new frame header. These become the
 callee's first registers without copying. Every word on the register
 stack is tagged, including the frame headers, so the collector needs
 no stack maps.
+
+On x86-64 and ARM64 the [JIT](../src/vm/jit.c) normally compiles hot
+loops and function bodies from the same bytecode. Native code uses the
+same tagged frames and bytecode return offsets. If a guard fails, the
+interpreter resumes at the original instruction with its inputs intact.
+The VM never saves native code in a tape or world, so a world can move
+between VMs [with and without a JIT](manual.md#just-in-time-compilation).
 
 A tail call reuses the caller's frame regardless of the callee's identity
 or arity. The frame must stay live if the caller still has a dynamic

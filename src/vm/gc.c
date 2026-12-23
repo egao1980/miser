@@ -918,6 +918,9 @@ static void collect(struct thread *th, int trim)
      * tracing all such chains before clearing any weak references. */
     process_ephemerons();
     died = clear_weak();
+#ifdef MISER_JIT
+    jit_sweep(0);
+#endif
     if (gc.image_marks) {
         scan_cards();
     }

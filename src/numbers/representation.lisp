@@ -107,8 +107,13 @@ when both have rational components."
 
 (defun i-divide (a b)
   "Return the integer quotient and remainder of A divided by B."
-  (let ((pair (prim:%primitive 'integer-truncate a b)))
-    (values (car pair) (cdr pair))))
+  ;; Avoid a temporary pair in GCD and ratio reduction. Leave zero and
+  ;; the possible overflow of MOST-NEGATIVE-FIXNUM / -1 to the primitive.
+  (cond ((and (prim:%typep a ':fixnum) (prim:%typep b ':fixnum)
+              (not (eql b 0)) (not (eql b -1)))
+         (values (prim:%quotient a b) (rem a b)))
+        (t (let ((pair (prim:%primitive 'integer-truncate a b)))
+             (values (car pair) (cdr pair))))))
 
 (defun i-ash (a count)
   "Shift an integer without invoking generic arithmetic."

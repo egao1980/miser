@@ -6,7 +6,7 @@ rem   build.bat [msvc^|clang-cl] [static^|ucrt] subset NAME-OR-FILE [--strip]
 rem
 rem build\miser-vm.exe is the bare VM; release-world also builds the release
 rem world, build\miser.mir, and release the miser executable, build\miser.exe,
-rem the bare VM with the release world in it.
+rem the bare VM with the release world in it. Set JIT=0 to omit SLJIT.
 rem
 rem Run from a Visual Studio developer command prompt, or let this
 rem script find vcvars64.bat with vswhere.
@@ -15,8 +15,9 @@ setlocal enabledelayedexpansion
 set TOOL=%1
 if "%TOOL%"=="" set TOOL=msvc
 
-if /i "%VSCMD_ARG_TGT_ARCH%"=="x86" (
-  set ARCH=x86
+if defined VSCMD_ARG_TGT_ARCH (
+  set ARCH=%VSCMD_ARG_TGT_ARCH%
+  if /i "!ARCH!"=="amd64" set ARCH=x64
 ) else if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
   set ARCH=arm64
 ) else (
@@ -39,12 +40,13 @@ if errorlevel 1 (
   )
 )
 
+set CFLAGS=/nologo /std:c11 /O2 /MT
 if /i "%TOOL%"=="msvc" (
   set CC=cl
-  set FLAGS=/nologo /std:c11 /experimental:c11atomics /W4 /WX /O2 /MT
+  set FLAGS=%CFLAGS% /experimental:c11atomics /W4 /WX
 ) else if /i "%TOOL%"=="clang-cl" (
   set CC=clang-cl
-  set FLAGS=/nologo /std:c11 /O2 /MT /W4 /WX /clang:-pedantic-errors
+  set FLAGS=%CFLAGS% /W4 /WX /clang:-pedantic-errors
 ) else (
   echo build.bat: unknown toolchain %TOOL%
   exit /b 1
@@ -122,6 +124,18 @@ for %%f in (src\vm\*.c) do (
 set TEST_SRC=
 for %%f in (tests\vm\*.c) do set TEST_SRC=!TEST_SRC! %%f
 
+if not defined JIT (
+  set JIT=0
+  if /i "%ARCH%"=="x64" set JIT=1
+  if /i "%ARCH%"=="arm64" set JIT=1
+)
+if "%JIT%"=="1" (
+  call :sljit || exit /b 1
+) else if not "%JIT%"=="0" (
+  echo build.bat: JIT must be 0 or 1 1>&2
+  exit /b 1
+)
+
 %CC% %FLAGS% /Fobuild\ /Fe:build\miser-vm.exe %VM_SRC% %LIBS% %LINKFLAGS% || exit /b 1
 
 if /i "%2"=="subset" (
@@ -160,4 +174,30 @@ if /i "%2"=="release" (
   build\miser-vm.exe build\miser.mir tools\build-module.lisp build\modules\miser-deflate.tape modules\miser-deflate.lisp || exit /b 1
   copy /y modules\miser-*.asd build\modules\ >nul || exit /b 1
 )
+exit /b 0
+
+:sljit
+if /i not "%ARCH%"=="x64" if /i not "%ARCH%"=="arm64" (
+  echo build.bat: the JIT requires x64 or ARM64 1>&2
+  exit /b 1
+)
+for /f "eol=# delims=" %%v in (tools\sljit.mk) do set "%%v"
+if not defined SLJIT_DIR (
+  set "SLJIT_DIR=build\sljit-%SLJIT_REV%"
+  if not exist "!SLJIT_DIR!\sljit_src\sljitLir.c" (
+    curl.exe -fsSL --retry 3 -o build\sljit.tar.gz https://codeload.github.com/zherczeg/sljit/tar.gz/%SLJIT_REV% || exit /b 1
+    powershell.exe -NoProfile -NonInteractive -Command "if ((Get-FileHash -LiteralPath 'build\sljit.tar.gz' -Algorithm SHA256).Hash -ne $env:SLJIT_SHA256) { throw 'SLJIT checksum mismatch' }" || exit /b 1
+    tar.exe -xzf build\sljit.tar.gz -C build sljit-%SLJIT_REV%/sljit_src sljit-%SLJIT_REV%/LICENSE || exit /b 1
+  )
+)
+set "SRC=%SLJIT_DIR%\sljit_src"
+set SLJIT_FLAGS=%SLJIT_FLAGS% -DSLJIT_WX_EXECUTABLE_ALLOCATOR=1
+%CC% %CFLAGS% %SLJIT_FLAGS% /c /Fobuild\sljit.obj "%SRC%\sljitLir.c" || exit /b 1
+set FLAGS=%FLAGS% /DMISER_JIT %SLJIT_FLAGS%
+if /i "%TOOL%"=="msvc" (
+  set FLAGS=!FLAGS! /external:I"%SRC%" /external:W0
+) else (
+  set FLAGS=!FLAGS! /imsvc"%SRC%"
+)
+set LIBS=build\sljit.obj %LIBS%
 exit /b 0

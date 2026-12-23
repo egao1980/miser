@@ -1,11 +1,11 @@
 # Makefile -- Convenience targets for POSIX systems (GNU make).
 #
-# The VM builds with one compiler command. Override CC, CFLAGS, LDFLAGS,
-# or LIBS on the command line, for example:
+# Override CC, CFLAGS, LDFLAGS, or LIBS on the command line, for example:
 #
 #   make CC=clang
 #   make CC=musl-gcc LDFLAGS=-static      # fully static Linux build (FFI=0)
 #   make FFI=0                            # without libffi (fixed signature table)
+#   make JIT=0                            # interpreter only, without SLJIT
 
 CC      ?= cc
 EMCC    ?= emcc
@@ -17,8 +17,7 @@ SBCL    ?= sbcl
 # MISER_VERSION, from the command line or the environment, as in
 # make MISER_VERSION=0.1.0 release, or else dev, a development build. The
 # commands that build the world read it from the environment, to which make
-# passes it. build/version records it, so that changing it rebuilds what
-# reports it.
+# passes it. build/vm-config records it and the choice of JIT.
 ifneq ($(MISER_VERSION),)
 STRICT  += -DMISER_VERSION='"$(MISER_VERSION)"'
 endif
@@ -89,20 +88,53 @@ endif
 build/miser-placeholder: | build
 	printf 'No world is here.' > $@
 
-.PHONY: FORCE
-build/version: FORCE | build
-	@printf '%s\n' '$(MISER_VERSION)' | cmp -s - $@ || printf '%s\n' '$(MISER_VERSION)' > $@
+# Probe the compiler target, not the build machine (in particular, -m32).
+JIT_ARCH := $(shell $(CC) $(CFLAGS) -dM -E -x c /dev/null | \
+	awk '$$2 == "__SIZEOF_POINTER__" { bytes = $$3 } \
+	     $$2 == "__x86_64__" { arch = "x64" } \
+	     $$2 == "__aarch64__" { arch = "arm64" } \
+	     END { if (bytes == 8) print arch }')
+JIT ?= $(if $(JIT_ARCH),1,0)
+ifeq ($(JIT),1)
+ifeq ($(JIT_ARCH),)
+$(error JIT=1 requires a 64-bit x86-64 or ARM64 target)
+endif
+include tools/sljit.mk
+SLJIT_DIR ?= build/sljit-$(SLJIT_REV)
+# On Apple silicon use SLJIT's MAP_JIT allocator and per-thread write protection.
+ifneq ($(UNAME_S)-$(JIT_ARCH),Darwin-arm64)
+SLJIT_FLAGS += -DSLJIT_WX_EXECUTABLE_ALLOCATOR=1
+endif
+JIT_FLAGS := -DMISER_JIT -isystem $(SLJIT_DIR)/sljit_src $(SLJIT_FLAGS)
+JIT_OBJ := build/sljit.o
 
-build/miser-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
-	$(CC) $(STRICT) $(CFLAGS) -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
+build/sljit-$(SLJIT_REV)/sljit_src/sljitLir.c: | build
+	curl -fsSL --retry 3 -o build/sljit.tar.gz https://codeload.github.com/zherczeg/sljit/tar.gz/$(SLJIT_REV)
+	@printf '%s  %s\n' '$(SLJIT_SHA256)' build/sljit.tar.gz | \
+	    if command -v sha256sum >/dev/null; then sha256sum -c -; else shasum -a 256 -c -; fi
+	tar -xzf build/sljit.tar.gz -C build sljit-$(SLJIT_REV)/sljit_src sljit-$(SLJIT_REV)/LICENSE
+
+build/sljit.o: $(SLJIT_DIR)/sljit_src/sljitLir.c Makefile tools/sljit.mk build/vm-config | build
+	$(CC) $(CFLAGS) $(SLJIT_FLAGS) -c $< -o $@
+else ifneq ($(JIT),0)
+$(error JIT must be 0 or 1)
+endif
+
+.PHONY: FORCE
+build/vm-config: FORCE | build
+	@printf '%s\n' '$(MISER_VERSION)' '$(JIT_ARCH) $(JIT_FLAGS)' > $@.tmp
+	@cmp -s $@.tmp $@ || cp $@.tmp $@
+	@rm -f $@.tmp
+
+build/miser-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/vm-config $(JIT_OBJ) | build
+	$(CC) $(STRICT) $(CFLAGS) $(JIT_FLAGS) -o $@ $(VM_SRC) $(JIT_OBJ) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
 
 # The bare VM for Node.js. Use LDFLAGS=-sMEMORY64=1 for wasm64.
 wasm: | build
 	$(EMCC) $(WASM_FLAGS) $(CFLAGS) $(VM_SRC) $(LDFLAGS) -o build/miser.js
 
-# The VM that records which objects of its image a session uses, for the
-# layout of the release world.
-build/miser-profile-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
+# The profiling VMs deliberately interpret every instruction.
+build/miser-profile-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/vm-config | build
 	$(CC) $(STRICT) $(CFLAGS) -DMISER_PROFILE_IMAGE -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
 
 # Count dispatches separately from timings. After make release:
@@ -112,17 +144,17 @@ build/miser-profile-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
 # visits to the interpreter switch on the main thread, including startup.
 # START fills missing history. Direct branches bypass the switch and do
 # not count as dispatches. Use the ordinary VM for timings.
-build/miser-dispatch-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
+build/miser-dispatch-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/vm-config | build
 	$(CC) $(STRICT) $(CFLAGS) -DMISER_PROFILE_DISPATCH -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
 
-build/miser-test: $(LIB_SRC) $(VM_HDR) $(TEST_SRC) $(TEST_HDR) | build
-	$(CC) $(STRICT) $(CFLAGS) -o $@ $(LIB_SRC) $(TEST_SRC) $(LDFLAGS) $(LIBS)
+build/miser-test: $(LIB_SRC) $(VM_HDR) $(TEST_SRC) $(TEST_HDR) build/vm-config $(JIT_OBJ) | build
+	$(CC) $(STRICT) $(CFLAGS) $(JIT_FLAGS) -o $@ $(LIB_SRC) $(TEST_SRC) $(JIT_OBJ) $(LDFLAGS) $(LIBS)
 
 test: build/miser-vm build/miser-test
 	./build/miser-vm --version
 	./build/miser-test
 
-# Time the interpreter's dispatch on a fixnum loop and recursive fib.
+# Time a fixnum loop and recursive fib. Set MISER_JIT=0 to time the interpreter.
 bench: build/miser-test
 	./build/miser-test bench
 
@@ -159,7 +191,7 @@ LISP_SRC := $(wildcard src/*.lisp src/*/*.lisp)
 # that an idle REPL has few pages of the world resident.
 release-world: build/miser.mir
 
-build/miser.mir: build/miser-vm build/miser-profile-vm build/version $(LISP_SRC) tools/build-world.lisp tools/warm-repl.lisp tools/measure-rss.sh tools/relayout.sh
+build/miser.mir: build/miser-vm build/miser-profile-vm $(LISP_SRC) tools/build-world.lisp tools/warm-repl.lisp tools/measure-rss.sh tools/relayout.sh
 	$(SBCL) --script tools/build-world.lisp --release
 	./build/miser-vm build/cold.mir
 ifeq ($(UNAME_S),Linux)

@@ -13,8 +13,9 @@
  * VM's option says otherwise. With --relayout, the VM saves WORLD to
  * OUTPUT without running it, placing the objects used by the session
  * recorded in PROFILE first. When the program calls RUN-WORLD, the VM
- * unloads the world and runs the one it names. Environment variables debug
- * the collector: MISER_GC_STRESS collects at every allocation, and
+ * unloads the world and runs the one it names. MISER_JIT=0 starts the VM
+ * in the interpreter. Environment variables debug the collector:
+ * MISER_GC_STRESS collects at every allocation, and
  * MISER_GC_THRESHOLD=N whenever N bytes have been allocated, both filling
  * the memory they free with garbage; MISER_GC_VERIFY checks the write
  * barrier at each collection, and that OBJECT-REF and its kin stay within

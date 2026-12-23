@@ -49,6 +49,20 @@ for each Lisp and workload, with the same timeout and sample count.
 The [saved results](comparison.tsv) include the versions and platform
 used for the [published chart](comparison.svg).
 
+## JIT microbenchmarks
+
+To compare the [JIT](../../docs/manual.md#just-in-time-compilation) with
+the interpreter, run the [microbenchmarks](../../tools/benchmark.lisp)
+twice with the same JIT-enabled executable from the repository root:
+
+```sh
+MISER_JIT=1 build/miser tools/benchmark.lisp
+MISER_JIT=0 build/miser tools/benchmark.lisp
+```
+
+In the Windows Command Prompt, use `set MISER_JIT=1` or `set MISER_JIT=0`
+before running `build\miser.exe tools\benchmark.lisp`.
+
 ## Executable sizes
 
 ```sh

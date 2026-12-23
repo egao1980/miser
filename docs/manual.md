@@ -326,6 +326,7 @@ for deviations from the standard and known issues.
 | `MISER-SYS` | Built in | Processes, arguments, environment, native file names, cryptographic random bytes, interrupts, and hooks |
 | `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, [type names and specifiers](#type-names-and-specifiers), weak objects, finalizers, hash tables, string/octet encoding, readtable iteration, float modes, [callers and callees](#callers-and-callees), compiler source locations, debugging, GC, tapes, and modules |
 | `MISER-DEBUG` | Built in | [Debugging](#debugging) and stack inspection |
+| `MISER-JIT` | Built in | [Just-in-time compilation](#just-in-time-compilation) controls and diagnostics |
 | `MISER-MOP` | Built in | The CLOS metaobject protocol and Closer MOP utilities |
 | `MISER-GRAY` | ASDF system `miser-gray` | User-defined streams |
 | `MISER-THREAD` | ASDF system `miser-thread` | Native threads, locks, condition variables, semaphores, timeouts, atomic operations, and interrupt deferral |
@@ -674,6 +675,26 @@ On Windows, matching ignores case.
   sources from any working directory.
 
 Both translation lists are cleared when `:source-locations` is stripped.
+
+### Just-in-time compilation
+
+On x86-64 and ARM64, the JIT can compile frequently executed loops and
+functions to native code. Loops that do arithmetic on array elements
+often benefit.
+
+Set `MISER_JIT=0` before starting the program to avoid allocating
+executable memory for Lisp code, for example when delivering a macOS
+application without the JIT entitlement. To omit the JIT altogether,
+build Miser with `JIT=0`.
+
+The `:miser-jit` feature indicates that the running VM **includes** the
+JIT, even when it is disabled.
+
+The `MISER-JIT` package is always present and includes APIs for
+controlling when the JIT is active. In an interpreter-only VM its
+controls have no effect and its queries return `nil`, so programs don't
+need to have `#+miser-jit` conditionals in most circumstances.
+Additionally, world files are identical in JIT and no-JIT builds.
 
 ### Data representation
 
@@ -1065,6 +1086,7 @@ and `(lisp-implementation-version)` report the build version:
 | macOS | `:unix`, `:bsd`, `:darwin` |
 | BSD | `:unix`, `:bsd`, and one of `:freebsd`, `:netbsd`, `:openbsd` |
 | FFI | `:miser-ffi-libraries` (dynamic library loading), `:miser-ffi-full` (arbitrary signatures, `float`, varargs, structs by value, callbacks) |
+| JIT | `:miser-jit` (JIT capability present) |
 
 `:64-bit` describes the Lisp word, not the native pointer. It remains
 present on a 32-bit VM.
@@ -1079,7 +1101,7 @@ resets `y` to zero.
 |---|---|
 | Stripping | Levels 3 and 4 may remove more, but explicit `:keep-` options take precedence. |
 | Experimental features | Stripping level 4 and `miser-exe:define-executable-feature` |
-| Diagnostics | Formats of backtraces, GC logs, and stripping reports |
+| Diagnostics | Formats of backtraces, GC logs, stripping reports and JIT diagnostics |
 | Source locations | Which definitions `miser-ext:definition-source` finds and the positions it reports |
 | Environment | `MISER_GC_` variables except `MISER_GC_VERBOSE` |
 | Bare VM | `miser-vm` options except `--version` and `--control-stack-size` |

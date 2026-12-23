@@ -70,6 +70,34 @@ signals, or NIL if it signals none."
     (check (handler-case (dotimes (i (length a)) (* (aref a i) (aref b i)))
              (type-error (e) (eql 1 (type-error-datum e)))))))
 
+(defun %transform (output input factor offset)
+  (dotimes (i (length input) output)
+    (setf (aref output i) (- offset (* factor (aref input i))))))
+
+(deftest floating-vector-arithmetic
+  ;; Multiplication rounds before subtraction, even between a raw
+  ;; vector load and store. Reuse the same loop for both precisions.
+  (dolist (x '(4097f0 134217729d0))
+    (let* ((type (type-of x))
+           (v (make-array 1024 :element-type type :initial-element x))
+           (offset (* (1- x) (1+ x))))
+      (check (eql (float 0 x) (aref (%transform v v x offset) 1023)))))
+  (let ((v (make-array 1024 :element-type 'single-float :initial-element 1f0)))
+    (setf (aref v 1023) most-positive-single-float)
+    (check (handler-case (progn (%transform v v 2f0 5f0) nil)
+             (floating-point-overflow (e)
+               (equal (arithmetic-error-operands e) (list 2f0 most-positive-single-float)))))
+    (check (= 3f0 (aref v 1022)))
+    (check (= most-positive-single-float (aref v 1023)))
+    (let ((infinity (symbol-value 'miser-ext:single-float-positive-infinity)))
+      (setf (aref v 1023) infinity)
+      (check (handler-case (progn (%transform v v 0f0 5f0) nil)
+               (floating-point-invalid-operation (e)
+                 (equal (arithmetic-error-operands e) (list 0f0 infinity)))))
+      (check (eql infinity (aref v 1023)))
+      (miser-ext:with-float-traps-masked (:invalid)
+        (check (miser-ext:float-nan-p (aref (%transform v v 0f0 5f0) 1023)))))))
+
 (deftest strings-of-mixed-characters
   (let ((string (make-array 5 :element-type 'character :initial-element #\a)))
     (check (stringp string))
@@ -147,6 +175,15 @@ signals, or NIL if it signals none."
     (check (equal (%type-error (lambda () (aref m 0 nil))) '(nil (integer 0 (3)))))
     (check (equal (%type-error (lambda () (setf (aref m 1 1.0) 0))) '(1.0 (integer 0 (3)))))
     (check (equal (%type-error (lambda () (setf (aref m 1 1) 256))) '(256 (unsigned-byte 8))))
+    ;; A bad column on the last iteration must not write into the next
+    ;; row, even when the flattened index is within the data vector.
+    (check (equal (%type-error (lambda ()
+                                 (dotimes (i 1024)
+                                   (setf (aref m 0 (if (= i 1023) 3 0)) 9))))
+                  '(3 (integer 0 (3)))))
+    (check (= 7 (row-major-aref m 3)))
+    (setf (row-major-aref m 0) 7)
+    (check (equal (%type-error (lambda () (row-major-aref m 6))) '(6 (integer 0 (6)))))
     (check (equal (%type-error (lambda () (aref 'not-an-array 0 0))) '(not-an-array array)))
     ;; A wrong number of subscripts is not a type error of one of them.
     (dolist (subscripts '((0) (0 0 0)))

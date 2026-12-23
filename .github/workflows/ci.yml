@@ -28,7 +28,7 @@ jobs:
           retention-days: 3
 
   posix:
-    name: ${{ matrix.os }} ${{ matrix.cc }}${{ matrix.i386 && ' i386' || '' }}${{ matrix.static && ' static' || '' }}${{ matrix.no_ffi && ' no-ffi' || '' }}
+    name: ${{ matrix.os }} ${{ matrix.cc }}${{ matrix.i386 && ' i386' || '' }}${{ matrix.static && ' static' || '' }}${{ matrix.no_ffi && ' no-ffi' || '' }}${{ matrix.no_jit && ' no-jit' || '' }}
     needs: world
     runs-on: ${{ matrix.os }}
     strategy:
@@ -38,10 +38,12 @@ jobs:
           - { os: ubuntu-latest, cc: gcc, vm: linux-x64-glibc }
           - { os: ubuntu-latest, cc: gcc, i386: true }
           - { os: ubuntu-latest, cc: gcc, no_ffi: true }
+          - { os: ubuntu-latest, cc: gcc, no_jit: true }
           - { os: ubuntu-latest, cc: clang }
           - { os: ubuntu-latest, cc: musl-gcc, static: true }
           - { os: ubuntu-24.04-arm, cc: gcc, vm: linux-arm64-glibc }
           - { os: macos-latest, cc: clang, vm: macos-arm64 }
+          - { os: macos-latest, cc: clang, no_jit: true }
     steps:
       - uses: actions/checkout@v4
       - name: Install musl
@@ -58,6 +60,9 @@ jobs:
           sudo apt-get install -y gcc-multilib libffi-dev:i386 sbcl
           echo 'CFLAGS=-O2 -m32 -msse2 -mfpmath=sse' >> "$GITHUB_ENV"
           echo 'PKG_CONFIG_LIBDIR=/usr/lib/i386-linux-gnu/pkgconfig' >> "$GITHUB_ENV"
+      - name: Select the interpreter-only build
+        if: matrix.no_jit
+        run: echo 'JIT=0' >> "$GITHUB_ENV"
       - name: Build and test
         run: make test CC=${{ matrix.cc }} ${{ matrix.static && 'LDFLAGS=-static' || '' }} ${{ matrix.no_ffi && 'FFI=0' || '' }}
       - name: C runtime baseline
@@ -68,6 +73,9 @@ jobs:
           path: build
       - name: The miser executable and a saved executable
         run: sh tools/check-executables.sh
+      - name: Check that the executable has no JIT
+        if: matrix.no_jit
+        run: ./build/miser -e "(assert (not (member ':miser-jit *features*)))"
       - name: Lisp tests with i386 libffi
         if: matrix.i386
         run: make test-lisp CC=gcc
@@ -93,9 +101,9 @@ jobs:
           codesign --verify --strict --verbose=2 build/miser build/hello
           codesign --display --verbose=2 build/hello
           cp build/hello build/hello-resigned
-          codesign --force --sign - build/hello-resigned
+          codesign --force --sign - --options runtime build/hello-resigned
           codesign --verify --strict build/hello-resigned
-          test "$(./build/hello-resigned)" = "Hello, world!"
+          test "$(MISER_JIT=0 ./build/hello-resigned)" = "Hello, world!"
       - name: Stripped executables
         if: runner.os == 'Linux'
         run: |
@@ -158,7 +166,7 @@ jobs:
             -e '(assert (equal *pair* (cons most-positive-fixnum (ash 1 100))))'
 
   windows:
-    name: ${{ matrix.os }} ${{ matrix.tool }}${{ matrix.crt == 'ucrt' && ' system UCRT' || '' }}
+    name: ${{ matrix.os }} ${{ matrix.tool }}${{ matrix.crt == 'ucrt' && ' system UCRT' || '' }}${{ matrix.no_jit && ' no-jit' || '' }}
     needs: world
     runs-on: ${{ matrix.os }}
     strategy:
@@ -166,6 +174,7 @@ jobs:
       matrix:
         include:
           - { os: windows-latest, tool: msvc, triplet: x64-windows-static, crt: static, vm: windows-x64-static }
+          - { os: windows-latest, tool: msvc, triplet: x64-windows-static, crt: static, no_jit: true }
           - { os: windows-latest, tool: msvc, triplet: x64-windows-static, crt: ucrt }
           - { os: windows-latest, tool: clang-cl, triplet: x64-windows-static, crt: static }
           - { os: windows-latest, tool: clang-cl, triplet: x64-windows-static, crt: ucrt }
@@ -176,6 +185,10 @@ jobs:
       - name: Install static libffi
         shell: cmd
         run: '"%VCPKG_INSTALLATION_ROOT%\vcpkg.exe" install libffi:${{ matrix.triplet }}'
+      - name: Select the interpreter-only build
+        if: matrix.no_jit
+        shell: bash
+        run: echo 'JIT=0' >> "$GITHUB_ENV"
       - name: Build and test
         shell: cmd
         env:
@@ -188,6 +201,10 @@ jobs:
       - name: The miser executable and a saved executable
         shell: bash
         run: sh tools/check-executables.sh
+      - name: Check that the executable has no JIT
+        if: matrix.no_jit
+        shell: bash
+        run: ./build/miser.exe -e "(assert (not (member ':miser-jit *features*)))"
       - name: Check Windows runtime imports
         shell: pwsh
         run: |
@@ -305,8 +322,15 @@ jobs:
           make release
           test "$(printf '(progn (defun square (x) (* x x)) (+ (square 6) 6))\n' | ./build/miser)" = 42
           test "$(printf '(+ 1 2)\n' | ./build/miser-vm build/miser.mir)" = 3
-      - name: Lisp tests on the VM
+          ./build/miser -e '(assert (miser-jit:jit-enabled-p))'
+          MISER_JIT=0 ./build/miser -e "(assert (member ':miser-jit *features*))" -e '(assert (not (miser-jit:jit-enabled-p)))'
+      - name: Lisp tests with the default VM
         run: make test-lisp
+      - name: Run the same worlds on an interpreter-only VM
+        run: |
+          make JIT=0 build/miser-vm
+          ./build/miser-vm build/miser.mir -e "(assert (not (member ':miser-jit *features*)))"
+          ./build/miser-vm --control-stack-size 16 build/test.mir
       - name: Stripped worlds and executables
         run: make test-stripping
       - name: Implementation subsets and tape compatibility

@@ -25,8 +25,7 @@ license, comes with no warranty, and lives at
 | `modules/miser-*.tape`, `modules/miser-*.asd` | Miser's on-demand extensions and their ASDF system definitions. |
 | `@VMFILE@` | The bare virtual machine, which runs the world that its command line names. |
 | `toolkit/cl.mir` | The world inside `@MISER@`, as a file of its own. |
-| `LICENSE` | Miser's license, MIT. |
-| `modules/asdf-LICENSE` | ASDF's license, MIT, from its source. |
+| `NOTICES` | Copyright notices and license terms for Miser and its dependencies. |
 
 ## Running Miser
 
@@ -52,7 +51,13 @@ directory on your `PATH`:
 A program finds its arguments with `(miser-sys:program-arguments)`. The file
 can be Lisp source, a compiled tape, or a saved world.
 
+The VM normally compiles hot bytecode to native code. Set `MISER_JIT=0`
+before starting Miser to use the interpreter, or use `miser-jit:disable-jit`
+and `miser-jit:enable-jit` at run time.
+
 `miser-exe:save-executable` bundles the program with the running VM.
+Include `NOTICES` when redistributing Miser, the VM, or a saved executable,
+even if you disable the JIT at run time.
 Build on the target platform. This example strips unused code at level 3:
 
 ```lisp

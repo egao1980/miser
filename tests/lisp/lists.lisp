@@ -46,6 +46,16 @@
   (check (equal (set-difference '(1 2 3) '(2)) '(1 3)))
   (check (subsetp '(1 2) '(2 1 3))))
 
+(deftest changing-search-callbacks
+  (let* ((item (list 'needle))
+         (tail (list item))
+         (items (nconc (make-list 1024 :initial-element '(other)) tail)))
+    (check (eq tail (member item items :test #'eq)))
+    (check (null (member (copy-list item) items :test #'eq)))
+    (check (eq tail (member (copy-list item) items :test #'equal)))
+    (check (eq tail (member 'needle items :key #'car :test #'eq)))
+    (check (eq tail (member '(other) items :test-not #'equal)))))
+
 (deftest mapping
   (check (equal (mapcar '1+ '(1 2 3)) '(2 3 4)))
   (check (equal (mapcar '+ '(1 2) '(10 20 30)) '(11 22)))

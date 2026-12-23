@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/arrays/access
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/arrays/storage)
+  #+miser (:import-from #:miser-internal/kernel/objects #:mark-specialization)
   (:documentation
    "Access to the elements of arrays (CLHS 15): AREF, ROW-MAJOR-AREF,
 ARRAY-ROW-MAJOR-INDEX, ARRAY-IN-BOUNDS-P, SVREF, SCHAR, CHAR, BIT, and SBIT, and
@@ -101,6 +102,12 @@ subscripts separately: an invalid column could otherwise index another row."
   (multiple-value-bind (data index) (%rank-2-data array row column)
     (%set-aref1 data index new-element)))
 
+;; A single opcode describes the vector access after both axis checks.
+#+miser
+(mark-specialization #'%aref-2 '#(#.(miser-internal/layout:opcode 'miser-internal/layout::aref1)))
+#+miser
+(mark-specialization #'%set-aref-2 '#(#.(miser-internal/layout:opcode 'miser-internal/layout::set-aref1)))
+
 #+miser
 (define-compiler-macro aref (&whole form &rest arguments)
   (if (= (length arguments) 3) (cons '%aref-2 arguments) form))
@@ -109,17 +116,28 @@ subscripts separately: an invalid column could otherwise index another row."
 (define-compiler-macro (setf aref) (&whole form &rest arguments)
   (if (= (length arguments) 4) (cons '%set-aref-2 arguments) form))
 
+(declaim (inline %row-major-vector))
+(defun %row-major-vector (array index)
+  ;; An undisplaced array owns a data vector of exactly its total size.
+  ;; Leave invalid indices to the ordinary row-major error path.
+  (cond ((%typep array ':vector) array)
+        ((and (header-p array) (not (integerp (header-displacement array))))
+         (let ((data (header-data array)))
+           (and data (integerp index) (<= 0 index) (< index (%header-info data)) data)))))
+
 (defun row-major-aref (array index)
   "Return the element of ARRAY at INDEX in row-major order."
-  (cond ((vectorp array) (%aref1 array index))
-        (t (%check-row-major-index array index)
-           (%row-major-ref array index))))
+  (let ((vector (%row-major-vector array index)))
+    (cond (vector (%aref1 vector index))
+          (t (%check-row-major-index array index)
+             (%row-major-ref array index)))))
 
 (defun (setf row-major-aref) (new-element array index)
   "Store NEW-ELEMENT in ARRAY at INDEX in row-major order."
-  (cond ((vectorp array) (%set-aref1 array index new-element))
-        (t (%check-row-major-index array index)
-           (%row-major-set new-element array index))))
+  (let ((vector (%row-major-vector array index)))
+    (cond (vector (%set-aref1 vector index new-element))
+          (t (%check-row-major-index array index)
+             (%row-major-set new-element array index)))))
 
 (defun %check-type (object type predicate)
   (unless (funcall predicate object)

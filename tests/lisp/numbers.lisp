@@ -63,6 +63,16 @@
   (check (= (prim:%quotient most-negative-fixnum -1) (- most-negative-fixnum)))
   (check (= (* (- most-negative-fixnum) -1) most-negative-fixnum)))
 
+(deftest fixnum-division
+  (ext:gc)
+  (let ((before (ext:get-bytes-consed))
+        (sum 0))
+    (dotimes (i 2048)
+      (multiple-value-bind (q r) (rep:i-divide (- i) 3)
+        (incf sum (+ (* q 3) r))))
+    (check (= sum (- (truncate (* 2048 2047) 2))))
+    (check (< (- (ext:get-bytes-consed) before) 16384))))
+
 (deftest rational-arithmetic-and-comparisons
   (check (= (+ (/ 1 3) (/ 1 6)) (/ 1 2)))
   (check (= (- (/ 7 11) (/ 2 11) (/ 3 11)) (/ 2 11)))
@@ -128,6 +138,41 @@
   (let ((a (complex 4097f0 4096f0)))
     (check (eql (realpart (* a (complex 4097f0 4098f0))) 0f0))
     (check (eql (realpart (* a (complex 4097d0 4098d0))) 1d0))))
+
+(deftest complex-double-products
+  ;; Each product rounds before subtraction. Contracting the final
+  ;; multiply and subtract would leave 1 instead of 0 in the real part.
+  (let ((v (make-array 2048 :initial-element #c(134217729d0 134217728d0)))
+        (factor #c(134217729d0 134217730d0)))
+    (setf (aref v 2046) #c(-0d0 -0d0)
+          (aref v 2047) #c(1d200 0d0))
+    (dotimes (i (length v))
+      (setf (aref v i) (* (aref v i) factor)))
+    (check (eql (realpart (aref v 2045)) 0d0))
+    (check (eql (aref v 2046) #c(0d0 -0d0)))
+    (check (eql (aref v 2047) (complex (* 1d200 134217729d0) (* 1d200 134217730d0))))))
+
+(defun %repeated-product (a b)
+  (let ((result nil))
+    (dotimes (i 1024 result)
+      (setq result (* a b)))))
+
+(deftest complex-dispatch-bindings
+  (let ((a #c(1d0 2d0)) (b #c(3d0 5d0)))
+    (check (eql (%repeated-product a b) #c(-7d0 11d0)))
+    (ext:without-package-locks
+      (dolist (name '(miser-internal/numbers/arithmetic:multiply2
+                      miser-internal/numbers/arithmetic::%binary
+                      miser-internal/numbers/arithmetic::%complex-op))
+        (let ((original (symbol-function name)))
+          (unwind-protect
+               (progn
+                 (setf (symbol-function name) (lambda (&rest args)
+                                                (declare (ignore args))
+                                                'replacement))
+                 (check (eq (%repeated-product a b) 'replacement)))
+            (setf (symbol-function name) original)))
+        (check (eql (%repeated-product a b) #c(-7d0 11d0)))))))
 
 (deftest floating-magnitudes
   (check (eql (abs (complex -0d0 -0d0)) 0d0))

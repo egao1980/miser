@@ -93,6 +93,11 @@ int main(int argc, char **argv)
         vm_free();
         return 0;
     }
+#ifdef MISER_JIT
+    /* Native cases check entry counts. Only the benchmark above should
+     * inherit the caller's choice of execution mode. */
+    CHECK(os_setenv("MISER_JIT", NULL) == 0);
+#endif
     for (i = 0; i < sizeof TESTS / sizeof TESTS[0]; i++) {
         int result = TESTS[i].run();
 
