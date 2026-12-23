@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/kernel/hash-tables
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/kernel/defstruct #:layout-of #:layout-name #:layout-length #:find-layout)
+  (:import-from #:miser-internal/kernel/objects #:pathname-key-length)
   (:import-from #:miser-internal/conditions/types #:conditionp)
   (:import-from #:miser-internal/kernel/symbols
                 #:name-hash #:*pending-documented-symbols* #:*documented-symbol-recorder*)
@@ -354,7 +355,7 @@ elements of ARRAY, and return the hash and true if one depends on an address."
         ((and (%typep object ':structure) (pathnamep object))
          (let ((hash 37)
                (address nil))
-           (dotimes (i (layout-length (layout-of object)) (values hash address))
+           (dotimes (i (pathname-key-length (layout-of object)) (values hash address))
              (multiple-value-bind (slot-hash slot-address)
                  (%equal-hash (%object-ref-x object (+ i 2)) (- depth 1))
                (setq hash (%mix hash slot-hash)
@@ -965,7 +966,7 @@ deep."
                (t (%mix (%sxhash (car object) (- depth 1)) (%sxhash (cdr object) (- depth 1))))))
         ((and (%typep object ':structure) (pathnamep object))
          (let ((hash 37))
-           (dotimes (i (layout-length (layout-of object)) hash)
+           (dotimes (i (pathname-key-length (layout-of object)) hash)
              (setq hash (%mix hash (%sxhash (%object-ref-x object (+ i 2)) (- depth 1)))))))
         (t (multiple-value-bind (hash address) (%equal-hash object depth)
              (cond (address (%identity-hash object))

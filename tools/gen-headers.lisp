@@ -162,7 +162,7 @@ Run as: sbcl --non-interactive --no-userinit --load src/layout.lisp --load tools
 (defparameter *operand-letters*
   '((layout::reg . #\r) (layout::reg16 . #\R) (layout::regs4 . #\d) (layout::const . #\k)
     (layout::const16 . #\K) (layout::count . #\n) (layout::count16 . #\N) (layout::imm8 . #\i)
-    (layout::jump16 . #\j) (layout::jump32 . #\J) (layout::class . #\c)
+    (layout::jump8 . #\j) (layout::jump32 . #\J) (layout::class . #\c)
     (layout::widetag . #\w) (layout::prim . #\p))
   "The letter that stands for each operand kind in an opcode's format string.")
 
@@ -179,7 +179,7 @@ Run as: sbcl --non-interactive --no-userinit --load src/layout.lisp --load tools
 (defun %write-opcodes-header (stream)
   (format stream "~A~%~%#ifndef MISER_OPCODES_H~%#define MISER_OPCODES_H~%~%" *banner*)
   (%c-comment stream
-              "Operand letters: r register, R wide register, d packed register pair, k constant, K wide constant, n count, N wide count, i signed byte, j 16-bit jump, J 32-bit jump, c type class, w widetag, p primitive.")
+              "Operand letters: r register, R wide register, d packed register pair, k constant, K wide constant, n count, N wide count, i signed byte, j 8-bit jump, J 32-bit jump, c type class, w widetag, p primitive.")
   (dolist (entry layout:*opcodes*)
     (%define stream (format nil "MISER_OP_~A" (%c-name (first entry)))
              (layout:opcode (first entry)) (third entry)))

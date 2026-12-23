@@ -41,8 +41,8 @@ signals an error if the definition violates a package lock, or NIL. The
 package system sets it.")
 
 (defvar *source-tracking-policy* t
-  "Controls whether COMPILE-FILE, LOAD, and EVAL record source file and
-position metadata for definitions.
+  "Controls whether COMPILE-FILE, COMPILE-AND-LOAD-STRING, LOAD, and EVAL
+record source name and position metadata for definitions.
 
   T           Always record source locations, regardless of DEBUG quality.
   (DEBUG n)   Record only when the effective DEBUG quality is at least n (0..3).
@@ -58,10 +58,10 @@ saving a world or executable, strip :SOURCE-LOCATIONS (level 1 or higher, or
 :KEEP-SOURCE-LOCATIONS NIL).")
 
 (defvar *source-file* nil
-  "The name of the source file being compiled or loaded, or NIL.")
+  "The name of the source being compiled or loaded, or NIL.")
 
 (defvar *source-position* nil
-  "The file position of the form being compiled or loaded, or NIL.")
+  "The position of the form being compiled or loaded, or NIL.")
 
 (defvar *definition-sources-enabled* t
   "True while definition source metadata is active. Stripping sets it to NIL

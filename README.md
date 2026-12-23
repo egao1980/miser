@@ -4,12 +4,11 @@
   <img alt="Discord" src="https://img.shields.io/discord/888196168067199046?logo=discord" />
 </a>
 
-Miser is an economical 64-bit implementation of the full ANSI Common Lisp standard. The compiler,
+Miser is an economical implementation of the full ANSI Common Lisp standard. The compiler,
 standard library, and runtime need nothing beyond the operating system's standard C library, and occupy
-about 3 MB of disk and 3 MB of memory.
+just a few MB of disk and memory.
 
-Except for a small bytecode virtual machine written in ISO C11, Miser is written in Common Lisp. It
-is self-hosting, and can be bootstrapped with major open-source Lisp compilers. Miser compiles
+Except for a bytecode virtual machine written in ISO C11, Miser is written in Common Lisp. It compiles
 Lisp programs to a compact, portable bytecode. Miser is suited for applications that benefit from
 compact disk or memory usage, portability, or non-executable memory.
 
@@ -18,24 +17,11 @@ with no warranty.
 
 ## How it compares
 
-Release builds on Linux x86-64, December 2026: Miser 0.1.0, SBCL 2.6.11,
-Clozure CL 1.14, CLISP 2.49.95, and ECL 24.5.10.
+Executable sizes and launch times:
 
-|                                          | Miser  | SBCL    | CCL     | CLISP  | ECL             |
-|------------------------------------------|-------:|--------:|--------:|-------:|----------------:|
-| Size on disk (executable + image)        | 3.1 MB | 36.4 MB | 26.0 MB | 6.4 MB | 4.0 MB + shared libraries |
-| "Hello, world" executable                | 3.1 MB (1.1 MB stripped) | 36.5 MB (12.0 MB compressed) | 26.0 MB | 6.4 MB | 0.05 MB + 4.0 MB libecl |
-| [Idle REPL (RSS)](tools/measure-rss.sh)  | 3.4 MB | 16.0 MB | 16.8 MB | 9.4 MB | 12.7 MB        |
-| After [warm-up](tools/warm-repl.lisp)    | 3.9 MB | 30.3 MB | 25.1 MB | 9.8 MB | 12.8 MB        |
-| Compiling Alexandria                     | 0.23 s | 0.32 s  | 0.22 s  | 0.23 s | 6.8 s (via C)   |
-| Compiling CL-PPCRE                       | 0.53 s | 0.78 s  | 0.40 s  | 0.51 s | 9.5 s (via C)   |
+![Standalone executable sizes and launch times, ranked smallest to largest for each program](tests/bench/sizes.svg)
 
-Disk sizes exclude shared system libraries; RSS includes their resident
-pages. "Stripped" means [level 3](docs/manual.md#stripping). Miser's static
-`-musl` build is 3.2 MB including libc, idles in 1.3 MB, and produces a
-1.2 MB stripped "hello, world".
-
-The [application benchmarks](tests/bench) use Miser `b6153b4` on Linux
+The [application benchmarks](tests/bench) use Miser `f6572ce` on Linux
 x86-64 under WSL2. The [results](tests/bench/comparison.tsv) are medians
 of three runs. Bold numbers mark the lowest values.
 
@@ -60,49 +46,53 @@ separate Visual C++ Redistributable. To build from source, see [Building](#build
 miser [OPTION...] [FILE [ARGUMENT...]]
 ```
 
-`miser` is one file, which holds its own world. With no arguments, it runs
-the REPL. FILE is a Lisp source file, a tape, or a world, which Miser runs
-with the ARGUMENTs and exits; a script can start with `#!/usr/bin/env miser`.
+With no arguments, `miser` runs
+the REPL. `FILE` is a Lisp source file, a tape, or a world, which Miser runs
+with the `ARGUMENT`s and exits. A script can start with `#!/usr/bin/env miser`.
 
 | Option | Meaning |
 |---|---|
-| `-e FORM`, `--eval FORM` | Evaluate FORM. |
-| `-l FILE`, `--load FILE` | Load FILE. |
-| `-i`, `--interactive` | Run the REPL after the other options and FILE. |
+| `-e FORM`, `--eval FORM` | Evaluate `FORM`. |
+| `-l FILE`, `--load FILE` | Load `FILE`. |
+| `-i`, `--interactive` | Run the REPL after the other options and `FILE`. |
 | `-h`, `--help`, `--version` | Print usage or the version and exit. |
 | `--` | End the options. |
 
-`-e` and `-l` run in order, before FILE. A session that runs the REPL loads
+`-e` and `-l` run in order, before `FILE`. A session that runs the REPL loads
 the file that `MISER_PRELOAD` names first, and has the debugger; otherwise an
-unhandled error prints a backtrace and exits with status 1. See
+unhandled error prints a backtrace and exits with status `1`. See
 [Running Miser](docs/manual.md#running-miser) for details.
 
 `(miser-exe:save-the-world "app")` saves the running world as `app.mir`,
 which `miser app.mir` starts, and the program goes on; with `:exit t`, it
-exits. `miser-exe:save-executable` makes a standalone program, stripped of
-what it doesn't need at a level from 0 to 4:
+exits.
+
+`miser-exe:save-executable` makes a standalone program, stripped of
+what it doesn't need at a level from 0 (nothing stripped) to 4 (maximally stripped):
 
 ```lisp
 (defun main () (write-line "Hello, world!"))
 (miser-exe:save-executable "hello" :toplevel 'main :level 3)
 ```
 
-The executable includes a copy of the running VM. Build it on the target
-platform. You can sign it with `signtool` on Windows or `codesign` on
-macOS, where Miser signs it ad hoc. On Linux you can use `strip`.
+Built executables can be signed with `signtool` on Windows or `codesign` on
+macOS. On Linux you can use `strip`.
 
 ## Beyond ANSI
 
 [docs/manual.md](docs/manual.md) describes the extensions, making programs,
 and performance.
 
-- `MISER-EXE`: saving worlds and executables, stripped of what a program doesn't need;
+- `MISER-EXE`: saving worlds and executables with stripping/tree-shaking;
   save hooks.
 - `MISER-EXT`: package locks and package-local
   nicknames; weak pointers, weak vectors, and weak hash tables; finalizers;
   user-defined hash table tests; IEEE float bits,
   infinities, and traps; debugger hooks and backtraces;
   module providers for `require`.
+- `MISER-SYS`: the command line and program arguments, environment variables,
+  the current directory and native file names, running programs, exiting,
+  startup and exit hooks, and interrupts.
 - `MISER-DEBUG`: [stack inspection, evaluation in a frame, stepping, and
   breakpoints](docs/manual.md#debugging).
 - `MISER-THREAD`: threads, mutexes, condition variables, semaphores, timeouts,
@@ -110,39 +100,46 @@ and performance.
 - `MISER-MOP`: the metaobject protocol.
 - `MISER-GRAY`: Gray streams.
 - `MISER-SOCKET`: [TCP and UDP sockets](docs/manual.md#sockets) and DNS.
-- `MISER-DEFLATE`: [DEFLATE, zlib, and gzip compression](docs/manual.md#compression) in Common Lisp.
+- `MISER-DEFLATE`: [DEFLATE, zlib, and gzip compression](docs/manual.md#compression).
 - `MISER-PROF`: [statistical profiling](docs/manual.md#statistical-profiling).
 - `MISER-FFI`: foreign pointers, memory, shared libraries, calls, structs by value, and callbacks.
-- `MISER-SYS`: the command line and program arguments, environment variables,
-  the current directory and native file names, running programs, exiting,
-  startup and exit hooks, and interrupts.
 - ASDF, and the libraries in `tools/libraries.lisp`.
 
 ## Building
 
-Miser needs SBCL (or Clozure CL) to bootstrap and a C11 compiler.
+### Conventional 64-bit builds
+
+Miser needs a host Lisp compiler (SBCL, CCL, and Miser itself tested)
+ to bootstrap, and a C11 compiler.
 
 ```sh
 make release                   # build/miser, which holds build/miser.mir
 build/miser
 ```
 
-On Windows, with Visual Studio:
+On Windows, with Visual Studio (with `clang-cl` or `msvc`):
 
 ```bat
-build.bat clang-cl release   &rem or msvc
+build.bat clang-cl release
 build\miser.exe
 ```
 
 Windows builds default to `static`. For the system UCRT, use
 `build.bat msvc ucrt release` or `build.bat clang-cl ucrt release`.
-Both choices write the same output paths. Executables saved by Miser
-inherit the running VM's linkage; `.mir` files work with either VM.
+Executables saved by Miser inherit the running VM's linkage.
 
 `build/miser` is the only file required. To use the [optional modules](docs/manual.md#extensions),
 keep the `build/modules` directory next to it. The build also produces the
 bare VM, `build/miser-vm`, for running a world directly:
-`miser-vm [--control-stack-size MEGABYTES] WORLD [ARGUMENT...]`.
+
+```
+miser-vm [--control-stack-size MEGABYTES] WORLD [ARGUMENT...]
+```
+
+`miser` is self-contained, so neither the modules nor `miser-vm` are strictly
+required.
+
+### Implementation subsets
 
 The normal release is **Miser Complete**. For **Miser MicroCL**, the
 smallest [implementation subset](docs/manual.md#implementation-subsets)
@@ -156,7 +153,51 @@ A build reports the version `dev` unless the environment variable
 `set MISER_VERSION=0.1.0` before `build.bat`; the VM and the world must be
 built with the same one.
 
-### Testing
+### 32-bit builds
+
+Miser supports 32-bit builds without changing any data layouts or
+the portability of world files.
+
+> [!IMPORTANT]
+> 32-bit builds are **experimental**. The VM uses 32-bit native pointers,
+> but Lisp words remain 64 bits wide and object layouts are unchanged.
+> The 32-bit and 64-bit VMs from the same release can load each other's
+> worlds and tapes.
+
+Builds require a little-endian target.
+
+For example, on x86-64 Linux with GCC multilib and 32-bit libffi installed,
+run this from the repository root with an empty `build/` directory:
+
+```sh
+make CFLAGS="-O2 -m32 -msse2 -mfpmath=sse" release
+build/miser -e '(print (machine-type))'
+```
+
+Pass `FFI=0` to build without libffi. When cross-compiling, build just
+`build/miser-vm` with the target compiler and copy `build/miser.mir` from
+a native `make release-world` of the same sources.
+
+### WebAssembly
+
+Miser can be built with `wasm32` or `wasm64`.
+
+To run the bare VM under Node.js, build the world natively and the VM
+with Emscripten (tested with Emscripten 4.0.20 and Node.js 26):
+
+```sh
+make release-world
+make wasm
+node build/miser.js build/miser.mir -e '(print (+ 20 22))'
+```
+
+`make wasm` builds wasm32 by default. For wasm64, use
+`make wasm LDFLAGS=-sMEMORY64=1` and pass `--control-stack-size 16` before
+the world name. WebAssembly allocates the entire stack reservation up
+front and cannot return individual pages to the host. Both builds are
+single-threaded and use Node's filesystem directly, not a browser's.
+
+## Testing
 
 `make test` runs the C VM tests. With SBCL installed, `make test-lisp`
 runs the Lisp tests, `make test-xc` the cross-compiler tests, and
@@ -175,20 +216,3 @@ sbcl --script tests\subsets\run.lisp
 
 Run the [ANSI conformance suite](docs/ansi.md) with `make ansi-test` or
 `build.bat clang-cl ansi-test` on Windows.
-
-### WebAssembly
-
-To run the bare VM under Node.js with WebAssembly memory64 (tested with
-Emscripten 4.0.20 and Node.js 26), build the world natively first. Miser
-requires 64-bit pointers, so Emscripten's default wasm32 target won't work.
-
-```sh
-make release-world
-emcc -O2 -std=c11 -DMISER_NO_FFI -sMEMORY64=1 -sALLOW_MEMORY_GROWTH \
-    -sSTACK_SIZE=2MB -sNODERAWFS src/vm/*.c -o build/miser.js
-node build/miser.js --control-stack-size 16 build/miser.mir -e '(print (+ 20 22))'
-```
-
-This single-threaded build uses Node's filesystem directly. The smaller
-Lisp stack matters because WebAssembly allocates the entire reservation
-up front and cannot return individual pages to the host.

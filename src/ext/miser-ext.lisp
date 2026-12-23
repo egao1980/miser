@@ -14,6 +14,9 @@
    #:get-floating-point-modes
    #:set-floating-point-modes
    #:with-float-traps-masked
+   #:with-compilation-policy
+   #:compile-and-load-string
+   #:macroexpand-all
    #:concatenate-tapes
    #:invalid-tape
    #:abi-fingerprint
@@ -62,7 +65,11 @@
    #:hash-table-weakness
    #:hash-table-synchronized-p
    #:with-locked-hash-table
+   #:type-name-p
+   #:type-specifier-p
    #:function-lambda-list
+   #:function-callees
+   #:who-calls
    #:definition-source
    #:compiler-source-location
    #:*source-tracking-policy*
@@ -77,11 +84,13 @@
    #:defglobal
    #:symbol-global-value)
   (:documentation
-   "Miser's general extensions: global variables (DEFGLOBAL), concatenating
-tapes, the debugger hook and switches, backtraces, the SIMPLE- condition types
-of Miser's own errors and the errors of external formats, package locks,
+   "Miser's general extensions: global variables (DEFGLOBAL), compilation policy,
+compiling strings, recursive macro expansion, concatenating tapes, the
+debugger hook and switches, backtraces, the SIMPLE- condition types of
+Miser's own errors and the errors of external formats, package locks,
 package-local nicknames, weak objects, finalization, garbage collection, and
 hash table extensions, IEEE float bits and constants, per-thread float traps,
-the lambda lists of functions, definition source locations and path
-translations, and how REQUIRE finds modules. MISER-EXE saves worlds and
-executables, and MISER-SYS holds the hooks of starting and exiting."))
+type names and specifiers, function lambda lists, callers and callees,
+definition source locations and path translations, and how REQUIRE finds
+modules. MISER-EXE saves worlds and executables, and MISER-SYS holds the
+hooks of starting and exiting."))

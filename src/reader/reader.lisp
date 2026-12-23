@@ -3,7 +3,7 @@
   (:import-from #:miser-internal/kernel/defstruct #:structure-constructor)
   (:import-from #:miser-internal/kernel/character-names #:name-code)
   (:import-from #:miser-ext #:simple-reader-error #:map-readtable)
-  (:export #:*source-positions* #:*source-stream* #:*form-position*)
+  (:export #:*source-positions* #:*source-stream* #:*form-position* #:whitespace-char-p)
   (:documentation
    "The Lisp reader (CLHS chapter 2).
 
@@ -73,6 +73,10 @@ a readtable copies a few small vectors, since programs copy readtables often."
           (t (let ((entry (%other-entry char readtable)))
                (cond (entry (car entry))
                      (t ':constituent)))))))
+
+(defun whitespace-char-p (char)
+  "True if CHAR has whitespace syntax in the current readtable."
+  (eq (%syntax char) ':whitespace))
 
 (declaim (inline %char-syntax))
 (defun %char-syntax (char syntax)

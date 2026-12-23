@@ -78,7 +78,7 @@ int test_array_elements(void)
         {MISER_WIDETAG_U32_VECTOR, 0, 4294967295},
         {MISER_WIDETAG_S32_VECTOR, -2147483647 - 1, 2147483647},
     };
-    value v, w, big, header, plane, x, args[4], result;
+    value v, w, big, header, plane, x, args[5], result;
     size_t k;
 
     test_vm_init(&th, 1 << 20);
@@ -158,6 +158,11 @@ int test_array_elements(void)
     args[2] = FIX(5), args[3] = FIX(3);
     CHECK(fill_vector(&th, args, &result) == MISER_TRAP_INDEX_OUT_OF_BOUNDS &&
           th.trap_args[1] == FIX(5) && th.trap_args[2] == FIX(4));
+
+    v = make(MISER_WIDETAG_BIT_VECTOR, 8);
+    args[0] = FIX(15), args[1] = args[2] = args[3] = v, args[4] = FIX((INT64_C(1) << 32) + 5);
+    CHECK(bit_boole(&th, args, &result) == MISER_TRAP_INDEX_OUT_OF_BOUNDS &&
+          th.trap_args[1] == args[4] && th.trap_args[2] == FIX(8));
     test_vm_free(&th);
     return 0;
 }

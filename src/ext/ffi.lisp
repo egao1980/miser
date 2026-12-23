@@ -57,7 +57,7 @@ and C callbacks."))
 (in-package #:miser-internal/ext/ffi)
 
 ;;;; VM constants and runtime ABI info
-;;; These numeric codes match the FOREIGN-TYPE- and FFI-CAP- constants in src/layout.lisp.
+;;; These codes match the foreign types in src/layout.lisp and FFI-INFO in src/vm/ffi.c.
 
 (defconstant +type-u8+ 0)
 (defconstant +type-s8+ 1)
@@ -73,14 +73,16 @@ and C callbacks."))
 (defconstant +type-void+ 11)
 
 (defconstant +cap-libffi+ 1)
+(defconstant +cap-pointer-32+ 4)
+(defconstant +cap-align-int64-4+ 8)
+(defconstant +cap-align-double-4+ 16)
 
 (defparameter *type-names*
   #(:uint8 :int8 :uint16 :int16 :uint32 :int32 :uint64 :int64 :float :double :pointer :void)
   "The keyword name of each VM foreign type code.")
 
-(defparameter *type-sizes*
-  #(1 1 2 2 4 4 8 8 4 8 8 0)
-  "The size (and alignment) in bytes of each VM foreign type code.")
+(defvar *type-sizes* nil "Size in bytes by VM foreign type code.")
+(defvar *type-alignments* nil "Alignment in bytes by VM foreign type code.")
 
 (defvar *ffi-caps* 0 "Cached VM FFI capability bitmask from FFI-INFO.")
 (defvar *long-bytes* 8 "Cached sizeof(long) on the running VM.")
@@ -89,8 +91,14 @@ and C callbacks."))
 
 (defun %refresh-ffi-info ()
   "Query FFI-INFO from the running VM and cache its capability and ABI fields."
-  (let ((info (prim:%primitive 'ffi-info)))
-    (setq *ffi-caps* (svref info 0)
+  (let* ((info (prim:%primitive 'ffi-info))
+         (caps (svref info 0))
+         (pointer (if (logtest caps +cap-pointer-32+) 4 8))
+         (int64 (if (logtest caps +cap-align-int64-4+) 4 8))
+         (double (if (logtest caps +cap-align-double-4+) 4 8)))
+    (setq *ffi-caps* caps
+          *type-sizes* (vector 1 1 2 2 4 4 8 8 4 8 pointer 0)
+          *type-alignments* (vector 1 1 2 2 4 4 int64 int64 4 double pointer 0)
           *long-bytes* (svref info 1)
           *wchar-bytes* (svref info 2)
           *char-signed-p* (not (zerop (svref info 3))))))
@@ -143,10 +151,10 @@ supported by this VM build."))
       "Return the error message of CONDITION, a FOREIGN-LIBRARY-ERROR.")
 
 (deftype foreign-pointer ()
-  "A raw 64-bit native memory address. Saved worlds zero every foreign pointer's address."
+  "A native memory address. Saved worlds zero every foreign pointer's address."
   '(satisfies foreign-pointer-p))
 (setf (documentation 'foreign-pointer 'type)
-      "A raw 64-bit native memory address. Saved worlds zero every foreign pointer's address.")
+      "A native memory address. Saved worlds zero every foreign pointer's address.")
 
 (defun %foreign-value-error (value type-code)
   (let ((type (if (and (integerp type-code) (<= 0 type-code (1- (length *type-names*))))
@@ -172,8 +180,11 @@ supported by this VM build."))
                 ((:int16 :short) +type-s16+)
                 ((:uint32 :unsigned-int) +type-u32+)
                 ((:int32 :int) +type-s32+)
-                ((:uint64 :unsigned-long-long :size-t :uintptr-t) +type-u64+)
-                ((:int64 :long-long :ssize-t :intptr-t :ptrdiff-t) +type-s64+)
+                ((:uint64 :unsigned-long-long) +type-u64+)
+                ((:int64 :long-long) +type-s64+)
+                ((:size-t :uintptr-t) (if (logtest *ffi-caps* +cap-pointer-32+) +type-u32+ +type-u64+))
+                ((:ssize-t :intptr-t :ptrdiff-t)
+                 (if (logtest *ffi-caps* +cap-pointer-32+) +type-s32+ +type-s64+))
                 ((:long) (if (= *long-bytes* 8) +type-s64+ +type-s32+))
                 ((:unsigned-long) (if (= *long-bytes* 8) +type-u64+ +type-u32+))
                 ((:wchar-t) (if (= *wchar-bytes* 2) +type-u16+ +type-u32+))
@@ -196,8 +207,8 @@ supported by this VM build."))
   "Return (values SIZE ALIGNMENT) in bytes for TYPE, which may be a scalar
 keyword, (:STRUCT field-type...), or (:ARRAY element-type count)."
   (cond ((symbolp type)
-         (let ((size (svref *type-sizes* (%resolve-type type nil))))
-           (values size size)))
+         (let ((code (%resolve-type type nil)))
+           (values (svref *type-sizes* code) (svref *type-alignments* code))))
         ((and (consp type) (eq (first type) ':array))
          (unless (and (list-length type) (= (length type) 3)
                       (integerp (third type)) (> (third type) 0))
@@ -259,11 +270,11 @@ descriptors for (:STRUCT ...)."
   (= (prim:%type-code object) +widetag-foreign-pointer+))
 
 (defun make-foreign-pointer (address)
-  "Return a foreign pointer with the unsigned 64-bit integer ADDRESS."
+  "Return a foreign pointer with the unsigned native-width integer ADDRESS."
   (prim:%primitive 'make-foreign-pointer address))
 
 (defun foreign-pointer-address (pointer)
-  "Return the address of the foreign POINTER as an unsigned 64-bit integer."
+  "Return the address of the foreign POINTER as an unsigned native-width integer."
   (prim:%primitive 'foreign-pointer-address pointer))
 
 (defun null-pointer ()
@@ -284,8 +295,8 @@ descriptors for (:STRUCT ...)."
   (unless (integerp offset)
     (error 'type-error :datum offset :expected-type 'integer))
   (prim:%primitive 'make-foreign-pointer
-                   (logand (+ (prim:%primitive 'foreign-pointer-address pointer) offset)
-                           #xFFFFFFFFFFFFFFFF)))
+                   (ldb (byte (* 8 (foreign-type-size ':pointer)) 0)
+                        (+ (prim:%primitive 'foreign-pointer-address pointer) offset))))
 
 ;;;; Foreign memory and pinning
 

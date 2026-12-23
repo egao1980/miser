@@ -59,7 +59,7 @@ are the 20 most frequent overlapping decoded sequences within templates."))
                   :for arg :in args
                   :for counts := (or (gethash kind operands)
                                      (setf (gethash kind operands) (make-hash-table :test 'equal)))
-                  :for value := (if (member kind '(:jump16 :jump32))
+                  :for value := (if (target:jump-operand-p kind)
                                     (jump-range (- arg pc (target:opcode-size op)))
                                     arg)
                   :do (incf (gethash value counts 0)))))

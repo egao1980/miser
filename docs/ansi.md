@@ -105,10 +105,47 @@ the CLOS metaobject protocol, threads, and the FFI, see the
 
 ## Implementation choices
 
+**Generic function keywords.** As [CLHS 7.6.5](https://www.lispworks.com/documentation/HyperSpec/Body/07_fe.htm)
+specifies, `&key` on the generic function or any method enables keyword
+checking, even if that method is not applicable. Only the generic function
+and the applicable methods contribute keyword names. `&rest` alone
+contributes none. When all applicable methods take `&rest` without `&key`,
+the `program-error` for unrecognized keywords offers an `accept-keywords`
+restart. It passes the original arguments unchanged for this call only.
+To forward arbitrary keywords, use `&rest options &key &allow-other-keys`
+on the forwarding method.
+
 **Handler order.** When a handler declines, Miser tries the next applicable
 handler in the same `handler-bind` before looking outside it. This follows
 the [macro description](https://www.lispworks.com/documentation/HyperSpec/Body/m_handle.htm)
 rather than [CLHS 9.1.4](https://www.lispworks.com/documentation/HyperSpec/Body/09_ad.htm).
+
+**Mixed `loop` termination tests.** [CLHS 6.1.1.5.3](https://www.lispworks.com/documentation/HyperSpec/Body/06_aaec.htm)
+allows multiple tests. Neither it nor [CLHS 6.1.4](https://www.lispworks.com/documentation/HyperSpec/Body/06_ad.htm)
+says which default takes precedence when `thereis` (`nil`) appears with
+`always` or `never` (`t`). Miser signals a `style-warning` at macroexpansion.
+Like SBCL and Clozure CL, it defaults to `t` in either clause order.
+The first of these tests to end the loop still returns immediately, skipping
+`finally`. On normal termination a `return` in `finally` overrides the default.
+
+**Pathname versions.** [CLHS `equal`](https://www.lispworks.com/documentation/HyperSpec/Body/f_equal.htm)
+requires corresponding pathname components to be equivalent. Like SBCL and
+Clozure CL, Miser treats all versions of a physical pathname as equivalent:
+neither POSIX nor Windows namestrings encode a version. `equal`, `equalp`,
+and hashing therefore ignore the version of a physical pathname, even
+`:wild` or a number. Logical pathname versions remain significant.
+
+This does not change `pathname-version` or [the merging rules](https://www.lispworks.com/documentation/HyperSpec/Body/f_merge_.htm).
+For example, `(merge-pathnames "cap/" "/root/")` has version `:newest`
+but is `equal` to `#P"/root/cap/"`, whose version is `nil`. Only `nil`
+can inherit a version in a later merge.
+
+[CLHS `*print-readably*`](https://www.lispworks.com/documentation/HyperSpec/Body/v_pr_rda.htm)
+requires a similar object on reading, and [CLHS 3.2.4.2.2](https://www.lispworks.com/documentation/HyperSpec/Body/03_bdbb.htm)
+defines pathname similarity component by component. A literal reading
+would require preserving the version too. Like SBCL and Clozure CL, Miser
+treats the physical version as insignificant here and prints `#P"/root/cap/"`
+for both pathnames, even when `*print-readably*` is true.
 
 **Structure redefinition.** An incompatible `defstruct` redefinition signals
 a continuable error. The `continue` restart installs a new layout, so existing
@@ -204,9 +241,9 @@ remains an open policy question (`make-sequence.error.15`, `map.error.10`,
   `simple-error` instead of a `type-error` (`read-byte.error.5`,
   `write-byte.error.4`, `clear-input.error.5`, `clear-output.error.3`,
   `finish-output.error.3`, `force-output.error.3`).
-- With a peek type of `t`, `peek-char` skips a fixed set of whitespace
-  characters instead of consulting the current readtable (`peek-char.20`,
-  `peek-char.21`).
+- In the run above, `peek-char` with a peek type of `t` skipped a fixed set
+  of whitespace characters (`peek-char.20`, `peek-char.21`). It now uses
+  the current readtable.
 - On an empty broadcast stream, `fresh-line` returns `t` instead of `nil`
   (`make-broadcast-stream.4`).
 - When the first component of a concatenated stream is exhausted, `listen`
@@ -215,9 +252,10 @@ remains an open policy question (`make-sequence.error.15`, `map.error.10`,
 
 ### Pathnames
 
-Two pathnames in the suite print as `#P""` even with readable printing
-enabled. Neither is `equal` to the pathname obtained by reading it back
-(`pathnames-print-and-read-properly`).
+In the run above, physical pathnames with only a `:wild` or `:newest`
+version printed as `#P""` and were not `equal` to the pathname read back
+(`pathnames-print-and-read-properly`). Miser now ignores physical versions
+in `equal`, as described under [Implementation choices](#implementation-choices).
 
 ### Results the standard permits
 
@@ -225,10 +263,12 @@ enabled. Neither is `equal` to the pathname obtained by reading it back
   `floating-point-underflow`. The CLHS leaves this choice to the
   implementation. The suite flags these tests with a note (`exp.error.8`
   through `exp.error.11`, `expt.error.8` through `expt.error.11`).
-- Given a fixnum and a float, `max` and `min` can return a float even when
-  the comparison selects the fixnum. The CLHS explicitly permits this
-  conversion (`max.2`, `min.2`). The `max` method combination also applies
-  float contagion (`defgeneric-method-combination.max.5`).
+- In the run above, `max` and `min` converted the selected fixnum to a
+  float (`max.2`, `min.2`). This also affected the `max` method combination
+  (`defgeneric-method-combination.max.5`). Miser now returns the selected
+  argument unchanged, even when mixing rationals and floats or different
+  float formats. The [CLHS](https://www.lispworks.com/documentation/HyperSpec/Body/f_max_m.htm)
+  permits either choice.
 - `vector-push-extend` grows a displaced vector to 10 elements where the
   test expects exactly 9. The `extension` argument specifies a minimum
   increase, not an exact one (`vector-push-extend.24`).

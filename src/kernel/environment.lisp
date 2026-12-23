@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/kernel/environment
   (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-ext #:with-compilation-policy)
   (:import-from #:miser-internal/kernel/early-macros
                 #:check-package-lock #:%check-symbol #:%set-property
                 #:*definition-sources-enabled*)
@@ -140,16 +141,39 @@ is currently unbound, publishing atomically only if still unbound."
         ((%property name 'constant) (values (%object-ref name ':symbol ':value) t))
         (t (values nil nil))))
 
+(defun %special-operator-lambda-list (symbol)
+  "Return the nonempty lambda list describing the syntax of the standard
+special operator SYMBOL, or NIL for any other symbol."
+  (case symbol
+    ((block) '(name &rest forms))
+    ((catch) '(tag &body body))
+    ((eval-when) '(situations &rest forms))
+    ((flet labels macrolet) '(definitions &body body))
+    ((function) '(name))
+    ((go) '(tag))
+    ((if) '(test then &optional else))
+    ((let let* symbol-macrolet) '(bindings &body body))
+    ((load-time-value) '(form &optional read-only-p))
+    ((locally) '(&body body))
+    ((multiple-value-call) '(function-form &rest forms))
+    ((multiple-value-prog1) '(first-form &rest forms))
+    ((progn) '(&rest forms))
+    ((progv) '(symbols values &body body))
+    ((quote) '(object))
+    ((return-from) '(name &optional result))
+    ((setq) '(&rest variable-value-pairs))
+    ((tagbody) '(&rest tags-and-forms))
+    ((the) '(value-type form))
+    ((throw) '(tag result))
+    ((unwind-protect) '(protected-form &body cleanup-forms))))
+
 (defun special-operator-p (symbol)
   "True if SYMBOL names a special operator: one of the standard's, or
 NAMED-LAMBDA."
   (unless (symbolp symbol)
     (error 'type-error :datum symbol :expected-type 'symbol))
-  (and (member symbol '(block catch eval-when flet function go if labels let let*
-                        load-time-value locally macrolet multiple-value-call
-                        multiple-value-prog1 progn progv quote return-from setq
-                        symbol-macrolet tagbody the throw unwind-protect named-lambda))
-       t))
+  (or (eq symbol 'named-lambda)
+      (and (%special-operator-lambda-list symbol) t)))
 
 (defun %name-symbol (name)
   "Return the symbol of the function name NAME, a symbol or (setf symbol), and
@@ -301,6 +325,25 @@ file.")
 
 (defun %set-global-policy (policy)
   (setq *policy* policy))
+
+(defun %extend-policy (policy)
+  "Return POLICY followed by the enclosing optimize qualities."
+  (unless (list-length policy)
+    (error "A compilation policy must not be circular."))
+  (let ((type '(cons (member compilation-speed debug safety space speed) (integer 0 3))))
+    (dolist (entry policy)
+      (unless (typep entry type)
+        (error 'type-error :datum entry :expected-type type))))
+  (append policy *policy*))
+
+(defmacro with-compilation-policy ((policy) &body forms)
+  "Evaluate FORMS with the optimize qualities in POLICY in effect for
+compilation, and return their values. POLICY evaluates to an alist of
+(quality . value) pairs, with values from 0 to 3. The first entry for a
+quality wins. Unspecified qualities keep their enclosing values. Even with
+NIL as the policy, optimize proclamations in FORMS end on exit."
+  `(let ((*policy* (%extend-policy ,policy)))
+     ,@forms))
 
 (defun %quality (entry)
   "Return the optimize ENTRY, a quality or (quality value), as (quality . value)."

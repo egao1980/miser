@@ -15,8 +15,11 @@
 
 typedef uint64_t value;
 
-_Static_assert(sizeof(_Atomic value) == sizeof(value) && _Alignof(_Atomic value) == _Alignof(value),
-               "Miser requires atomic words to be laid out as words");
+/* Lisp words are always eight-byte aligned, even on ABIs where C only
+ * aligns uint64_t to four bytes but its atomic counterpart to eight. */
+_Static_assert(sizeof(_Atomic value) == MISER_WORD_BYTES &&
+                   MISER_WORD_BYTES % _Alignof(_Atomic value) == 0,
+               "Miser requires an atomic word to fit in a Lisp word");
 
 /* The program can change a word with COMPARE-AND-SWAP or ATOMIC-ADD while
  * other threads read or write it, so the VM accesses the words of objects
@@ -253,6 +256,13 @@ static inline unsigned header_widetag(value h)
 static inline uint64_t header_info(value h)
 {
     return h >> MISER_HEADER_INFO_SHIFT;
+}
+
+/* Unlike arbitrary header info, an object's length has been checked
+ * to fit in size_t at allocation or image load. */
+static inline size_t header_length(value h)
+{
+    return (size_t)header_info(h);
 }
 
 static inline unsigned header_weakness(value h)

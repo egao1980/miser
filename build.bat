@@ -15,7 +15,9 @@ setlocal enabledelayedexpansion
 set TOOL=%1
 if "%TOOL%"=="" set TOOL=msvc
 
-if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
+if /i "%VSCMD_ARG_TGT_ARCH%"=="x86" (
+  set ARCH=x86
+) else if /i "%PROCESSOR_ARCHITECTURE%"=="ARM64" (
   set ARCH=arm64
 ) else (
   set ARCH=x64
@@ -30,6 +32,8 @@ if errorlevel 1 (
   )
   if /i "!ARCH!"=="arm64" (
     call "!VSDIR!\VC\Auxiliary\Build\vcvarsarm64.bat" >nul
+  ) else if /i "!ARCH!"=="x86" (
+    call "!VSDIR!\VC\Auxiliary\Build\vcvars32.bat" >nul
   ) else (
     call "!VSDIR!\VC\Auxiliary\Build\vcvars64.bat" >nul
   )

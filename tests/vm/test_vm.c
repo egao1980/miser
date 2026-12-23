@@ -85,7 +85,7 @@ static void asm_op(struct assembler *a, int opcode, ...)
     a->code[a->length++] = (unsigned char)opcode;
     for (; *format; format++) {
         int operand = va_arg(ap, int);
-        int bytes = *format == 'J' ? 4 : strchr("RKpj", *format) ? 2 : 1;
+        int bytes = *format == 'J' ? 4 : strchr("RKp", *format) ? 2 : 1;
         int i;
 
         if (*format == 'j' || *format == 'J') {
@@ -131,10 +131,13 @@ static value asm_end(struct assembler *a, unsigned frame_size)
 
     for (i = 0; i < a->nfixups; i++) {
         struct fixup *f = &a->fixups[i];
-        unsigned long offset = (unsigned long)(a->labels[f->label] - (long)f->end);
+        long offset = a->labels[f->label] - (long)f->end;
 
+        if (f->bytes == 1 && (offset < -128 || offset > 127)) {
+            vm_fatal("short branch out of range in test assembler");
+        }
         for (j = 0; j < f->bytes; j++) {
-            a->code[f->at + (size_t)j] = (unsigned char)(offset >> 8 * j);
+            a->code[f->at + (size_t)j] = (unsigned char)((unsigned long)offset >> 8 * j);
         }
     }
     p[MISER_TEMPLATE_NAME] = p[MISER_TEMPLATE_DEBUG_INFO] = vm.nil;
@@ -1100,7 +1103,7 @@ int test_values(void)
     LABEL(back);
     I(JUMP, done);
     LABEL(forward);
-    I(JUMP, back);
+    I(JUMP_W, back);
     LABEL(done);
     I(EXIT_POINT_END, 8); I(UNPROTECT); I(CLEANUP_END, 7); I(UNCATCH); I(UNBIND, 1);
     I(MV_LIST); I(RETURN);
@@ -1313,6 +1316,34 @@ int test_cleanup_depth(void)
     return 0;
 }
 
+/* With no Lisp numeric handlers, only comparisons the VM can do exactly
+ * return a boolean. In particular, don't round the integer to a single. */
+int test_mixed_comparisons(void)
+{
+    struct assembler a;
+    const int64_t limit = INT64_C(1) << 53;
+    value less, equal;
+
+    boot(1 << 20);
+    exit_on_traps();
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LD_LESS, 1, 0); I(RETURN);
+    less = asm_end(&a, 2);
+    CHECK_RESULT(call(less, 2, make_single_float(-1.0f), FIX(0)), vm.t);
+    CHECK_RESULT(call(less, 2, FIX(0), make_double(th, 0x1p-300)), vm.t);
+    CHECK_RESULT(call(less, 2, make_single_float(0x1p24f), FIX(16777217)), vm.t);
+    CHECK_RESULT(call(less, 2, flonum_encode(1.5), make_single_float(1.5f)), vm.nil);
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(NUM_EQ, 0); I(RETURN);
+    equal = asm_end(&a, 2);
+    CHECK_RESULT(call(equal, 2, FIX(limit), flonum_encode(0x1p53)), vm.t);
+    CHECK_RESULT(call(equal, 2, flonum_encode(-0x1p53), FIX(-limit)), vm.t);
+    CHECK(call(equal, 2, FIX(limit + 1), flonum_encode(0x1p53)) == 100 + MISER_TRAP_GENERIC_NUM_EQ);
+    end();
+    return 0;
+}
+
 int test_compact_transfers(void)
 {
     struct assembler a;
@@ -1329,6 +1360,63 @@ int test_compact_transfers(void)
     I(ADD, 0); I(STLD4, 0x11);  /* Store before reading the same register. */
     I(RETURN);
     CHECK_RESULT(call(asm_end(&a, 16), 0), FIX(38));
+    end();
+    return 0;
+}
+
+int test_branch_widths(void)
+{
+    struct assembler a;
+    int wide, i, hit, test;
+    value list, f, unbound = MISER_UNBOUND_MARKER;
+
+    boot(1 << 20);
+    exit_on_traps();
+    list = keep(make_cons(th, FIX(1), vm.nil));
+    for (wide = 0; wide <= 1; wide++) {
+        int loop, done;
+
+        /* The short branches span exactly +127 and -128 bytes. */
+        asm_begin(&a);
+        loop = asm_label(&a);
+        done = asm_label(&a);
+        I(ENTRY_EXACT, 1);
+        LABEL(loop);
+        I(LDA, 0); I(wide ? JUMP_IF_NIL_W : JUMP_IF_NIL, done);
+        for (i = 0; i < (wide ? 256 : 120); i++) {
+            I(NOP);
+        }
+        I(CDR); I(wide ? STORE_JUMP_W : STORE_JUMP, 0, loop);
+        I(LDA_FIXNUM, -1); I(RETURN);
+        LABEL(done);
+        I(LD_RETURN, 0);
+        CHECK_RESULT(call(asm_end(&a, 1), 1, list), vm.nil);
+    }
+
+    /* Fall through all four tests, then take each wide back edge alone
+     * by changing one argument or omitting the optional one. */
+    asm_begin(&a);
+    hit = asm_label(&a);
+    test = asm_label(&a);
+    I(ENTRY, K(descriptor(3, 1, 0, 0, 0, 1, unbound)));
+    I(JUMP_W, test);
+    LABEL(hit);
+    I(LDA_T); I(RETURN);
+    for (i = 0; i < 256; i++) {
+        I(NOP);
+    }
+    LABEL(test);
+    I(LDA, 0); I(JUMP_IF_NOT_NIL_W, hit);
+    I(LDA_T); I(JUMP_IF_EQ_W, 1, hit);
+    I(JUMP_IF_NOT_EQ_W, 2, hit);
+    I(JUMP_IF_UNBOUND_W, 3, hit);
+    I(LDA_NIL); I(RETURN);
+    f = asm_end(&a, 4);
+    CHECK_RESULT(call(f, 4, vm.nil, vm.nil, vm.t, vm.nil), vm.nil);
+    CHECK_RESULT(call(f, 4, vm.t, vm.nil, vm.t, vm.nil), vm.t);
+    CHECK_RESULT(call(f, 4, vm.nil, vm.t, vm.t, vm.nil), vm.t);
+    CHECK_RESULT(call(f, 4, vm.nil, vm.nil, vm.nil, vm.nil), vm.t);
+    CHECK_RESULT(call(f, 3, vm.nil, vm.nil, vm.t), vm.t);
     end();
     return 0;
 }
@@ -1932,6 +2020,15 @@ int test_index_limits(void)
     CHECK_RESULT(call(info, 1, keep(make_cons(th, FIX(1), FIX(2)))), FIX(MISER_CLASS_HEADERED));
     CHECK_RESULT(call(headered, 1, s), vm.t);
     CHECK_RESULT(call(headered, 1, make_character('a')), vm.nil);
+#if SIZE_MAX == UINT32_MAX
+    /* The length fits, but the byte count doesn't. Report it without wrapping. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0); I(RETURN);
+    set_trap_handler(MISER_TRAP_HEAP_EXHAUSTED, asm_end(&a, 1));
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA, 0); I(ALLOCATE_VECTOR, MISER_WIDETAG_SIMPLE_VECTOR); I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(INT64_C(1) << 29)), FIX((INT64_C(1) << 32) + 8));
+#endif
     end();
     return 0;
 }
@@ -2153,7 +2250,8 @@ static void put_le(unsigned char *p, uint64_t word, int bytes)
  * the image file's bytes, and the trailer.
  * Format p makes a plain program; w, e, and m the headers that say where
  * the image is in a PE, ELF, or Mach-O file, which then go on with bytes
- * that stand for a signature, so that the trailer is not at the end. */
+ * that stand for a signature, so that the trailer is not at the end.
+ * W and E use PE32 and ELF32 instead of PE32+ and ELF64. */
 static int embed(const char *program, const char *image, char format)
 {
     size_t n = 0;
@@ -2167,29 +2265,38 @@ static int embed(const char *program, const char *image, char format)
     put_le(trailer + 8, n, 8);
     if (ok && format == 'p') {
         memcpy(h, "not a VM", 8);
-    } else if (ok && format == 'w') {
+    } else if (ok && (format == 'w' || format == 'W')) {
+        unsigned char *optional = h + 64 + 24;
+        unsigned char *directories = optional + (format == 'W' ? 96 : 112);
+
         memcpy(h, "MZ", 2);
         put_le(h + 0x3C, 64, 4);
         memcpy(h + 64, "PE\0\0", 4);
-        put_le(h + 64 + 24, 0x20B, 2);
-        put_le(h + 64 + 24 + 108, 16, 4);
-        put_le(h + 64 + 24 + 144, segment + section, 4);
-        put_le(h + 64 + 24 + 148, 8, 4);
-    } else if (ok && format == 'e') {
-        memcpy(h, "\177ELF\2\1", 6);
-        put_le(h + 0x28, 1024, 8);
-        put_le(h + 0x3A, 64, 2);
-        put_le(h + 0x3C, 3, 2);
-        put_le(h + 0x3E, 1, 2);
+        put_le(optional, format == 'W' ? 0x10B : 0x20B, 2);
+        put_le(directories - 4, 16, 4);
+        put_le(directories + 32, segment + section, 4);
+        put_le(directories + 36, 8, 4);
+    } else if (ok && (format == 'e' || format == 'E')) {
+        int narrow = format == 'E';
+        int width = narrow ? 4 : 8;
+        unsigned stride = narrow ? 40 : 64;
+        unsigned offset = narrow ? 0x10 : 0x18;
+        unsigned char *names = h + 1024 + stride, *note = names + stride;
+
+        memcpy(h, narrow ? "\177ELF\1\1" : "\177ELF\2\1", 6);
+        put_le(h + (narrow ? 0x20 : 0x28), 1024, width);
+        put_le(h + (narrow ? 0x2E : 0x3A), stride, 2);
+        put_le(h + (narrow ? 0x30 : 0x3C), 3, 2);
+        put_le(h + (narrow ? 0x32 : 0x3E), 1, 2);
         memcpy(h + 512, "\0.shstrtab\0.note.miser", 23);
-        put_le(h + 1024 + 64, 1, 4);
-        put_le(h + 1024 + 64 + 4, 3, 4);
-        put_le(h + 1024 + 64 + 0x18, 512, 8);
-        put_le(h + 1024 + 64 + 0x20, 23, 8);
-        put_le(h + 1024 + 128, 11, 4);
-        put_le(h + 1024 + 128 + 4, 7, 4);
-        put_le(h + 1024 + 128 + 0x18, segment, 8);
-        put_le(h + 1024 + 128 + 0x20, section, 8);
+        put_le(names, 1, 4);
+        put_le(names + 4, 3, 4);
+        put_le(names + offset, 512, width);
+        put_le(names + offset + width, 23, width);
+        put_le(note, 11, 4);
+        put_le(note + 4, 7, 4);
+        put_le(note + offset, segment, width);
+        put_le(note + offset + width, section, width);
     } else if (ok && format == 'm') {
         put_le(h, 0xFEEDFACF, 4);
         put_le(h + 16, 1, 4);
@@ -2244,13 +2351,7 @@ static int card_dirty(value *slot)
 /* Load the image at offset start of the file at path, as main does. */
 static int load(const char *path, uint64_t start)
 {
-    long fd = os_open(path, MISER_OPEN_INPUT);
-    int status = image_load(fd, path, start);
-
-    if (fd >= 0) {
-        os_close(fd);
-    }
-    return status;
+    return image_load(os_open(path, MISER_OPEN_INPUT), path, start);
 }
 
 /* Whether loading fails, rather than crashing, for the image of n bytes
@@ -2306,6 +2407,11 @@ static int check_malformed(const char *image, size_t n)
     CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET,
                    (uint64_t)0 - MISER_SEGMENT_ALIGNMENT, 8));
     CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_COLD_BYTES, UINT64_MAX, 8));
+    CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_COLD_BYTES,
+                   h[MISER_IMAGE_HEADER_COLD_BYTES] + (UINT64_C(1) << 32), 8));
+#if PTRDIFF_MAX == INT32_MAX
+    CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_CONTROL_STACK_SIZE, 2048, 8));
+#endif
     CHECK(rejected(image, n, n, WORD_BYTES * (MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_NIL),
                    h[MISER_IMAGE_HEADER_PREFERRED_BASE] + h[MISER_IMAGE_HEADER_OBJECTS_BYTES] + 3,
                    8));
@@ -2317,6 +2423,8 @@ static int check_malformed(const char *image, size_t n)
                    h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_INITIAL_FUNCTION] + WORD_BYTES, 8));
     CHECK(rejected(image, n, n, (size_t)function + WORD_BYTES * MISER_TEMPLATE_BYTECODE_LENGTH,
                    FIX(-3), 8));
+    CHECK(rejected(image, n, n, (size_t)function,
+                   header + (UINT64_C(1) << (32 + MISER_HEADER_INFO_SHIFT)), 8));
     return 0;
 }
 
@@ -2436,6 +2544,21 @@ static int image_checks(void)
     again = slurp(IMAGE_FILE, &m);
     CHECK(saved && again && m == n && memcmp(saved, again, n) == 0);
     free(again);
+    /* Loading takes the descriptor. A Windows delete-on-close file
+     * must stay open through the last use of the mapped cold section. */
+    end();
+    vm_init();
+    fd = os_open_temporary_file();
+    CHECK(fd > 2 && os_write(fd, saved, n) == (long)n);
+    CHECK(image_load(fd, "<file stream>", 0) == 0);
+#ifdef _WIN32
+    CHECK(os_file_size(fd) == (int64_t)n);
+#else
+    CHECK(os_file_size(fd) < 0);
+#endif
+    CHECK(vm.image.cold_bytes == 5 && memcmp(vm.image.cold, "debug", 5) == 0);
+    image_unload();
+    CHECK(os_file_size(fd) < 0);
     for (relocate = 1; relocate >= 0; relocate--) {
         struct assembler a;
 
@@ -2494,7 +2617,9 @@ static int image_checks(void)
     CHECK(!image_embedded(os_open("no-such-file", MISER_OPEN_INPUT), &start));
     CHECK(finds(MOVED_FILE, RESAVED_FILE, 'p'));
     CHECK(finds(MOVED_FILE, RESAVED_FILE, 'w'));
+    CHECK(finds(MOVED_FILE, RESAVED_FILE, 'W'));
     CHECK(finds(MOVED_FILE, RESAVED_FILE, 'e'));
+    CHECK(finds(MOVED_FILE, RESAVED_FILE, 'E'));
     CHECK(finds(MOVED_FILE, RESAVED_FILE, 'm'));
     fd = os_open(PROGRAM_FILE, MISER_OPEN_INPUT);
     CHECK(image_embedded(fd, &start) && start == MISER_SEGMENT_ALIGNMENT);
@@ -2507,7 +2632,7 @@ static int image_checks(void)
         fd = os_open(MOVED_FILE, MISER_OPEN_INPUT);
         CHECK(image_embedded(fd, &start));
     }
-    CHECK(image_load(fd, PROGRAM_FILE, start) == 0 && os_close(fd) == 0);
+    CHECK(image_load(fd, PROGRAM_FILE, start) == 0);
     CHECK(vm.image.control_stack_bytes == (size_t)12 << 20);
     CHECK(thread_init(&the_thread, 1 << 20) == 0);
     th = &the_thread;

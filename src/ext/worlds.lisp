@@ -2,9 +2,14 @@
   (:use #:cl)
   (:import-from #:miser-internal/kernel/primitives #:%primitive #:%exit)
   (:import-from #:miser-internal/pathnames/pathnames #:native-namestring)
+  (:import-from #:miser-internal/streams/composite #:synonym-stream-p)
   (:import-from #:miser-internal/streams/streams #:flush-standard-streams)
+  (:import-from #:miser-internal/streams/fd
+                #:file-stream-p #:file-stream-fd #:fd-open-p #:fd-pathname #:fd-input-p
+                #:fd-output-p #:fd-finish-output #:fd-file-position #:fd-output-buffered-p
+                #:fd-close-action-p #:*stdout* #:*stderr*)
   (:import-from #:miser-internal/kernel/system
-                #:*other-threads-hook* #:*system-init-functions* #:*system-save-functions*)
+                #:*other-threads-hook* #:*pointer-bytes* #:*system-init-functions* #:*system-save-functions*)
   (:import-from #:miser-internal/kernel/hash-tables
                 #:call-deferring-finalizers #:run-pending-finalizers)
   (:import-from #:miser-internal/kernel/repl #:%interact)
@@ -44,9 +49,10 @@ pathname designator: FILE-PATH, with the type mir if it has none."
 
 (defun %check-stack-size (control-stack-size)
   "Return CONTROL-STACK-SIZE, which must be NIL or a number of megabytes."
-  (unless (or (null control-stack-size)
-              (and (integerp control-stack-size) (< 0 control-stack-size (expt 2 20))))
-    (error 'type-error :datum control-stack-size :expected-type '(or null (integer 1 (1048576)))))
+  (let ((limit (if (= *pointer-bytes* 4) 2048 (expt 2 20))))
+    (unless (or (null control-stack-size)
+                (and (integerp control-stack-size) (< 0 control-stack-size limit)))
+      (error 'type-error :datum control-stack-size :expected-type `(or null (integer 1 (,limit))))))
   control-stack-size)
 
 (defun %executable-path ()
@@ -161,8 +167,8 @@ exit with status 0; otherwise return the world's truename, and the program
 goes on. The world starts by setting up the process, which calls *INIT-HOOKS*,
 and then calls TOPLEVEL, a function of no arguments, which runs the REPL by
 default; it exits when TOPLEVEL returns or EXIT is called. Its main thread
-gets a control stack of CONTROL-STACK-SIZE megabytes, or of 224 megabytes if
-that is NIL. Finalizers registered with :DONT-SAVE are not saved.
+gets a control stack of CONTROL-STACK-SIZE megabytes, or the running VM's
+default if that is NIL. Finalizers registered with :DONT-SAVE are not saved.
 
 LEVEL, from 0 to 4, strips the world of what a program may not need first:
 level 1 removes docstrings and source locations; level 2 also the compiler,
@@ -236,19 +242,46 @@ as SAVE-THE-WORLD does."
          :exit t :run-hooks t :control-stack-size (%check-stack-size control-stack-size)
          :runtime (%executable-path)))
 
+(defun %resolve-synonym (object)
+  "Resolve synonym streams without hanging on a cycle."
+  (cond ((not (synonym-stream-p object)) object)
+        (t (let ((slow object)
+                 (fast object))
+             (loop
+               (setq fast (symbol-value (synonym-stream-symbol fast)))
+               (unless (synonym-stream-p fast)
+                 (return fast))
+               (setq fast (symbol-value (synonym-stream-symbol fast)))
+               (unless (synonym-stream-p fast)
+                 (return fast))
+               (setq slow (symbol-value (synonym-stream-symbol slow)))
+               (when (eq slow fast)
+                 (return object)))))))
+
 (defun run-world (file &key arguments control-stack-size)
-  "Replace the running world with the world in FILE, a pathname designator,
-which gets the type mir if it has none and no file has its name, and run its
-program, whose command-line arguments are the strings ARGUMENTS. Its main
+  "Replace the running world with the world in FILE and run its program.
+FILE is a pathname designator or an open, readable file stream such as
+MISER-SYS:OPEN-TEMPORARY-FILE returns. A pathname gets the type mir if it
+has none and no file has its name. A stream must be seekable and not use a
+standard descriptor. Flush its output and use the file from the beginning,
+regardless of position. The VM takes ownership only on success.
+
+The program's command-line arguments are the strings ARGUMENTS. Its main
 thread gets a control stack of CONTROL-STACK-SIZE megabytes, or the size that
 the world records if that is NIL. Never return. Signal WORLD-RUN-ERROR, with
 the program as it was, if other threads run, if a foreign function that
 called Lisp has not returned, or if the VM cannot run the world: if it is not
 a world, is damaged, or was built for another VM. Otherwise call
 *EXIT-HOOKS* and flush the standard streams first, as exiting does."
-  (let ((name (native-namestring (merge-pathnames file)))
-        (arguments (coerce arguments 'simple-vector))
-        (others (and *other-threads-hook* (funcall *other-threads-hook*))))
+  (let* ((resolved (%resolve-synonym file))
+         (open-file (and (file-stream-p resolved) (fd-open-p resolved) resolved))
+         (stream (and open-file (fd-input-p open-file) open-file))
+         (name (cond ((synonym-stream-p resolved) "<cyclic synonym stream>")
+                     ((and open-file (null (fd-pathname open-file))) "<file stream>")
+                     (open-file (native-namestring (fd-pathname open-file)))
+                     (t (native-namestring (merge-pathnames resolved)))))
+         (arguments (coerce arguments 'simple-vector))
+         (others (and *other-threads-hook* (funcall *other-threads-hook*))))
     (%check-stack-size control-stack-size)
     (unless (every 'stringp arguments)
       (error 'type-error :datum arguments :expected-type '(vector string)))
@@ -256,18 +289,57 @@ a world, is damaged, or was built for another VM. Otherwise call
       (error 'world-run-error
              :format-control "The world ~A cannot be run while other threads run: ~S"
              :format-arguments (list name others)))
-    (let ((problem (%primitive 'run-world name arguments control-stack-size nil)))
-      (when problem
-        (error 'world-run-error :format-control "The world ~A cannot be run: ~A"
-                                :format-arguments (list name problem))))
-    (%call-hooks *exit-hooks*)
-    (finish-output *standard-output*)
-    (finish-output *error-output*)
-    (flush-standard-streams)
-    ;; Release the threads that the hooks ran and that have ended.
-    (when *other-threads-hook*
-      (funcall *other-threads-hook*))
-    (error 'world-run-error
-           :format-control "The world ~A cannot be run: ~A"
-           :format-arguments (list name (%primitive 'run-world name arguments
-                                                    control-stack-size t)))))
+    (when (synonym-stream-p resolved)
+      (error 'world-run-error
+             :format-control "The world ~A cannot be resolved."
+             :format-arguments (list name)))
+    (when open-file
+      (when (fd-close-action-p open-file)
+        (error 'world-run-error
+               :format-control "The world ~A must be closed before running ~
+                                to finish replacing its file."
+               :format-arguments (list name)))
+      (unless stream
+        (error 'world-run-error
+               :format-control "The world ~A needs a readable file stream."
+               :format-arguments (list name))))
+    (flet ((try (start)
+             ;; A hook may have written to the file or closed it.
+             (let ((fd (and stream (file-stream-fd stream))))
+               (when stream
+                 (unless (and fd (> fd 2) (fd-file-position stream nil nil))
+                   (error 'world-run-error
+                          :format-control "The world ~A needs an open, seekable file ~
+                                           other than a standard stream."
+                          :format-arguments (list name)))
+                 (when (fd-output-p stream)
+                   (fd-finish-output stream)))
+               (let ((problem (%primitive 'run-world name fd arguments control-stack-size start)))
+                 (when problem
+                   (error 'world-run-error :format-control "The world ~A cannot be run: ~A"
+                                           :format-arguments (list name problem)))))))
+      ;; When no exit hooks are installed and the standard streams are idle
+      ;; file streams, validate and commit in a single VM call.
+      (when (null *exit-hooks*)
+        (let ((std-out (%resolve-synonym *standard-output*))
+              (std-err (%resolve-synonym *error-output*)))
+          (when (and (file-stream-p std-out)
+                     (file-stream-p std-err)
+                     (not (or (fd-output-buffered-p std-out)
+                              (fd-output-buffered-p std-err)
+                              (fd-output-buffered-p *stdout*)
+                              (fd-output-buffered-p *stderr*))))
+            (try t))))
+      (try nil)
+      (%call-hooks *exit-hooks*)
+      (let ((out (%resolve-synonym *standard-output*))
+            (err (%resolve-synonym *error-output*)))
+        (unless (synonym-stream-p out)
+          (finish-output out))
+        (unless (synonym-stream-p err)
+          (finish-output err)))
+      (flush-standard-streams)
+      ;; Release the threads that the hooks ran and that have ended.
+      (when *other-threads-hook*
+        (funcall *other-threads-hook*))
+      (try t))))

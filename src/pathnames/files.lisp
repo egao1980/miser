@@ -8,7 +8,7 @@
                 #:parse-native-namestring #:native-namestring #:wild-component-p)
   (:import-from #:miser-internal/pathnames/wild #:component-match-p)
   (:import-from #:miser-ext #:simple-file-error #:finalize #:cancel-finalization)
-  (:import-from #:miser-sys #:delete-directory #:replace-file)
+  (:import-from #:miser-sys #:open-temporary-file #:delete-directory #:replace-file)
   (:export #:*supersede-in-place*)
   (:documentation
    "Files (chapter 20 of the standard) and OPEN, on the system interface.
@@ -102,7 +102,9 @@ replaces it for :SUPERSEDE."
        (%primitive 'os-delete-file name)))
     ((:rename :rename-and-delete)
      (cond (abort (%primitive 'os-rename-file other name))
-           ((eq action ':rename-and-delete) (%primitive 'os-delete-file other))))
+           ((eq action ':rename-and-delete)
+            (%check (%primitive 'os-delete-file other)
+                    (parse-native-namestring other) "delete"))))
     ((:supersede)
      (let ((result (cond (abort 0)
                          (t (%primitive 'os-replace-file other name)))))
@@ -158,6 +160,45 @@ takes."
          (%primitive 'os-seek fd 0 2))
        (values fd nil name nil)))))
 
+(defun %open-stream (fd direction element-type external-format pathname finish &optional close-action)
+  "Give the stream ownership of FD. Call FINISH, if any, with the abort
+flag on close or with T if making the stream fails."
+  (let ((stream nil))
+    (unwind-protect
+         (let ((new (make-fd-stream
+                     fd :direction direction :element-type element-type
+                        :pathname pathname :external-format external-format
+                        :close-action close-action
+                        :cleanup (lambda (stream abort)
+                                   (cancel-finalization stream)
+                                   (when finish (funcall finish abort))))))
+           (finalize new (lambda () (%primitive 'os-close fd)) :dont-save t)
+           (setq stream new))
+      (unless stream
+        (%primitive 'os-close fd)
+        (when finish (funcall finish t))))))
+
+(defun %check-open-formats (element-type external-format)
+  "Check both formats before opening the file and return the element type
+with :DEFAULT resolved to CHARACTER."
+  (parse-external-format external-format)
+  (when (eq element-type ':default)
+    (setq element-type 'character))
+  (element-format element-type)
+  element-type)
+
+(defun open-temporary-file (&key (element-type 'character) (external-format ':default))
+  "Return a seekable file stream open for input and output, with no Lisp
+pathname. ELEMENT-TYPE and EXTERNAL-FORMAT are as for OPEN, defaulting to
+CHARACTER and :DEFAULT. On POSIX, use TMPDIR or /tmp; on Windows, use the
+system's temporary directory search order. The system reclaims the file
+when the last open handle and mapping are gone."
+  (setq element-type (%check-open-formats element-type external-format))
+  (let ((fd (%primitive 'os-open-temporary-file)))
+    (when (< fd 0)
+      (%file-error nil "Can't open a temporary file: ~A" (%primitive 'os-error-message fd)))
+    (%open-stream fd ':io element-type external-format nil nil)))
+
 (defun open (filespec &key (direction ':input) (element-type 'character)
                         (if-exists nil if-exists-p) (if-does-not-exist nil if-does-not-exist-p)
                         (external-format ':default))
@@ -169,10 +210,7 @@ file goes to a new file, which replaces it, with its permissions, when the
 stream is closed, unless the stream is aborted; for a file that is not a
 regular file, or where no new file can be made beside it, the existing file
 is emptied instead."
-  (parse-external-format external-format)
-  (when (eq element-type ':default)
-    (setq element-type 'character))
-  (element-format element-type)
+  (setq element-type (%check-open-formats element-type external-format))
   (multiple-value-bind (name pathname merged) (%native filespec)
     (let* ((output (member direction '(:output :io)))
            (if-exists (cond (if-exists-p if-exists) (t ':new-version)))
@@ -216,20 +254,10 @@ is emptied instead."
                (let ((stream (make-fd-stream nil :pathname merged)))
                  (close stream)
                  stream))
-              (t (let ((stream nil))
-                   (unwind-protect
-                        (let ((new (make-fd-stream
-                                    fd :direction direction :element-type element-type
-                                       :pathname merged :external-format external-format
-                                       :cleanup (lambda (stream abort)
-                                                  (cancel-finalization stream)
-                                                  (%finish action name other pathname abort)))))
-                          (finalize new (lambda () (%primitive 'os-close fd)) :dont-save t)
-                          (setq stream new))
-                     ;; The descriptor is the stream's only once it is made.
-                     (unless stream
-                       (%primitive 'os-close fd)
-                       (%finish action name other pathname t))))))))))
+              (t (%open-stream fd direction element-type external-format merged
+                               (when action
+                                 (lambda (abort) (%finish action name other pathname abort)))
+                               (and (member action '(:supersede :rename-and-delete)) t))))))))
 
 (defmacro with-open-file ((stream filespec &rest options) &body body)
   "Evaluate BODY with STREAM bound to the stream that OPEN returns for FILESPEC

@@ -23,6 +23,8 @@
    #:fd-read-bytes
    #:fd-listen
    #:fd-input-buffered-p
+   #:fd-output-buffered-p
+   #:fd-close-action-p
    #:fd-clear-input
    #:fd-write-char
    #:fd-write-string
@@ -73,11 +75,11 @@ and by CLOSE."))
                         (:constructor %make-file-stream
                             (fd direction kind bytes signed element-type pathname buffering
                              buffer cleanup codec newline replacement error-handler out-buffer
-                             out-fill-box close-fd owner input-lock))
+                             out-fill-box close-fd owner input-lock close-action))
                         (:copier nil) (:conc-name %file-) (:print-object %print-file-stream))
   fd direction kind bytes signed element-type pathname buffering buffer cleanup
   codec newline replacement error-handler out-buffer out-fill-box close-fd owner input-lock
-  (start 0) (fill 0) (mode nil) (pending '()) (last 0) (saved nil))
+  close-action (start 0) (fill 0) (mode nil) (pending '()) (last 0) (saved nil))
 
 (defun %call-with-input-lock (lock function wait-p)
   ;; Re-entrant, interrupt-safe acquisition: CAS + ownership recording run with
@@ -212,7 +214,7 @@ and SIGNED-BYTE mean bytes."
 
 (defun make-fd-stream (fd &key (direction ':input) (element-type 'character) pathname
                             (buffering ':full) (external-format ':default) cleanup
-                            error-handler duplex (close-fd t) owner)
+                            error-handler duplex (close-fd t) owner close-action)
   "Return a file stream over the descriptor FD, which reads if DIRECTION is
 :INPUT or :IO and writes if it is :OUTPUT or :IO. ELEMENT-TYPE is CHARACTER,
 :DEFAULT for characters and bytes both, or a type of integers. PATHNAME is
@@ -224,7 +226,8 @@ given, OS read/write failures call it with the stream and negative error code.
 If DUPLEX is true, input and output use separate buffers without seeking.
 If CLOSE-FD is false, CLOSE invokes CLEANUP without calling OS-CLOSE itself.
 OWNER, if given, is a 4-element vector #(open-p acquire release claim-close)
-governing shared descriptor lifetime and close serialization."
+governing shared descriptor lifetime and close serialization. CLOSE-ACTION
+marks streams whose normal CLOSE performs a staged filesystem operation."
   (multiple-value-bind (kind bytes signed) (element-format element-type)
     (multiple-value-bind (codec newline replacement) (parse-external-format external-format)
       (let ((size (cond ((eq buffering ':full) 4096) (t 1024))))
@@ -243,7 +246,18 @@ governing shared descriptor lifetime and close serialization."
                            (and duplex (cons 0 nil))
                            close-fd
                            owner
-                           (and duplex (make-lock)))))))
+                           (and duplex (make-lock))
+                           (and close-action t))))))
+
+(defun fd-close-action-p (stream)
+  "True if closing STREAM normally performs a staged filesystem operation."
+  (%file-close-action stream))
+
+(defun fd-output-buffered-p (stream)
+  "True if the file STREAM holds buffered output not yet written."
+  (cond ((%file-out-buffer stream) (> (%out-fill stream) 0))
+        ((eq (%file-mode stream) ':write) (> (%file-fill stream) 0))
+        (t nil)))
 
 (defun file-stream-fd (stream)
   "Return the descriptor of the file STREAM, or NIL if it is closed."
@@ -1039,7 +1053,7 @@ and return true if that could be done."
 (defun %standard-stream (fd direction buffering)
   (%make-file-stream fd direction ':bivalent 1 nil 'character nil buffering
                      (%allocate-vector ':u8-vector 1024) nil ':utf-8 ':lf (code-char #xFFFD)
-                     nil nil nil t nil nil))
+                     nil nil nil t nil nil nil))
 
 (defvar *stdin* (%standard-stream 0 ':input ':full)
   "The file stream of standard input.")

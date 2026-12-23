@@ -39,7 +39,22 @@ nothing refers to but what level 3 makes weak."))
 (defgeneric stripping-shaken::kind (object))
 (defmethod stripping-shaken::kind ((object stripping-shaken::used)) ':used)
 (defmethod stripping-shaken::kind ((object stripping-shaken::unused)) ':unused)
+(defmethod stripping-shaken::kind ((object (eql ':group)))
+  (stripping-shaken::kind ':chained))
+(defmethod stripping-shaken::kind ((object (eql ':chained))) ':chained)
+(defmethod stripping-shaken::kind ((object (eql 1/2))) ':half)
+(defmethod stripping-shaken::kind ((object (eql #\q))) ':char-q)
+(defmethod stripping-shaken::kind ((object (eql ':stripping-unused-eql))) ':unused-eql)
 (defmethod stripping-shaken::kind ((object (eql (make-symbol "UNREACHABLE")))) ':unreachable)
+
+(defgeneric stripping-shaken::pair-kind (object tag))
+(defmethod stripping-shaken::pair-kind ((object stripping-shaken::used) (tag (eql ':group)))
+  ':used-group)
+(defmethod stripping-shaken::pair-kind ((object stripping-shaken::unused) (tag (eql ':group)))
+  ':unused-group)
+(defmethod stripping-shaken::pair-kind ((object stripping-shaken::used)
+                                        (tag (eql ':stripping-unused-eql)))
+  ':used-unused)
 (define-condition stripping-shaken::unused-condition (error) ())
 (defclass stripping-shaken::unprinted () ())
 (set-pprint-dispatch 'stripping-shaken::unprinted
@@ -179,17 +194,26 @@ signals."
   (check (equal (format nil "~A ~S ~D" "a" ':b 12) "a :B 12"))
   (check (handler-case (car (read-from-string "1")) (type-error () t)))
   (check (handler-case (progn (eval 1) nil) (error () t)))
+  (check (handler-case (progn (miser-ext:compile-and-load-string "") nil)
+           (simple-error () t)))
+  (check (handler-case (progn (miser-ext:macroexpand-all '(list 1)) nil)
+           (simple-error () t)))
   (check (not (fboundp 'miser-debug:compute-backtrace)))
   (check (not (fboundp 'miser-debug:set-breakpoint)))
   (check (equal '(7 8) (multiple-value-list (%instrumented-call 7))))
+  ;; The code survives both levels, but level 3 deletes RUN-CHECKS's package.
+  (check (member '%instrumented-call (miser-ext:function-callees 'run-checks)))
+  (check (equal (miser-ext:who-calls '%instrumented-call) (and (= *level* 2) '(run-checks))))
   (check (plusp (length (with-output-to-string (stream)
                           (miser-ext:backtrace :count 1 :stream stream)))))
   (check (search "frame" (with-output-to-string (*standard-output*) (disassemble 'car))))
   (check (equal (miser-sys:program-arguments) '("x" "--y")))
   ;; The program runs with an EXIT restart, which the debugger offers.
   (check (find-restart 'miser-sys:exit))
-  ;; Code that WITH-COMPILATION-UNIT expanded into runs without the compiler.
-  (check (eq (with-compilation-unit () ':unit) ':unit))
+  ;; Both expansions still run without the compiler.
+  (check (eq (miser-ext:with-compilation-policy ('((debug . 2)))
+               (with-compilation-unit () ':unit))
+             ':unit))
   ;; The program, saved with its own toplevel function, starts with the system
   ;; packages locked, but not CL-USER or the packages it makes.
   (check (miser-ext:package-locked-p "COMMON-LISP"))
@@ -210,16 +234,24 @@ signals."
   (check (typep *save-error* 'miser-exe:world-save-error))
   (check (handler-case (progn (wrapped 21) nil) (error () t)))
   ;; At level 3, a generic function keeps only the methods whose specializers
-  ;; something else refers to, such as an EQL specializer's object, and
-  ;; condition types and the pretty printer's entries for classes go with their
-  ;; names.
+  ;; something else refers to, such as an EQL specializer's object (or numbers
+  ;; and characters, which EQL matches by value), and condition types and the
+  ;; pretty printer's entries for classes go with their names.
   (dotimes (i 3)
     (let ((object (make-instance 'stripping-shaken::used)))
       (check (%used-p object))
-      (check (eq (stripping-shaken::kind object) ':used))))
+      (check (eq (stripping-shaken::kind object) ':used))
+      (check (eq (stripping-shaken::pair-kind object (first (list ':group))) ':used-group))))
+  (check (eq (stripping-shaken::kind (first (list ':group))) ':chained))
+  (check (eq (stripping-shaken::kind (/ 1 2)) ':half))
+  (check (eq (stripping-shaken::kind (code-char 113)) ':char-q))
   (check (= (length (miser-mop:generic-function-methods #'stripping-shaken::kind))
+            (cond ((= *level* 3) 5)
+                  (t 8))))
+  (check (= (length (miser-mop:generic-function-methods #'stripping-shaken::pair-kind))
             (cond ((= *level* 3) 1)
                   (t 3))))
+  (check (eq (null (find-symbol "STRIPPING-UNUSED-EQL" "KEYWORD")) (= *level* 3)))
   (dolist (name '("UNUSED" "UNUSED-CONDITION" "UNPRINTED"))
     (check (eq (null (find-symbol name "STRIPPING-SHAKEN")) (= *level* 3))))
   ;; Level 3 drops the package STRIPPING-DROPPED, and its symbols' definitions.
@@ -308,6 +340,10 @@ signals."
   (%define-after-strip)
   (check (null (miser-ext:definition-source 'dynamic-after-strip ':class)))
   (check (null (miser-ext:definition-source 'dynamic-gf-after-strip ':generic-function)))
+  (miser-ext:compile-and-load-string "(in-package #:miser-internal/tests/stripping)
+(defun %after-strip-string () 42)" :source-name "buffer")
+  (check (= 42 (%after-strip-string)))
+  (check (null (second (miser-internal/compiler/load:function-debug-info #'%after-strip-string))))
   (let ((after-file "build/stripping-after-l1.lisp"))
     (unwind-protect
          (progn
@@ -326,6 +362,7 @@ signals."
   (check (equal (multiple-value-list (miser-ext:function-lambda-list 'car)) '((list) t)))
   (check (equal (multiple-value-list (miser-ext:function-lambda-list '%documented-fn)) '((a b) t)))
   (check (equal (multiple-value-list (miser-ext:function-lambda-list '%zero-arg-fn)) '(nil t)))
+  (check (equal (miser-ext:macroexpand-all '(list (and 42))) '(list 42)))
   (check (= (eval '(+ 20 22)) 42))
   ;; No docstring, source-path, or translation-table bytes remain in the saved world file.
   (dolist (parts '(("tests/" "stripping.lisp")

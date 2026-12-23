@@ -92,6 +92,14 @@ build/lisp-test-compiler/."))
                       'trusted)
              'trusted)))
 
+(deftest open-coded-minus
+  (dolist (x (list 17 most-negative-fixnum (ash 1 100) -2/3 3f0 -3d0 1d300
+                   0f0 -0f0 0d0 -0d0 (complex -2d0 0d0)))
+    (check (eql (- x) (locally (declare (notinline -)) (- x))))
+    (check (eql (- 0 x) (locally (declare (notinline -)) (- 0 x)))))
+  (check (%type-error-p (lambda (x) (- x) nil) 'not-a-number))
+  (check (%type-error-p (lambda (x) (- 0 x) nil) 'not-a-number)))
+
 (deftest arithmetic-continuations
   (flet ((add (x y)
            (let ((sum 0))
@@ -544,8 +552,15 @@ build/lisp-test-compiler/."))
   (check (equal (miser-ext:function-lambda-list '%documented-generic) '(object &optional stream)))
   (check (equal (miser-ext:function-lambda-list (compile nil '(lambda (y &key z) (list y z))))
                 '(y &key z)))
-  (check (equal (multiple-value-list (miser-ext:function-lambda-list 'if)) '(nil nil)))
-  (check (equal (multiple-value-list (miser-ext:function-lambda-list (gensym))) '(nil nil))))
+  (dolist (signature '((let bindings &body body)
+                       (let* bindings &body body)
+                       (if test then &optional else)
+                       (progn &rest forms)))
+    (multiple-value-bind (lambda-list known) (miser-ext:function-lambda-list (car signature))
+      (check known)
+      (check (equal (mapcar 'symbol-name lambda-list) (mapcar 'symbol-name (cdr signature))))))
+  (check (equal (multiple-value-list (miser-ext:function-lambda-list (make-symbol "LET")))
+                '(nil nil))))
 
 (defun %source-head (file position)
   "Read the form at byte offset POSITION in FILE, asserting POSITION sits on
@@ -1561,8 +1576,7 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
                x)))
 
 (deftest distant-registers
-  ;; Instructions without wide forms reach registers beyond 255 through a scratch
-  ;; register.
+  ;; Instructions without wide register operands use a scratch register.
   (check (equal (%distant '(list (+ v299 v298) (- v299 v297) (* v299 v296) (< v295 v299)
                                  (<= v295 v299) (= v299 v298) (eq v299 v298) (eql v299 v298)
                                  (logand v299 v298) (logior v299 v298) (logxor v299 v298)
@@ -1587,6 +1601,11 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
                 '(0 nil)))
   (check (equal (%distant '(list (schar v299 1) (char= (schar v298 0) #\a)) "ab")
                 '(#\b t)))
+  ;; Widening the branch over LIST must leave V299 in a scratch register.
+  (check (eql 42 (%distant `(progn
+                              (setq v299 42)
+                              (if (eq v299 x) (list ,@*distant-variables*) v299))
+                            1)))
   ;; Areas and PROTECT's register use the wide forms of their instructions.
   (check (equal (%distant '(list (apply #'list v299 v298 (list v297))
                                  (multiple-value-call #'+ (values v299 v298))
@@ -1819,6 +1838,78 @@ X and stay live, as X does, so that the later ones are in registers beyond 255."
   (check (= (eval '(%set-macro)) 4))
   (check (eq (compile '%set-macro) '%set-macro)))
 
+(deftest macroexpand-all-environment
+  ;; Macrostep puts a probe in the source and exits from its expander.
+  (check (equal
+          (multiple-value-list
+           (catch 'expansion
+             (miser-ext:macroexpand-all
+              '(macrolet ((probe (form &environment env)
+                            (throw 'expansion (macroexpand-1 form env)))
+                          (emit (x) `(list '1+ ,x)))
+                 (macrolet ((bump (x) (emit x)))
+                   (let ((n 0)) (probe (bump (bump n)))))))))
+          '((1+ (bump n)) t)))
+  (check (equal
+          (eval '(macrolet ((expand (form &environment env)
+                              (list 'quote (miser-ext:macroexpand-all form env)))
+                            (bump (x) `(1+ ,x)))
+                   (symbol-macrolet ((n 40)) (expand (bump (bump n))))))
+          '(1+ (1+ 40)))))
+
+(deftest macroexpand-all-bindings
+  (let ((form '(symbol-macrolet ((x 1) (y 2) (p 3) (z 4))
+                 (let ((x y) (y x)) (declare (ignore y)) x)
+                 (let* ((x y) (y x)) (setq x y))
+                 ((lambda (x) (list x y)) x)
+                 #'(lambda (&optional (x x p) &key ((:key y) (list x p)) &aux (z y))
+                     (list x p y z))
+                 (locally (declare (special x)) (list x y)))))
+    (check (equal (cddr (miser-ext:macroexpand-all form))
+                  '((let ((x 2) (y 1)) (declare (ignore y)) x)
+                    (let* ((x 2) (y x)) (setq x y))
+                    ((lambda (x) (list x 2)) 1)
+                    #'(lambda (&optional (x 1 p) &key ((:key y) (list x p)) &aux (z y))
+                        (list x p y z))
+                    (locally (declare (special x)) (list x 2))))))
+  (let ((form '(macrolet ((m (x) `(list ,x)))
+                 (flet ((m (x) (m x))) (m 1))
+                 (labels ((m (x) (m x))) (m 2))
+                 (m '(m 3)))))
+    (check (equal (cddr (miser-ext:macroexpand-all form))
+                  '((flet ((m (x) (list x))) (m 1))
+                    (labels ((m (x) (m x))) (m 2))
+                    (list '(m 3))))))
+  ;; Run the expanded assignments without the original symbol macro.
+  (let ((form '(symbol-macrolet ((x (car cell))) (setq n x x (1+ n)))))
+    (check (equal (eval `(let ((cell (list 41)) n)
+                           ,(third (miser-ext:macroexpand-all form))
+                           (list n (car cell))))
+                  '(41 42)))))
+
+(deftest macroexpand-all-syntax
+  (let ((form '(symbol-macrolet ((x 7))
+                 (block x (tagbody (go x) x (and 1))
+                   (return-from x (the (member x t nil) (oddp x))))
+                 (eval-when (:compile-toplevel :execute) (throw 'unexpected (and x)))
+                 (load-time-value (throw 'unexpected (and x)) t)
+                 (list 'x #'(setf x))))
+        (seen '()))
+    (let ((*macroexpand-hook* (lambda (expander form env)
+                                (when (symbolp form) (push form seen))
+                                (funcall expander form env))))
+      (check (equal (cddr (miser-ext:macroexpand-all form))
+                    '((block x (tagbody (go x) x (progn 1))
+                        (return-from x (the (member x t nil) (oddp 7))))
+                      (eval-when (:compile-toplevel :execute) (throw 'unexpected 7))
+                      (load-time-value (throw 'unexpected x) t)
+                      (list 'x #'(setf x))))))
+    (check (equal seen '(x x))))
+  ;; DEFUN expands to a named lambda, whose parameters also shadow symbol macros.
+  (let ((form '(symbol-macrolet ((x 7)) (defun sample (x) (and x)))))
+    (check (equal (third (miser-ext:macroexpand-all form))
+                  (macroexpand '(defun sample (x) x))))))
+
 (deftest keyword-arguments
   (eval '(defmacro %keyed (&key x) `',x))
   (check (eql (eval '(%keyed :x 1 :allow-other-keys nil)) 1))
@@ -1989,6 +2080,51 @@ undefined."
       (write-string text out))
     source))
 
+(deftest function-callees
+  (let ((factory (compile nil '(lambda (x)
+                                 (declare (optimize (debug 0)))
+                                 (lambda () (%documented x))))))
+    (check (null (miser-ext:function-callees factory)))
+    (check (equal (miser-ext:function-callees (funcall factory 7)) '(%documented))))
+  (check (null (miser-ext:function-callees (compile nil '(lambda (x) (%square x))))))
+  ;; Put both an ordinary and a tail call beyond the first 256 constants.
+  (let ((wide (compile nil `(lambda ()
+                              ,@(loop :for i :from 256 :below 516 :collect `(%documented ,i))
+                              (%fixnum-identity 1)
+                              (%take-two 2)))))
+    (check (equal (miser-ext:function-callees wide) '(%documented %fixnum-identity %take-two)))))
+
+(deftest who-calls
+  (let ((source (%write-source "calls.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
+(defun %xref-target (x) x)
+(defun %xref-first (x) (%xref-target x))
+(defun %xref-second (x) (list (%xref-target x) (%xref-target x)))
+(defun %xref-references (args) (list '%xref-target #'%xref-target (apply #'%xref-target args)))
+(defun %xref-local (x) (flet ((%xref-target (y) y)) (%xref-target x)))
+(defmacro %xref-macro () (list 'quote (%xref-second 0)))
+(defun (setf %xref-target) (value x) (declare (ignore x)) (%xref-first value))
+(defun %xref-write (x) (setf (%xref-target x) x))")))
+    (check (load (compile-file source)))
+    (let ((callers (sort (miser-ext:who-calls '%xref-target) 'string< :key 'symbol-name)))
+      (check (equal callers '(%xref-first %xref-second)))
+      (dolist (caller callers)
+        (check (equal (miser-ext:function-callees caller) '(%xref-target)))
+        (multiple-value-bind (file position) (miser-ext:definition-source caller)
+          (check (equal (truename file) (truename source)))
+          (check (equal (%source-head file position) (list 'defun caller))))))
+    (check (equal (miser-ext:who-calls '%xref-first) '((setf %xref-target))))
+    (check (equal (miser-ext:who-calls '(setf %xref-target)) '(%xref-write)))
+    (check (equal (miser-ext:function-callees '%xref-write) '((setf %xref-target))))
+    (check (equal (miser-ext:who-calls '%xref-second) '(%xref-macro)))
+    (check (member '%xref-second (miser-ext:function-callees '%xref-macro)))
+    (let ((old (fdefinition '%xref-first)))
+      (compile '%xref-first '(lambda (x) x))
+      (check (null (miser-ext:function-callees '%xref-first)))
+      (check (equal (miser-ext:function-callees old) '(%xref-target)))
+      (check (equal (miser-ext:who-calls '%xref-target) '(%xref-second))))
+    (fmakunbound '%xref-target)
+    (check (equal (miser-ext:who-calls '%xref-target) '(%xref-second)))))
+
 (deftest undefined-functions-in-files
   ;; A function that a file defines, with any definition macro, even after it
   ;; is called and before the file is loaded, is not undefined. One that it
@@ -2064,6 +2200,149 @@ shows, which only code compiled at DEBUG 3 records."
            (eval '(declaim (optimize (debug 0))))
            (check (eql (miser-internal/compiler/env:policy nil 'debug) 0)))
       (miser-internal/kernel/primitives:%set-global-policy policy))))
+
+(deftest compilation-policy
+  (let ((initial (miser-internal/kernel/primitives:%global-policy))
+        (calls 0))
+    (check (equal
+            (multiple-value-list
+             (miser-ext:with-compilation-policy ((progn (incf calls) '((debug . 3) (speed . 1))))
+               (catch 'done
+                 (miser-ext:with-compilation-policy (nil)
+                   (proclaim '(optimize (debug 0)))
+                   (throw 'done nil)))
+               (miser-ext:with-compilation-policy ('((speed . 2)))
+                 (values (miser-internal/compiler/env:policy nil 'debug)
+                         (miser-internal/compiler/env:policy nil 'speed)))))
+            '(3 2)))
+    (check (= calls 1))
+    (check (equal (miser-internal/kernel/primitives:%global-policy) initial))
+    (check (handler-case (miser-ext:with-compilation-policy ('((debug . 4))) nil)
+             (type-error (condition) (equal (type-error-datum condition) '(debug . 4)))))))
+
+(deftest compiling-strings
+  (let ((*package* (find-package '#:cl-user))
+        (*a* 0)
+        (*b* 0))
+    ;; The macro's compile-time effect precedes the next read, but the
+    ;; load-time assignment must not happen until after the last read.
+    (check (equal
+            (multiple-value-list
+             (miser-ext:compile-and-load-string
+              "(in-package #:miser-internal/tests/lisp/compiler)
+(macrolet ((compile-only (form) `(eval-when (:compile-toplevel) ,form)))
+  (compile-only (setq *a* 40)))
+(eval-when (:load-toplevel :execute) (setq *a* 2))
+(defun %string-caller () (%string-probe))
+(defun %string-probe () (+ #.*a* (load-time-value (progn (incf *b*) *a*))))"))
+            '(t nil nil)))
+    (check (eq *package* (find-package '#:cl-user)))
+    (check (= 42 (%string-caller)))
+    (setq *a* 100)
+    (check (= 42 (%string-caller)))
+    (check (= 1 *b*))))
+
+(deftest string-compilation-bindings
+  (let* ((package (find-package '#:miser-internal/tests/lisp/compiler))
+         (*package* package)
+         (*readtable* (copy-readtable nil))
+         (path (merge-pathnames "unsaved.lisp" *directory*))
+         (*a* nil)
+         (*b* nil))
+    (miser-ext:with-compilation-policy ('((debug . 1)))
+      (miser-ext:compile-and-load-string
+       "(eval-when (:compile-toplevel)
+  (set-syntax-from-char #\\! #\\')
+  (proclaim '(optimize (debug 3)))
+  (setq *a* (list *compile-file-pathname* *compile-file-truename*)))
+(setq *b* (list !ok *load-pathname* *load-truename* *package*
+                (get-macro-character #\\!) (miser-internal/compiler/env:policy nil 'debug)))
+(set-syntax-from-char #\\! #\\')
+(proclaim '(optimize (debug 0)))
+(in-package #:cl-user)" :pathname path)
+      (check (equal *a* (list path nil)))
+      (check (equal *b* (list 'ok path nil package nil 1)))
+      (check (eq *package* package))
+      (check (null (get-macro-character #\!)))
+      (check (= 1 (miser-internal/compiler/env:policy nil 'debug))))))
+
+(deftest string-source-locations
+  (let* ((*package* (find-package '#:miser-internal/tests/lisp/compiler))
+         (*error-output* (make-broadcast-stream))
+         (miser-ext:*source-tracking-translations* (list (cons (truename ".") "portable/")))
+         (name "swank-buffer:23:11:sample.lisp")
+         (path (merge-pathnames "sample.lisp" (truename ".")))
+         (text (format nil "; ~C~%(progn (defun %string-undefined ()
+                #+miser `(result ,(%string-missing 5)))
+              (setq *a* (multiple-value-list (miser-ext:compiler-source-location))))"
+                       (code-char #x3bb)))
+         (call (search "(%string-missing" text))
+         (warning-location nil)
+         (warning-file nil)
+         (*a* nil))
+    (flet ((capture (condition)
+             (setq warning-location (multiple-value-list (miser-ext:compiler-source-location))
+                   warning-file (miser-internal/compiler/ir:undefined-function-warning-file
+                                 condition))))
+      (handler-bind ((miser-internal/compiler/ir:undefined-function-warning #'capture))
+        (check (equal (multiple-value-list
+                       (miser-ext:compile-and-load-string text :source-name name))
+                      '(t t nil)))
+        (check (equal warning-location (list name call)))
+        (check (null warning-file))
+        (check (equal (multiple-value-list (miser-ext:definition-source '%string-undefined))
+                      (list name (search "(defun" text))))
+        (check (equal *a* (list name (search "(setq" text))))
+        (with-compilation-unit ()
+          (miser-ext:compile-and-load-string text :source-name name :pathname path))
+        (check (equal warning-location (list name call)))
+        (check (equal warning-file "portable/sample.lisp"))
+        (let ((*load-pathname* (pathname "outer.lisp")))
+          (miser-ext:compile-and-load-string text)
+          (check (equal warning-location (list nil call))))
+        (let ((miser-ext:*source-tracking-policy* nil))
+          (miser-ext:compile-and-load-string text :source-name name)
+          (check (equal warning-location (list name nil))))))))
+
+(deftest undefined-function-locations
+  ;; Report the first reference in the unit. A call introduced by a macro
+  ;; belongs to the macro use, not the definition that contains it.
+  (let ((*package* (find-package '#:miser-internal/tests/lisp/compiler))
+        (text "(defun %location-probe ()
+  (macrolet ((missing () (list '%generated-missing)))
+    (list (missing) (function %missing-object))))")
+        (locations '()))
+    (handler-bind ((miser-internal/compiler/ir:undefined-function-warning
+                     (lambda (condition)
+                       (push (multiple-value-list (miser-ext:compiler-source-location)) locations)
+                       (muffle-warning condition))))
+      (with-compilation-unit ()
+        (miser-ext:compile-and-load-string text :source-name "first")
+        (miser-ext:compile-and-load-string "(defun %again () (%generated-missing 1))"
+                                           :source-name "second")
+        (check (null locations))))
+    (check (equal (nreverse locations)
+                  (list (list "first" (search "(missing)" text))
+                        (list "first" (search "(function" text)))))))
+
+(deftest nested-reader-locations
+  (let* ((*package* (find-package '#:miser-internal/tests/lisp/compiler))
+         (*a* (format nil "(setq *b* t) #|~C|# )" (code-char #x3bb)))
+         (*b* nil)
+         (path (%write-source "reader-error.lisp" *a*)))
+    (flet ((location (form)
+             (handler-bind ((reader-error
+                              (lambda (condition)
+                                (declare (ignore condition))
+                                (return-from location
+                                  (multiple-value-list (miser-ext:compiler-source-location))))))
+               (miser-ext:compile-and-load-string
+                (format nil "(eval-when (:compile-toplevel) ~A)" form) :source-name "outer"))))
+      (check (equal (location "(miser-ext:compile-and-load-string *a* :source-name \"inner\")")
+                    (list "inner" (1- (length *a*)))))
+      (check (null *b*))
+      (check (equal (location (format nil "(compile-file ~S)" path))
+                    (list (namestring path) (1- (length (miser-ext:string-to-octets *a*)))))))))
 
 (defvar *%concatenated* '()
   "What the concatenated tapes of CONCATENATED-TAPES record, latest first.")
@@ -2175,18 +2454,20 @@ TO."
     (check (stringp (first *%captured-source-loc*)))
     (check (integerp (second *%captured-source-loc*)))
     (check (> (second *%captured-source-loc*) 0)))
-  ;; Deferred undefined-function warnings also expose compiler-source-location.
-  (let ((source (%write-source "undef-loc.lisp" "(in-package #:miser-internal/tests/lisp/compiler)
-(defun %undef-loc-target () (%definitely-missing-fn 1))"))
+  ;; The file offset of a deferred warning counts bytes, not characters.
+  (let ((source (%write-source "undef-loc.lisp"
+                               (format nil "; ~C~%(in-package #:miser-internal/tests/lisp/compiler)
+(defun %undef-loc-target () (list (%definitely-missing-fn 1)))" (code-char #x3bb))))
         (captured nil))
-    (handler-bind ((style-warning
+    (handler-bind ((miser-internal/compiler/ir:undefined-function-warning
                      (lambda (w)
+                       (check (equal (miser-internal/compiler/ir:undefined-function-warning-file w)
+                                     (namestring source)))
                        (setq captured (multiple-value-list (miser-ext:compiler-source-location)))
                        (muffle-warning w))))
       (compile-file source))
-    (check (stringp (first captured)))
-    (check (integerp (second captured)))
-    (check (> (second captured) 0)))
+    (check (equal (first captured) (namestring source)))
+    (check (equal (apply '%source-head captured) '(%definitely-missing-fn 1))))
   ;; dynamic-usage returns (values used held) with positive integers.
   (multiple-value-bind (used held) (miser-ext:dynamic-usage)
     (check (and (integerp used) (> used 0)))
@@ -2256,8 +2537,11 @@ TO."
       (check (functionp fn))
       (check warnings-p)
       (check failure-p)))
-  (let ((source (%write-source "muffle-warn.lisp"
-                               "(eval-when (:compile-toplevel) (warn \"compile-time-full\"))")))
+  (let* ((text "(eval-when (:compile-toplevel) (warn \"compile-time-full\"))")
+         (source (%write-source "muffle-warn.lisp" text)))
+    (check (equal (handler-bind ((warning #'muffle-warning))
+                    (multiple-value-list (miser-ext:compile-and-load-string text)))
+                  '(t nil nil)))
     (multiple-value-bind (out warnings-p failure-p)
         (handler-bind ((warning #'muffle-warning))
           (compile-file source :verbose nil :print nil))
@@ -2265,6 +2549,7 @@ TO."
       (check (null warnings-p))
       (check (null failure-p)))
     (let ((*error-output* (make-broadcast-stream)))
+      (check (equal (multiple-value-list (miser-ext:compile-and-load-string text)) '(t t t)))
       (multiple-value-bind (out warnings-p failure-p)
           (compile-file source :verbose nil :print nil)
         (check (pathnamep out))

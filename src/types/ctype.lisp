@@ -18,6 +18,8 @@
                 #:code-element-type)
   (:import-from #:miser-internal/types/deftype
                 #:*deftype-epoch*
+                #:type-expander
+                #:type-expand-1
                 #:type-expand)
   (:import-from #:miser-internal/types/classes
                 #:class-specifier-p
@@ -25,6 +27,7 @@
                 #:class-subtype-p
                 #:classes-disjoint-p
                 #:class-instance-typep)
+  (:import-from #:miser-ext #:type-name-p #:type-specifier-p)
   (:export
    #:parse-type
    #:forget-type-caches
@@ -166,11 +169,13 @@ real B, or NIL if either is a NaN."
       (setq cursor (cdr cursor)))))
 
 (defun %proper-list-p (object)
-  (let ((cursor object))
-    (loop
-      (cond ((null cursor) (return t))
-            ((consp cursor) (setq cursor (cdr cursor)))
-            (t (return nil))))))
+  (do ((slow object (cdr slow))
+       (fast object (cddr fast)))
+      ((atom fast) (null fast))
+    (when (atom (cdr fast))
+      (return (null (cdr fast))))
+    (when (eq slow (cdr fast))
+      (return nil))))
 
 (defun %adjoin-eql (item list)
   (cond ((%member-eql item list) list)
@@ -2119,22 +2124,36 @@ that a later form of its file defines.")
        (cond (*unknown-types-uncertain-p* (%uncertain-pair))
              (t (error "Unknown compound type specifier: ~S" spec)))))))
 
-(defun valid-type-specifier-p (type-specifier &optional environment)
-  "Return T if TYPE-SPECIFIER is a valid Common Lisp type specifier."
-  (let ((expanded (type-expand type-specifier environment)))
-    (cond ((symbolp expanded)
-           (or (member expanded
-                       '(t nil null keyword symbol cons integer ratio rational
-                         single-float double-float float real complex number
-                         character standard-char array simple-array function))
-               (class-specifier-p expanded environment)))
-          ((consp expanded)
-           (and (%proper-list-p expanded)
-                (%valid-compound-spec-p expanded environment)))
-          ((class-specifier-p expanded environment) t)
-          (t nil))))
+;;;; Type recognition
 
-(defun %valid-compound-spec-p (spec environment)
+(defun type-name-p (object &optional environment)
+  "True if OBJECT is a symbol naming a type in ENVIRONMENT, including names
+like MOD and EQL that need arguments. Never calls a DEFTYPE expander."
+  (and (symbolp object)
+       (or (%builtin-atomic-ctype object)
+           (type-expander object)
+           (member object '(and or not eql member satisfies values))
+           (class-specifier-p object environment))
+       t))
+
+(defun type-specifier-p (object &optional environment)
+  "True if OBJECT is a type specifier for TYPEP in ENVIRONMENT. This excludes
+compound FUNCTION and VALUES specifiers. Errors during DEFTYPE expansion,
+including errors in the arguments to a derived type, propagate."
+  (valid-type-specifier-p object environment nil))
+
+(defun valid-type-specifier-p (object &optional environment (allow-function t))
+  "True if OBJECT is a recognized type specifier. A compound FUNCTION type
+can describe an array element, for instance, but TYPEP cannot test it."
+  (when (and (consp object) (not (%proper-list-p object)))
+    (return-from valid-type-specifier-p nil))
+  (multiple-value-bind (type expanded-p) (type-expand-1 object environment)
+    (cond (expanded-p (valid-type-specifier-p type environment allow-function))
+          ((consp type) (%valid-compound-spec-p type environment allow-function))
+          ((%builtin-atomic-ctype type) t)
+          (t (class-specifier-p type environment)))))
+
+(defun %valid-compound-spec-p (spec environment allow-function)
   (let ((head (car spec))
         (args (cdr spec)))
     (case head
@@ -2155,8 +2174,8 @@ that a later form of its file defines.")
        (and (<= (%length args) 2)
             (let ((a (%opt-arg args 0 '*))
                   (b (%opt-arg args 1 '*)))
-              (and (or (eq a '*) (valid-type-specifier-p a environment))
-                   (or (eq b '*) (valid-type-specifier-p b environment))))))
+              (and (or (eq a '*) (valid-type-specifier-p a environment allow-function))
+                   (or (eq b '*) (valid-type-specifier-p b environment allow-function))))))
       ((array simple-array)
        (and (<= (%length args) 2)
             (let ((et (%opt-arg args 0 '*))
@@ -2169,16 +2188,15 @@ that a later form of its file defines.")
       ((not)
        (and (consp args)
             (null (cdr args))
-            (valid-type-specifier-p (car args) environment)))
+            (valid-type-specifier-p (car args) environment allow-function)))
       ((and or)
-       (let ((ok t))
-         (dolist (sub args ok)
-           (unless (valid-type-specifier-p sub environment)
-             (setq ok nil)))))
+       (dolist (sub args t)
+         (unless (valid-type-specifier-p sub environment allow-function)
+           (return nil))))
       ((satisfies)
-       (and (consp args) (null (cdr args)) (symbolp (car args))))
+       (and (consp args) (null (cdr args)) (car args) (symbolp (car args))))
       ((function)
-       (<= (%length args) 2))
+       (and allow-function (<= (%length args) 2)))
       (otherwise nil))))
 
 (defun %valid-bound-p (bound name)

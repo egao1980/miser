@@ -9,7 +9,7 @@
  * stands for WORLD.mir. A program, such as the miser executable, is the VM
  * with an image in its own file. It loads that image and leaves every
  * argument to the program. The main thread's control stack is the
- * size that the world records, or 224 MB, unless the bare
+ * size that the world records, or the VM's default, unless the bare
  * VM's option says otherwise. With --relayout, the VM saves WORLD to
  * OUTPUT without running it, placing the objects used by the session
  * recorded in PROFILE first. When the program calls RUN-WORLD, the VM
@@ -34,7 +34,7 @@
 #define MISER_VERSION "dev"
 #endif
 
-#define DEFAULT_STACK_BYTES ((size_t)224 * 1024 * 1024)
+#define DEFAULT_STACK_BYTES ((size_t)(sizeof(void *) == 4 ? 16 : 224) * 1024 * 1024)
 #define USAGE "usage: miser-vm [--control-stack-size MEGABYTES] WORLD [ARGUMENT...]\n" \
               "       miser-vm --relayout PROFILE OUTPUT WORLD\n"
 
@@ -57,8 +57,7 @@ static void free_arguments(char **argv, int argc)
     free(argv);
 }
 
-/* The megabytes that the text s gives, a whole number from 1 to less than
- * 2^20, as the image header and RUN-WORLD accept, or 0. */
+/* The megabytes that the text s gives, or 0 if not a valid stack size. */
 static size_t megabytes(const char *s)
 {
     unsigned long n;
@@ -69,7 +68,7 @@ static size_t megabytes(const char *s)
     }
     errno = 0;
     n = strtoul(s, &end, 10);
-    return errno == 0 && *end == 0 && n > 0 && n < (1ul << 20) ? (size_t)n : 0;
+    return errno == 0 && *end == 0 && valid_stack_size(n) ? (size_t)n : 0;
 }
 
 int main(int argc, char **argv)
@@ -146,7 +145,6 @@ int main(int argc, char **argv)
         vm.argv = argv;
         vm.first_argument = i;
         status = image_load(file, path, start);
-        os_close(file);
         free(path);
         if (status != 0) {
             return 1;

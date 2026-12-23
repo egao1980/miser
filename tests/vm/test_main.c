@@ -89,7 +89,6 @@ int main(int argc, char **argv)
         fd = os_open(argv[2], MISER_OPEN_INPUT);
         CHECK(fd >= 0 && image_embedded(fd, &start));
         CHECK(image_load(fd, argv[2], start) == 0);
-        CHECK(os_close(fd) == 0);
         CHECK(!vm.image.copied);
         vm_free();
         return 0;

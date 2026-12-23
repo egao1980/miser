@@ -97,9 +97,11 @@ themselves if NUMBERS is NIL."
   (let ((next (and (< (1+ position) count) (list (1+ position))))
         (op (first instruction)))
     (case op
-      ((:jump) (list (svref labels (second instruction))))
-      ((:jump-if-nil :jump-if-not-nil) (cons (svref labels (second instruction)) next))
-      ((:jump-if-eq :jump-if-not-eq :jump-if-unbound :catch :protect :exit-point)
+      ((:jump :jump-w) (list (svref labels (second instruction))))
+      ((:jump-if-nil :jump-if-not-nil :jump-if-nil-w :jump-if-not-nil-w)
+       (cons (svref labels (second instruction)) next))
+      ((:jump-if-eq :jump-if-not-eq :jump-if-unbound :jump-if-eq-w :jump-if-not-eq-w :jump-if-unbound-w
+        :catch :protect :exit-point)
        (cons (svref labels (third instruction)) next))
       ((:return :return-mv :throw :exit-to) '())
       (otherwise next))))
@@ -359,11 +361,12 @@ the result of calling FUNCTION on it."
 
 (defun %routed-p (instruction)
   "True if INSTRUCTION, with frame registers, has a register operand beyond the
-narrow registers and no wide form, so that a scratch register must carry the
-operand. Every instruction with an area has a wide form."
-  (let ((op (first instruction)))
+narrow registers and no wide register form, so that a scratch register must
+carry the operand. A wide branch widens only its displacement."
+  (let* ((op (first instruction))
+         (wide (target:wide-form op)))
     (and (not (eq op ':label))
-         (not (target:wide-form op))
+         (not (and wide (member ':reg16 (target:opcode-operands wide))))
          (let ((kinds (target:opcode-operands op)))
            (dolist (operand (rest instruction) nil)
              (cond ((area-p operand) (setq kinds (cddr kinds)))

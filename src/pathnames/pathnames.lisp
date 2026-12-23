@@ -45,6 +45,7 @@ are HOST:DIRECTORY;...;NAME.TYPE.VERSION in upper case (CLHS 19.3)."))
 
 ;;;; Pathnames
 
+;; PATHNAME-KEY-LENGTH relies on VERSION being the last slot.
 (defstruct (pathname (:constructor %make-physical-pathname (host device directory name type version))
                      (:predicate pathnamep) (:copier nil) (:conc-name %pathname-)
                      (:print-object %print-pathname))

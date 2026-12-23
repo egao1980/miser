@@ -1,1 +1,1 @@
-https://github.com/slime/slime.git 6234c9d378f41ca074b273d45351a26b544a1435
+https://github.com/slime/slime.git 475d28a154aae6d9d2f7d0f04208c5c87b9186ee

@@ -181,14 +181,21 @@ combinations decoded by DECODE, restoring them afterward if RESTORE is true."
 
 (defun %held-methods (gf)
   "Return ephemerons through which GF holds each of its methods only while GF and
-each of the method's specializers other than built-in classes live. Objects
-such as numbers and conses do not refer to their built-in classes, which
-therefore always count as live."
+each of the method's specializers live, where built-in classes and EQL
+specializers of numbers or characters always count as live, and any other EQL
+specializer depends on its object rather than the specializer metaobject
+itself. Objects such as numbers and conses do not refer to their built-in
+classes, and EQL matches numbers and characters by value rather than identity."
   (mapcar (lambda (method)
             (let ((held method))
               (dolist (specializer (m-specializers method))
-                (unless (instance-of-p specializer 'built-in-class)
-                  (setq held (make-ephemeron specializer held))))
+                (cond ((instance-of-p specializer 'built-in-class))
+                      ((instance-of-p specializer 'mop:eql-specializer)
+                       (let ((object (e-object specializer)))
+                         (unless (or (numberp object) (characterp object))
+                           (setq held (make-ephemeron object held)))))
+                      (t
+                       (setq held (make-ephemeron specializer held)))))
               (make-ephemeron gf held)))
           (g-methods gf)))
 
@@ -198,13 +205,15 @@ therefore always count as live."
 
 (defun weaken-methods ()
   "Until RESTORE-METHODS, make each generic function hold each of its methods only
-while the generic function and the method's specializers live, other than
-built-in classes, so that a full collection meanwhile removes the methods
-specialized on classes or EQL specializers that nothing else refers to, which
-no argument can be an instance of or match. Return what holds the methods
-meanwhile, and the generic functions with their lists of methods, which
-RESTORE-METHODS gives back. Until then, the generic functions have no methods,
-and those whose dispatch named EQL specializers dispatch without them."
+while the generic function and each of the method's specializers live (or, for
+an EQL specializer, its object), other than built-in classes and EQL
+specializers of numbers or characters, so that a full collection meanwhile
+removes the methods specialized on classes or EQL specializer objects that
+nothing else refers to, which no argument can be an instance of or match. Return
+what holds the methods meanwhile, and the generic functions with their lists of
+methods, which RESTORE-METHODS gives back. Until then, the generic functions
+have no methods, and those whose dispatch named EQL specializers dispatch
+without them."
   (let ((holders '())
         (generics '()))
     (map-generics (lambda (gf)
@@ -671,14 +680,35 @@ Return FUNCTION."
         (when (eq (cas-car cell cache new) cache)
           (return function))))))
 
-(defun %check-keys (name plist keys)
+(defun %rest-keyword-error (name keys)
+  (restart-case
+      (error 'simple-program-error
+             :format-control "Invalid keyword~A ~S to ~S.~%  ~
+                              &KEY on the generic function or any method enables keyword checking.~%  ~
+                              &REST alone adds no keyword names. To forward arbitrary keywords,~%  ~
+                              use &REST OPTIONS &KEY &ALLOW-OTHER-KEYS."
+             :format-arguments (list (if (cdr keys) "s" "")
+                                     (if (cdr keys) keys (car keys)) name))
+    (accept-keywords ()
+      :report "Pass the original arguments unchanged for this call only.")))
+
+(defun %check-keys (name plist keys rest-only-p)
   (when (oddp (length plist))
     (error 'simple-program-error :format-control "Odd keyword arguments to ~S." :format-arguments (list name)))
   (unless (getf plist ':allow-other-keys)
-    (do ((tail plist (cddr tail))) ((null tail))
-      (unless (or (eq (car tail) ':allow-other-keys) (member (car tail) keys))
-        (error 'simple-program-error :format-control "Invalid keyword ~S to ~S."
-               :format-arguments (list (car tail) name))))))
+    (do ((tail plist (cddr tail))
+         (unknown '()))
+        ((null tail)
+         (when unknown (%rest-keyword-error name (nreverse unknown))))
+      (let ((key (car tail)))
+        (cond ((or (eq key ':allow-other-keys) (member key keys)))
+              ((and rest-only-p (symbolp key)) (pushnew key unknown))
+              (t (error 'simple-program-error :format-control "Invalid keyword ~S to ~S."
+                        :format-arguments (list key name))))))))
+
+(defun %rest-only-method-p (method)
+  (let ((ll (m-lambda-list method)))
+    (and (member '&rest ll) (not (member '&key ll)))))
 
 (defun %keyword-checker (gf methods fn)
   (let ((ll (g-lambda-list gf)))
@@ -690,9 +720,10 @@ Return FUNCTION."
           (t
            (let ((start (+ (length (g-indices gf)) (length (section-parameters ll '&optional))))
                  (keys (append (method-keys ll)
-                               (mapcan (lambda (m) (method-keys (m-lambda-list m))) methods))))
+                               (mapcan (lambda (m) (method-keys (m-lambda-list m))) methods)))
+                 (rest-only-p (every #'%rest-only-method-p methods)))
              (lambda (args)
-               (%check-keys (g-name gf) (nthcdr start args) keys)
+               (%check-keys (g-name gf) (nthcdr start args) keys rest-only-p)
                (funcall fn args)))))))
 
 (defvar *building-context* nil

@@ -11,6 +11,7 @@
    #:fill-random-bytes
    #:make-fd-stream
    #:fd-stream-fd
+   #:open-temporary-file
    #:executable-pathname
    #:current-directory
    #:native-namestring

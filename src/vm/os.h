@@ -81,6 +81,9 @@ void os_error_message(long code, char *buf, size_t size);
  * os_read and os_write return the number of bytes transferred, 0 at end
  * of file. */
 long os_open(const char *path, unsigned flags);
+/* A private, seekable file open for reading and writing. Its storage
+ * lasts until the last descriptor and mapping are released. */
+long os_open_temporary_file(void);
 long os_close(long fd);
 /* The operating system's own handle for fd: fd itself on POSIX, the
  * HANDLE or SOCKET on Windows; or a negative error code. */
@@ -97,9 +100,11 @@ int os_terminal(long fd);
 int os_read_file(long fd, uint64_t offset, void *buf, size_t bytes);
 /* Map bytes at offset, a multiple of os_map_alignment(), of the file open
  * on fd copy-on-write, at address want if possible and elsewhere if not.
- * Return the address, or 0 on failure. The mapping outlives fd. */
+ * Return the address, or 0 on failure. */
 void *os_map_file(long fd, uint64_t offset, size_t bytes, void *want);
 void os_unmap_file(void *p, size_t bytes);
+/* Whether fd must stay open until all its views have been unmapped. */
+int os_mapping_needs_fd(long fd);
 /* What file offsets that are mapped must be a multiple of: the page size,
  * or 64 KB on Windows. */
 size_t os_map_alignment(void);

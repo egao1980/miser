@@ -17,10 +17,11 @@
    "The assembler.
 
 ASSEMBLE simplifies control flow before allocating frame registers and
-encodes bytecode as src/layout.lisp specifies. It uses wide instructions
-when operands do not fit in a byte and 32-bit jumps when 16 bits do not
-reach. ENTRY, which has no wide form, has first claim on the constant
-pool, followed by special variables, global functions, and structures."))
+encodes bytecode as src/layout.lisp specifies. Branches start with 8-bit
+displacements and widen to 32 bits as needed. Nonlocal landing offsets
+are always 32 bits. ENTRY, which has no wide form, has first claim on
+the constant pool, followed by special variables, global functions, and
+structures."))
 
 (in-package #:miser-internal/compiler/assemble)
 
@@ -64,7 +65,7 @@ its operands fit, or else its wide form."
              (operand (pop operands))
              (value (cond ((or (eq kind ':const) (eq kind ':const16)) (aref order operand))
                           (t operand))))
-        (unless (or (eq kind ':jump16) (eq kind ':jump32) (<= (third spec) value (fourth spec)))
+        (unless (or (target:jump-operand-p kind) (<= (third spec) value (fourth spec)))
           (setq narrow nil))
         (push value prepared)))
     (setq prepared (nreverse prepared))
@@ -72,100 +73,37 @@ its operands fit, or else its wide form."
           ((target:wide-form op) (cons (target:wide-form op) prepared))
           (t (error "Operands out of range for ~S: ~S" op prepared)))))
 
-(defun %jump-operand-index (op)
-  (and (not (eq op ':label))
-       (position-if (lambda (kind) (member kind '(:jump16 :jump32))) (target:opcode-operands op))))
-
 (defun %jump-to (instruction op label)
   "Return INSTRUCTION with opcode OP and its last operand changed to LABEL."
   (cond ((and (eq op (first instruction)) (eql label (car (last instruction)))) instruction)
         ((cddr instruction) (list op (second instruction) label))
         (t (list op label))))
 
-(defun %expand (instruction long label)
-  "Return the instructions for INSTRUCTION, with a 32-bit jump if LONG. The
-labels that a long instruction needs are numbered LABEL and LABEL + 1. An
-instruction with only a 16-bit form, such as a conditional jump without an
-inverse or CATCH, sends control to a 32-bit jump just after it, which the
-code that continues after the instruction jumps over."
-  (let* ((op (first instruction))
-         (index (%jump-operand-index op)))
-    (cond ((or (not long) (null index)) (list instruction))
-          ((eq op ':jump) (list (cons ':jump-w (rest instruction))))
-          ((eq op ':store-jump)
-           (list (list ':sta (second instruction)) (list ':jump-w (third instruction))))
-          ((assoc op *inverse-jumps*)
-           (list (%jump-to instruction (cdr (assoc op *inverse-jumps*)) label)
-                 (list ':jump-w (car (last instruction)))
-                 (list ':label label)))
-          (t (let ((operands (copy-list (rest instruction))))
-               (setf (nth index operands) (1+ label))
-               (list (cons op operands)
-                     (list ':jump label)
-                     (list ':label (1+ label))
-                     (list ':jump-w (nth index (rest instruction)))
-                     (list ':label label)))))))
+(defun %layout (instructions labels)
+  "Record label offsets in LABELS. Return the byte count and the short
+branches, each (end-offset . instruction)."
+  (let ((end 0) (jumps '()))
+    (dolist (instruction instructions (values end jumps))
+      (let ((op (first instruction)))
+        (cond ((eq op ':label) (setf (svref labels (second instruction)) end))
+              (t (multiple-value-bind (size short-jump-p) (target:opcode-size op)
+                   (incf end size)
+                   (when short-jump-p
+                     (push (cons end instruction) jumps)))))))))
 
-(defun %size (instruction)
-  (cond ((eq (first instruction) ':label) 0)
-        (t (target:opcode-size (first instruction)))))
-
-(defun %jump-offset (instruction offset labels)
-  "Return the jump offset of INSTRUCTION, at OFFSET, or NIL if it has no jump."
-  (let ((index (%jump-operand-index (first instruction))))
-    (and index
-         (- (svref labels (nth index (rest instruction)))
-            (+ offset (%size instruction))))))
-
-(defun %label-offsets (instructions)
-  "Return a vector of the offsets of the labels of INSTRUCTIONS, which are
-numbers, indexed by label, and the size of INSTRUCTIONS in bytes."
-  (let ((highest -1))
-    (dolist (instruction instructions)
-      (when (and (eq (first instruction) ':label) (> (second instruction) highest))
-        (setq highest (second instruction))))
-    (let ((labels (make-array (1+ highest) :initial-element nil))
-          (offset 0))
-      (dolist (instruction instructions (values labels offset))
-        (cond ((eq (first instruction) ':label) (setf (svref labels (second instruction)) offset))
-              (t (incf offset (%size instruction))))))))
-
-(defun %relax (instructions)
-  "Return the expanded instructions, with 32-bit jumps where 16 bits do not
-reach, their size in bytes, and their label offsets."
-  (multiple-value-bind (labels size) (%label-offsets instructions)
-    ;; In code this short, every jump reaches with 16 bits.
-    (cond ((< size 32768) (values instructions size labels))
-          (t (%relax-long instructions (length labels))))))
-
-(defun %relax-long (instructions first-label)
-  "Return what %RELAX does for INSTRUCTIONS too long for every jump to reach
-with 16 bits, making the jumps that do not reach 32-bit ones until all reach.
-The labels that a 32-bit jump needs are numbered from FIRST-LABEL, two for
-each instruction."
-  (let ((longs (make-array (length instructions) :initial-element nil)))
-    (loop
-      (let* ((groups (loop :for instruction :in instructions
-                           :for index :from 0
-                           :collect (%expand instruction (svref longs index)
-                                             (+ first-label (* 2 index)))))
-             (flat (reduce 'append groups :from-end t))
-             (offset 0)
-             (changed nil))
-        (multiple-value-bind (labels size) (%label-offsets flat)
-          (loop :for group :in groups
-                :for index :from 0
-                :do (dolist (instruction group)
-                      (let ((jump (%jump-offset instruction offset labels)))
-                        (when (and jump
-                                   (not (svref longs index))
-                                   (not (<= -32768 jump 32767))
-                                   (member ':jump16 (target:opcode-operands (first instruction))))
-                          (setf (svref longs index) t
-                                changed t)))
-                      (incf offset (%size instruction))))
-          (unless changed
-            (return (values flat size labels))))))))
+(defun %relax (instructions labels)
+  "Widen branches in place and return the final byte count. Widening a
+branch can put another out of range, never back in range."
+  (loop
+    (multiple-value-bind (size jumps) (%layout instructions labels)
+      (let ((changed nil))
+        (loop :for (end . instruction) :in (and (> size 128) jumps)
+              :for label := (car (last instruction))
+              :unless (<= -128 (- (svref labels label) end) 127)
+                :do (setf (first instruction) (target:wide-form (first instruction)))
+                    (setq changed t))
+        (unless changed
+          (return size))))))
 
 (defun %encode (instructions labels size)
   "Return the SIZE bytes of bytecode for INSTRUCTIONS."
@@ -181,7 +119,7 @@ each instruction."
             (dolist (spec specs)
               (let* ((kind (first spec))
                      (operand (pop operands))
-                     (value (cond ((or (eq kind ':jump16) (eq kind ':jump32))
+                     (value (cond ((target:jump-operand-p kind)
                                    (- (svref labels operand) end))
                                   (t operand))))
                 (unless (<= (third spec) value (fourth spec))
@@ -226,14 +164,15 @@ their number. Unused constants have no index."
 (defun %jump-p (op)
   "True if OP transfers control to its last operand without other effects."
   (case op
-    ((:jump :jump-w :jump-if-nil :jump-if-not-nil :jump-if-eq :jump-if-not-eq :jump-if-unbound) t)
+    ((:jump :jump-if-nil :jump-if-not-nil :jump-if-eq :jump-if-not-eq :jump-if-unbound
+      :jump-w :jump-if-nil-w :jump-if-not-nil-w :jump-if-eq-w :jump-if-not-eq-w :jump-if-unbound-w) t)
     (otherwise nil)))
 
 (defun %terminator-p (op)
   "True if control never continues after an instruction with the opcode OP with
 the next instruction."
   (case op
-    ((:jump :jump-w :store-jump :return :return-mv :throw :exit-to) t)
+    ((:jump :jump-w :store-jump :store-jump-w :return :return-mv :throw :exit-to) t)
     (otherwise nil)))
 
 (defun %label-starts (instructions)
@@ -363,7 +302,7 @@ Schedule the code after each label just once, even on a backward edge."
         (let* ((instruction (first tail))
                (op (first instruction))
                (target (cond ((%jump-p op) (%thread-jump tail starts))
-                             ((member op '(:catch :exit-point :protect :protect-w :store-jump))
+                             ((member op '(:catch :exit-point :protect :protect-w :store-jump :store-jump-w))
                               (car (last instruction))))))
           (cond (target
                  (unless (svref uses target)
@@ -458,8 +397,11 @@ for the reachable instructions."
         (dotimes (index (length constants))
           (when (svref order index)
             (setf (aref final (svref order index)) (aref constants index))))
-        (multiple-value-bind (expanded size labels) (%relax (%fuse code))
+        ;; The use counts are dead. Reuse their vector for the label offsets.
+        (let* ((labels uses)
+               (fused (%fuse code))
+               (size (%relax fused labels)))
           (setf (template-frame-size template) frame-size
                 (template-constants template) final
-                (template-bytecode template) (%encode expanded labels size)))
+                (template-bytecode template) (%encode fused labels size)))
         template))))

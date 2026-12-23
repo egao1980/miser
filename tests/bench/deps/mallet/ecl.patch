@@ -1,0 +1,20 @@
+diff --git a/src/rules.lisp b/src/rules.lisp
+index 7bbc717..c3ff713 100644
+--- a/src/rules.lisp
++++ b/src/rules.lisp
+@@ -1,6 +1,5 @@
+ (uiop:define-package #:mallet/rules
+   (:use #:cl)
+-  (:local-nicknames (#:utils #:mallet/utils))
+   (:use-reexport #:mallet/rules/base
+                  #:mallet/rules/text
+                  #:mallet/rules/tokens/bare-float-literal
+@@ -96,7 +95,7 @@
+ Always returns a rule object - enabled/disabled state is handled by config.
+ Severity and category defaults are defined in each rule class's :default-initargs."
+   ;; Resolve deprecated aliases before dispatch
+-  (let ((name (utils:resolve-rule-alias name)))
++  (let ((name (mallet/utils:resolve-rule-alias name)))
+     ;; Create rule instance based on name
+     (case name
+       ;; Text rules

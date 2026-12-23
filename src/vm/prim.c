@@ -25,7 +25,7 @@ static const unsigned char *held_bytes(value s, size_t *bytes, value *holder)
         return (const unsigned char *)(buffer + MISER_STRING_BUFFER_FIXED_WORDS);
     }
     if (p[0] & HEADER_FLAG(MISER_FLAG_ASCII)) {
-        *bytes = header_info(p[0]);
+        *bytes = header_length(p[0]);
         return (const unsigned char *)(p + 1);
     }
     *bytes = (size_t)fixnum_value(p[1]);
@@ -167,7 +167,8 @@ static size_t utf8_valid(const unsigned char *s, size_t n, int surrogates)
 value make_string(struct thread *th, const char *text, size_t n)
 {
     const unsigned char *s = (const unsigned char *)text;
-    size_t i, k, bytes = 0, chars = 0;
+    size_t i, k, chars = 0;
+    uint64_t bytes = 0;
     unsigned char *out;
     value *p;
 
@@ -183,7 +184,10 @@ value make_string(struct thread *th, const char *text, size_t n)
         }
         return v;
     }
-    p = alloc_raw(th, 3 + (bytes + 8) / 8, make_header(MISER_WIDETAG_STRING, 0, chars));
+    if (bytes > SIZE_MAX - 4 * WORD_BYTES) {
+        return 0;
+    }
+    p = alloc_raw(th, 4 + (size_t)bytes / 8, make_header(MISER_WIDETAG_STRING, 0, chars));
     if (!p) {
         return 0;
     }
@@ -236,7 +240,7 @@ int prim_type_error(struct thread *th, value datum, unsigned class)
     return MISER_TRAP_TYPE_ERROR;
 }
 
-int prim_heap_error(struct thread *th, size_t bytes)
+int prim_heap_error(struct thread *th, uint64_t bytes)
 {
     th->trap_args[0] = make_fixnum((int64_t)(bytes > MISER_MOST_POSITIVE_FIXNUM
                                               ? MISER_MOST_POSITIVE_FIXNUM : bytes));
@@ -257,10 +261,10 @@ int prim_check_range(struct thread *th, value object, value start, value end, si
     value limit = make_fixnum((int64_t)n + 1);
 
     if (!is_fixnum(start) || start >= limit) {
-        return prim_index_error(th, object, start, n + 1);
+        return prim_index_error(th, object, start, (uint64_t)n + 1);
     }
     if (!is_fixnum(end) || end >= limit) {
-        return prim_index_error(th, object, end, n + 1);
+        return prim_index_error(th, object, end, (uint64_t)n + 1);
     }
     /* Both are indices from 0 to n, and start can be at most end. */
     if (end < start) {
@@ -279,8 +283,7 @@ int prim_numeric_error(struct thread *th, int trap, unsigned prim, value a, valu
 
 static int heap_exhausted(struct thread *th, size_t words)
 {
-    th->trap_args[0] = make_fixnum((int64_t)(words * WORD_BYTES));
-    return MISER_TRAP_HEAP_EXHAUSTED;
+    return prim_heap_error(th, (uint64_t)words * WORD_BYTES);
 }
 
 /* STRING-FROM-BYTES: (object start end). The bytes must be WTF-8 in its
@@ -294,7 +297,7 @@ static int string_from_bytes(struct thread *th, value *args, value *result)
 
     if (is_type(object, MISER_WIDETAG_U8_VECTOR)) {
         bytes = (const unsigned char *)(obj(object) + 1);
-        length = header_info(obj(object)[0]);
+        length = header_length(obj(object)[0]);
     } else if (is_type(object, MISER_WIDETAG_STRING)) {
         bytes = string_bytes(object, &length);
     } else {
@@ -343,7 +346,7 @@ int byte_range(struct thread *th, value object, value start, value end, int into
     *holder = object;
     if (is_type(object, MISER_WIDETAG_U8_VECTOR)) {
         *bytes = (unsigned char *)(obj(object) + 1);
-        n = header_info(obj(object)[0]);
+        n = header_length(obj(object)[0]);
     } else if (!into && is_type(object, MISER_WIDETAG_STRING)) {
         *bytes = (unsigned char *)held_bytes(object, &n, holder);
     } else {
@@ -532,7 +535,7 @@ static int clos_lookup_1(value *args, value *result)
         return PRIM_OK;
     }
     {
-        size_t len = (size_t)header_info(word_load(obj(cache)));
+        size_t len = header_length(word_load(obj(cache)));
 
         if (len != 0 && (len & (len - 1)) == 0) {
             value hv = word_load(&obj(k1)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT]);
@@ -608,7 +611,7 @@ static int clos_lookup_2(value *args, value *result)
         return PRIM_OK;
     }
     {
-        size_t len = (size_t)header_info(word_load(obj(cache)));
+        size_t len = header_length(word_load(obj(cache)));
 
         if (len != 0 && (len & (len - 1)) == 0) {
             value hv1 = word_load(&obj(k1)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT]);
@@ -943,6 +946,10 @@ static int transfer(struct thread *th, int reading, value *args, value *result)
     if (status != PRIM_OK) {
         return status;
     }
+    /* The OS reports the number of bytes transferred as a signed long. */
+    if (length > LONG_MAX) {
+        length = LONG_MAX;
+    }
     if (reading) {
         long fd_num = (long)fixnum_value(fd);
         int kind = length > 0 ? os_fd_kind(fd_num) : OS_FD_OTHER;
@@ -998,7 +1005,7 @@ static int make_template(struct thread *th, value *args, value *result)
     size_t n, length, words;
     value *p;
 
-    if (!is_fixnum(args[1]) || fixnum_value(args[1]) < 0) {
+    if (!is_fixnum(args[1]) || (uint64_t)fixnum_value(args[1]) > SIZE_MAX / WORD_BYTES) {
         return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
     }
     if (!is_type(args[2], MISER_WIDETAG_SIMPLE_VECTOR)) {
@@ -1007,13 +1014,12 @@ static int make_template(struct thread *th, value *args, value *result)
     if (!is_type(args[3], MISER_WIDETAG_U8_VECTOR)) {
         return prim_type_error(th, args[3], MISER_CLASS_U8_VECTOR);
     }
-    n = header_info(obj(args[2])[0]);
-    length = header_info(obj(args[3])[0]);
+    n = header_length(obj(args[2])[0]);
+    length = header_length(obj(args[3])[0]);
     words = MISER_TEMPLATE_FIXED_WORDS + n + (length + 7) / 8;
     p = alloc_raw(th, words, make_header(MISER_WIDETAG_TEMPLATE, 0, n));
     if (!p) {
-        th->trap_args[0] = make_fixnum((int64_t)(words * WORD_BYTES));
-        return MISER_TRAP_HEAP_EXHAUSTED;
+        return heap_exhausted(th, words);
     }
     p[MISER_TEMPLATE_NAME] = args[0];
     p[MISER_TEMPLATE_FRAME_SIZE] = args[1];
@@ -1077,8 +1083,7 @@ static int save_image(struct thread *th, unsigned prim, value *args, value *resu
         flags = (unsigned)(fixnum_value(args[2]) &
                            (MISER_IMAGE_OMIT_COLD | MISER_IMAGE_OMIT_DOCSTRINGS |
                             MISER_IMAGE_OMIT_SOURCES | MISER_IMAGE_OMIT_LAMBDA_LISTS));
-        if (!is_fixnum(args[3]) || fixnum_value(args[3]) < 0 ||
-            fixnum_value(args[3]) >= INT64_C(1) << 20) {
+        if (!is_fixnum(args[3]) || !valid_stack_size((uint64_t)fixnum_value(args[3]))) {
             return prim_type_error(th, args[3], MISER_CLASS_FIXNUM);
         }
         stack_mb = (uint64_t)fixnum_value(args[3]);
@@ -1115,7 +1120,8 @@ static int frames(struct thread *th, value *args, value *result)
 {
     value fn = th->fn, f, *fp = th->fp, *p, v;
     int64_t pc = th->pc - template_code(template_of(fn)), q;
-    size_t skip, want, n, i;
+    uint64_t skip, want;
+    size_t n, i;
 
     if (!is_fixnum(args[0]) || word_less(args[0], 0)) {
         return prim_type_error(th, args[0], MISER_CLASS_FIXNUM);
@@ -1123,10 +1129,10 @@ static int frames(struct thread *th, value *args, value *result)
     if (!is_fixnum(args[1]) || word_less(args[1], 0)) {
         return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
     }
-    for (skip = (size_t)fixnum_value(args[0]); skip > 0 && fn != vm.nil; skip--) {
+    for (skip = (uint64_t)fixnum_value(args[0]); skip > 0 && fn != vm.nil; skip--) {
         fp = caller(th, fp, &fn, &pc);
     }
-    want = (size_t)fixnum_value(args[1]);
+    want = (uint64_t)fixnum_value(args[1]);
     for (n = 0, f = fn, p = fp; n < want && f != vm.nil; n++) {
         p = caller(th, p, &f, &q);
     }
@@ -1149,7 +1155,8 @@ static int thread_frames(struct thread *th, value *args, value *result)
 {
     struct thread *t;
     value *buffer;
-    size_t capacity, depth, used = 0;
+    size_t capacity, used = 0;
+    uint64_t depth;
 
     if (!is_type(args[0], MISER_WIDETAG_SIMPLE_VECTOR)) {
         return prim_type_error(th, args[0], MISER_CLASS_SIMPLE_VECTOR);
@@ -1158,8 +1165,8 @@ static int thread_frames(struct thread *th, value *args, value *result)
         return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
     }
     buffer = obj(args[0]) + 1;
-    capacity = header_info(obj(args[0])[0]);
-    depth = (size_t)fixnum_value(args[1]);
+    capacity = header_length(obj(args[0])[0]);
+    depth = (uint64_t)fixnum_value(args[1]);
     world_lock();
     sample_world(th);
     for (t = vm.threads; t; t = t->next) {
@@ -1322,7 +1329,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         *result = make_fixnum((int64_t)th->cleanup_depth);
         return PRIM_OK;
     case MISER_PRIM_SET_CLEANUP_DEPTH:
-        if (!is_fixnum(args[0]) || fixnum_value(args[0]) < 0) {
+        if (!is_fixnum(args[0]) || fixnum_value(args[0]) < 0 ||
+            (uint64_t)fixnum_value(args[0]) > SIZE_MAX) {
             return prim_type_error(th, args[0], MISER_CLASS_FIXNUM);
         }
         th->cleanup_depth = (size_t)fixnum_value(args[0]);
@@ -1405,8 +1413,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         }
         *result = alloc_object(th, MISER_WIDETAG_WEAK_VECTOR, (uint64_t)fixnum_value(args[0]));
         if (!*result) {
-            return heap_exhausted(th, layout_words(MISER_WIDETAG_WEAK_VECTOR,
-                                                   (uint64_t)fixnum_value(args[0])));
+            return prim_heap_error(th, layout_bytes(MISER_WIDETAG_WEAK_VECTOR,
+                                                    (uint64_t)fixnum_value(args[0])));
         }
         obj(*result)[0] |= (value)fixnum_value(args[1])
                            << (MISER_HEADER_FLAGS_SHIFT + MISER_WEAKNESS_SHIFT);

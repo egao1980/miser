@@ -50,22 +50,22 @@ void object_shape(const value *p, struct shape *s)
             s->tagged = 1u << 1;
             s->words = 2;
         } else if (h & HEADER_FLAG(MISER_FLAG_ASCII)) {
-            s->words = 1 + (info + 8) / 8;
+            s->words = 2 + (size_t)info / 8;
         } else {
             s->tagged = 3u << 1;
-            s->words = 3 + ((size_t)fixnum_value(p[1]) + 8) / 8;
+            s->words = 4 + (size_t)fixnum_value(p[1]) / 8;
         }
     } else if (l->tail_kind == MISER_SLOT_RAW) {
-        s->words = l->fixed + (info * l->tail_bits + 63) / 64;
+        s->words = l->fixed + (size_t)((info * l->tail_bits + 63) / 64);
     } else {
-        s->words = l->fixed + (l->tail_kind ? info : 0);
+        s->words = l->fixed + (l->tail_kind ? (size_t)info : 0);
         if (l->tail_kind == MISER_SLOT_TAGGED || l->tail_kind == MISER_SLOT_WEAK) {
             s->tail_end = s->words;
         }
         if (w == MISER_WIDETAG_TEMPLATE) {
             value length = p[MISER_TEMPLATE_BYTECODE_LENGTH];
 
-            s->words += is_fixnum(length) ? ((size_t)fixnum_value(length) + 7) / 8 : 0;
+            s->words += is_fixnum(length) ? (size_t)(((uint64_t)fixnum_value(length) + 7) / 8) : 0;
         }
     }
 }
@@ -91,7 +91,9 @@ int object_shape_within(const value *p, const value *end, struct shape *s)
      * so they are checked to be lengths that fit first. */
     room = (uint64_t)(end - p) * WORD_BYTES;
     w = header_widetag(p[0]);
-    if (w == 0 || w > MISER_WIDETAG_COUNT || (w == MISER_WIDETAG_STRING && end - p < 2) ||
+    if (w == 0 || w > MISER_WIDETAG_COUNT ||
+        (sizeof(size_t) < WORD_BYTES && !layout_words(w, header_info(p[0]))) ||
+        (w == MISER_WIDETAG_STRING && end - p < 2) ||
         (w == MISER_WIDETAG_TEMPLATE && end - p <= MISER_TEMPLATE_BYTECODE_LENGTH)) {
         return 0;
     }
@@ -101,7 +103,9 @@ int object_shape_within(const value *p, const value *end, struct shape *s)
         return 0;
     }
     if (w == MISER_WIDETAG_TEMPLATE &&
-        (!is_fixnum(p[MISER_TEMPLATE_BYTECODE_LENGTH]) ||
+        (!is_fixnum(p[MISER_TEMPLATE_FRAME_SIZE]) ||
+         (uint64_t)fixnum_value(p[MISER_TEMPLATE_FRAME_SIZE]) > SIZE_MAX / WORD_BYTES ||
+         !is_fixnum(p[MISER_TEMPLATE_BYTECODE_LENGTH]) ||
          fixnum_value(p[MISER_TEMPLATE_BYTECODE_LENGTH]) < 0 ||
          (uint64_t)fixnum_value(p[MISER_TEMPLATE_BYTECODE_LENGTH]) >= room)) {
         return 0;
@@ -120,19 +124,15 @@ int object_shape_within(const value *p, const value *end, struct shape *s)
 
 size_t layout_words(unsigned widetag, uint64_t info)
 {
-    const struct layout *l;
+    uint64_t bytes;
 
-    if (widetag == 0 || widetag > MISER_WIDETAG_COUNT || info >> MISER_HEADER_INFO_BITS) {
+    /* Lengths and byte counts must both fit in size_t. A bit vector
+     * can exceed the index range even when its storage would fit. */
+    if (info >> MISER_HEADER_INFO_BITS || (widetag == MISER_WIDETAG_BIT_VECTOR && info > SIZE_MAX)) {
         return 0;
     }
-    l = &layouts[widetag];
-    if (widetag == MISER_WIDETAG_STRING) {
-        return 1 + (info + 8) / 8;
-    }
-    if (l->tail_kind == MISER_SLOT_RAW) {
-        return l->fixed + (info * l->tail_bits + 63) / 64;
-    }
-    return l->fixed + (l->tail_kind ? info : 0);
+    bytes = layout_bytes(widetag, info);
+    return bytes > SIZE_MAX ? 0 : (size_t)(bytes / WORD_BYTES);
 }
 
 uint64_t layout_bytes(unsigned widetag, uint64_t info)
@@ -183,7 +183,7 @@ static int heap_pointer(value v)
 /* In a full collection, the bit of the image's word at p. */
 static int image_marked(const value *p)
 {
-    size_t i = (size_t)((const char *)p - vm.image.base) / WORD_BYTES;
+    size_t i = image_offset(p) / WORD_BYTES;
 
     return gc.image_marks[i / 64] >> (i % 64) & 1;
 }
@@ -233,7 +233,7 @@ static int mark(value v)
         if (!gc.image_marks || !is_pointer(v) || image_marked(p)) {
             return 0;
         }
-        g = (size_t)((char *)p - vm.image.base) / WORD_BYTES;
+        g = image_offset(p) / WORD_BYTES;
         gc.image_marks[g / 64] |= (uint64_t)1 << (g % 64);
         push(v);
         return 1;
@@ -424,7 +424,7 @@ static int scan_card(size_t card)
 
         for (; lo < hi && lo < end; lo++) {
             /* A cons starts at an even word of the image. */
-            value *cons = lo - ((size_t)((char *)lo - im->base) / WORD_BYTES & 1);
+            value *cons = lo - (image_offset(lo) / WORD_BYTES & 1);
 
             if (heap_pointer(*lo)) {
                 refs |= card_word(lo, 1, gc.image_marks && !image_marked(cons));
@@ -462,7 +462,7 @@ static int pair_survives(unsigned kind, int key, int val)
 int weak_trace(value *p, int (*live)(value), int (*keep)(value))
 {
     unsigned kind = weakness(p);
-    size_t n = header_info(p[0]);
+    size_t n = header_length(p[0]);
     value *e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
     size_t i;
     int again = 0;
@@ -562,7 +562,7 @@ static void wake(const value *p)
 static void trace_pairs(value *p)
 {
     unsigned kind = weakness(p);
-    size_t n = header_info(p[0]);
+    size_t n = header_length(p[0]);
     value *e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
     size_t i;
 
@@ -630,7 +630,7 @@ int weak_clear(value *p, int (*live)(value))
         return died;
     }
     kind = weakness(p);
-    n = header_info(p[0]);
+    n = header_length(p[0]);
     e = p + MISER_WEAK_VECTOR_FIXED_WORDS;
     count = p[MISER_WEAK_VECTOR_DEAD_COUNT];
     for (i = 0; kind == MISER_WEAKNESS_ELEMENT && i < n; i++) {
@@ -866,19 +866,19 @@ static void verify_cards(void)
         }
         for (i = 1; i < s.words && (i < 32 || i < s.tail_end) && !bad; i++) {
             if ((strong_word(p, &s, i) || weak_word(p, &s, i)) && heap_pointer(p[i]) &&
-                !atomic_load(&im->cards[((char *)&p[i] - im->base) >> CARD_SHIFT])) {
+                !atomic_load(&im->cards[image_offset(&p[i]) >> CARD_SHIFT])) {
                 bad = &p[i];
                 fprintf(stderr, "miser: word %zu of an object of widetag %u at image offset "
                                 "%#zx refers to the heap from a clean card\n",
-                        i, header_widetag(p[0]), (size_t)((char *)p - im->base));
+                        i, header_widetag(p[0]), image_offset(p));
             }
         }
     }
     for (end = (value *)((char *)q + im->conses_bytes); q < end && !bad; q++) {
-        if (heap_pointer(*q) && !atomic_load(&im->cards[((char *)q - im->base) >> CARD_SHIFT])) {
+        if (heap_pointer(*q) && !atomic_load(&im->cards[image_offset(q) >> CARD_SHIFT])) {
             bad = q;
             fprintf(stderr, "miser: the cons word at image offset %#zx refers to the heap "
-                            "from a clean card\n", (size_t)((char *)q - im->base));
+                            "from a clean card\n", image_offset(q));
         }
     }
     if (bad) {

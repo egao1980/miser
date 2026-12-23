@@ -11,8 +11,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Build the release world once for all platforms. The jobs that make
-  # and test executables then need no SBCL.
+  # Build the release world once for all platforms and pointer widths.
   world:
     name: Release world
     runs-on: ubuntu-latest
@@ -29,7 +28,7 @@ jobs:
           retention-days: 3
 
   posix:
-    name: ${{ matrix.os }} ${{ matrix.cc }}${{ matrix.static && ' static' || '' }}${{ matrix.no_ffi && ' no-ffi' || '' }}
+    name: ${{ matrix.os }} ${{ matrix.cc }}${{ matrix.i386 && ' i386' || '' }}${{ matrix.static && ' static' || '' }}${{ matrix.no_ffi && ' no-ffi' || '' }}
     needs: world
     runs-on: ${{ matrix.os }}
     strategy:
@@ -37,6 +36,7 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, cc: gcc, vm: linux-x64-glibc }
+          - { os: ubuntu-latest, cc: gcc, i386: true }
           - { os: ubuntu-latest, cc: gcc, no_ffi: true }
           - { os: ubuntu-latest, cc: clang }
           - { os: ubuntu-latest, cc: musl-gcc, static: true }
@@ -48,8 +48,16 @@ jobs:
         if: matrix.cc == 'musl-gcc'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Install libffi
-        if: runner.os == 'Linux' && !matrix.static && !matrix.no_ffi
+        if: runner.os == 'Linux' && !matrix.static && !matrix.no_ffi && !matrix.i386
         run: sudo apt-get update && sudo apt-get install -y libffi-dev
+      - name: Install the 32-bit toolchain and SBCL
+        if: matrix.i386
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y gcc-multilib libffi-dev:i386 sbcl
+          echo 'CFLAGS=-O2 -m32 -msse2 -mfpmath=sse' >> "$GITHUB_ENV"
+          echo 'PKG_CONFIG_LIBDIR=/usr/lib/i386-linux-gnu/pkgconfig' >> "$GITHUB_ENV"
       - name: Build and test
         run: make test CC=${{ matrix.cc }} ${{ matrix.static && 'LDFLAGS=-static' || '' }} ${{ matrix.no_ffi && 'FFI=0' || '' }}
       - name: C runtime baseline
@@ -60,6 +68,25 @@ jobs:
           path: build
       - name: The miser executable and a saved executable
         run: sh tools/check-executables.sh
+      - name: Lisp tests with i386 libffi
+        if: matrix.i386
+        run: make test-lisp CC=gcc
+      - name: Round-trip a loaded FFI module through x86-64 and Clang i386
+        if: matrix.i386
+        run: |
+          build/miser-vm build/miser.mir -l build/modules/miser-ffi.tape \
+            -e '(miser-exe:save-the-world "build/i386.mir" :exit t)'
+          make -B build/miser-vm CC=gcc CFLAGS=-O2 FFI=0
+          build/miser-vm build/i386.mir \
+            -e "(assert (= 8 (miser-ffi:foreign-type-size ':pointer)
+                             (miser-ffi:foreign-type-alignment ':int64)
+                             (miser-ffi:foreign-type-alignment ':double)))" \
+            -e '(miser-exe:save-the-world "build/x64.mir" :exit t)'
+          make -B test CC=clang FFI=0
+          build/miser-vm build/x64.mir \
+            -e "(assert (= 4 (miser-ffi:foreign-type-size ':pointer)
+                             (miser-ffi:foreign-type-alignment ':int64)
+                             (miser-ffi:foreign-type-alignment ':double)))"
       - name: Code signatures
         if: runner.os == 'macOS'
         run: |
@@ -92,6 +119,43 @@ jobs:
           name: vm-${{ matrix.vm }}
           path: build/miser-vm
           retention-days: 3
+
+  wasm32:
+    name: WebAssembly (32-bit pointers)
+    needs: world
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: world
+          path: build
+      - name: Build a native VM and an FFI tape
+        run: |
+          make FFI=0
+          build/miser-vm build/miser.mir tools/build-module.lisp build/ffi.tape src/ext/miser-ffi.lisp src/ext/ffi.lisp
+      - uses: actions/checkout@v4
+        with:
+          repository: emscripten-core/emsdk
+          ref: 4.0.20
+          path: build/emsdk
+      - name: Load the native world and tape in Node, then return to the native VM
+        run: |
+          build/emsdk/emsdk install 4.0.20
+          build/emsdk/emsdk activate 4.0.20
+          . build/emsdk/emsdk_env.sh
+          make wasm
+          node build/miser.js build/miser.mir -l tests/lisp/harness.lisp \
+            -l tests/lisp/arrays.lisp -l tests/lisp/numbers.lisp \
+            -e '(miser-internal/tests/lisp/harness:run-tests)'
+          node build/miser.js build/miser.mir -l build/ffi.tape \
+            -e "(assert (= 4 (miser-ffi:foreign-type-size ':pointer)))" \
+            -e '(defparameter *pair* (cons most-positive-fixnum (ash 1 100)))' \
+            -e '(miser-ext:gc :full t)' \
+            -e '(miser-exe:save-the-world "build/wasm.mir" :exit t)'
+          build/miser-vm build/wasm.mir \
+            -e "(assert (= 8 (miser-ffi:foreign-type-size ':pointer)))" \
+            -e '(assert (equal *pair* (cons most-positive-fixnum (ash 1 100))))'
 
   windows:
     name: ${{ matrix.os }} ${{ matrix.tool }}${{ matrix.crt == 'ucrt' && ' system UCRT' || '' }}

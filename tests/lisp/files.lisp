@@ -56,6 +56,20 @@ the rest of the system interface."))
            (error () t)))
   (check (null (probe-file (%file "aborted.txt")))))
 
+(deftest temporary-files
+  (with-open-stream (file (miser-sys:open-temporary-file))
+    (write-string "héllo" file)
+    (check (= (file-length file) 6))
+    (check (file-position file ':start))
+    (check (string= (read-line file) "héllo")))
+  (with-open-stream (file (miser-sys:open-temporary-file :element-type ':default
+                                                        :external-format ':latin-1))
+    (check (eq (stream-element-type file) 'character))
+    (write-string "héllo" file)
+    (check (= (file-length file) 5))
+    (check (file-position file ':start))
+    (check (string= (read-line file) "héllo"))))
+
 (defun %contents (name)
   (with-open-file (in (%file name))
     (read-line in nil "")))
