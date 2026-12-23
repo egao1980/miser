@@ -341,6 +341,7 @@ void os_error_message(long code, char *buf, size_t size)
 static struct file {
     HANDLE handle;
     int socket;
+    int delete_on_close;
     int shutdown_read;
     uint64_t gen;
 } *files;
@@ -422,7 +423,7 @@ static int is_datagram_socket(long fd)
 
 /* Give h, a socket if socket is nonzero, the lowest free descriptor
  * above 2. */
-static long new_descriptor(HANDLE h, int socket)
+static long new_descriptor(HANDLE h, int socket, int delete_on_close)
 {
     long fd;
     int ok;
@@ -444,6 +445,7 @@ static long new_descriptor(HANDLE h, int socket)
     if (ok) {
         files[fd].handle = h;
         files[fd].socket = socket;
+        files[fd].delete_on_close = delete_on_close;
         files[fd].shutdown_read = 0;
         if (++files[fd].gen == 0) {
             files[fd].gen = 1;
@@ -489,7 +491,99 @@ long os_open(const char *path, unsigned flags)
         zero.QuadPart = 0;
         SetFilePointerEx(h, zero, 0, FILE_END);
     }
-    return new_descriptor(h, 0);
+    return new_descriptor(h, 0, 0);
+}
+
+/* GetTempPathW can itself be limited to MAX_PATH. Use its directory
+ * search order, then pass the complete filename through wide_path. */
+static long temporary_directory(char **name)
+{
+    static const char *const vars[] = {"TMP", "TEMP", "USERPROFILE"};
+    size_t i;
+    DWORD room, length;
+    wchar_t *w;
+
+    for (i = 0; i < sizeof vars / sizeof vars[0]; i++) {
+        char *dir = os_getenv(vars[i]);
+
+        if (dir && *dir) {
+            *name = dir;
+            return 0;
+        }
+        free(dir);
+    }
+    room = GetWindowsDirectoryW(0, 0);
+    if (!room) {
+        return fail();
+    }
+    w = malloc((size_t)room * sizeof *w);
+    if (!w) {
+        return os_no_memory();
+    }
+    length = GetWindowsDirectoryW(w, room);
+    if (!length || length >= room) {
+        long code = length ? -(long)ERROR_INSUFFICIENT_BUFFER : fail();
+
+        free(w);
+        return code;
+    }
+    *name = narrow(w);
+    free(w);
+    return *name ? 0 : os_no_memory();
+}
+
+long os_open_temporary_file(void)
+{
+    static const char hex[] = "0123456789abcdef";
+    unsigned char id[16];
+    char *directory, *name;
+    size_t length;
+    int attempt;
+    long code = temporary_directory(&directory);
+
+    if (code < 0) {
+        return code;
+    }
+    length = strlen(directory);
+    name = realloc(directory, length + 2 * sizeof id + 2);
+    if (!name) {
+        free(directory);
+        return os_no_memory();
+    }
+    if (!strchr(OS_SEPARATORS, name[length - 1])) {
+        name[length++] = '\\';
+    }
+    /* Create and request deletion in one call. No other opener needs
+     * to share the file, even while it is mapped as an image. */
+    for (attempt = 0; attempt < 16; attempt++) {
+        wchar_t *path;
+        HANDLE h;
+        size_t i;
+
+        code = os_random_bytes(id, sizeof id);
+        if (code < 0) {
+            break;
+        }
+        for (i = 0; i < sizeof id; i++) {
+            name[length + 2 * i] = hex[id[i] >> 4];
+            name[length + 2 * i + 1] = hex[id[i] & 15];
+        }
+        name[length + 2 * sizeof id] = 0;
+        path = wide_path(name, 0);
+        if (!path) {
+            code = os_no_memory();
+            break;
+        }
+        h = CreateFileW(path, GENERIC_READ | GENERIC_WRITE, 0, 0, CREATE_NEW,
+                        FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, 0);
+        code = h == INVALID_HANDLE_VALUE ? fail() : new_descriptor(h, 0, 1);
+        free(path);
+        if (code != -(long)ERROR_FILE_EXISTS) {
+            break;
+        }
+    }
+    free(name);
+    return code;
 }
 
 long os_native_handle(long fd)
@@ -835,6 +929,17 @@ void os_unmap_file(void *p, size_t bytes)
 {
     (void)bytes;
     UnmapViewOfFile(p);
+}
+
+int os_mapping_needs_fd(long fd)
+{
+    int keep;
+
+    /* Don't trigger delete-on-close while the image can still page in. */
+    AcquireSRWLockShared(&tables);
+    keep = fd > 2 && fd < nfiles && files[fd].handle && files[fd].delete_on_close;
+    ReleaseSRWLockShared(&tables);
+    return keep;
 }
 
 size_t os_map_alignment(void)
@@ -1819,7 +1924,7 @@ long os_spawn(char **argv, char **env, int shell, int search, const char *direct
         if (ours[i] && code) {
             CloseHandle(ours[i]);
         } else if (ours[i]) {
-            streams[i] = new_descriptor(ours[i], 0);
+            streams[i] = new_descriptor(ours[i], 0, 0);
         }
     }
     free(line);
@@ -1915,7 +2020,7 @@ long os_socket(int ipv6, int datagram)
 
         WSAIoctl(s, SIO_UDP_CONNRESET, &report, sizeof report, 0, 0, &bytes, 0, 0);
     }
-    return new_descriptor((HANDLE)s, datagram ? 2 : 1);
+    return new_descriptor((HANDLE)s, datagram ? 2 : 1, 0);
 }
 
 long os_bind(long fd, const struct os_address *a)
@@ -2047,7 +2152,7 @@ long os_accept(long fd)
         return net_fail();
     }
     SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
-    return new_descriptor((HANDLE)c, 1);
+    return new_descriptor((HANDLE)c, 1, 0);
 }
 
 long os_accept_nonblocking(long fd)
@@ -2078,7 +2183,7 @@ long os_accept_nonblocking(long fd)
         return -(long)err;
     }
     SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
-    return new_descriptor((HANDLE)c, 1);
+    return new_descriptor((HANDLE)c, 1, 0);
 }
 
 long os_socket_address(long fd, int peer, struct os_address *a)
@@ -3052,10 +3157,11 @@ void os_machine(char *os, char *arch, char *host, size_t size)
     DWORD n = 256;
     char *s;
 
-    GetNativeSystemInfo(&info);
+    GetSystemInfo(&info);
     snprintf(os, size, "windows");
     snprintf(arch, size, "%s",
              info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 ? "x86-64"
+             : info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL ? "x86"
              : info.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_ARM64 ? "arm64" : "unknown");
     s = GetComputerNameExW(ComputerNameDnsHostname, name, &n) ? narrow(name) : 0;
     snprintf(host, size, "%s", s ? s : "");

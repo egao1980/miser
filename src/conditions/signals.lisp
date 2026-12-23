@@ -149,7 +149,8 @@ CONTINUE-FORMAT-CONTROL and ARGUMENTS report, that returns NIL from CERROR."
 (defun warn (datum &rest arguments)
   "Signal the warning that DATUM and ARGUMENTS designate, of default type
 SIMPLE-WARNING, with a MUFFLE-WARNING restart that returns NIL from WARN. If
-no handler transfers control, report the warning on *ERROR-OUTPUT*. Return NIL."
+no handler transfers control, report the warning on *ERROR-OUTPUT* with the
+prefix STYLE-WARNING: for style warnings and WARNING: otherwise. Return NIL."
   (let ((condition (coerce-to-condition datum arguments 'simple-warning 'warn)))
     (unless (condition-of-type-p condition 'warning)
       (error 'simple-type-error :datum condition :expected-type 'warning
@@ -159,7 +160,9 @@ no handler transfers control, report the warning on *ERROR-OUTPUT*. Return NIL."
       (muffle-warning ()
         :report "Ignore the warning."
         (return-from warn nil)))
-    (format *error-output* "~&WARNING: ~A~%" condition)
+    (format *error-output* "~&~A: ~A~%"
+            (if (condition-of-type-p condition 'style-warning) "STYLE-WARNING" "WARNING")
+            condition)
     nil))
 
 ;;;; Correctable errors

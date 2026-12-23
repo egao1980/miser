@@ -8,8 +8,8 @@
   (:documentation
    "Generic arithmetic and VM slow paths. One dispatch selects rational,
 floating, or complex arithmetic; operand pairs do not have a dispatch matrix.
-The VM passes two operands to each arithmetic trap, so its handlers can
-call the binary operations without consing a rest list."))
+The VM passes the operands directly to the arithmetic handlers without
+consing a rest list."))
 
 (in-package #:miser-internal/numbers/arithmetic)
 
@@ -222,9 +222,13 @@ integers A and B, returning -1, 0, or 1."
     (return-from compare2 (rep:i-compare a b)))
   (rep:check-real a)
   (rep:check-real b)
-  (let ((ac (if (floatp a) (rep:float-category a) 0))
-        (bc (if (floatp b) (rep:float-category b) 0)))
+  (let ((ac (and (floatp a) (rep:float-category a)))
+        (bc (and (floatp b) (rep:float-category b))))
     (cond ((or (eql ac 4) (eql bc 4)) nil)
+          ((and ac (eql b 0))
+           (cond ((eql ac 0) 0) ((rep:float-negative-p a) -1) (t 1)))
+          ((and bc (eql a 0))
+           (cond ((eql bc 0) 0) ((rep:float-negative-p b) 1) (t -1)))
           ((eql ac 3)
            (if (eql bc 3)
                (cond ((eq (rep:float-negative-p a) (rep:float-negative-p b)) 0)
@@ -251,84 +255,95 @@ integers A and B, returning -1, 0, or 1."
               (eql (compare2 (imagpart a) (imagpart b)) 0)))
         (t (eql (compare2 a b) 0))))
 
-(defun %chain (op first rest)
-  (cond ((eq op ':equal) (rep:check-number first))
-        (t (rep:check-real first)))
-  (let ((result t) (previous first))
-    (dolist (next rest result)
-      (cond ((eq op ':equal) (rep:check-number next))
-            (t (rep:check-real next)))
-      (setq result
-            (and result
-                 (if (eq op ':equal)
-                     (equal2 previous next)
-                     (case (compare2 previous next)
-                       ((-1) (or (eq op ':less) (eq op ':less-equal)))
-                       ((0) (or (eq op ':less-equal) (eq op ':greater-equal)))
-                       ((1) (or (eq op ':greater) (eq op ':greater-equal)))
-                       (otherwise nil)))))
-      (setq previous next))))
+(defun %less2 (a b)
+  (eql (compare2 a b) -1))
 
-(defun = (number &rest more)
+(defun %greater2 (a b)
+  (eql (compare2 a b) 1))
+
+(defun %less-equal2 (a b)
+  (case (compare2 a b) ((-1 0) t)))
+
+(defun %greater-equal2 (a b)
+  (case (compare2 a b) ((0 1) t)))
+
+(defun %chain (op first next supplied-p more)
+  ;; Keep the first pair out of the rest list. Each binary comparison
+  ;; compiles to a VM instruction whose slow path calls a binary handler.
+  (unless supplied-p
+    (if (eq op ':equal) (rep:check-number first) (rep:check-real first))
+    (return-from %chain t))
+  (loop
+    (unless (case op
+              ((:equal) (= first next))
+              ((:less) (< first next))
+              ((:greater) (> first next))
+              ((:less-equal) (<= first next))
+              ((:greater-equal) (>= first next)))
+      ;; A failed pair doesn't excuse an invalid argument later on.
+      (dolist (x more)
+        (if (eq op ':equal) (rep:check-number x) (rep:check-real x)))
+      (return nil))
+    (unless more (return t))
+    (setq first next
+          next (pop more))))
+
+(defun = (number &optional (next nil supplied-p) &rest more)
   "Return true if every argument has the same mathematical value."
-  (%chain ':equal number more))
+  (%chain ':equal number next supplied-p more))
 
-(defun /= (number &rest more)
+(defun /= (number &optional (next nil supplied-p) &rest more)
   "Return true if the arguments have pairwise distinct values."
-  (rep:check-number number)
-  (dolist (x more) (rep:check-number x))
-  (let ((tail (cons number more)))
-    (loop
-      (when (null tail) (return t))
-      (dolist (x (cdr tail))
-        (when (equal2 (car tail) x) (return-from /= nil)))
-      (setq tail (cdr tail)))))
+  (cond ((not supplied-p) (rep:check-number number) t)
+        ((null more) (not (= number next)))
+        (t (let ((numbers (list* number next more)))
+             (dolist (x numbers) (rep:check-number x))
+             (do ((tail numbers (cdr tail)))
+                 ((null tail) t)
+               (dolist (x (cdr tail))
+                 (when (= (car tail) x) (return-from /= nil))))))))
 
-(defun < (number &rest more)
+(defun < (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are strictly increasing."
-  (%chain ':less number more))
+  (%chain ':less number next supplied-p more))
 
-(defun > (number &rest more)
+(defun > (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are strictly decreasing."
-  (%chain ':greater number more))
+  (%chain ':greater number next supplied-p more))
 
-(defun <= (number &rest more)
+(defun <= (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are nondecreasing."
-  (%chain ':less-equal number more))
+  (%chain ':less-equal number next supplied-p more))
 
-(defun >= (number &rest more)
+(defun >= (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are nonincreasing."
-  (%chain ':greater-equal number more))
+  (%chain ':greater-equal number next supplied-p more))
 
 (defun %extreme (direction number more)
-  (rep:check-real number)
-  (let ((result number) (format (if (floatp number) (rep:kind number) 0)))
-    (dolist (x more)
-      (rep:check-real x)
-      (when (eql (compare2 x result) direction) (setq result x))
-      (when (and (floatp x) (> (rep:kind x) format))
-        (setq format (rep:kind x))))
-    (if (eql format 0) result (rep:to-float result format))))
+  (let ((result (rep:check-real number)))
+    (dolist (x more result)
+      (when (eql (compare2 x result) direction)
+        (setq result x)))))
 
 (defun min (number &rest more)
-  "Return the least argument, with float contagion."
+  "Return the least argument unchanged, choosing the first on ties."
   (%extreme -1 number more))
 
 (defun max (number &rest more)
-  "Return the greatest argument, with float contagion."
+  "Return the greatest argument unchanged, choosing the first on ties."
   (%extreme 1 number more))
 
 (defun zerop (number)
   "Return true if NUMBER is zero."
-  (equal2 number 0))
+  (= number 0))
 
 (defun plusp (real)
   "Return true if REAL is positive."
-  (eql (compare2 real 0) 1))
+  (> real 0))
 
 (defun minusp (real)
   "Return true if REAL is negative."
-  (eql (compare2 real 0) -1))
+  (< real 0))
 
 (defun evenp (integer)
   "Return true if INTEGER is even."
@@ -493,6 +508,11 @@ Convert a float remainder only after computing the exact rational result."
 
 (traps:set-trap-handler 'generic-add 'add2)
 (traps:set-trap-handler 'generic-sub 'subtract2)
+(traps:set-trap-handler 'generic-negate '%negate)
 (traps:set-trap-handler 'generic-mul 'multiply2)
+(traps:set-trap-handler 'generic-less '%less2)
+(traps:set-trap-handler 'generic-greater '%greater2)
+(traps:set-trap-handler 'generic-less-eq '%less-equal2)
+(traps:set-trap-handler 'generic-greater-eq '%greater-equal2)
 (traps:set-trap-handler 'generic-num-eq 'equal2)
 (traps:set-trap-handler 'generic-arithmetic 'generic-arithmetic)

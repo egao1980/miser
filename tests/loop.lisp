@@ -91,6 +91,13 @@
 (check nil :for i :in '(2 3 6) :always (evenp i))
 (check t :for i :in '(1 3 5) :never (evenp i))
 (check 4 :for i :in '(1 3 4 6) :thereis (and (evenp i) i))
+(handler-bind ((style-warning #'muffle-warning))
+  (check 2 :for i :in '(1 2 3) :thereis (and (evenp i) i) :always (oddp i)
+         :finally (return 'done))
+  (check nil :for i :in '(1 2 3) :always (oddp i) :thereis (and (evenp i) i)
+         :finally (return 'done))
+  (check '(1 2) :for i :in '(1 2) :collect i :into items :never nil :thereis nil
+         :finally (return items)))
 (check '(0 1 2) :for i :from 0 :while (< i 3) :collect i)
 (check '(0 1 2) :for i :from 0 :until (= i 3) :collect i)
 (check '(1 2) :for i :in '(1 2 stop 3)

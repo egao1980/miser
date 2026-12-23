@@ -48,7 +48,7 @@ compact register transfers expanded to their explicit register operands."
                              (logand pair 15) (ash pair -4))
                        instructions)))
               (t (push (list* start name (mapcar (lambda (kind operand)
-                                                   (cond ((member kind '(:jump16 :jump32))
+                                                   (cond ((target:jump-operand-p kind)
                                                           (+ offset operand))
                                                          (t operand)))
                                                  kinds (nreverse operands)))

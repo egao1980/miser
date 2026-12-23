@@ -14,6 +14,7 @@
                 #:executable-pathname #:current-directory #:exit #:*init-hooks* #:*exit-hooks*)
   (:export
    #:*platform-features*
+   #:*pointer-bytes*
    #:*program-arguments*
    #:*other-threads-hook*
    #:*system-init-functions*
@@ -403,14 +404,19 @@ symbol to the keyword package of a saved world."
   #.(miser-internal/layout:constant-value 'miser-internal/layout::ffi-cap-dynamic-loading)
   "FFI-INFO capability bit: the VM can load shared libraries.")
 
-(defun %platform-features ()
+(defconstant +ffi-cap-pointer-32+ 4
+  "FFI-INFO capability bit: the VM has 32-bit native pointers.")
+
+(defvar *pointer-bytes* 8
+  "The size of a native pointer, independent of the size of a Lisp word.")
+
+(defun %platform-features (caps)
   "Return the features of the operating system, architecture, and VM: the
 architecture, such as :X86-64, the system, such as :LINUX, the families
 :UNIX, :BSD, and :WIN32 and :WINDOWS that the system belongs to, and the FFI
 capabilities :MISER-FFI-LIBRARIES and :MISER-FFI-FULL of the running VM."
-  (let* ((system (%platform-keyword 0 '(:windows :linux :darwin :freebsd :netbsd :openbsd)))
-         (architecture (%platform-keyword 1 '(:x86-64 :arm64)))
-         (caps (svref (%primitive 'ffi-info) 0))
+  (let* ((system (%platform-keyword 0 '(:windows :linux :darwin :freebsd :netbsd :openbsd :emscripten)))
+         (architecture (%platform-keyword 1 '(:x86-64 :arm64 :x86 :arm :wasm32 :wasm64)))
          (ffi (append (and (not (= (logand caps +ffi-cap-dynamic-loading+) 0))
                            (list ':miser-ffi-libraries))
                       (and (not (= (logand caps +ffi-cap-libffi+) 0))
@@ -433,8 +439,10 @@ capabilities :MISER-FFI-LIBRARIES and :MISER-FFI-FULL of the running VM."
 starts, and call the functions of *SYSTEM-INIT-FUNCTIONS* and then those of
 *INIT-HOOKS*."
   (reset-standard-streams)
-  (let ((features (%platform-features)))
-    (setq *features* (append (list-remove-if (lambda (feature) (member feature *platform-features*))
+  (let* ((caps (svref (%primitive 'ffi-info) 0))
+         (features (%platform-features caps)))
+    (setq *pointer-bytes* (if (logtest caps +ffi-cap-pointer-32+) 4 8)
+          *features* (append (list-remove-if (lambda (feature) (member feature *platform-features*))
                                              *features*)
                              features)
           *platform-features* features))

@@ -239,7 +239,7 @@ static value *alloc_large(struct thread *th, size_t bytes)
     struct large *l;
 
     collect_if_due(th);
-    if (total < bytes || !(l = os_reserve(total, page))) {
+    if (total < bytes || total > PTRDIFF_MAX || !(l = os_reserve(total, page))) {
         return 0;
     }
     if (os_commit(l, total) != 0) {

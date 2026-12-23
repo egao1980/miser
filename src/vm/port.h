@@ -14,8 +14,10 @@
 #include <stdint.h>
 
 _Static_assert(CHAR_BIT == 8, "Miser requires 8-bit bytes");
-_Static_assert(sizeof(void *) == 8, "Miser requires 64-bit pointers");
-_Static_assert(sizeof(uintptr_t) == 8, "Miser requires 64-bit uintptr_t");
+_Static_assert((sizeof(void *) == 4 || sizeof(void *) == 8) &&
+                   sizeof(uintptr_t) == sizeof(void *) && sizeof(size_t) == sizeof(void *) &&
+                   sizeof(ptrdiff_t) == sizeof(void *),
+               "Miser requires 32-bit or 64-bit pointers and matching address types");
 _Static_assert(sizeof(double) == 8 && sizeof(float) == 4,
                "Miser requires 32-bit float and 64-bit double");
 _Static_assert(FLT_RADIX == 2 && FLT_MANT_DIG == 24 && FLT_MAX_EXP == 128 &&

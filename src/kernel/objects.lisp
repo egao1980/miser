@@ -8,6 +8,7 @@
                 #:condition-type-p #:condition-of-type-p #:condition-type-name #:conditionp)
   (:export
    #:address
+   #:pathname-key-length
    #:allocate-structure)
   (:documentation
    "Equality, functions, and an interim TYPEP and TYPE-OF for the types the
@@ -28,9 +29,17 @@ incompatible DEFSTRUCT redefinition."))
 (defun not (object) "True if OBJECT is NIL." (not object))
 (defun identity (object) "Return OBJECT." object)
 
+(defun pathname-key-length (layout)
+  "Return the number of leading slots that EQUAL and hashing use for a
+pathname with LAYOUT. Only logical pathnames use the last slot, VERSION,
+for comparison."
+  (let ((length (layout-length layout)))
+    (if (eq (layout-name layout) 'pathname) (- length 1) length)))
+
 (defun equal (a b)
   "True if A and B are EQL, or conses with EQUAL cars and cdrs, or strings or bit
-vectors with the same elements, or pathnames with EQUAL components."
+vectors with the same elements, or pathnames with EQUAL components, ignoring
+the version of physical pathnames."
   (cond ((eq a b) t)
         ((and (%typep a ':fixnum) (%typep b ':fixnum)) nil)
         ((eql a b) t)
@@ -40,7 +49,7 @@ vectors with the same elements, or pathnames with EQUAL components."
         ((and (%typep a ':structure) (pathnamep a))
          (let ((layout (layout-of a)))
            (and (eq (layout-of b) layout)
-                (dotimes (i (layout-length layout) t)
+                (dotimes (i (pathname-key-length layout) t)
                   (unless (equal (%object-ref-x a (+ i 2)) (%object-ref-x b (+ i 2)))
                     (return nil))))))
         (t nil)))

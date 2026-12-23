@@ -30,6 +30,17 @@ The port adds Miser support to Maxima's Lisp-only build and runtime.
 The upstream demo is GPL-2.0-or-later.
 
 ============================================================================
+SLIME
+Patch: slime/miser.patch
+Source: https://github.com/slime/slime
+License: GPL-2.0-or-later (slime-tests.el), public domain (swank.lisp)
+============================================================================
+
+slime-tests.el: Copyright 2003 Eric Marsden, Luke Gorrie, Helmut Eller;
+2004-2006 Luke Gorrie, Helmut Eller; 2007-2009 Helmut Eller, Tobias C.
+Rittweiler; 2013. See the SLIME manual for the list of contributors.
+
+============================================================================
 Screamer
 Patch: screamer/clisp+miser.patch
 License: MIT

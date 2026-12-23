@@ -121,6 +121,26 @@ signals, or NIL if it signals none."
                                  :from-end t)
                   '(a b x x)))))
 
+(deftest remove-duplicates-short-lists
+  (let ((one (list 'a))
+        (seen '()))
+    (miser-ext:gc)
+    (let ((before (miser-ext:get-bytes-consed)))
+      (check (loop :repeat 1000
+                   :always (and (null (remove-duplicates nil))
+                                (eq one (remove-duplicates one :from-end t :test #'eq)))))
+      ;; The temporary vectors for the empty lists alone would cost 24,000 bytes.
+      (check (< (- (miser-ext:get-bytes-consed) before) 16384)))
+    (remove-duplicates one :key (lambda (x) (push x seen)))
+    (check (equal seen '(a))))
+  (check (equal (%type-error (lambda () (remove-duplicates nil :start 0.0)))
+                '(0.0 (integer 0 0))))
+  (check (equal (%type-error (lambda () (remove-duplicates '(a) :end 2)))
+                '(2 (integer 0 1))))
+  (check (equal (%type-error (lambda () (remove-duplicates '(a . b)))) '(b list)))
+  (check (handler-case (progn (remove-duplicates nil :test #'eq :test-not #'eq) nil)
+           (simple-error () t))))
+
 (deftest mapping
   (check (every 'oddp '(1 3 5)))
   (check (equal (multiple-value-list (some (lambda (x) (values x 42)) '(nil hit later)))

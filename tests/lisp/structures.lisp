@@ -305,6 +305,20 @@ restarts offered."
       (check (eq (point-x other) *loaded-point*))
       (check (eq (point-y other) *loaded-graph*)))))
 
+(deftest tape-structure-factory
+  ;; A custom factory must see the patches even when it makes ordinary Miser structures.
+  (let ((path "build/structure-factory.tape")
+        (slots '()))
+    (miser-internal/compiler/tape:write-tape
+     path (list (list ':call 'identity (make-point3 10 40))))
+    (miser-internal/compiler/load:read-tape
+     path 'identity
+     (lambda (kind &rest parts)
+       (when (eq kind ':patch)
+         (push (rest parts) slots))
+       (apply 'miser-internal/compiler/load:miser-object kind parts)))
+    (check (equal (nreverse slots) '((0 10) (2 1) (3 40))))))
+
 (defstruct owner point observed)
 
 (defmethod make-load-form ((owner owner) &optional environment)

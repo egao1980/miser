@@ -21,6 +21,23 @@ static int get_float(value v, double *d)
     return 1;
 }
 
+/* Comparisons, unlike arithmetic, must not round an integer to the
+ * other operand's format. All singles widen exactly to double. */
+int comparison_double(value v, double *d)
+{
+    if (is_fixnum(v)) {
+        const int64_t limit = INT64_C(1) << DBL_MANT_DIG;
+        int64_t n = fixnum_value(v);
+
+        if (n < -limit || n > limit) {
+            return 0;
+        }
+        *d = (double)n;
+        return 1;
+    }
+    return get_float(v, d);
+}
+
 static uint64_t round_even(uint64_t x, unsigned shift)
 {
     uint64_t half = UINT64_C(1) << (shift - 1);

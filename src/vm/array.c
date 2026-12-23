@@ -153,15 +153,15 @@ static int data_ref(struct thread *th, value v, size_t i, value *result)
  * remembered in it, and if the length of the encoding changes, the bytes
  * move to a new string buffer unless the string has one with room
  * enough. */
-static int string_room(struct thread *th, value s, size_t start, size_t end, size_t n,
+static int string_room(struct thread *th, value s, size_t start, size_t end, uint64_t n,
                        unsigned char **room)
 {
     value *p = obj(s), *buffer = 0, layout;
-    size_t length, chars = header_info(p[0]);
+    size_t length, chars = header_length(p[0]);
     unsigned char *bytes = (unsigned char *)string_bytes(s, &length), *to;
     size_t from = start == chars ? length : string_offset(th, s, start);
     size_t past = end == chars ? length : string_offset(th, s, end);
-    size_t total = length - (past - from) + n;
+    uint64_t total = length - (past - from) + n;
 
     if (past - from == n) {
         if (end - start > 1 && !(p[0] & HEADER_FLAG(MISER_FLAG_ASCII))) {
@@ -180,12 +180,11 @@ static int string_room(struct thread *th, value s, size_t start, size_t end, siz
         to = (unsigned char *)(buffer + MISER_STRING_BUFFER_FIXED_WORDS);
         memmove(to + from + n, bytes + past, length - past);
     } else {
-        size_t capacity = total + total / 2 + 8;
+        uint64_t capacity = total + total / 2 + 8;
         value b = alloc_object(th, MISER_WIDETAG_STRING_BUFFER, capacity);
 
         if (!b) {
-            return prim_heap_error(th, layout_words(MISER_WIDETAG_STRING_BUFFER, capacity) *
-                                           WORD_BYTES);
+            return prim_heap_error(th, layout_bytes(MISER_WIDETAG_STRING_BUFFER, capacity));
         }
         buffer = obj(b);
         to = (unsigned char *)(buffer + MISER_STRING_BUFFER_FIXED_WORDS);
@@ -207,7 +206,7 @@ static int string_room(struct thread *th, value s, size_t start, size_t end, siz
     store(&buffer[MISER_STRING_BUFFER_BYTE_LENGTH], make_fixnum((int64_t)total));
     store(&buffer[MISER_STRING_BUFFER_INDEX], layout);
     to[total] = 0;
-    string_remember(th, s, end, from + n);
+    string_remember(th, s, end, from + (size_t)n);
     *room = to + from;
     return PRIM_OK;
 }
@@ -216,7 +215,8 @@ static int string_room(struct thread *th, value s, size_t start, size_t end, siz
  * string s. */
 static int string_fill(struct thread *th, value s, size_t start, size_t end, uint32_t c)
 {
-    size_t n = utf8_size(c), i;
+    uint64_t n = utf8_size(c);
+    size_t i;
     unsigned char *room;
     int status = string_room(th, s, start, end, (end - start) * n, &room);
 
@@ -382,7 +382,7 @@ static int check_range(struct thread *th, value v, value start, value end, size_
     if (!is_data_vector(v)) {
         return prim_type_error(th, v, MISER_CLASS_VECTOR);
     }
-    if (prim_check_range(th, v, start, end, header_info(obj(v)[0])) != PRIM_OK) {
+    if (prim_check_range(th, v, start, end, header_length(obj(v)[0])) != PRIM_OK) {
         return MISER_TRAP_INDEX_OUT_OF_BOUNDS;
     }
     *from = (size_t)fixnum_value(start);
@@ -501,15 +501,15 @@ int bit_boole(struct thread *th, value *args, value *result)
     if (!is_fixnum(count) || fixnum_value(count) < 0) {
         return prim_type_error(th, count, MISER_CLASS_FIXNUM);
     }
-    n = (size_t)fixnum_value(count);
     for (k = 1; k <= 3; k++) {
         if (!is_type(args[k], MISER_WIDETAG_BIT_VECTOR)) {
             return prim_type_error(th, args[k], MISER_CLASS_VECTOR);
         }
-        if (n > header_info(obj(args[k])[0])) {
+        if ((uint64_t)fixnum_value(count) > header_info(obj(args[k])[0])) {
             return prim_index_error(th, args[k], count, header_info(obj(args[k])[0]));
         }
     }
+    n = (size_t)fixnum_value(count);
     rp = (unsigned char *)(obj(r) + 1);
     ap = (const unsigned char *)(obj(a) + 1);
     bp = (const unsigned char *)(obj(b) + 1);

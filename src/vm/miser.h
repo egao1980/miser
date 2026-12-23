@@ -20,6 +20,16 @@
 _Static_assert(MISER_CARD_BYTES == 1 << CARD_SHIFT, "card size");
 _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
 
+#define REGISTER_RESERVE ((size_t)64 * 1024)
+
+/* Stack sizes are in megabytes; zero in an image selects the default.
+ * Byte distances within the stack, including the overflow reserve, must
+ * fit in ptrdiff_t even when the pointers being subtracted are value *. */
+static inline int valid_stack_size(uint64_t mb)
+{
+    return mb < (UINT64_C(1) << 20) && mb <= (PTRDIFF_MAX - REGISTER_RESERVE) / (1024 * 1024);
+}
+
 /* Status returned by vm_call when the function returned normally;
  * otherwise vm_call returns the status the process should exit with. */
 #define VM_RETURNED (-1)
@@ -162,6 +172,8 @@ struct large {
     uint64_t pad;
 };
 
+_Static_assert(sizeof(struct large) % WORD_BYTES == 0, "large objects start on a word boundary");
+
 struct heap {
     struct chunk *chunks;
     struct block *partial[2];     /* blocks with free lines, by kind */
@@ -187,6 +199,7 @@ struct heap {
 struct image {
     char *base;                   /* where the object segment is mapped */
     int copied;                   /* if it was read into memory instead */
+    long backing_fd;              /* kept until unmapping, or 0 */
     uint64_t preferred_base;      /* where it was meant to be, and saving puts it */
     size_t objects_bytes;
     size_t conses_offset;
@@ -239,11 +252,17 @@ extern struct vm vm;
 void image_profile_write(const void *p);
 #endif
 
+/* The pointer may be outside the image, so subtract unsigned addresses. */
+static inline size_t image_offset(const void *p)
+{
+    return (uintptr_t)p - (uintptr_t)vm.image.base;
+}
+
 /* The write barrier marks stores into the image so that the collector
  * can find pointers into the heap without reading clean image pages. */
 static inline void mark_card(const value *slot)
 {
-    uintptr_t offset = (uintptr_t)slot - (uintptr_t)vm.image.base;
+    size_t offset = image_offset(slot);
 
     if (offset < vm.image.span) {
 #ifdef MISER_PROFILE_IMAGE
@@ -280,7 +299,7 @@ static inline value *special_cell(const struct thread *th, value symbol)
 
 static inline int in_image(const void *p)
 {
-    return (uintptr_t)p - (uintptr_t)vm.image.base < vm.image.span;
+    return image_offset(p) < vm.image.span;
 }
 
 /* Data vectors hold the elements of arrays. String buffers are the
@@ -342,10 +361,14 @@ value *alloc_cons_slow(struct thread *th);
  * system has no memory. */
 static inline value *alloc_raw(struct thread *th, size_t words, value header)
 {
-    size_t bytes = words * WORD_BYTES;
+    size_t bytes;
     uintptr_t p = th->small.ptr;
     value *object;
 
+    if (words > SIZE_MAX / WORD_BYTES) {
+        return 0;
+    }
+    bytes = words * WORD_BYTES;
     if (bytes >= MISER_LARGE_OBJECT_BYTES) {
         object = alloc_slow(th, bytes);
         header |= HEADER_FLAG(MISER_FLAG_LARGE);
@@ -387,7 +410,7 @@ void object_shape(const value *p, struct shape *s);
  * malformed image can have. */
 int object_shape_within(const value *p, const value *end, struct shape *s);
 /* The size in words of a new object of the widetag with the header
- * info, or 0 if the widetag is not valid. */
+ * info, or 0 if the widetag is invalid or the object cannot fit. */
 size_t layout_words(unsigned widetag, uint64_t info);
 /* The bytes that a new object of the widetag with the info would take,
  * even an info too large for a header, at most 2^60, or 0 if the widetag
@@ -464,7 +487,7 @@ extern const unsigned char prim_arg_counts[];
  * PRIM_EXIT, or a trap number with its arguments in th->trap_args. */
 int prim_call(struct thread *th, unsigned prim, value *args, value *result);
 int prim_type_error(struct thread *th, value datum, unsigned class);
-int prim_heap_error(struct thread *th, size_t bytes);
+int prim_heap_error(struct thread *th, uint64_t bytes);
 /* Trap INDEX-OUT-OF-BOUNDS: index is not an index of object, whose
  * indices are below limit. */
 int prim_index_error(struct thread *th, value object, value index, uint64_t limit);
@@ -475,6 +498,8 @@ int prim_numeric_error(struct thread *th, int trap, unsigned prim, value a, valu
 /* Numeric dispatchers are called through prim_call, which roots their arguments. */
 int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
 int float_prim(struct thread *th, unsigned prim, value *args, value *result);
+/* A float or a fixnum in the exact integer range of a double. */
+int comparison_double(value v, double *d);
 /* Make the integer x, a fixnum or a bignum, in *result; return PRIM_OK or
  * a trap. */
 int integer_from_s64(struct thread *th, int64_t x, value *result);
@@ -649,10 +674,9 @@ int image_embedded(long fd, uint64_t *start);
  * objects in a mapping of its own; if not, store why not in why, of size
  * bytes. */
 int image_check(long fd, uint64_t start, char *why, size_t bytes);
-/* Load the image at offset start of the file open on fd, or fail if fd
- * is negative, reading and mapping only through fd, which may then be
- * closed. Return 0, or print why not, naming the file path, and return
- * -1. */
+/* Load the image at offset start of the file open on fd, taking ownership
+ * of fd even on failure. Return 0, or print why not, naming the file path,
+ * and return -1. */
 int image_load(long fd, const char *path, uint64_t start);
 void image_unload(void);
 /* Write the objects reachable from the roots to an image file at path

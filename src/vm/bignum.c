@@ -10,7 +10,8 @@
 
 #include "miser.h"
 
-#define MAX_DIGITS ((UINT64_C(1) << MISER_HEADER_INFO_BITS) - 1)
+#define HEADER_DIGITS ((UINT64_C(1) << MISER_HEADER_INFO_BITS) - 1)
+#define MAX_DIGITS (HEADER_DIGITS < SIZE_MAX / WORD_BYTES ? HEADER_DIGITS : SIZE_MAX / WORD_BYTES - 1)
 #define KARATSUBA 64     /* 32-bit working digits */
 
 struct integer {
@@ -27,7 +28,7 @@ static int integer_view(value v, struct integer *a)
         a->n = 1;
     } else if (is_type(v, MISER_WIDETAG_BIGNUM)) {
         a->d = obj(v) + 1;
-        a->n = (size_t)header_info(obj(v)[0]);
+        a->n = header_length(obj(v)[0]);
         if (!a->n) {
             return 0;
         }
@@ -73,7 +74,7 @@ static int signed_result(struct thread *th, const uint64_t *d, size_t n, value *
             return PRIM_OK;
         }
     }
-    if (n > MAX_DIGITS || n > SIZE_MAX / WORD_BYTES - 1) {
+    if (n > MAX_DIGITS) {
         return prim_heap_error(th, SIZE_MAX);
     }
     p = alloc_raw(th, n + 1, make_header(MISER_WIDETAG_BIGNUM, 0, n));
@@ -176,6 +177,7 @@ static int shift(struct thread *th, const struct integer *a, value count, value 
 {
     struct integer c;
     int64_t bits;
+    uint64_t distance;
     size_t whole, n, i;
     unsigned part;
     uint64_t local[8] = {0}, *d;
@@ -196,15 +198,16 @@ static int shift(struct thread *th, const struct integer *a, value count, value 
         return PRIM_OK;
     }
     bits = fixnum_value(count);
-    whole = (size_t)((bits < 0 ? (uint64_t)-bits : (uint64_t)bits) / 64);
-    part = (unsigned)((bits < 0 ? (uint64_t)-bits : (uint64_t)bits) % 64);
-    if (bits < 0 && whole >= a->n) {
+    distance = (uint64_t)(bits < 0 ? -bits : bits);
+    if (bits < 0 && distance / 64 >= a->n) {
         *result = make_fixnum(a->sign ? -1 : 0);
         return PRIM_OK;
     }
-    if (bits >= 0 && whole >= MAX_DIGITS - a->n) {
+    if (bits >= 0 && distance / 64 >= MAX_DIGITS - a->n) {
         return prim_heap_error(th, SIZE_MAX);
     }
+    whole = (size_t)(distance / 64);
+    part = (unsigned)(distance % 64);
     n = bits < 0 ? a->n - whole : a->n + whole + 1;
     d = n <= 8 ? local : malloc(n * sizeof *d);
     if (!d) {
@@ -334,9 +337,9 @@ static void subtract32(uint32_t *a, size_t na, const uint32_t *b, size_t nb)
     }
 }
 
-static size_t multiply_space(size_t n)
+static uint64_t multiply_space(uint64_t n)
 {
-    size_t words = 0;
+    uint64_t words = 0;
 
     while (n >= KARATSUBA) {
         n = (n + 1) / 2 + 1;
@@ -391,7 +394,7 @@ static int multiply(struct thread *th, const struct integer *a, const struct int
                     value *result)
 {
     size_t na = 2 * a->n, nb = 2 * b->n;
-    size_t space = 2 * (na + nb) + multiply_space(na > nb ? na : nb);
+    uint64_t space = 2 * ((uint64_t)na + nb) + multiply_space(na > nb ? na : nb);
     uint32_t local[64], *work, *x, *y, *r;
     int status;
 
@@ -399,10 +402,10 @@ static int multiply(struct thread *th, const struct integer *a, const struct int
         *result = make_fixnum(0);
         return PRIM_OK;
     }
-    if (a->n + b->n + 1 > MAX_DIGITS) {
-        return prim_heap_error(th, SIZE_MAX);
+    if (a->n + b->n + 1 > MAX_DIGITS || space > SIZE_MAX / sizeof *work) {
+        return prim_heap_error(th, space * sizeof *work);
     }
-    work = space <= 64 ? local : malloc(space * sizeof *work);
+    work = space <= 64 ? local : malloc((size_t)space * sizeof *work);
     if (!work) {
         return prim_heap_error(th, space * sizeof *work);
     }
@@ -505,13 +508,17 @@ static void divide32(uint32_t *u, size_t nu, uint32_t *v, size_t nv, uint32_t *q
 static int truncate_integer(struct thread *th, const struct integer *a,
                             const struct integer *b, value *result)
 {
-    size_t space = 4 * a->n + 2 * b->n + 2;
-    uint32_t local[64], *work = space <= 64 ? local : malloc(space * sizeof *work);
+    uint64_t space = 4 * (uint64_t)a->n + 2 * b->n + 2;
+    uint32_t local[64], *work;
     uint32_t *u, *v, *q;
     size_t nu, nv, nq;
     value quotient, remainder;
     int status;
 
+    if (space > SIZE_MAX / sizeof *work) {
+        return prim_heap_error(th, space * sizeof *work);
+    }
+    work = space <= 64 ? local : malloc((size_t)space * sizeof *work);
     if (!work) {
         return prim_heap_error(th, space * sizeof *work);
     }
@@ -557,9 +564,9 @@ static uint64_t integer_float_bits(const struct integer *a, int single, int *ove
     unsigned precision = single ? 24 : 53, maximum = single ? 128 : 1024;
     uint64_t sign = a->sign ? (single ? UINT64_C(1) << 31 : SIGN_BIT) : 0;
     uint64_t infinity = single ? UINT64_C(0x7F800000) : UINT64_C(0x7FF0000000000000);
-    size_t first = 0, n = a->n, length, shift, word, i;
+    size_t first = 0, n = a->n, shift, word, i;
     unsigned part;
-    uint64_t significand, sticky = 0;
+    uint64_t length, significand, sticky = 0;
 
     *overflow = 0;
     while (first < a->n && !a->d[first]) {
@@ -571,12 +578,12 @@ static uint64_t integer_float_bits(const struct integer *a, int single, int *ove
     if (!n) {
         return 0;
     }
-    length = (n - 1) * 64 + word_length(magnitude_digit(a, first, n - 1));
+    length = (uint64_t)(n - 1) * 64 + word_length(magnitude_digit(a, first, n - 1));
     if (length > maximum) {
         *overflow = 1;
         return sign | infinity;
     }
-    shift = length > precision ? length - precision : 0;
+    shift = length > precision ? (size_t)length - precision : 0;
     word = shift / 64;
     part = (unsigned)(shift % 64);
     significand = magnitude_digit(a, first, word) >> part;
@@ -770,7 +777,7 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
         while (n && !(a.d[n - 1] ^ a.sign)) {
             n--;
         }
-        *result = make_fixnum(n ? (int64_t)((n - 1) * 64 + word_length(a.d[n - 1] ^ a.sign)) : 0);
+        *result = make_fixnum(n ? (int64_t)(n - 1) * 64 + word_length(a.d[n - 1] ^ a.sign) : 0);
         return PRIM_OK;
     }
     case MISER_PRIM_INTEGER_LOGCOUNT: {

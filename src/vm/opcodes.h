@@ -3,7 +3,7 @@
 #ifndef MISER_OPCODES_H
 #define MISER_OPCODES_H
 
-/* Operand letters: r register, R wide register, d packed register pair, k constant, K wide constant, n count, N wide count, i signed byte, j 16-bit jump, J 32-bit jump, c type class, w widetag, p primitive. */
+/* Operand letters: r register, R wide register, d packed register pair, k constant, K wide constant, n count, N wide count, i signed byte, j 8-bit jump, J 32-bit jump, c type class, w widetag, p primitive. */
 /* Do nothing. */
 #define MISER_OP_NOP 0
 /* acc := register. */
@@ -320,7 +320,23 @@
 #define MISER_OP_LDA_GLOBAL_W 156
 /* Wide STA-GLOBAL. */
 #define MISER_OP_STA_GLOBAL_W 157
-#define MISER_OP_COUNT 158
+/* acc := -acc, reversing the sign of a floating-point zero. */
+#define MISER_OP_NEGATE 158
+/* acc := 0 - acc, giving positive zero for either floating-point zero. */
+#define MISER_OP_SUB_FROM_ZERO 159
+/* Wide JUMP-IF-NIL. */
+#define MISER_OP_JUMP_IF_NIL_W 160
+/* Wide JUMP-IF-NOT-NIL. */
+#define MISER_OP_JUMP_IF_NOT_NIL_W 161
+/* Wide JUMP-IF-EQ. */
+#define MISER_OP_JUMP_IF_EQ_W 162
+/* Wide JUMP-IF-NOT-EQ. */
+#define MISER_OP_JUMP_IF_NOT_EQ_W 163
+/* Wide JUMP-IF-UNBOUND. */
+#define MISER_OP_JUMP_IF_UNBOUND_W 164
+/* Wide STORE-JUMP. */
+#define MISER_OP_STORE_JUMP_W 165
+#define MISER_OP_COUNT 166
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -344,13 +360,13 @@
     X(MOVE_W, 17, "RR", 5) \
     X(LDA_CONST_W, 18, "K", 3) \
     X(LDA_CLOSED_W, 19, "R", 3) \
-    X(JUMP, 20, "j", 3) \
+    X(JUMP, 20, "j", 2) \
     X(JUMP_W, 21, "J", 5) \
-    X(JUMP_IF_NIL, 22, "j", 3) \
-    X(JUMP_IF_NOT_NIL, 23, "j", 3) \
-    X(JUMP_IF_EQ, 24, "rj", 4) \
-    X(JUMP_IF_NOT_EQ, 25, "rj", 4) \
-    X(JUMP_IF_UNBOUND, 26, "rj", 4) \
+    X(JUMP_IF_NIL, 22, "j", 2) \
+    X(JUMP_IF_NOT_NIL, 23, "j", 2) \
+    X(JUMP_IF_EQ, 24, "rj", 3) \
+    X(JUMP_IF_NOT_EQ, 25, "rj", 3) \
+    X(JUMP_IF_UNBOUND, 26, "rj", 3) \
     X(CALL, 27, "rrn", 4) \
     X(CALL_GLOBAL, 28, "krn", 4) \
     X(TAIL_CALL, 29, "rrn", 4) \
@@ -375,13 +391,13 @@
     X(VALUES_LIST, 48, "", 1) \
     X(BIND, 49, "k", 2) \
     X(UNBIND, 50, "n", 2) \
-    X(CATCH, 51, "rj", 4) \
+    X(CATCH, 51, "rJ", 6) \
     X(UNCATCH, 52, "", 1) \
     X(THROW, 53, "r", 2) \
-    X(PROTECT, 54, "rj", 4) \
+    X(PROTECT, 54, "rJ", 6) \
     X(UNPROTECT, 55, "", 1) \
     X(CLEANUP_END, 56, "r", 2) \
-    X(EXIT_POINT, 57, "rj", 4) \
+    X(EXIT_POINT, 57, "rJ", 6) \
     X(EXIT_POINT_END, 58, "r", 2) \
     X(EXIT_TO, 59, "r", 2) \
     X(CAR, 60, "", 1) \
@@ -437,7 +453,7 @@
     X(MV_CALL_W, 110, "RRn", 6) \
     X(TAIL_MV_CALL_W, 111, "RRn", 6) \
     X(CALL_PRIM_W, 112, "pRn", 6) \
-    X(PROTECT_W, 113, "Rj", 5) \
+    X(PROTECT_W, 113, "RJ", 7) \
     X(STRUCT_REF, 114, "kn", 3) \
     X(STRUCT_SET, 115, "rkn", 4) \
     X(STRUCT_TYPEP, 116, "k", 2) \
@@ -458,7 +474,7 @@
     X(LD_ADDI, 131, "ri", 3) \
     X(LD_ADD, 132, "rr", 3) \
     X(LD_AREF1, 133, "rr", 3) \
-    X(STORE_JUMP, 134, "rj", 4) \
+    X(STORE_JUMP, 134, "rj", 3) \
     X(DEBUG_ENTRY, 135, "k", 2) \
     X(MOVE4, 136, "d", 2) \
     X(STLD4, 137, "d", 2) \
@@ -481,6 +497,14 @@
     X(LDA_GLOBAL, 154, "k", 2) \
     X(STA_GLOBAL, 155, "k", 2) \
     X(LDA_GLOBAL_W, 156, "K", 3) \
-    X(STA_GLOBAL_W, 157, "K", 3)
+    X(STA_GLOBAL_W, 157, "K", 3) \
+    X(NEGATE, 158, "", 1) \
+    X(SUB_FROM_ZERO, 159, "", 1) \
+    X(JUMP_IF_NIL_W, 160, "J", 5) \
+    X(JUMP_IF_NOT_NIL_W, 161, "J", 5) \
+    X(JUMP_IF_EQ_W, 162, "rJ", 6) \
+    X(JUMP_IF_NOT_EQ_W, 163, "rJ", 6) \
+    X(JUMP_IF_UNBOUND_W, 164, "rJ", 6) \
+    X(STORE_JUMP_W, 165, "rJ", 6)
 
 #endif

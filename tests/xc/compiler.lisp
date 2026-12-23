@@ -170,13 +170,17 @@ and the templates in it."
         (check (equal code '((0 :ld-return 1)))
                "A fall-through branch or its former label blocked fusion: ~S" code)))
     (let ((code (code '((:jump-if-eq 0 1) (:lda 1) (:jump 1) (:label 1) (:return)))))
-      (check (equal code '((0 :jump-if-eq 0 6) (4 :lda 1) (6 :return)))
+      (check (equal code '((0 :jump-if-eq 0 5) (3 :lda 1) (5 :return)))
              "Removing a jump lost a shared label: ~S" code))
+    (let ((code (code '((:jump-if-eq-w 0 1) (:store-jump-w 1 0) (:cdr)
+                        (:label 1) (:car) (:label 0) (:return)))))
+      (check (equal code '((0 :jump-if-eq-w 0 12) (6 :store-jump-w 1 13) (12 :car) (13 :return)))
+             "An explicit wide branch lost its target or fell through: ~S" code))
     (let ((code (code '((:jump 1) (:label 0) (:car) (:jump 0) (:label 1) (:return)))))
       (check (equal code '((0 :return))) "A dead cycle kept itself alive: ~S" code))
     (let ((code (code '((:jump 1) (:label 0) (:car) (:return)
                         (:label 1) (:jump-if-not-nil 0) (:return)))))
-      (check (equal code '((0 :jump 5) (3 :car) (4 :return) (5 :jump-if-not-nil 3) (8 :return)))
+      (check (equal code '((0 :jump 4) (2 :car) (3 :return) (4 :jump-if-not-nil 2) (6 :return)))
              "A block reached only by a backward branch was lost: ~S" code)))
   (let ((template (%compile "(lambda (x) (tagbody (go end) skip (if x (g 1) (g 2)) end) (f))")))
     (check (and (equal (%opcodes template) '(:entry-exact :tail-call-global :return-mv))
@@ -190,6 +194,32 @@ and the templates in it."
   (check (equal (%opcodes (%compile "(lambda () (tagbody (go end) skip (g) end) (f))"))
                 '(:entry-exact :tail-call-global :return-mv))
          "An unused tag revived unreachable code, or a tail call lost RETURN-MV"))
+
+(deftest branch-widths
+  (flet ((code (prefix padding suffix)
+           (let ((forms (append prefix (make-list padding :initial-element '(:nop)) suffix)))
+             (remove ':nop (%instructions (assemble:assemble (assemble:make-template) forms 2 #()))
+                     :key 'second))))
+    (check (equal (code '((:jump-if-unbound 1 0)) 127 '((:label 0) (:return)))
+                  '((0 :jump-if-unbound 1 130) (130 :return)))
+           "A displacement of 127 should fit in a byte")
+    (check (equal (code '((:jump-if-unbound 1 0)) 128 '((:label 0) (:return)))
+                  '((0 :jump-if-unbound-w 1 134) (134 :return)))
+           "A displacement of 128 should take four bytes")
+    (check (equal (code '((:label 0)) 125 '((:sta 1) (:jump 0)))
+                  '((125 :store-jump 1 0)))
+           "A fused back edge of -128 should fit in a byte")
+    ;; The back edge initially needs -129. Widening it moves the forward
+    ;; target from +127 to +130, so both branches must grow.
+    (check (equal (code '((:label 0) (:jump-if-nil 1)) 125
+                        '((:jump-if-not-nil 0) (:label 1) (:return)))
+                  '((0 :jump-if-nil-w 135) (130 :jump-if-not-nil-w 0) (135 :return)))
+           "Widening a back edge did not widen the branch across it")
+    (check (equal (code '((:catch 0 0) (:protect 1 0) (:exit-point 0 0) (:jump-if-unbound 1 0))
+                        32768 '((:label 0) (:return)))
+                  '((0 :catch 0 32792) (6 :protect 1 32792) (12 :exit-point 0 32792)
+                    (18 :jump-if-unbound-w 1 32792) (32792 :return)))
+           "Branches and nonlocal exits should reach the distant target directly")))
 
 (deftest conditional-values
   (let* ((code (%instructions (%compile "(lambda (x y)
@@ -248,6 +278,9 @@ and the templates in it."
     (check (equal (code "(lambda () (let ((x 7) (y 9)) (- x y)))")
                   (code "(lambda () -2)"))
            "A difference of two known small integers was not folded")
+    (check (equal (code "(lambda () (let ((x 7)) (- x)))")
+                  (code "(lambda () -7)"))
+           "The negation of a known small integer was not folded")
     (check (equal (code "(lambda (x) (let ((n 2)) (+ n x)))")
                   (code "(lambda (x) (+ x 2))"))
            "An offset on the left needs an extra register"))
@@ -299,6 +332,12 @@ and the templates in it."
     (check (= 3 (count ':jump-if-not-eq ops)) "CASE should branch on the keys directly: ~S" ops))
   (check (member ':eql (%opcodes (%compile "(lambda (x) (if (eql x 1/2) 1 2))")))
          "Equal ratios need not be EQ")
+  (check (equal (%opcodes (%compile "(lambda (x) (- x))"))
+                '(:entry-exact :lda :negate :return))
+         "Unary minus should negate the accumulator without a call")
+  (check (equal (%opcodes (%compile "(lambda (x) (- 0 x))"))
+                '(:entry-exact :lda :sub-from-zero :return))
+         "Subtraction from zero should not need a register for zero")
   (check (not (intersection '(:add-fixnum :ld-addi) (%opcodes (%compile "(lambda (x) (- x 0))"))))
          "(- x 0) is compiled as an addition, which loses the sign of -0.0")
   (check (equal (%opcodes (%compile "(lambda (a b) (/= a b))"))
@@ -419,7 +458,7 @@ or makes a closure."
                (assemble:assemble (assemble:make-template)
                                   '((:jump-if-nil 0) (:sta 15) (:lda 2) (:label 0) (:return))
                                   16 #()))))
-    (check (equal code '((0 :jump-if-nil 5) (3 :stld 15 2) (5 :return)))
+    (check (equal code '((0 :jump-if-nil 4) (2 :stld 15 2) (4 :return)))
            "The branch did not account for a compact fused transfer: ~S" code)))
 
 (deftest argument-placement
@@ -452,8 +491,8 @@ or makes a closure."
                                      (loop :for i :below 6000 :collect i)))))
     (check (> (length (assemble:template-bytecode template)) 32768) "a long function")
     (let ((ops (%opcodes template)))
-      (check (member ':jump-w ops) "no 32-bit jump")
-      (check (search '(:sta :jump-w) ops) "a distant STORE-JUMP was not split")))
+      (check (member ':jump-if-nil-w ops) "no wide conditional branch")
+      (check (member ':store-jump-w ops) "a distant STORE-JUMP should stay fused")))
   (check (member ':make-closure-w
                  (%opcodes (%compile (%source "(lambda (v)
                                                  (let (~{(a~D (svref v ~:*~D))~^ ~})
@@ -542,6 +581,23 @@ it call."
     (check (and (member ':ash (%opcodes template)) (member ':logand (%opcodes template))
                 (null (%calls template "BYTE")) (null (%calls template "LDB")))
            "a fixed byte field should not need a byte specifier"))
+  (let ((template (%compile "(lambda (n) (ldb (byte 8 0) n))")))
+    (check (and (member ':logand (%opcodes template)) (not (member ':ash (%opcodes template)))
+                (null (%calls template "BYTE")) (null (%calls template "LDB")))
+           "a low byte field at position zero should not shift"))
+  (let ((template (%compile "(lambda (n) (ldb-test (byte 6 9) n))")))
+    (check (and (member ':logand (%opcodes template)) (not (member ':ash (%opcodes template)))
+                (null (%calls template "BYTE")) (null (%calls template "LDB-TEST")))
+           "a fixnum-range LDB-TEST should test with a single mask"))
+  (let ((template (%compile "(lambda (n) (logbitp 5 n))")))
+    (check (and (member ':logand (%opcodes template)) (not (member ':ash (%opcodes template)))
+                (null (%calls template "LOGBITP")))
+           "a constant fixnum LOGBITP should test with a single mask"))
+  (dolist (form '("(lambda (n) (evenp n))" "(lambda (n) (oddp n))"))
+    (let ((template (%compile form)))
+      (check (and (member ':logand (%opcodes template))
+                  (null (%calls template "EVENP")) (null (%calls template "ODDP")))
+             "~A should open-code as a low-bit mask" form)))
   (%tail "(lambda (n) (declare (notinline byte)) (ldb (byte 8 16) n))" "LDB")
   (let ((name (%target-symbol "CM-TEST"))
         (calls 0))
@@ -664,6 +720,16 @@ creates stands for itself as (:create template)."
       (check (and (null (symbol-package g1)) (string= (symbol-name g1) "G")) "uninterned symbol")
       (check (and (eq g1 g3) (not (eq g1 g2))) "the identity of uninterned symbols"))))
 
+(deftest tape-vector-lengths
+  ;; Vector lengths use unsigned varints, unlike integer constants.
+  (dolist (size '(127 128 16383 16384))
+    (let ((vector (make-array size)))
+      (dotimes (i size)
+        (setf (svref vector i) i))
+      (let ((operations (list (list ':call 'list vector))))
+        (check (equalp (%round-trip operations) operations)
+               "the vector of length ~D changed" size)))))
+
 (defun %tape-octets (name operations)
   "Write OPERATIONS to the tape NAME and return its octets."
   (let ((path (%tape-path name)))
@@ -672,6 +738,30 @@ creates stands for itself as (:create template)."
       (let ((octets (make-array (file-length stream) :element-type '(unsigned-byte 8))))
         (read-sequence octets stream)
         octets))))
+
+(deftest tape-stack-underflow
+  (let* ((name "underflow.tape")
+         (path (%tape-path name))
+         (empty (%tape-octets name '()))
+         (end (1- (length empty))))
+    ;; Insert one operation before :END, with nothing on the stack.
+    (dolist (op (list '(:vector 1)
+                      (list ':vector array-dimension-limit) ; must fail before allocation
+                      '(:template 0 0 0 0)                 ; missing name
+                      '(:template 0 1 0 0)))               ; missing constant
+      (with-open-file (out path :direction ':output :element-type '(unsigned-byte 8)
+                                :if-exists ':supersede)
+        (write-sequence empty out :end end)
+        (write-byte (position (first op) load:*tape-operations*) out)
+        (write-sequence (tape::%call-with-output
+                         (lambda () (mapc 'tape::%uint (rest op))) 16)
+                        out)
+        (write-sequence empty out :start end))
+      (check (handler-case (progn (%read-operations path) nil)
+               (type-error (condition)
+                 (and (null (type-error-datum condition))
+                      (eq (type-error-expected-type condition) 'cons))))
+             "~S did not signal stack underflow" op))))
 
 (deftest tape-hash-tables
   ;; The tape of a hash table depends neither on the size nor on the order of

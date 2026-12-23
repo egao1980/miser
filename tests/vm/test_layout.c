@@ -19,7 +19,7 @@ static int widths(const char *format)
 
     for (; *format; format++) {
         switch (*format) {
-        case 'R': case 'K': case 'N': case 'j': case 'p': total += 2; break;
+        case 'R': case 'K': case 'N': case 'p': total += 2; break;
         case 'J': total += 4; break;
         default: total += 1; break;
         }

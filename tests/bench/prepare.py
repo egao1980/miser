@@ -85,6 +85,11 @@ def port(name, directory, implementation):
 def prepare(benchmark, implementation):
     if benchmark == "idle":
         return []
+    requires = (HERE / "benchmarks" / benchmark / "requires.txt").read_text().split()
+    return prepare_dependencies(requires, implementation)
+
+
+def prepare_dependencies(requires, implementation):
     names = []
 
     def visit(name):
@@ -97,6 +102,6 @@ def prepare(benchmark, implementation):
                 visit(dependency)
 
     visit("asdf")
-    for name in (HERE / "benchmarks" / benchmark / "requires.txt").read_text().split():
+    for name in requires:
         visit(name)
     return names[1:]

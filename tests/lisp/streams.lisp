@@ -169,6 +169,17 @@
                     '(7 8 9 :eof)))))
   (delete-file *file*))
 
+(deftest peek-char-readtable
+  (let ((*readtable* (copy-readtable nil)))
+    (set-syntax-from-char #\! #\Space)
+    (set-syntax-from-char #\λ #\Space)
+    (set-syntax-from-char #\Space #\a)
+    (with-input-from-string (in "!λ x")
+      (check (char= (peek-char nil in) #\!))
+      (check (char= (peek-char t in) #\Space))
+      (check (= (file-position in) 2))
+      (check (char= (read-char in) #\Space)))))
+
 (deftest string-stream-positions
   (let ((in (make-string-input-stream "aλcdef" 1)))
     (check (= (file-position in) 0))
@@ -225,6 +236,11 @@
         (write-string (format nil "one~%two~%") server)
         (finish-output server)
         (check (string= (read-line client) "one"))
+        ;; Rejecting a socket as a world file must not transmit its buffer.
+        (write-string "unsent" client)
+        (check (handler-case (progn (miser-exe:run-world client) nil)
+                 (miser-exe:world-run-error () t)))
+        (clear-output client)
         (write-line "reply" client)
         (finish-output client)
         (check (string= (read-line client) "two"))

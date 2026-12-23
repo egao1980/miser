@@ -847,6 +847,38 @@
     (check (handler-case (progn (funcall #'rest-data) nil) (program-error () t)))
     (check (handler-case (progn (make-instance 'standard-object :unknown 1) nil) (error () t))))
 
+  (deftest rest-only-keyword-recovery
+    (let ((accept 'miser-internal/clos/dispatch::accept-keywords)
+          (signals 0)
+          (calls 0))
+      (defmethod forward-options ((x integer) &rest options)
+        (incf calls)
+        options)
+      (defmethod forward-options ((x string) &key ink) ink)
+      (handler-bind ((program-error
+                       (lambda (condition)
+                         (check (zerop calls))
+                         (incf signals)
+                         (let ((restart (find-restart accept condition)))
+                           (when restart (invoke-restart restart))))))
+        (check (equal '(:ink 2 :size 3 :ink 4)
+                      (forward-options 1 :ink 2 :size 3 :ink 4))))
+      (check (= 1 signals calls))
+      (check (handler-case (progn (forward-options 1 :ink 2) nil) (program-error () t)))
+      (flet ((unrecoverable-p (&rest args)
+               (handler-bind ((program-error
+                                (lambda (condition)
+                                  (return-from unrecoverable-p (not (find-restart accept condition))))))
+                 (apply #'forward-options args)
+                 nil)))
+        (check (unrecoverable-p 1 :ink))
+        (check (unrecoverable-p 1 :ink 2 3 4))
+        (defmethod forward-options :before ((x integer) &key) nil)
+        (check (unrecoverable-p 1 :ink 2)))
+      (check (= 1 calls))
+      (defmethod forward-options ((x integer) &rest options &key &allow-other-keys) options)
+      (check (equal '(:ink 2) (forward-options 1 :ink 2)))))
+
   (deftest shared-initarg-syntax
     (defclass pending-slot () ((value :initarg :value)))
     (let ((object (allocate-instance (find-class 'pending-slot))))

@@ -12,6 +12,7 @@
    #:wide-form
    #:operand-size
    #:operand-signed-p
+   #:jump-operand-p
    #:named-entry
    #:widetag
    #:type-class
@@ -78,21 +79,27 @@ the name of the symbol NAME, or signal an error about the unknown WHAT."
   "True if operands of KIND are signed."
   (minusp (third (%operand-spec kind))))
 
+(declaim (inline jump-operand-p))
+(defun jump-operand-p (kind)
+  "True if an operand of KIND is a displacement from the instruction end."
+  (or (eq kind ':jump8) (eq kind ':jump32)))
+
 (defglobal *opcode-table*
   (let ((encodings '())
         (number -1))
     (map 'simple-vector
          (lambda (entry)
            (let* ((kinds (rest entry))
-                  (encoding (find kinds encodings :key 'cddr :test 'equal)))
+                  (encoding (find kinds encodings :key 'cdddr :test 'equal)))
              (unless encoding
-               (let ((specs (mapcar '%operand-spec kinds)))
-                 (setq encoding (list* (1+ (reduce '+ specs :key 'second)) specs kinds))
+               (let ((specs (mapcar '%operand-spec kinds))
+                     (short-jump-p (eq (car (last kinds)) ':jump8)))
+                 (setq encoding (list* (1+ (reduce '+ specs :key 'second)) specs short-jump-p kinds))
                  (push encoding encodings)))
              (list* (first entry) (incf number) encoding)))
          '#.(mapcar (lambda (entry) (mapcar '%keyword (cons (first entry) (second entry))))
                     layout:*opcodes*)))
-  "The opcodes by number, each (name number size specifications . kinds).
+  "The opcodes by number, each (name number size specifications short-jump-p . kinds).
 Opcodes with the same operands share the entire tail after the number.")
 
 (defun symbol-hash (symbol)
@@ -118,8 +125,7 @@ SYMBOL-HASH of their names. The assembler and register allocator look
 opcodes up for every instruction, and this is faster than a hash table.")
 
 (defun %opcode (name)
-  "Return the number, size, operand specifications, and operand kinds of the
-opcode NAME, as a list."
+  "Return the entry of opcode NAME in *OPCODE-TABLE*, without its name."
   (let ((index (logand (symbol-hash name) 255)))
     (loop
       (let ((entry (svref *opcodes* index)))
@@ -128,8 +134,10 @@ opcode NAME, as a list."
         (setq index (logand (+ index 1) 255))))))
 
 (defun opcode-size (name)
-  "Return the size in bytes of an instruction with the opcode NAME."
-  (second (%opcode name)))
+  "Return the size in bytes of an instruction with the opcode NAME and
+whether its last operand is a short branch displacement."
+  (let ((entry (%opcode name)))
+    (values (second entry) (fourth entry))))
 
 (defun opcode-encoding (name)
   "Return the number of the opcode NAME, the size in bytes of its
@@ -147,7 +155,7 @@ operand kind, its size in bytes, and the least and greatest values it holds."
 
 (defun opcode-operands (name)
   "Return the operand kinds of the opcode NAME."
-  (cdddr (%opcode name)))
+  (cddddr (%opcode name)))
 
 (defglobal *wide-forms*
   (let ((forms '()))

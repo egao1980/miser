@@ -1201,20 +1201,28 @@ never assigned."
       (and (ref-node-p node) (not (var-assigned-p (ref-node-var node))))))
 
 (defun %gen-arithmetic (op)
-  "Open-code +, -, *, LOGAND, LOGIOR, or LOGXOR of two or more arguments as OP,
-a binary instruction.
-Calls with fewer arguments are full calls, because the instructions would turn
-(- 0d0) into 0d0 and (+ -0d0) into 0d0, losing the sign of the zero. Every
-argument is evaluated before the first operation, which can signal an error;
-the operations go along with the arguments only if those after the second
-are quiet, so that no one can tell."
+  "Open-code unary - and calls of +, -, *, LOGAND, LOGIOR, or LOGXOR of two
+or more arguments. Unary - and subtraction from integer zero need distinct
+instructions: only the former turns 0d0 into -0d0.
+Every argument is evaluated before the first operation, which can signal an
+error; the operations go along with the arguments only if those after the
+second are quiet, so that no one can tell."
   (lambda (arguments context)
-    (let* ((pair (and (null (cddr arguments)) (member op '(:add :sub))))
-           (left (and pair (%small-constant (first arguments))))
-           (right (and pair (%small-constant (second arguments)))))
-      (cond ((and left right)
+    (let* ((unary (null (rest arguments)))
+           (short (and (null (cddr arguments)) (member op '(:add :sub))))
+           (left (and short (%small-constant (first arguments))))
+           (right (and short (not unary) (%small-constant (second arguments)))))
+      (cond ((and left (or unary right))
              (unless (eq context ':effect)
-               (%load-constant (if (eq op ':add) (+ left right) (- left right)))))
+               (%load-constant (cond (unary (- left))
+                                     ((eq op ':add) (+ left right))
+                                     (t (- left right))))))
+            (unary
+             (%gen (first arguments) ':value)
+             (%emit ':negate))
+            ((and (eq op ':sub) (eql left 0))
+             (%gen (second arguments) ':value)
+             (%emit ':sub-from-zero))
             ;; A small integer is exact in every float format. Keep the
             ;; addition even for zero: the other argument need not be an integer.
             ((and (eq op ':add) (or left right))
@@ -1393,7 +1401,7 @@ Otherwise generate the indexed operation with VARIABLE-INDEX."
         (list 'char<= 2 (%gen-char-comparison ':less-eq))
         (list 'char>= 2 (%gen-char-comparison ':greater-eq))
         (list 'svref 2 (%gen-binary ':svref)) (list 'schar 2 (%gen-binary ':schar))
-        (list '+ '(2) (%gen-arithmetic ':add)) (list '- '(2) (%gen-arithmetic ':sub))
+        (list '+ '(2) (%gen-arithmetic ':add)) (list '- '(1) (%gen-arithmetic ':sub))
         (list '* '(2) (%gen-arithmetic ':mul))
         (list '1+ 1 (%gen-add-fixnum 1)) (list '1- 1 (%gen-add-fixnum -1))
         (list 'consp 1 (%gen-class ':cons)) (list 'listp 1 (%gen-class ':list))

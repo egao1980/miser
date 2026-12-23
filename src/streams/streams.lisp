@@ -7,6 +7,7 @@
                 #:decode-char #:char-offset #:ensure-simple-string)
   (:import-from #:miser-internal/kernel/widetags #:+widetag-array-header+ #:+widetag-standard-instance+
                 #:+widetag-funcallable-instance+)
+  (:import-from #:miser-internal/reader/reader #:whitespace-char-p)
   (:export
    #:stream-column
    #:flush-standard-streams
@@ -377,7 +378,8 @@ pipe, or socket."
 
 (defun peek-char (&optional peek-type stream (eof-error-p t) eof-value recursive-p)
   "Return the next character of STREAM without reading it. If PEEK-TYPE is T,
-skip whitespace first; if it is a character, skip up to that character."
+skip whitespace according to the current readtable. If it is a character,
+skip up to that character."
   (declare (ignore recursive-p))
   (let ((stream (input-designator stream)))
     (loop
@@ -385,8 +387,7 @@ skip whitespace first; if it is a character, skip up to that character."
                              (t (%peek-char stream)))))
         (cond ((null character) (return (%end-of-file stream eof-error-p eof-value)))
               ((or (null peek-type)
-                   (and (eq peek-type t)
-                        (not (member character '(#\Space #\Tab #\Newline #\Return #\Page))))
+                   (and (eq peek-type t) (not (whitespace-char-p character)))
                    (and (characterp peek-type) (char= character peek-type)))
                (return character))
               (t (read-string-input-char stream (%read-char stream))))))))

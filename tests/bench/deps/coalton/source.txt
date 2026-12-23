@@ -1,2 +1,2 @@
-https://github.com/coalton-lang/coalton.git 50f2c592b4625e5d59f111ca6490eeed6b7d7517
+https://github.com/coalton-lang/coalton.git e87cc607d2339e260531a49ae780d8abaa776155
 alexandria concrete-syntax-tree eclector float-features named-readtables trivial-gray-streams trivial-garbage

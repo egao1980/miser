@@ -629,6 +629,36 @@
   (check (equal (type-expand-1 '(deftype-special-binding 3 9 :ignored)) '(integer 3 9)))
   (check (typep 4 '(deftype-special-binding 3 5))))
 
+(deftype type-in-environment (type &environment env)
+  (unless env (error 'type-test-condition))
+  type)
+
+(deftest type-names
+  (dolist (name '(t nil integer fixnum string mod member values type-test-parent
+                  type-test-condition type-test-funcallable type-in-environment))
+    (check (miser-ext:type-name-p name)))
+  (check (not (miser-ext:type-name-p 'type-test-undefined)))
+  (check (not (miser-ext:type-name-p '(mod 8))))
+  (check (not (miser-ext:type-name-p (find-class 'type-test-funcallable)))))
+
+(deftest type-specifiers
+  (check (eq t (miser-ext:type-specifier-p 'integer)))
+  (check (miser-ext:type-specifier-p (find-class 'type-test-funcallable)))
+  (check (miser-ext:type-specifier-p '(or type-test-condition (pair-of (mod 8)))))
+  (check (miser-ext:type-specifier-p '(array (function (integer) t) (*))))
+  (check (miser-ext:type-specifier-p '(satisfies type-test-undefined)))
+  (check (miser-ext:type-specifier-p '(cons (type-in-environment string) *) ':dummy-env))
+  (check (%signals-p 'program-error (lambda () (miser-ext:type-specifier-p 'mod))))
+  (check (%signals-p 'type-test-condition
+                     (lambda () (miser-ext:type-specifier-p '(type-in-environment string)))))
+  (dolist (spec '(42 member type-test-undefined (type-test-undefined 1)
+                  (or t type-test-undefined) (integer 0 1 2) (string . 2) (satisfies nil)
+                  (array fixnum (* -1)) (function () t) (not (function)) (values string)))
+    (check (not (miser-ext:type-specifier-p spec))))
+  (let ((spec (list 'and 'integer)))
+    (setf (cddr spec) spec)
+    (check (not (miser-ext:type-specifier-p spec)))))
+
 (deftest class-complement-and-clause-bound
   (multiple-value-bind (s c) (subtypep '(and boolean boolean) 'boolean)
     (check (and s c)))

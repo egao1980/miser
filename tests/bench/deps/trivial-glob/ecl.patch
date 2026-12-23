@@ -1,0 +1,46 @@
+diff --git a/src/main.lisp b/src/main.lisp
+index d61886b..adbc3bc 100644
+--- a/src/main.lisp
++++ b/src/main.lisp
+@@ -1,8 +1,5 @@
+ (uiop:define-package #:trivial-glob
+   (:use #:cl)
+-  (:local-nicknames
+-   (#:compiler #:trivial-glob/compiler)
+-   (#:fs #:trivial-glob/filesystem))
+   (:use-reexport #:trivial-glob/compiler)
+   (:export
+    #:glob
+@@ -66,13 +63,13 @@ Returns a list of pathnames matching the pattern."
+       (if (and (= (length expanded-patterns) 1)
+                (string= (first expanded-patterns) pattern-string))
+           ;; No braces found, use original pattern
+-          (fs:glob-filesystem pathname-or-pattern
++          (trivial-glob/filesystem:glob-filesystem pathname-or-pattern
+                               :follow-symlinks follow-symlinks
+                               :exclude exclude)
+           ;; Had brace expansion (even if just one result)
+           (let ((all-results nil))
+             (dolist (pattern expanded-patterns)
+-              (let ((results (fs:glob-filesystem pattern
++              (let ((results (trivial-glob/filesystem:glob-filesystem pattern
+                                                  :follow-symlinks follow-symlinks
+                                                  :exclude exclude)))
+                 (setf all-results (append all-results results))))
+@@ -95,7 +92,7 @@ Examples:
+   (glob-match \"test?.c\" \"test1.c\") => T
+   (glob-match \"[a-z]*\" \"hello\") => T"
+   ;; Use compiled pattern for optimized matching
+-  (let ((matcher (compiler:compile-pattern pattern
++  (let ((matcher (trivial-glob/compiler:compile-pattern pattern
+                                            :match-slash match-slash
+                                            :period period
+                                            :casefold casefold)))
+@@ -118,6 +115,6 @@ Examples:
+   (glob-path-match \"build/\" #P\"/tmp/build/out.txt\") => T
+   (glob-path-match \"**/test/*.lisp\" #P\"/src/test/foo.lisp\") => T
+   (glob-path-match \"*.txt\" #P\"/tmp/foo.log\") => NIL"
+-  (when (funcall (compiler:compile-path-pattern pattern)
++  (when (funcall (trivial-glob/compiler:compile-path-pattern pattern)
+                  pathname)
+     t))

@@ -684,7 +684,7 @@
 #define MISER_TRAP_FLOATING_POINT_INVALID_OPERATION 13
 /* Slow path for ADD and ADD-FIXNUM. */
 #define MISER_TRAP_GENERIC_ADD 14
-/* Slow path for SUB. */
+/* Slow path for SUB and SUB-FROM-ZERO. */
 #define MISER_TRAP_GENERIC_SUB 15
 /* Slow path for MUL. */
 #define MISER_TRAP_GENERIC_MUL 16
@@ -720,7 +720,9 @@
 #define MISER_TRAP_TOO_MANY_ARGUMENTS 31
 /* BIND attempted to dynamically bind SYMBOL, a global variable (DEFGLOBAL). The handler must not return. */
 #define MISER_TRAP_BIND_GLOBAL_VARIABLE 32
-#define MISER_TRAP_COUNT 33
+/* Slow path for NEGATE. */
+#define MISER_TRAP_GENERIC_NEGATE 33
+#define MISER_TRAP_COUNT 34
 #define MISER_TRAP_TYPE_ERROR_ARGS 2
 #define MISER_TRAP_WRONG_ARGUMENT_COUNT_ARGS 2
 #define MISER_TRAP_UNDEFINED_FUNCTION_ARGS 1
@@ -754,6 +756,7 @@
 #define MISER_TRAP_STRUCTURE_TYPE_ERROR_ARGS 2
 #define MISER_TRAP_TOO_MANY_ARGUMENTS_ARGS 2
 #define MISER_TRAP_BIND_GLOBAL_VARIABLE_ARGS 1
+#define MISER_TRAP_GENERIC_NEGATE_ARGS 1
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_TRAP_LIST(X) \
@@ -789,7 +792,8 @@
     X(TOO_MANY_VALUES, "too-many-values", 1) \
     X(STRUCTURE_TYPE_ERROR, "structure-type-error", 2) \
     X(TOO_MANY_ARGUMENTS, "too-many-arguments", 2) \
-    X(BIND_GLOBAL_VARIABLE, "bind-global-variable", 1)
+    X(BIND_GLOBAL_VARIABLE, "bind-global-variable", 1) \
+    X(GENERIC_NEGATE, "generic-negate", 1)
 
 /* Primitives. */
 /* Write bytes START to END of a string or u8-vector to descriptor FD. Return the number written. */
@@ -1070,7 +1074,7 @@
 #define MISER_PRIM_CLEANUP_DEPTH 137
 /* Make the fixnum DEPTH, at least 0, the current thread's cleanup depth, and return DEPTH. */
 #define MISER_PRIM_SET_CLEANUP_DEPTH 138
-/* Check that the file named by the string PATH, or PATH with .mir added, holds a world that this VM runs, and return NIL if it does, or a string that says why not. If START is true and it does, replace the running world with that one instead of returning: unload the image, and call the initial function of the new world, whose program arguments are the strings of the simple vector ARGUMENTS, with a control stack of the fixnum CONTROL-STACK-SIZE megabytes, or the world's own if it is NIL. Only the main thread, with no other thread running, can do this. */
+/* Check the world file open on FD, or if FD is NIL, the file named by the string PATH or PATH with .mir added. Return NIL if this VM can run it, or a string that says why not, leaving FD open at its original position. If START is true and the world can run, instead of returning, take ownership of the file, use PATH for its name on the command line, unload the image, and call the initial function of the new world, whose program arguments are the strings of the simple vector ARGUMENTS, with a control stack of the fixnum CONTROL-STACK-SIZE megabytes, or the world's own if it is NIL. Only the main thread, with no other thread running, can do this. */
 #define MISER_PRIM_RUN_WORLD 139
 /* Return a new u8-vector of the 32 bytes of the SHA-256 digest of bytes START to END of a u8-vector or of the UTF-8 encoding of a string. */
 #define MISER_PRIM_SHA256 140
@@ -1132,9 +1136,11 @@
 #define MISER_PRIM_CLOS_LOOKUP_2 168
 /* Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0. */
 #define MISER_PRIM_OS_INSTALL_FILE 169
+/* Return a new temporary file descriptor open for reading and writing, or a negative error code. The system removes the file when its last handle and mapping are gone. */
+#define MISER_PRIM_OS_OPEN_TEMPORARY_FILE 170
 /* Return the operating system's own handle for descriptor FD: the file descriptor itself on POSIX, the HANDLE or SOCKET as an integer on Windows; or a negative error code. */
-#define MISER_PRIM_OS_NATIVE_HANDLE 170
-#define MISER_PRIM_COUNT 171
+#define MISER_PRIM_OS_NATIVE_HANDLE 171
+#define MISER_PRIM_COUNT 172
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1274,7 +1280,7 @@
 #define MISER_PRIM_FLOAT_TRAPS_ARGS 1
 #define MISER_PRIM_CLEANUP_DEPTH_ARGS 0
 #define MISER_PRIM_SET_CLEANUP_DEPTH_ARGS 1
-#define MISER_PRIM_RUN_WORLD_ARGS 4
+#define MISER_PRIM_RUN_WORLD_ARGS 5
 #define MISER_PRIM_SHA256_ARGS 3
 #define MISER_PRIM_WEAKEN_FROM_ROOTS_ARGS 1
 #define MISER_PRIM_OS_REPLACE_FILE_ARGS 2
@@ -1305,6 +1311,7 @@
 #define MISER_PRIM_CLOS_LOOKUP_1_ARGS 3
 #define MISER_PRIM_CLOS_LOOKUP_2_ARGS 4
 #define MISER_PRIM_OS_INSTALL_FILE_ARGS 2
+#define MISER_PRIM_OS_OPEN_TEMPORARY_FILE_ARGS 0
 #define MISER_PRIM_OS_NATIVE_HANDLE_ARGS 1
 
 /* X(NAME, "name", number of arguments) */
@@ -1448,7 +1455,7 @@
     X(FLOAT_TRAPS, "float-traps", 1) \
     X(CLEANUP_DEPTH, "cleanup-depth", 0) \
     X(SET_CLEANUP_DEPTH, "set-cleanup-depth", 1) \
-    X(RUN_WORLD, "run-world", 4) \
+    X(RUN_WORLD, "run-world", 5) \
     X(SHA256, "sha256", 3) \
     X(WEAKEN_FROM_ROOTS, "weaken-from-roots", 1) \
     X(OS_REPLACE_FILE, "os-replace-file", 2) \
@@ -1479,6 +1486,7 @@
     X(CLOS_LOOKUP_1, "clos-lookup-1", 3) \
     X(CLOS_LOOKUP_2, "clos-lookup-2", 4) \
     X(OS_INSTALL_FILE, "os-install-file", 2) \
+    X(OS_OPEN_TEMPORARY_FILE, "os-open-temporary-file", 0) \
     X(OS_NATIVE_HANDLE, "os-native-handle", 1)
 
 /* Image roots. */

@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/loop/loop
   (:use #:cl)
+  (:import-from #:miser-ext #:simple-program-error)
   (:export #:expand-loop)
   (:documentation
    "An implementation of the LOOP grammar in CLHS chapter 6.
@@ -22,7 +23,6 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
 (defvar *name*)
 (defvar *finish*)
 (defvar *result*)
-(defvar *result-kind*)
 (defvar *it*)
 
 (defun %word (object)
@@ -393,10 +393,25 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
                 (cons `(ignorable ,@(mapcar 'first bindings))
                       (%declare-leaves leaves defaults))))))
 
-(defun %implicit-result (kind form)
-  (when (and *result-kind* (not (eq kind *result-kind*)))
-    (error 'program-error))
-  (setq *result-kind* kind *result* form))
+;; The host loads LOOP before the compiler defines SIMPLE-STYLE-WARNING.
+#+miser-xc-host
+(define-condition host-style-warning (style-warning simple-condition) ())
+
+(defun %implicit-result (thereis always-or-never)
+  "Return the form that supplies the value of the loop after FINALLY."
+  (let ((accumulator (assoc nil *accumulators*))
+        (test (or thereis always-or-never)))
+    (when (and accumulator test)
+      (error 'simple-program-error
+             :format-control "In a LOOP with ~A, each accumulation clause must specify INTO."
+             :format-arguments (list test)))
+    (when (and thereis always-or-never)
+      (warn '#+miser-xc-host host-style-warning
+             #-miser-xc-host miser-internal/compiler/ir:simple-style-warning
+            :format-control "THEREIS and ~A give LOOP different default results. Using T."
+            :format-arguments (list always-or-never)))
+    (cond (accumulator (third accumulator))
+          (always-or-never t))))
 
 (defun %accumulator (into kind type)
   (let ((entry (assoc into *accumulators*)))
@@ -409,7 +424,6 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
        (setq entry (list into kind (or into (gensym "RESULT"))
                          (gensym "TAIL") (gensym "SEEN") type))
        (push entry *accumulators*)))
-    (unless into (%implicit-result kind (third entry)))
     entry))
 
 (defun %accumulate (word)
@@ -520,7 +534,9 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
 
 (defun %parse ()
   (let ((body '())
-        (main-p nil))
+        (main-p nil)
+        (thereis nil)
+        (always-or-never nil))
     (when (%accept "NAMED")
       (setq *name* (%take))
       (unless (symbolp *name*)
@@ -563,23 +579,25 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
                     (value (gensym "TEST")))
                 (cond
                   ((equal word "THEREIS")
-                   (%implicit-result ':thereis nil)
+                   (setq thereis word)
                    (push `(let ((,value ,test))
                             (when ,value (return-from ,*name* ,value)))
                          body))
                   (t
-                   (%implicit-result ':boolean t)
+                   (setq always-or-never word)
                    (push `(when ,(if (equal word "ALWAYS") `(not ,test) test)
                             (return-from ,*name* nil))
                          body)))))
              (t (push (%selectable) body)))))))
+    (setq *result* (%implicit-result thereis always-or-never))
     (nreverse body)))
 
 (defun expand-loop (clauses)
   "Expand the body CLAUSES of a simple or extended LOOP into portable Lisp.
 Extended loops include a lexical LOOP-FINISH macro and use no recursion
-or calls for their iteration control. Incompatible implicit result clauses
-signal PROGRAM-ERROR."
+or calls for their iteration control. Mixing THEREIS with ALWAYS or NEVER
+signals a STYLE-WARNING and defaults to T. Using any of these tests with
+an accumulation clause without INTO signals PROGRAM-ERROR."
   (cond
     ((every 'consp clauses)
      (let ((top (gensym "LOOP")))
@@ -595,7 +613,6 @@ signal PROGRAM-ERROR."
             (*name* nil)
             (*finish* (gensym "FINISH"))
             (*result* nil)
-            (*result-kind* nil)
             (*it* nil)
             (body (%parse))
             (first (gensym "FIRST"))

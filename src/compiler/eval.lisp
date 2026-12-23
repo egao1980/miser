@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/compiler/eval
   (:use #:cl)
+  (:import-from #:miser-ext #:compile-and-load-string)
   (:import-from #:miser-internal/reader/reader #:*source-positions* #:*source-stream*)
   (:local-nicknames (#:ir #:miser-internal/compiler/ir)
                     (#:env #:miser-internal/compiler/env)
@@ -9,7 +10,7 @@
                     (#:load #:miser-internal/compiler/load)
                     (#:prim #:miser-internal/kernel/primitives))
   (:documentation
-   "EVAL and COMPILE.
+   "EVAL, COMPILE, and COMPILE-AND-LOAD-STRING.
 
 There is no interpreter: EVAL compiles. Like a top-level form, a form given
 to EVAL has the bodies of PROGN, LOCALLY, MACROLET, SYMBOL-MACROLET, and
@@ -21,6 +22,9 @@ symbol macro. Other forms are compiled as COMPILE compiles and then called.
 
 COMPILE compiles a lambda expression in memory. Literal objects are used as
 they are, and LOAD-TIME-VALUE forms are evaluated at compile time.
+
+COMPILE-AND-LOAD-STRING uses the file compiler instead, then performs its
+load operations in memory, sharing objects across operations.
 
 The compiler represents templates, value cells, and function cells by host
 objects, which work in the cross-compiler too; Miser's own objects are made
@@ -120,6 +124,50 @@ templates and cells already made, so that sharing and cycles survive."
 (defun %function (template)
   "Return the function of TEMPLATE, as the compiler represents it."
   (%materialize template (make-hash-table :test 'eq)))
+
+#-miser-xc-host
+(defun compile-and-load-string (string &key source-name pathname)
+  "Compile the top-level forms of STRING as COMPILE-FILE does, then load
+them in memory. Return T and the warnings and failure flags of compilation.
+An error while reading or compiling prevents loading, but does not undo
+compile-time effects.
+
+SOURCE-NAME is a literal string for source locations, with zero-based
+character positions in STRING. It defaults to the recorded name of PATHNAME,
+or NIL. Only PATHNAME supplies a filename for diagnostics. PATHNAME, if given,
+names the file for *COMPILE-FILE-PATHNAME* and *LOAD-PATHNAME* in their
+respective phases. The corresponding truenames are NIL if the file does
+not exist."
+  (check-type string string)
+  (check-type source-name (or null string))
+  (let* ((path (and pathname (pathname pathname)))
+         (truename (and path (probe-file path)))
+         (load:*diagnostic-file* (and path (load:record-source-file pathname truename)))
+         (source (or source-name load:*diagnostic-file*)))
+    (multiple-value-bind (operations warnings-p failure-p)
+        ;; An anonymous buffer must not inherit the file loading its caller
+        ;; as the source of a deferred warning.
+        (let ((*readtable* (copy-readtable))
+              (*load-pathname* nil)
+              (*load-truename* nil))
+          (compile-file:compile-source (lambda () (make-string-input-stream string))
+                                       path truename source))
+      (let ((*package* *package*)
+            (*readtable* (copy-readtable))
+            (prim:*policy* prim:*policy*)
+            (*compile-file-pathname* nil)
+            (*compile-file-truename* nil)
+            (*load-pathname* path)
+            (*load-truename* truename)
+            (prim:*source-file* source)
+            (*source-positions* nil)
+            (*source-stream* nil)
+            (table (make-hash-table :test 'eq)))
+        (flet ((materialize (object) (%materialize object table)))
+          (dolist (entry operations)
+            (let ((prim:*source-position* (car entry)))
+              (load:perform-operation (mapcar #'materialize (cdr entry)))))))
+      (values t warnings-p failure-p))))
 
 #-miser-xc-host
 (defun %call-compiled (form environment)

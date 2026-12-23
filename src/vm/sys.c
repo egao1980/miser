@@ -86,6 +86,7 @@ static const char *signature(unsigned prim)
     case MISER_PRIM_OS_UNIX_TIME_MICROSECONDS:
     case MISER_PRIM_OS_REAL_TIME:
     case MISER_PRIM_OS_RUN_TIME:
+    case MISER_PRIM_OS_OPEN_TEMPORARY_FILE:
     case MISER_PRIM_OS_COMMAND_LINE:
     case MISER_PRIM_OS_ENVIRON:
     case MISER_PRIM_OS_MACHINE_INFO:
@@ -215,7 +216,7 @@ static int spawn(struct thread *th, value *args, value *result)
         if (!is_type(program, MISER_WIDETAG_SIMPLE_VECTOR) || !header_info(obj(program)[0])) {
             return prim_type_error(th, program, MISER_CLASS_SIMPLE_VECTOR);
         }
-        n = header_info(obj(program)[0]);
+        n = header_length(obj(program)[0]);
         status = check_strings(th, program, n);
         if (status != PRIM_OK) {
             return status;
@@ -225,7 +226,7 @@ static int spawn(struct thread *th, value *args, value *result)
         if (!is_type(environment, MISER_WIDETAG_SIMPLE_VECTOR)) {
             return prim_type_error(th, environment, MISER_CLASS_SIMPLE_VECTOR);
         }
-        count = header_info(obj(environment)[0]);
+        count = header_length(obj(environment)[0]);
         status = check_strings(th, environment, count);
         if (status != PRIM_OK) {
             return status;
@@ -296,7 +297,7 @@ static int spawn(struct thread *th, value *args, value *result)
  * and the port; return 0 if the port is out of range. */
 static int address_of(value v, value port, struct os_address *a)
 {
-    a->length = header_info(obj(v)[0]);
+    a->length = header_length(obj(v)[0]);
     memcpy(a->bytes, obj(v) + 1, a->length);
     a->port = (int)(fixnum_value(port) & 0xFFFF);
     return fixnum_value(port) >= 0 && fixnum_value(port) <= 0xFFFF;
@@ -424,7 +425,7 @@ static int wait_for_input(struct thread *th, value *args, value *result)
     if (!is_type(fds, MISER_WIDETAG_SIMPLE_VECTOR)) {
         return prim_type_error(th, fds, MISER_CLASS_SIMPLE_VECTOR);
     }
-    n = header_info(obj(fds)[0]);
+    n = header_length(obj(fds)[0]);
     for (i = 0; i < n; i++) {
         if (small(obj(fds)[1 + i]) < 0) {
             return prim_type_error(th, obj(fds)[1 + i], MISER_CLASS_FIXNUM);
@@ -533,86 +534,91 @@ static char *copy(const char *s)
     return t ? memcpy(t, s, n) : 0;
 }
 
-/* Why the world named by path, or path with .mir added, cannot be run,
- * in why, of size bytes, or 0 if it can; its file's name in *file, and
- * the file, open, in *fd, or -1 if it is not. */
-static const char *world_problem(value path, char **file, long *fd, char *why, size_t bytes)
+/* Check the world on descriptor, opening path ourselves if it is NIL.
+ * The caller frees *file and closes any file we opened. */
+static const char *world_problem(value path, value descriptor, char **file, long *fd,
+                                 char *why, size_t bytes)
 {
     char *name = c_string(path);
+    int64_t position = -1;
+    int ok;
 
     *fd = -1;
-    *file = name ? image_world_name(name) : 0;
-    free(name);
+    if (descriptor == vm.nil) {
+        *file = name ? image_world_name(name) : 0;
+        free(name);
+    } else {
+        *file = name;
+    }
     if (!*file) {
         return "the name is not a file name";
     }
-    *fd = os_open(*file, MISER_OPEN_INPUT);
-    if (*fd < 0) {
-        os_error_message(*fd, why, bytes);
-        *fd = -1;
-        return why;
+    if (descriptor == vm.nil) {
+        *fd = os_open(*file, MISER_OPEN_INPUT);
+        if (*fd < 0) {
+            os_error_message(*fd, why, bytes);
+            return why;
+        }
+    } else {
+        *fd = small(descriptor);
+        if (*fd <= 2 || (position = os_seek(*fd, 0, 1)) < 0) {
+            return "the stream must be a seekable file other than a standard stream";
+        }
     }
-    if (!image_check(*fd, 0, why, bytes)) {
-        os_close(*fd);
-        *fd = -1;
-        return why;
+    ok = image_check(*fd, 0, why, bytes);
+    /* os_read_file can move the file pointer on Windows. */
+    if (position >= 0 && os_seek(*fd, position, 0) < 0) {
+        return "cannot restore the file position";
     }
-    return 0;
+    return ok ? 0 : why;
 }
 
-/* RUN-WORLD: (path arguments control-stack-size start). The world is
- * checked as fully as it can be before the running one is given up: its
- * file stays open, and main loads it from there once vm_call has
- * returned. The command line of the new world is the VM's name, the
- * world's file, and the arguments. */
+/* RUN-WORLD: (path fd arguments control-stack-size start). Borrow the
+ * stream's descriptor until committing to the new world. The loader
+ * then owns the open file, however it was opened. */
 static int run_world(struct thread *th, value *args, value *result)
 {
-    value arguments = args[1], stack = args[2];
+    value descriptor = args[1], arguments = args[2], stack = args[3];
     const char *problem;
     char why[256], *file = 0, **argv;
-    struct thread *t;
     size_t n, i;
     long fd;
-    int count = 0;
+    int alone, status;
 
     if (!is_type(args[0], MISER_WIDETAG_STRING)) {
         return prim_type_error(th, args[0], MISER_CLASS_SIMPLE_STRING);
     }
+    if (descriptor != vm.nil && !is_fixnum(descriptor)) {
+        return prim_type_error(th, descriptor, MISER_CLASS_FIXNUM);
+    }
     if (!is_type(arguments, MISER_WIDETAG_SIMPLE_VECTOR)) {
         return prim_type_error(th, arguments, MISER_CLASS_SIMPLE_VECTOR);
     }
-    n = header_info(obj(arguments)[0]);
-    for (i = 0; i < n; i++) {
-        if (!is_type(obj(arguments)[1 + i], MISER_WIDETAG_STRING)) {
-            return prim_type_error(th, obj(arguments)[1 + i], MISER_CLASS_SIMPLE_STRING);
-        }
+    n = header_length(obj(arguments)[0]);
+    status = check_strings(th, arguments, n);
+    if (status != PRIM_OK) {
+        return status;
     }
     if (stack != vm.nil && (!is_fixnum(stack) || fixnum_value(stack) <= 0 ||
-                            fixnum_value(stack) >= INT64_C(1) << 20)) {
+                            !valid_stack_size((uint64_t)fixnum_value(stack)))) {
         return prim_type_error(th, stack, MISER_CLASS_FIXNUM);
     }
-    problem = world_problem(args[0], &file, &fd, why, sizeof why);
     world_lock();
-    for (t = vm.threads; t; t = t->next) {
-        count++;
-    }
+    alone = vm.threads == th && !th->next;
     world_unlock();
-    if (!problem && count > 1) {
-        problem = "other threads run";
+    if (!alone) {
+        return string_result(th, "other threads run", result);
     }
-    if (!problem && th->callbacks > 0) {
-        problem = "a foreign function that called Lisp has not returned";
+    if (th->callbacks > 0) {
+        return string_result(th, "a foreign function that called Lisp has not returned", result);
     }
-    if (problem || args[3] == vm.nil) {
+    problem = world_problem(args[0], descriptor, &file, &fd, why, sizeof why);
+    if (problem) {
         free(file);
-        if (fd >= 0) {
+        if (descriptor == vm.nil && fd >= 0) {
             os_close(fd);
         }
-        if (problem) {
-            return string_result(th, problem, result);
-        }
-        *result = vm.nil;
-        return PRIM_OK;
+        return string_result(th, problem, result);
     }
     argv = calloc(n + 3, sizeof *argv);
     for (i = 0; argv && i < n + 2; i++) {
@@ -624,13 +630,23 @@ static int run_world(struct thread *th, value *args, value *result)
         }
     }
     if (!argv || i < n + 2) {
-        for (i = 0; argv && i < n + 2; i++) {
-            free(argv[i]);
+        if (argv) {
+            os_free_strings(argv, n + 2);
         }
-        free(argv);
         free(file);
-        os_close(fd);
+        if (descriptor == vm.nil && fd >= 0) {
+            os_close(fd);
+        }
         return string_result(th, "the arguments cannot be passed on", result);
+    }
+    if (args[4] == vm.nil) {
+        os_free_strings(argv, n + 2);
+        free(file);
+        if (descriptor == vm.nil && fd >= 0) {
+            os_close(fd);
+        }
+        *result = vm.nil;
+        return PRIM_OK;
     }
     next_world.path = file;
     next_world.fd = fd;
@@ -677,6 +693,12 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
         }
     }
     switch (prim) {
+    case MISER_PRIM_OS_OPEN_TEMPORARY_FILE:
+        enter_safe(th);
+        code = os_open_temporary_file();
+        leave_safe(th);
+        *result = make_fixnum(code);
+        break;
     case MISER_PRIM_OS_OPEN:
         n = fixnum_value(args[1]);
         enter_safe(th);

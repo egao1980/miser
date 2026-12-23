@@ -169,6 +169,9 @@ do not satisfy PREDICATE: at most COUNT of them, the last ones if FROM-END."
   "Return a sequence like SEQUENCE without each element from START to END whose key
 matches the key of a later element there or, if FROM-END, of an earlier one that
 is kept."
+  (when (and (listp sequence) (null (cdr sequence))
+             (eql start 0) (null end) (null key) (not (and test test-not)))
+    (return-from remove-duplicates sequence))
   (multiple-value-bind (marks marked end)
       (%mark-duplicates sequence from-end test test-not start end key)
     (%drop sequence start end marks marked nil)))

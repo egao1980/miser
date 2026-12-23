@@ -247,7 +247,8 @@ int test_os_environment(void)
         CHECK(is_type(obj(v)[i], MISER_WIDETAG_STRING));
     }
     CHECK(header_info(obj(obj(v)[1])[0]) > 0);
-    CHECK(text_is(obj(v)[2], "x86-64") || text_is(obj(v)[2], "arm64"));
+    CHECK(text_is(obj(v)[2], "x86-64") || text_is(obj(v)[2], "arm64") ||
+          text_is(obj(v)[2], "x86") || text_is(obj(v)[2], "arm"));
     CHECK(is_type(P(MISER_PRIM_OS_CURRENT_DIRECTORY, 1, vm.nil), MISER_WIDETAG_STRING));
     CHECK(P(MISER_PRIM_OS_TERMINAL_P, 1, FIX(1000)) == vm.nil);
     /* A name with a zero in it cannot be a path. */
@@ -468,6 +469,39 @@ int test_os_delete_tree(void)
                 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 #define LONG_DIRECTORY LONG_ROOT "/" SEGMENT "/" SEGMENT
 
+/* The selected directory must be used even when its path is long. A
+ * missing directory must not silently send the file to the default. */
+static int temporary_file_checks(void)
+{
+#ifdef _WIN32
+    const char *key = "TMP";
+#else
+    const char *key = "TMPDIR";
+    struct stat st;
+#endif
+    char *saved = os_getenv(key);
+    long missing, file;
+    value entries;
+
+    CHECK(os_setenv(key, LONG_DIRECTORY "/missing") == 0);
+    missing = os_open_temporary_file();
+    CHECK(os_setenv(key, LONG_DIRECTORY) == 0);
+    file = os_open_temporary_file();
+    CHECK(os_setenv(key, saved) == 0);
+    free(saved);
+    CHECK(missing < 0 && file > 2);
+#ifdef _WIN32
+    entries = P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(LONG_DIRECTORY));
+    CHECK(is_type(entries, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(entries)[0]) == 1);
+#else
+    CHECK(fstat((int)file, &st) == 0 && st.st_nlink == 0);
+#endif
+    CHECK(os_close(file) == 0);
+    entries = P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(LONG_DIRECTORY));
+    CHECK(is_type(entries, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(entries)[0]) == 0);
+    return 0;
+}
+
 int test_os_long_paths(void)
 {
     value fd, v;
@@ -477,6 +511,7 @@ int test_os_long_paths(void)
     CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_ROOT "/" SEGMENT)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_MAKE_DIRECTORY, 1, S(LONG_DIRECTORY)) == FIX(0));
+    CHECK(temporary_file_checks() == 0);
     fd = P(MISER_PRIM_OS_OPEN, 2, S(LONG_DIRECTORY "/a.txt"),
            FIX(MISER_OPEN_OUTPUT | MISER_OPEN_CREATE | MISER_OPEN_EXCLUSIVE));
     CHECK(is_fixnum(fd) && fixnum_value(fd) > 2);
@@ -700,11 +735,18 @@ int test_os_threads(void)
 #ifdef _WIN32
 /* Name the UCRT explicitly on Windows, even in a statically linked VM. */
 #define C_LIBRARY S("ucrtbase.dll")
+
+/* SetLastError itself uses __stdcall on x86. Call through the C ABI. */
+static void test_set_last_error(uint32_t code)
+{
+    os_set_last_error(code);
+}
 #else
 #define C_LIBRARY vm.nil
 #endif
 
 #define F(type) FIX(MISER_FOREIGN_TYPE_##type)
+#define F_SIZE (sizeof(size_t) == 4 ? F(U32) : F(U64))
 
 /* A new u8-vector or simple vector of the n arguments, kept alive until
  * end. */
@@ -799,7 +841,7 @@ static int test_variadic_sum(struct test_tiny initial, int count, ...)
 
 static value fn_pointer(void (*f)(void))
 {
-    uint64_t addr = 0;
+    uintptr_t addr;
     value n;
 
     memcpy(&addr, &f, sizeof addr);
@@ -823,9 +865,9 @@ static int no_late_doubles(value f)
             value values = kept(alloc_object(&th, MISER_WIDETAG_SIMPLE_VECTOR, n));
             unsigned char *t = (unsigned char *)(obj(types) + 1);
 
-            t[0] = MISER_FOREIGN_TYPE_S64;
+            t[0] = MISER_FOREIGN_TYPE_S32;
             for (i = 0; i < n; i++) {
-                t[1 + i] = mask >> i & 1 ? MISER_FOREIGN_TYPE_DOUBLE : MISER_FOREIGN_TYPE_S64;
+                t[1 + i] = mask >> i & 1 ? MISER_FOREIGN_TYPE_DOUBLE : MISER_FOREIGN_TYPE_S32;
                 obj(values)[1 + i] = mask >> i & 1 ? make_double(&th, 1.0) : FIX(1);
             }
             if (P(MISER_PRIM_FOREIGN_CALL, 3, f, types, values) ||
@@ -846,6 +888,16 @@ int test_foreign(void)
     value lib, p, q, s, buffer;
 
     test_vm_init(&th, 1 << 20);
+#ifdef MISER_NO_FFI
+    p = fn_pointer((void (*)(void))abs);
+    CHECK(no_late_doubles(p));
+#if UINTPTR_MAX == UINT32_MAX
+    CHECK(!P(MISER_PRIM_FOREIGN_CALL, 3, p, TYPES(2, F(S32), F(U64)), VALUES(1, FIX(1))) &&
+          trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
+    CHECK(!P(MISER_PRIM_FOREIGN_CALL, 3, p, TYPES(2, F(S64), F(S32)), VALUES(1, FIX(1))) &&
+          trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
+#endif
+#endif
 #ifdef _WIN32
     {
         /* Look up both kinds of process symbol before opening any DLL. */
@@ -856,7 +908,9 @@ int test_foreign(void)
                       MISER_WIDETAG_FOREIGN_POINTER));
         p = kept(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("GetCurrentProcessId")));
         CHECK(is_type(p, MISER_WIDETAG_FOREIGN_POINTER));
+#ifdef _WIN64
         CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, p, TYPES(1, F(U32)), VALUES(0)) == FIX(os_process_id()));
+#endif
         CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, self, S("miser_no_such_symbol")) == vm.nil);
         CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_CLOSE, 1, self) == vm.t);
     }
@@ -874,7 +928,7 @@ int test_foreign(void)
         s = S("h\xc3\xa9llo");
         p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, s));
         CHECK(obj(s)[0] & HEADER_FLAG(MISER_FLAG_PINNED));
-        CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("strlen"), TYPES(2, F(U64), F(POINTER)),
+        CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("strlen"), TYPES(2, F_SIZE, F(POINTER)),
                 VALUES(1, p)) == FIX(6));
         p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, S("-42")));
         CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("atoi"), TYPES(2, F(S32), F(POINTER)),
@@ -889,7 +943,7 @@ int test_foreign(void)
         handle_push(&th, buffer);
         p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, buffer));
         q = P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("memset"),
-              TYPES(4, F(POINTER), F(POINTER), F(S32), F(U64)), VALUES(3, p, FIX('A'), FIX(4)));
+              TYPES(4, F(POINTER), F(POINTER), F(S32), F_SIZE), VALUES(3, p, FIX('A'), FIX(4)));
         CHECK(q && P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, q) ==
                        P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, p));
         CHECK(memcmp(obj(buffer) + 1, "AAAA\0\0\0\0", 8) == 0);
@@ -897,7 +951,6 @@ int test_foreign(void)
               VALUES(1, make_single_float(4.0f)));
 #ifdef MISER_NO_FFI
         CHECK(!q && trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
-        CHECK(no_late_doubles(FUNCTION("labs")));
 #else
         CHECK(q == make_single_float(2.0f));
 #endif
@@ -918,7 +971,7 @@ int test_foreign(void)
             p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, out));
             CHECK(is_type(fn_sn, MISER_WIDETAG_FOREIGN_POINTER));
             q = P(MISER_PRIM_FOREIGN_CALL_VAR, 4, fn_sn,
-                  TYPES(6, F(S32), F(POINTER), F(U64), F(POINTER), F(POINTER), F(S32)), FIX(3),
+                  TYPES(6, F(S32), F(POINTER), F_SIZE, F(POINTER), F(POINTER), F(S32)), FIX(3),
                   VALUES(5, p, FIX(32), fmt, word, FIX(7)));
 #ifdef MISER_NO_FFI
             CHECK(!q && trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
@@ -926,11 +979,11 @@ int test_foreign(void)
             CHECK(q == FIX(4));
             CHECK(memcmp(obj(out) + 1, "hi:7\0", 5) == 0);
             CHECK(!P(MISER_PRIM_FOREIGN_CALL_VAR, 4, fn_sn,
-                     TYPES(6, F(S32), F(POINTER), F(U64), F(POINTER), F(POINTER), F(S32)), FIX(0),
+                     TYPES(6, F(S32), F(POINTER), F_SIZE, F(POINTER), F(POINTER), F(S32)), FIX(0),
                      VALUES(5, p, FIX(32), fmt, word, FIX(7))) &&
                   trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
             CHECK(!P(MISER_PRIM_FOREIGN_CALL_VAR, 4, fn_sn,
-                     TYPES(6, F(S32), F(POINTER), F(U64), F(POINTER), F(POINTER), F(S32)), FIX(6),
+                     TYPES(6, F(S32), F(POINTER), F_SIZE, F(POINTER), F(POINTER), F(S32)), FIX(6),
                      VALUES(5, p, FIX(32), fmt, word, FIX(7))) &&
                   trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
 #endif
@@ -941,20 +994,11 @@ int test_foreign(void)
 #endif
         }
 #ifdef _WIN32
-        {
-            value k32 = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, S("kernel32.dll")));
-
-            CHECK(is_type(k32, MISER_WIDETAG_FOREIGN_POINTER));
-            if (is_type(k32, MISER_WIDETAG_FOREIGN_POINTER)) {
-                value set_err = kept(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, k32, S("SetLastError")));
-
-                CHECK(P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, FIX(0)) == FIX(0));
-                CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, set_err, TYPES(2, F(VOID), F(U32)),
-                        VALUES(1, FIX(12345))) == vm.nil);
-                CHECK(P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, vm.nil) == FIX(12345));
-                CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_CLOSE, 1, k32) == vm.t);
-            }
-        }
+        p = fn_pointer((void (*)(void))test_set_last_error);
+        CHECK(P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, FIX(0)) == FIX(0));
+        CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, p, TYPES(2, F(VOID), F(U32)),
+                VALUES(1, FIX(12345))) == vm.nil);
+        CHECK(P(MISER_PRIM_FOREIGN_LAST_ERROR, 1, vm.nil) == FIX(12345));
 #else
         {
             value fn_close = FUNCTION("close");
@@ -1097,10 +1141,19 @@ int test_foreign(void)
     CHECK(is_type(q, MISER_WIDETAG_BIGNUM) && header_info(obj(q)[0]) == 1 && obj(q)[1] == SIGN_BIT);
     CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(1), F(DOUBLE), make_double(&th, 1e300)));
     CHECK(number(P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(1), F(DOUBLE))) == 1e300);
-    CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(8), F(POINTER), p) == p);
-    q = P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(8), F(POINTER));
+    CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(sizeof(void *)), F(U32), FIX(42)) == FIX(42));
+    CHECK(P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(0), F(POINTER), p) == p);
+    CHECK(P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(sizeof(void *)), F(U32)) == FIX(42));
+    q = P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(0), F(POINTER));
     CHECK(q && P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, q) ==
                    P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, p));
+#if UINTPTR_MAX == UINT32_MAX
+    CHECK(!P(MISER_PRIM_MAKE_FOREIGN_POINTER, 1, FIX(INT64_C(1) << 32)) &&
+          trap == MISER_TRAP_FOREIGN_VALUE_ERROR);
+    CHECK(P(MISER_PRIM_FOREIGN_ALLOC, 1, FIX((INT64_C(1) << 32) + 1)) == vm.nil);
+    CHECK(!P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(INT64_C(1) << 32), F(U8)) &&
+          trap == MISER_TRAP_FOREIGN_VALUE_ERROR);
+#endif
     CHECK(!P(MISER_PRIM_FOREIGN_SET, 4, p, FIX(0), F(U8), FIX(256)) &&
           trap == MISER_TRAP_FOREIGN_VALUE_ERROR && th.trap_args[1] == F(U8));
     CHECK(!P(MISER_PRIM_FOREIGN_REF, 3, p, FIX(0), F(VOID)) &&

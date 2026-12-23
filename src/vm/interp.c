@@ -140,7 +140,6 @@ _Noreturn void vm_fatal(const char *message)
  * back after a collection. */
 
 #define STACK_STEP ((size_t)64 * 1024)
-#define REGISTER_RESERVE ((size_t)64 * 1024)
 #define SMALL_STACK ((size_t)16 * 1024 * 1024)
 #define SMALL_RESERVE ((size_t)16 * 1024)
 
@@ -153,7 +152,7 @@ static int stack_init(struct stack *s, size_t bytes, size_t reserve)
 {
     size_t page = os_page_size();
     size_t total = (bytes + reserve + page - 1) / page * page;
-    value *p = os_reserve(total, page);
+    value *p = total < bytes || total > PTRDIFF_MAX ? 0 : os_reserve(total, page);
 
     if (!p) {
         return -1;
@@ -179,7 +178,7 @@ int stack_reach(struct stack *s, value *from, size_t count)
     size_t need = (size_t)(from - s->base) + count;
     int status = STACK_OK;
 
-    if (need > (size_t)(s->end - s->base)) {
+    if (need < count || need > (size_t)(s->end - s->base)) {
         return STACK_EXHAUSTED;
     }
     if (need > (size_t)(s->limit - s->base)) {
@@ -676,7 +675,7 @@ static int fixnum_arithmetic(unsigned op, value a, value b, value *result)
 static const unsigned char *byte_data(value v, size_t *bytes)
 {
     if (is_type(v, MISER_WIDETAG_U8_VECTOR)) {
-        *bytes = header_info(obj(v)[0]);
+        *bytes = header_length(obj(v)[0]);
         return (const unsigned char *)(obj(v) + 1);
     }
     if (is_type(v, MISER_WIDETAG_STRING)) {
@@ -805,7 +804,6 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
 /* Operands: pc points just past the opcode. */
 #define U16(i) ((unsigned)pc[i] | (unsigned)pc[(i) + 1] << 8)
 #define S8(i) ((int)pc[i] - ((pc[i] & 0x80) << 1))
-#define S16(i) ((int)(U16(i) ^ 0x8000) - 0x8000)
 #define S32(i) ((int64_t)((U16(i) | (uint32_t)U16((i) + 2) << 16) ^ 0x80000000u) - \
                 INT64_C(0x80000000))
 
@@ -896,23 +894,27 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
         RAISE_SP(fp + template_frame_size(tp));                           \
     } while (0)
 
+/* Use local doubles for comparisons. Taking the addresses of run's x and
+ * y can make the C compiler spill the operands of ADD, SUB and MUL. */
 #define COMPARE(OP, number)                                               \
     a = fp[pc[0]];                                                        \
     b = acc;                                                              \
     pc += 1;                                                              \
     if (((a | b) & 3) == 0) {                                             \
         acc = (a ^ SIGN_BIT) OP (b ^ SIGN_BIT) ? t : nil;                 \
-        goto test_result;                                                 \
-    }                                                                     \
-    if (is_flonum(a) && is_flonum(b)) {                                   \
+    } else if (is_flonum(a) && is_flonum(b)) {                            \
         acc = flonum_value(a) OP flonum_value(b) ? t : nil;               \
-        goto test_result;                                                 \
-    }                                                                     \
-    if (is_single_float(a) && is_single_float(b)) {                       \
+    } else if (is_single_float(a) && is_single_float(b)) {                \
         acc = single_float_value(a) OP single_float_value(b) ? t : nil;   \
-        goto test_result;                                                 \
+    } else {                                                              \
+        double lhs, rhs;                                                  \
+                                                                          \
+        if (!comparison_double(a, &lhs) || !comparison_double(b, &rhs)) { \
+            TRAP2(number, a, b);                                          \
+        }                                                                 \
+        acc = lhs OP rhs ? t : nil;                                       \
     }                                                                     \
-    TRAP2(number, a, b)
+    goto test_result
 
 /* Nonfinite results go through the ordinary arithmetic handler with the
  * original operands, so float_prim still applies the thread's trap mask. */
@@ -983,7 +985,7 @@ static int structure_of(value v, value name, size_t *slots)
         if (!is_type(inherits, MISER_WIDETAG_SIMPLE_VECTOR)) {
             return 0;
         }
-        n = header_info(obj(inherits)[0]);
+        n = header_length(obj(inherits)[0]);
         for (i = 0; i < n; i++) {
             e = layout_slots(obj(inherits)[1 + i]);
             if (e && e[MISER_LAYOUT_NAME_SLOT] == name) {
@@ -994,7 +996,7 @@ static int structure_of(value v, value name, size_t *slots)
             return 0;
         }
     }
-    n = header_info(obj(v)[0]);
+    n = header_length(obj(v)[0]);
     length = is_fixnum(l[MISER_LAYOUT_LENGTH_SLOT]) ? fixnum_value(l[MISER_LAYOUT_LENGTH_SLOT]) : 0;
     *slots = length <= 0 ? 0 : (uint64_t)length < n ? (size_t)length : n;
     return 1;
@@ -1039,7 +1041,7 @@ static int can_forward_rest(value *tp, size_t fixed)
         return 0;
     }
     rest = obj(template_constants(tp)[code[1]])[3];
-    return is_fixnum(rest) && (size_t)fixnum_value(rest) <= fixed;
+    return is_fixnum(rest) && (uint64_t)fixnum_value(rest) <= fixed;
 }
 
 /* A simple or numeric vector with a valid index. As an unsigned word a
@@ -1084,6 +1086,7 @@ static int run(struct thread *th, value fn)
     size_t first = 0, count = 0, target = 0;
     int trapno = 0, tail = 0, status = STACK_OK;
     unsigned op = 0, slot = 0;
+    int64_t displacement;
     double x = 0, y = 0, d = 0;
 
     for (;;) {
@@ -1267,59 +1270,63 @@ static int run(struct thread *th, value fn)
         store_jump:
             fp[*pc++] = acc;
             /* fall through */
-        case MISER_OP_JUMP: {
-            int offset = S16(0);
-
-            pc += 2 + offset;
-            if (offset < 0) {
+        case MISER_OP_JUMP:
+        jump8:
+            displacement = S8(0);
+            pc++;
+            goto branch;
+        case MISER_OP_STORE_JUMP_W:
+            fp[*pc++] = acc;
+            /* fall through */
+        case MISER_OP_JUMP_W:
+        jump32:
+            displacement = S32(0);
+            pc += 4;
+        branch:
+            pc += displacement;
+            if (displacement < 0) {
                 POLL();
                 FOLLOW(LD_LESS, ld_less);
                 FOLLOW(LDA, load_acc);
                 FOLLOW(LDA_FIXNUM, load_fixnum);
             }
             continue;
-        }
-        case MISER_OP_JUMP_W: {
-            int64_t offset = S32(0);
-
-            pc += 4 + offset;
-            if (offset < 0) {
-                POLL();
-            }
-            continue;
-        }
         case MISER_OP_JUMP_IF_NIL:
         case MISER_OP_JUMP_IF_NOT_NIL:
-        conditional_jump: {
-            int offset = S16(0);
-
-            pc += 2;
-            if ((acc == nil) == (pc[-3] == MISER_OP_JUMP_IF_NIL)) {
-                pc += offset;
-                if (offset < 0) {
-                    POLL();
-                }
+        conditional_jump:
+            if ((acc == nil) == (pc[-1] == MISER_OP_JUMP_IF_NIL)) {
+                goto jump8;
             }
+            pc++;
             continue;
-        }
+        case MISER_OP_JUMP_IF_NIL_W:
+        case MISER_OP_JUMP_IF_NOT_NIL_W:
+            if ((acc == nil) == (pc[-1] == MISER_OP_JUMP_IF_NIL_W)) {
+                goto jump32;
+            }
+            pc += 4;
+            continue;
         case MISER_OP_JUMP_IF_EQ:
         case MISER_OP_JUMP_IF_NOT_EQ:
-        case MISER_OP_JUMP_IF_UNBOUND: {
+        case MISER_OP_JUMP_IF_UNBOUND:
+        case MISER_OP_JUMP_IF_EQ_W:
+        case MISER_OP_JUMP_IF_NOT_EQ_W:
+        case MISER_OP_JUMP_IF_UNBOUND_W: {
             unsigned opcode = pc[-1];
-            value r = fp[pc[0]];
-            int offset = S16(1);
-            int taken = opcode == MISER_OP_JUMP_IF_EQ ? r == acc
-                        : opcode == MISER_OP_JUMP_IF_NOT_EQ ? r != acc
-                        : r == MISER_UNBOUND_MARKER;
+            value r = fp[*pc++];
+            int wide = opcode >= MISER_OP_JUMP_IF_EQ_W;
+            int eq = opcode == MISER_OP_JUMP_IF_EQ || opcode == MISER_OP_JUMP_IF_EQ_W;
+            int ne = opcode == MISER_OP_JUMP_IF_NOT_EQ || opcode == MISER_OP_JUMP_IF_NOT_EQ_W;
+            int taken = eq ? r == acc : ne ? r != acc : r == MISER_UNBOUND_MARKER;
 
-            pc += 3;
-            if (taken) {
-                pc += offset;
-                if (offset < 0) {
-                    POLL();
-                }
+            if (!taken) {
+                pc += wide ? 4 : 1;
+                continue;
             }
-            continue;
+            if (wide) {
+                goto jump32;
+            }
+            goto jump8;
         }
 
         case MISER_OP_CALL:
@@ -1588,11 +1595,11 @@ static int run(struct thread *th, value fn)
             int wide = pc[-1] == MISER_OP_PROTECT_W;
             int protect = pc[-1] != MISER_OP_CATCH;
             size_t r = wide ? U16(0) : pc[0];
-            int offset = wide ? S16(2) : S16(1);
+            int64_t offset = wide ? S32(2) : S32(1);
             value datum = protect ? make_fixnum((int64_t)r) : fp[r];
             size_t landing;
 
-            pc += wide ? 4 : 3;
+            pc += wide ? 6 : 5;
             landing = (size_t)(pc + offset - code);
             status = push_entry(th, protect ? KIND_PROTECT : KIND_CATCH, fp, fn, landing, datum);
             if (status != STACK_OK) {
@@ -1640,10 +1647,10 @@ static int run(struct thread *th, value fn)
             continue;
         case MISER_OP_EXIT_POINT: {
             size_t r = pc[0];
-            size_t landing = (size_t)(pc + 3 + S16(1) - code);
+            size_t landing = (size_t)(pc + 5 + S32(1) - code);
             value *p;
 
-            pc += 3;
+            pc += 5;
             SAVE();
             p = alloc_raw(th, MISER_EXIT_POINT_FIXED_WORDS,
                           make_header(MISER_WIDETAG_EXIT_POINT, 0, 0));
@@ -1780,6 +1787,35 @@ static int run(struct thread *th, value fn)
             }
             SINGLE_ARITHMETIC(-)
             TRAP2(MISER_TRAP_GENERIC_SUB, a, b);
+        case MISER_OP_NEGATE:
+        case MISER_OP_SUB_FROM_ZERO: {
+            int unary = pc[-1] == MISER_OP_NEGATE;
+
+            if (is_fixnum(acc) && acc != make_fixnum(MISER_MOST_NEGATIVE_FIXNUM)) {
+                acc = 0 - acc;
+                goto fixnum_result;
+            }
+            if (is_flonum(acc)) {
+                /* Both signs of a flonum are immediate, including the two zeros. */
+                x = flonum_value(acc);
+                acc = flonum_encode(unary ? -x : 0.0 - x);
+                op = MISER_CLASS_DOUBLE_FLOAT;
+                goto numeric_result;
+            }
+            if (is_single_float(acc)) {
+                float s = single_float_value(acc);
+
+                if (isfinite(s)) {
+                    acc = make_single_float(unary ? -s : 0.0f - s);
+                    op = MISER_CLASS_SINGLE_FLOAT;
+                    goto numeric_result;
+                }
+            }
+            if (unary) {
+                TRAP1(MISER_TRAP_GENERIC_NEGATE, acc);
+            }
+            TRAP2(MISER_TRAP_GENERIC_SUB, make_fixnum(0), acc);
+        }
         case MISER_OP_MUL:
             a = fp[pc[0]];
             b = acc;
@@ -1945,8 +1981,9 @@ static int run(struct thread *th, value fn)
             b = alloc_object(th, op, (uint64_t)fixnum_value(acc));
             if (!b) {
                 /* The bytes it would take, even if no header can say so. */
-                count = (size_t)layout_bytes(op, (uint64_t)fixnum_value(acc));
-                goto exhausted;
+                uint64_t bytes = layout_bytes(op, (uint64_t)fixnum_value(acc));
+
+                TRAP1(MISER_TRAP_HEAP_EXHAUSTED, make_fixnum((int64_t)bytes));
             }
             acc = b;
             continue;
@@ -2056,7 +2093,7 @@ static int run(struct thread *th, value fn)
                 continue;
             }
             if (op && immediate_element(op, (const unsigned char *)(obj(f) + 1),
-                                        acc >> MISER_FIXNUM_TAG_BITS, &b)) {
+                                        (size_t)(acc >> MISER_FIXNUM_TAG_BITS), &b)) {
                 acc = b;
                 continue;
             }
@@ -2078,7 +2115,7 @@ static int run(struct thread *th, value fn)
                 continue;
             }
             if (op && element_store(op, (unsigned char *)(obj(f) + 1),
-                                    a >> MISER_FIXNUM_TAG_BITS, acc)) {
+                                    (size_t)(a >> MISER_FIXNUM_TAG_BITS), acc)) {
                 continue;
             }
             SAVE();
@@ -2153,7 +2190,7 @@ static int run(struct thread *th, value fn)
         size_t req = (size_t)fixnum_value(desc[1]);
         size_t opt = (size_t)fixnum_value(desc[2]);
         size_t rest = desc[3] != nil;
-        size_t nkeys = desc[4] != nil ? (header_info(desc[0]) - 5 - opt) / 2 : 0;
+        size_t nkeys = desc[4] != nil ? (header_length(desc[0]) - 5 - opt) / 2 : 0;
         const value *defaults = desc + 6;
         size_t size = template_frame_size(tp);
         size_t top = nargs > size ? nargs : size;

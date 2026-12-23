@@ -8,6 +8,7 @@
 #   make FFI=0                            # without libffi (fixed signature table)
 
 CC      ?= cc
+EMCC    ?= emcc
 CFLAGS  ?= -O2
 STRICT  := -std=c11 -Wall -Wextra -pedantic-errors -Werror
 SBCL    ?= sbcl
@@ -21,6 +22,10 @@ SBCL    ?= sbcl
 ifneq ($(MISER_VERSION),)
 STRICT  += -DMISER_VERSION='"$(MISER_VERSION)"'
 endif
+
+# Emscripten uses neither the native compiler's flags nor the host libffi.
+WASM_FLAGS := $(STRICT) -DMISER_NO_FFI -sENVIRONMENT=node -sNODERAWFS \
+              -sALLOW_MEMORY_GROWTH -sSTACK_SIZE=2MB
 
 # GCC 14 and later put a chain of bit tests in front of the interpreter's
 # dispatch switch unless told not to, which costs every instruction.
@@ -64,7 +69,7 @@ LIB_SRC  := $(filter-out src/vm/main.c,$(VM_SRC))
 TEST_SRC := $(wildcard tests/vm/*.c)
 TEST_HDR := $(wildcard tests/vm/*.h) tests/vm/tests.def
 
-.PHONY: all test bench headers check-headers rss-baseline clean
+.PHONY: all wasm test bench headers check-headers rss-baseline clean
 
 # The bare VM, build/miser-vm, which runs the world that its command line
 # names. The miser executable, build/miser, is the bare VM with the release
@@ -90,6 +95,10 @@ build/version: FORCE | build
 
 build/miser-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/version | build
 	$(CC) $(STRICT) $(CFLAGS) -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
+
+# The bare VM for Node.js. Use LDFLAGS=-sMEMORY64=1 for wasm64.
+wasm: | build
+	$(EMCC) $(WASM_FLAGS) $(CFLAGS) $(VM_SRC) $(LDFLAGS) -o build/miser.js
 
 # The VM that records which objects of its image a session uses, for the
 # layout of the release world.

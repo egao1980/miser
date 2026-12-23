@@ -11,9 +11,11 @@
  * visible under -std=c11, before any header is included. glibc before
  * 2.19, which releases are built against, knows _DEFAULT_SOURCE by its
  * parts: POSIX.1-2008 and _BSD_SOURCE. */
-/* Make GNU accept4 visible on Linux under -std=c11. */
+/* Make GNU accept4 visible and keep file offsets and times wide on Linux. */
 #ifdef __linux__
 #define _GNU_SOURCE
+#define _FILE_OFFSET_BITS 64
+#define _TIME_BITS 64
 #endif
 #define _DEFAULT_SOURCE
 #ifdef __linux__
@@ -95,9 +97,13 @@ static void *reserve_pages(void *at, size_t bytes, int flags)
 void *os_reserve(size_t bytes, size_t align)
 {
     size_t extra = align > os_page_size() ? align : 0;
-    char *p = reserve_pages(0, bytes + extra, 0);
+    char *p;
     size_t head;
 
+    if (bytes > SIZE_MAX - extra) {
+        return 0;
+    }
+    p = reserve_pages(0, bytes + extra, 0);
     if (p == MAP_FAILED) {
         return 0;
     }
@@ -697,6 +703,12 @@ void os_unmap_file(void *p, size_t bytes)
     munmap(p, bytes);
 }
 
+int os_mapping_needs_fd(long fd)
+{
+    (void)fd;
+    return 0;
+}
+
 size_t os_map_alignment(void)
 {
     return os_page_size();
@@ -1094,6 +1106,60 @@ void os_sleep(int64_t microseconds)
 static pthread_mutex_t process_lock = PTHREAD_MUTEX_INITIALIZER;
 
 extern char **environ;
+
+/* The process lock protects both TMPDIR and the interval before
+ * FD_CLOEXEC is set on a file made by mkstemp. */
+static long temporary_file(const char *directory)
+{
+    static const char suffix[] = "miser-XXXXXX";
+    size_t n = strlen(directory);
+    char *name;
+    int fd;
+
+#ifdef O_TMPFILE
+    fd = open(directory, O_TMPFILE | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
+    if (fd >= 0) {
+        return fd;
+    }
+#endif
+    name = malloc(n + 1 + sizeof suffix);
+    if (!name) {
+        return -ENOMEM;
+    }
+    memcpy(name, directory, n);
+    if (name[n - 1] != '/') {
+        name[n++] = '/';
+    }
+    memcpy(name + n, suffix, sizeof suffix);
+    fd = mkstemp(name);
+    if (fd < 0 || unlink(name) < 0 || fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        long error = fail();
+
+        if (fd >= 0) {
+            close(fd);
+        }
+        free(name);
+        return error;
+    }
+    free(name);
+    return fd;
+}
+
+long os_open_temporary_file(void)
+{
+    const char *directory;
+    long fd;
+
+    pthread_mutex_lock(&process_lock);
+    directory = getenv("TMPDIR");
+    fd = temporary_file(directory && *directory ? directory : "/tmp");
+    pthread_mutex_unlock(&process_lock);
+    if (fd >= 0) {
+        bump_fd_generation(fd);
+        note_fd_kind(fd, FD_CACHE_UNKNOWN);
+    }
+    return fd;
+}
 
 static void close_on_exec(int fd)
 {
@@ -2171,9 +2237,19 @@ void os_machine(char *os, char *arch, char *host, size_t size)
         os[i] = (char)tolower((unsigned char)u.sysname[i]);
     }
     os[i] = 0;
+#if defined(__i386__)
+    snprintf(arch, size, "x86");
+#elif defined(__arm__)
+    snprintf(arch, size, "arm");
+#elif defined(__wasm32__)
+    snprintf(arch, size, "wasm32");
+#elif defined(__wasm64__)
+    snprintf(arch, size, "wasm64");
+#else
     snprintf(arch, size, "%s",
              strcmp(u.machine, "x86_64") == 0 || strcmp(u.machine, "amd64") == 0 ? "x86-64"
              : strcmp(u.machine, "aarch64") == 0 ? "arm64" : u.machine);
+#endif
     snprintf(host, size, "%s", u.nodename);
 }
 

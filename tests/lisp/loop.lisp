@@ -79,6 +79,23 @@
              'done))
   (check (null (loop :repeat 0 :collect (error "A zero repeat must not run.")))))
 
+(deftest loop-termination-defaults
+  (flet ((run (form &optional (expected-warnings 1))
+           (let* ((warnings 0)
+                  (expansion (handler-bind ((style-warning
+                                              (lambda (condition)
+                                                (incf warnings)
+                                                (muffle-warning condition))))
+                               (macroexpand-1 form))))
+             (check (= warnings expected-warnings))
+             (eval expansion))))
+    (check (eq t (run '(loop :repeat 1 :thereis nil :always t))))
+    (check (eq t (run '(loop :repeat 0 :always nil :thereis t))))
+    (check (eq t (run '(loop :repeat 1 :thereis nil :never nil))))
+    (check (eq t (run '(loop :repeat 1 :never nil :thereis nil :thereis nil))))
+    (check (eq t (run '(loop :repeat 1 :always t :never nil) 0)))
+    (check (null (run '(loop :repeat 1 :thereis nil :thereis nil) 0)))))
+
 (deftest loop-interleaved-termination
   (let ((items (list 1 2 3)))
     (check (equal (loop :while items :for marker := (pop items) :collect marker)
@@ -124,13 +141,13 @@
                            ':external))))
 
 (deftest resident-loop-expansion
-  (dolist (clause '((:always t) (:never nil) (:thereis t)))
+  (dolist (clause '((:always t) (:never nil) (:thereis t) (:thereis nil :always t)))
     (dolist (collect-first-p '(nil t))
       (let ((form (append '(loop :repeat 1)
                           (if collect-first-p '(:collect 1) clause)
                           (if collect-first-p clause '(:collect 1)))))
         (check (handler-case (progn (macroexpand-1 form) nil)
-                 (program-error () t))))))
+                 (miser-ext:simple-program-error () t))))))
   (check (loop :repeat 1 :collect 1 :into result :always t))
   (check (loop :repeat 1 :never nil :collect 1 :into result))
   (check (= (loop :repeat 1 :collect 1 :into result :thereis 1) 1))

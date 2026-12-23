@@ -1,0 +1,292 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="1522" viewBox="0 0 1140 1522" font-family="DejaVu Sans, Arial, sans-serif" role="img" aria-labelledby="title desc">
+<title id="title">Common Lisp executable size and launch time</title>
+<desc id="desc">Horizontal bars compare deployable file sizes, sorted smallest to largest within each program. Striped bars mark Miser stripped and SBCL compressed builds. Pale bar ends show shared libraries or the C compiler needed by ECL itself. Gray bars mark failed builds. Labels give median launch time, with the shortest per program in bold and times of at least 100 ms marked with a caution sign. Linux x86-64 (WSL2); Miser c1045a85ecf86cf81f120fa48a26c4554f0cefd7.</desc>
+<defs>
+<pattern id="miser-striped" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+<rect x="0.00" y="0.00" width="7.00" height="7" rx="0" fill="#d34e39"/>
+<rect x="0.00" y="0.00" width="3.00" height="7" rx="0" fill="#f1c8c2"/>
+</pattern>
+<pattern id="sbcl-striped" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+<rect x="0.00" y="0.00" width="7.00" height="7" rx="0" fill="#3077bc"/>
+<rect x="0.00" y="0.00" width="3.00" height="7" rx="0" fill="#bfd5ea"/>
+</pattern>
+</defs>
+<rect x="0.00" y="0.00" width="1140.00" height="1522" rx="0" fill="white"/>
+<text x="40.00" y="44.00" text-anchor="start" font-size="30" fill="#14283d" font-weight="700">Standalone binary size and launch time</text>
+<text x="42.00" y="72.00" text-anchor="start" font-size="15" fill="#496074" font-weight="400">Linux x86-64 (WSL2)  ·  Miser c1045a8  ·  SBCL 2.6.11  ·  CCL 1.14  ·  CLISP 2.49.95+  ·  ECL 24.5.10</text>
+<text x="300.00" y="104.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">Executable size (MB)</text>
+<text x="1090.00" y="104.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">Launch time (ms)</text>
+<path d="M994.00 112.00 L1001.00 124.00 L987.00 124.00 Z" fill="#d97706"/>
+<text x="994.00" y="123.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="1090.00" y="125.00" text-anchor="end" font-size="12" fill="#496074" font-weight="400">means ≥ 100 ms</text>
+<rect x="299.50" y="168.00" width="1.00" height="1304" rx="0" fill="#dbe3ea"/>
+<text x="300.00" y="138.00" text-anchor="middle" font-size="13" fill="#496074" font-weight="400">0</text>
+<rect x="368.39" y="168.00" width="1.00" height="1304" rx="0" fill="#dbe3ea"/>
+<text x="368.89" y="138.00" text-anchor="middle" font-size="13" fill="#496074" font-weight="400">10</text>
+<rect x="437.28" y="168.00" width="1.00" height="1304" rx="0" fill="#dbe3ea"/>
+<text x="437.78" y="138.00" text-anchor="middle" font-size="13" fill="#496074" font-weight="400">20</text>
+<rect x="506.17" y="168.00" width="1.00" height="1304" rx="0" fill="#dbe3ea"/>
+<text x="506.67" y="138.00" text-anchor="middle" font-size="13" fill="#496074" font-weight="400">30</text>
+<rect x="575.06" y="168.00" width="1.00" height="1304" rx="0" fill="#dbe3ea"/>
+<text x="575.56" y="138.00" text-anchor="middle" font-size="13" fill="#496074" font-weight="400">40</text>
+<rect x="643.94" y="168.00" width="1.00" height="1304" rx="0" fill="#dbe3ea"/>
+<text x="644.44" y="138.00" text-anchor="middle" font-size="13" fill="#496074" font-weight="400">50</text>
+<rect x="712.83" y="168.00" width="1.00" height="1304" rx="0" fill="#dbe3ea"/>
+<text x="713.33" y="138.00" text-anchor="middle" font-size="13" fill="#496074" font-weight="400">60</text>
+<rect x="781.72" y="168.00" width="1.00" height="1304" rx="0" fill="#dbe3ea"/>
+<text x="782.22" y="138.00" text-anchor="middle" font-size="13" fill="#496074" font-weight="400">70</text>
+<rect x="850.61" y="168.00" width="1.00" height="1304" rx="0" fill="#dbe3ea"/>
+<text x="851.11" y="138.00" text-anchor="middle" font-size="13" fill="#496074" font-weight="400">80</text>
+<rect x="919.50" y="168.00" width="1.00" height="1304" rx="0" fill="#dbe3ea"/>
+<text x="920.00" y="138.00" text-anchor="middle" font-size="13" fill="#496074" font-weight="400">90</text>
+<text x="40.00" y="163.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">Compiler executable</text>
+<rect x="40.00" y="168.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="42.00" y="187.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
+<rect x="300.00" y="175.00" width="24.26" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="187.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">3.52</text>
+<text x="1090.00" y="187.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">—</text>
+<text x="42.00" y="210.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CLISP</text>
+<rect x="300.00" y="198.00" width="46.03" height="15" rx="3" fill="#ca8312"/>
+<text x="288.00" y="210.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">6.68</text>
+<text x="1090.00" y="210.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">—</text>
+<text x="42.00" y="233.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CCL</text>
+<rect x="300.00" y="221.00" width="187.96" height="15" rx="3" fill="#128570"/>
+<text x="288.00" y="233.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">27.28</text>
+<text x="1090.00" y="233.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">—</text>
+<text x="42.00" y="256.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL</text>
+<rect x="300.00" y="244.00" width="263.25" height="15" rx="3" fill="#3077bc"/>
+<text x="288.00" y="256.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">38.21</text>
+<text x="1090.00" y="256.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">—</text>
+<text x="42.00" y="279.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
+<rect x="300.00" y="267.00" width="28.79" height="15" rx="3" fill="#8259ae"/>
+<rect x="328.79" y="267.00" width="267.16" height="15" rx="3" fill="#d8cce6"/>
+<text x="288.00" y="279.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">4.18+38.78</text>
+<text x="1090.00" y="279.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">—</text>
+<text x="40.00" y="313.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">Hello, world</text>
+<rect x="40.00" y="318.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="42.00" y="337.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
+<rect x="300.00" y="325.00" width="8.17" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="337.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.19</text>
+<text x="1090.00" y="337.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">12.1</text>
+<text x="42.00" y="360.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
+<rect x="300.00" y="348.00" width="24.35" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="360.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">3.54</text>
+<text x="1090.00" y="360.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">17.5</text>
+<text x="42.00" y="383.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
+<rect x="300.00" y="371.00" width="0.36" height="15" rx="3" fill="#8259ae"/>
+<rect x="300.36" y="371.00" width="28.69" height="15" rx="3" fill="#d8cce6"/>
+<text x="288.00" y="383.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">0.05+4.16</text>
+<text x="1090.00" y="383.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">68.9</text>
+<text x="42.00" y="406.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CLISP</text>
+<rect x="300.00" y="394.00" width="46.24" height="15" rx="3" fill="#ca8312"/>
+<text x="288.00" y="406.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">6.71</text>
+<text x="1090.00" y="406.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">44.1</text>
+<text x="42.00" y="429.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL · compressed</text>
+<rect x="300.00" y="417.00" width="86.48" height="15" rx="3" fill="url(#sbcl-striped)"/>
+<rect x="386.48" y="417.00" width="5.49" height="15" rx="3" fill="#bfd5ea"/>
+<text x="288.00" y="429.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">12.55+0.80</text>
+<text x="1090.00" y="429.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">110.4</text>
+<path d="M1105.00 418.00 L1112.00 430.00 L1098.00 430.00 Z" fill="#d97706"/>
+<text x="1105.00" y="429.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="452.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CCL</text>
+<rect x="300.00" y="440.00" width="188.18" height="15" rx="3" fill="#128570"/>
+<text x="288.00" y="452.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">27.32</text>
+<text x="1090.00" y="452.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">99.8</text>
+<text x="42.00" y="475.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL</text>
+<rect x="300.00" y="463.00" width="263.69" height="15" rx="3" fill="#3077bc"/>
+<text x="288.00" y="475.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">38.28</text>
+<text x="1090.00" y="475.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">82.2</text>
+<text x="40.00" y="509.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">grep  ·  CL-PPCRE</text>
+<rect x="40.00" y="514.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="42.00" y="533.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
+<rect x="300.00" y="521.00" width="18.51" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="533.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">2.69</text>
+<text x="1090.00" y="533.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">19.3</text>
+<text x="42.00" y="556.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
+<rect x="300.00" y="544.00" width="39.90" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="556.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">5.79</text>
+<text x="1090.00" y="556.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">27.0</text>
+<text x="42.00" y="579.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
+<rect x="300.00" y="567.00" width="31.57" height="15" rx="3" fill="#8259ae"/>
+<rect x="331.57" y="567.00" width="28.69" height="15" rx="3" fill="#d8cce6"/>
+<text x="288.00" y="579.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">4.58+4.16</text>
+<text x="1090.00" y="579.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">325.9</text>
+<path d="M1105.00 568.00 L1112.00 580.00 L1098.00 580.00 Z" fill="#d97706"/>
+<text x="1105.00" y="579.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="602.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CLISP</text>
+<rect x="300.00" y="590.00" width="64.16" height="15" rx="3" fill="#ca8312"/>
+<text x="288.00" y="602.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">9.31</text>
+<text x="1090.00" y="602.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">57.8</text>
+<text x="42.00" y="625.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL · compressed</text>
+<rect x="300.00" y="613.00" width="93.71" height="15" rx="3" fill="url(#sbcl-striped)"/>
+<rect x="393.71" y="613.00" width="5.49" height="15" rx="3" fill="#bfd5ea"/>
+<text x="288.00" y="625.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">13.60+0.80</text>
+<text x="1090.00" y="625.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">111.9</text>
+<path d="M1105.00 614.00 L1112.00 626.00 L1098.00 626.00 Z" fill="#d97706"/>
+<text x="1105.00" y="625.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="648.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CCL</text>
+<rect x="300.00" y="636.00" width="223.68" height="15" rx="3" fill="#128570"/>
+<text x="288.00" y="648.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">32.47</text>
+<text x="1090.00" y="648.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">140.2</text>
+<path d="M1105.00 637.00 L1112.00 649.00 L1098.00 649.00 Z" fill="#d97706"/>
+<text x="1105.00" y="648.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="671.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL</text>
+<rect x="300.00" y="659.00" width="294.84" height="15" rx="3" fill="#3077bc"/>
+<text x="288.00" y="671.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">42.80</text>
+<text x="1090.00" y="671.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">90.0</text>
+<text x="40.00" y="705.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">sha256sum  ·  Ironclad</text>
+<rect x="40.00" y="710.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="42.00" y="729.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
+<rect x="300.00" y="717.00" width="13.27" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="729.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.93</text>
+<text x="1090.00" y="729.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">17.1</text>
+<text x="42.00" y="752.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
+<rect x="300.00" y="740.00" width="48.02" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="752.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">6.97</text>
+<text x="1090.00" y="752.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">31.4</text>
+<text x="42.00" y="775.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
+<rect x="300.00" y="763.00" width="49.88" height="15" rx="3" fill="#8259ae"/>
+<rect x="349.88" y="763.00" width="28.69" height="15" rx="3" fill="#d8cce6"/>
+<text x="288.00" y="775.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">7.24+4.16</text>
+<text x="1090.00" y="775.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">350.0</text>
+<path d="M1105.00 764.00 L1112.00 776.00 L1098.00 776.00 Z" fill="#d97706"/>
+<text x="1105.00" y="775.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="798.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL · compressed</text>
+<rect x="300.00" y="786.00" width="96.42" height="15" rx="3" fill="url(#sbcl-striped)"/>
+<rect x="396.42" y="786.00" width="5.49" height="15" rx="3" fill="#bfd5ea"/>
+<text x="288.00" y="798.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">14.00+0.80</text>
+<text x="1090.00" y="798.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">118.0</text>
+<path d="M1105.00 787.00 L1112.00 799.00 L1098.00 799.00 Z" fill="#d97706"/>
+<text x="1105.00" y="798.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="821.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CCL</text>
+<rect x="300.00" y="809.00" width="241.71" height="15" rx="3" fill="#128570"/>
+<text x="288.00" y="821.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">35.09</text>
+<text x="1090.00" y="821.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">160.3</text>
+<path d="M1105.00 810.00 L1112.00 822.00 L1098.00 822.00 Z" fill="#d97706"/>
+<text x="1105.00" y="821.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="844.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL</text>
+<rect x="300.00" y="832.00" width="307.94" height="15" rx="3" fill="#3077bc"/>
+<text x="288.00" y="844.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">44.70</text>
+<text x="1090.00" y="844.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">120.2</text>
+<path d="M1105.00 833.00 L1112.00 845.00 L1098.00 845.00 Z" fill="#d97706"/>
+<text x="1105.00" y="844.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="867.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CLISP</text>
+<rect x="300.00" y="855.00" width="620.00" height="15" rx="3" fill="#cfd6dd"/>
+<text x="288.00" y="867.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">failed</text>
+<text x="40.00" y="901.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">Maxima</text>
+<rect x="40.00" y="906.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="42.00" y="925.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
+<rect x="300.00" y="913.00" width="86.65" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="925.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">12.58</text>
+<text x="1090.00" y="925.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">78.0</text>
+<text x="42.00" y="948.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
+<rect x="300.00" y="936.00" width="120.97" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="948.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">17.56</text>
+<text x="1090.00" y="948.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">82.0</text>
+<text x="42.00" y="971.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL · compressed</text>
+<rect x="300.00" y="959.00" width="138.43" height="15" rx="3" fill="url(#sbcl-striped)"/>
+<rect x="438.43" y="959.00" width="5.49" height="15" rx="3" fill="#bfd5ea"/>
+<text x="288.00" y="971.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">20.09+0.80</text>
+<text x="1090.00" y="971.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">168.8</text>
+<path d="M1105.00 960.00 L1112.00 972.00 L1098.00 972.00 Z" fill="#d97706"/>
+<text x="1105.00" y="971.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="994.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CLISP</text>
+<rect x="300.00" y="982.00" width="148.33" height="15" rx="3" fill="#ca8312"/>
+<text x="288.00" y="994.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">21.53</text>
+<text x="1090.00" y="994.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">201.3</text>
+<path d="M1105.00 983.00 L1112.00 995.00 L1098.00 995.00 Z" fill="#d97706"/>
+<text x="1105.00" y="994.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="1017.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CCL</text>
+<rect x="300.00" y="1005.00" width="442.05" height="15" rx="3" fill="#128570"/>
+<text x="288.00" y="1017.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">64.17</text>
+<text x="1090.00" y="1017.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">232.3</text>
+<path d="M1105.00 1006.00 L1112.00 1018.00 L1098.00 1018.00 Z" fill="#d97706"/>
+<text x="1105.00" y="1017.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="1040.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
+<rect x="300.00" y="1028.00" width="414.27" height="15" rx="3" fill="#8259ae"/>
+<rect x="714.27" y="1028.00" width="28.69" height="15" rx="3" fill="#d8cce6"/>
+<text x="288.00" y="1040.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">60.14+4.16</text>
+<text x="1090.00" y="1040.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">677.2</text>
+<path d="M1105.00 1029.00 L1112.00 1041.00 L1098.00 1041.00 Z" fill="#d97706"/>
+<text x="1105.00" y="1040.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="1063.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL</text>
+<rect x="300.00" y="1051.00" width="454.91" height="15" rx="3" fill="#3077bc"/>
+<text x="288.00" y="1063.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">66.04</text>
+<text x="1090.00" y="1063.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">163.6</text>
+<path d="M1105.00 1052.00 L1112.00 1064.00 L1098.00 1064.00 Z" fill="#d97706"/>
+<text x="1105.00" y="1063.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="40.00" y="1097.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">Mallet</text>
+<rect x="40.00" y="1102.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="42.00" y="1121.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
+<rect x="300.00" y="1109.00" width="112.59" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="1121.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">16.34</text>
+<text x="1090.00" y="1121.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">35.0</text>
+<text x="42.00" y="1144.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL · compressed</text>
+<rect x="300.00" y="1132.00" width="118.35" height="15" rx="3" fill="url(#sbcl-striped)"/>
+<rect x="418.35" y="1132.00" width="5.49" height="15" rx="3" fill="#bfd5ea"/>
+<text x="288.00" y="1144.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">17.18+0.80</text>
+<text x="1090.00" y="1144.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">146.5</text>
+<path d="M1105.00 1133.00 L1112.00 1145.00 L1098.00 1145.00 Z" fill="#d97706"/>
+<text x="1105.00" y="1144.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="1167.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
+<rect x="300.00" y="1155.00" width="140.44" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="1167.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">20.39</text>
+<text x="1090.00" y="1167.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">37.8</text>
+<text x="42.00" y="1190.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
+<rect x="300.00" y="1178.00" width="135.94" height="15" rx="3" fill="#8259ae"/>
+<rect x="435.94" y="1178.00" width="28.69" height="15" rx="3" fill="#d8cce6"/>
+<text x="288.00" y="1190.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">19.73+4.16</text>
+<text x="1090.00" y="1190.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">1175.1</text>
+<path d="M1105.00 1179.00 L1112.00 1191.00 L1098.00 1191.00 Z" fill="#d97706"/>
+<text x="1105.00" y="1190.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="1213.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CCL</text>
+<rect x="300.00" y="1201.00" width="409.09" height="15" rx="3" fill="#128570"/>
+<text x="288.00" y="1213.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">59.38</text>
+<text x="1090.00" y="1213.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">194.1</text>
+<path d="M1105.00 1202.00 L1112.00 1214.00 L1098.00 1214.00 Z" fill="#d97706"/>
+<text x="1105.00" y="1213.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="1236.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL</text>
+<rect x="300.00" y="1224.00" width="459.43" height="15" rx="3" fill="#3077bc"/>
+<text x="288.00" y="1236.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">66.69</text>
+<text x="1090.00" y="1236.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">97.5</text>
+<text x="42.00" y="1259.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CLISP</text>
+<rect x="300.00" y="1247.00" width="620.00" height="15" rx="3" fill="#cfd6dd"/>
+<text x="288.00" y="1259.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">failed</text>
+<text x="40.00" y="1293.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">Coalton compiler</text>
+<rect x="40.00" y="1298.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
+<text x="42.00" y="1317.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL · compressed</text>
+<rect x="300.00" y="1305.00" width="140.04" height="15" rx="3" fill="url(#sbcl-striped)"/>
+<rect x="440.04" y="1305.00" width="5.49" height="15" rx="3" fill="#bfd5ea"/>
+<text x="288.00" y="1317.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">20.33+0.80</text>
+<text x="1090.00" y="1317.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">171.1</text>
+<path d="M1105.00 1306.00 L1112.00 1318.00 L1098.00 1318.00 Z" fill="#d97706"/>
+<text x="1105.00" y="1317.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="1340.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
+<rect x="300.00" y="1328.00" width="201.75" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="1340.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">29.29</text>
+<text x="1090.00" y="1340.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">48.9</text>
+<text x="42.00" y="1363.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
+<rect x="300.00" y="1351.00" width="255.21" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="1363.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">37.05</text>
+<text x="1090.00" y="1363.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">46.3</text>
+<text x="42.00" y="1386.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL</text>
+<rect x="300.00" y="1374.00" width="541.40" height="15" rx="3" fill="#3077bc"/>
+<text x="288.00" y="1386.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">78.59</text>
+<text x="1090.00" y="1386.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">151.7</text>
+<path d="M1105.00 1375.00 L1112.00 1387.00 L1098.00 1387.00 Z" fill="#d97706"/>
+<text x="1105.00" y="1386.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="1409.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CCL</text>
+<rect x="300.00" y="1397.00" width="598.79" height="15" rx="3" fill="#128570"/>
+<text x="288.00" y="1409.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">86.92</text>
+<text x="1090.00" y="1409.00" text-anchor="end" font-size="14" fill="#d97706" font-weight="400">297.7</text>
+<path d="M1105.00 1398.00 L1112.00 1410.00 L1098.00 1410.00 Z" fill="#d97706"/>
+<text x="1105.00" y="1409.00" text-anchor="middle" font-size="10" fill="white" font-weight="700">!</text>
+<text x="42.00" y="1432.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CLISP</text>
+<rect x="300.00" y="1420.00" width="620.00" height="15" rx="3" fill="#cfd6dd"/>
+<text x="288.00" y="1432.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">failed</text>
+<text x="42.00" y="1455.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
+<rect x="300.00" y="1443.00" width="620.00" height="15" rx="3" fill="#cfd6dd"/>
+<text x="288.00" y="1455.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">failed</text>
+<text x="42.00" y="1488.00" text-anchor="start" font-size="13" fill="#496074" font-weight="400">Launch time: median of seven warm runs that print one line (greeting, version or usage) and exit.</text>
+<text x="42.00" y="1508.00" text-anchor="start" font-size="13" fill="#496074" font-weight="400">Pale segments show added dependencies: shared libraries for applications, or the C compiler for ECL itself.</text>
+</svg>

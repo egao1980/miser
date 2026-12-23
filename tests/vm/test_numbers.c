@@ -203,6 +203,10 @@ int test_integers(void)
         value args[2] = {*a, *a}, result;
 
         CHECK(prim_call(&th, MISER_PRIM_INTEGER_ASH, args, &result) == MISER_TRAP_HEAP_EXHAUSTED);
+        /* A shift of a fixnum number of bits can span more than SIZE_MAX words. */
+        args[1] = FIX(INT64_C(1) << 60);
+        CHECK(prim_call(&th, MISER_PRIM_INTEGER_ASH, args, &result) == MISER_TRAP_HEAP_EXHAUSTED);
+        CHECK(N(INTEGER_ASH, *b, FIX(-(INT64_C(1) << 60))) == FIX(-1));
         args[1] = FIX(0);
         CHECK(prim_call(&th, MISER_PRIM_INTEGER_TRUNCATE, args, &result) == MISER_TRAP_DIVISION_BY_ZERO);
         CHECK(th.trap_args[0] == FIX(-MISER_PRIM_INTEGER_TRUNCATE - 1));

@@ -7,9 +7,8 @@
  * defining MISER_NO_FFI, it calls through a fixed table of signatures,
  * whose arguments are up to six integers or pointers, or up to four that
  * mix them with doubles, and whose result is nothing, an integer or a
- * pointer, or a double. Every supported ABI passes an integer of up to 64
- * bits, extended as its type says, or a pointer, as it passes a 64-bit
- * integer, so those share the table's entries.
+ * pointer, or a double. Pointers and integers no wider than a pointer
+ * share the table's entries. Wider integers require libffi.
  */
 
 #include <limits.h>
@@ -24,7 +23,7 @@
 #include <ffi.h>
 #endif
 
-_Static_assert(sizeof(void (*)(void)) == sizeof(uint64_t), "function pointers are 64 bits");
+_Static_assert(sizeof(void (*)(void)) == sizeof(void *), "function and data pointer sizes differ");
 
 #define STACK_ARGUMENTS 32
 
@@ -36,7 +35,8 @@ _Static_assert(sizeof(void (*)(void)) == sizeof(uint64_t), "function pointers ar
 
 /* A value of a foreign type, as a call passes or returns it. */
 union slot {
-    int64_t i;
+    int64_t integer;
+    intptr_t i;              /* the fixed signature table's integer or pointer */
     double d;
     unsigned char bytes[8];
 };
@@ -61,7 +61,7 @@ static void *address_of(value x)
                ? (void *)(uintptr_t)obj(x)[MISER_FOREIGN_POINTER_ADDRESS] : 0;
 }
 
-static int foreign_pointer(struct thread *th, uint64_t address, value *result)
+static int foreign_pointer(struct thread *th, uintptr_t address, value *result)
 {
     *result = alloc_object(th, MISER_WIDETAG_FOREIGN_POINTER, 0);
     if (!*result) {
@@ -83,7 +83,7 @@ static unsigned vector_widetag(unsigned type)
 /* The value of the type at b, in *result. */
 static int load(struct thread *th, unsigned type, const void *b, value *result)
 {
-    uint64_t address;
+    uintptr_t address;
 
     if (type == MISER_FOREIGN_TYPE_POINTER) {
         memcpy(&address, b, sizeof address);
@@ -95,23 +95,23 @@ static int load(struct thread *th, unsigned type, const void *b, value *result)
 /* Store x as the type at b; return 0 if it is not a value of the type. */
 static int store_value(unsigned type, void *b, value x)
 {
-    uint64_t address;
+    uintptr_t address;
 
     if (type == MISER_FOREIGN_TYPE_POINTER) {
         if (!is_type(x, MISER_WIDETAG_FOREIGN_POINTER)) {
             return 0;
         }
-        address = obj(x)[MISER_FOREIGN_POINTER_ADDRESS];
+        address = (uintptr_t)obj(x)[MISER_FOREIGN_POINTER_ADDRESS];
         memcpy(b, &address, sizeof address);
         return 1;
     }
     return element_store(vector_widetag(type), b, 0, x);
 }
 
-/* The integer or pointer of the type in s, extended to 64 bits. */
+/* The integer of the type in s, extended to 64 bits. */
 static int64_t extended(unsigned type, const union slot *s)
 {
-    unsigned bits = type < MISER_FOREIGN_TYPE_FLOAT ? 8u << type / 2 : 64;
+    unsigned bits = 8u << type / 2;
     uint64_t u = 0;
     unsigned j;
 
@@ -132,7 +132,7 @@ static int signature_count(value signature, unsigned widetag)
     if (!is_type(signature, widetag)) {
         return -1;
     }
-    length = header_info(obj(signature)[0]);
+    length = header_length(obj(signature)[0]);
     return length && length <= MISER_CALL_ARGUMENTS_LIMIT ? (int)length - 1 : -1;
 }
 
@@ -148,45 +148,51 @@ struct arguments {
 
 #ifdef MISER_NO_FFI
 
-typedef int64_t i64;
+typedef intptr_t gpr;
 typedef double f64;
 
 /* The signatures of the table, by their number of arguments and a mask
  * whose bit i says that argument i is a double. */
 #define SIGNATURES(X)                                                                            \
     X(0, 0x0, (void), ())                                                                        \
-    X(1, 0x0, (i64), (a[0].i))                                                                   \
+    X(1, 0x0, (gpr), (a[0].i))                                                                   \
     X(1, 0x1, (f64), (a[0].d))                                                                   \
-    X(2, 0x0, (i64, i64), (a[0].i, a[1].i))                                                      \
-    X(2, 0x1, (f64, i64), (a[0].d, a[1].i))                                                      \
-    X(2, 0x2, (i64, f64), (a[0].i, a[1].d))                                                      \
+    X(2, 0x0, (gpr, gpr), (a[0].i, a[1].i))                                                      \
+    X(2, 0x1, (f64, gpr), (a[0].d, a[1].i))                                                      \
+    X(2, 0x2, (gpr, f64), (a[0].i, a[1].d))                                                      \
     X(2, 0x3, (f64, f64), (a[0].d, a[1].d))                                                      \
-    X(3, 0x0, (i64, i64, i64), (a[0].i, a[1].i, a[2].i))                                         \
-    X(3, 0x1, (f64, i64, i64), (a[0].d, a[1].i, a[2].i))                                         \
-    X(3, 0x2, (i64, f64, i64), (a[0].i, a[1].d, a[2].i))                                         \
-    X(3, 0x3, (f64, f64, i64), (a[0].d, a[1].d, a[2].i))                                         \
-    X(3, 0x4, (i64, i64, f64), (a[0].i, a[1].i, a[2].d))                                         \
-    X(3, 0x5, (f64, i64, f64), (a[0].d, a[1].i, a[2].d))                                         \
-    X(3, 0x6, (i64, f64, f64), (a[0].i, a[1].d, a[2].d))                                         \
+    X(3, 0x0, (gpr, gpr, gpr), (a[0].i, a[1].i, a[2].i))                                         \
+    X(3, 0x1, (f64, gpr, gpr), (a[0].d, a[1].i, a[2].i))                                         \
+    X(3, 0x2, (gpr, f64, gpr), (a[0].i, a[1].d, a[2].i))                                         \
+    X(3, 0x3, (f64, f64, gpr), (a[0].d, a[1].d, a[2].i))                                         \
+    X(3, 0x4, (gpr, gpr, f64), (a[0].i, a[1].i, a[2].d))                                         \
+    X(3, 0x5, (f64, gpr, f64), (a[0].d, a[1].i, a[2].d))                                         \
+    X(3, 0x6, (gpr, f64, f64), (a[0].i, a[1].d, a[2].d))                                         \
     X(3, 0x7, (f64, f64, f64), (a[0].d, a[1].d, a[2].d))                                         \
-    X(4, 0x0, (i64, i64, i64, i64), (a[0].i, a[1].i, a[2].i, a[3].i))                            \
-    X(4, 0x1, (f64, i64, i64, i64), (a[0].d, a[1].i, a[2].i, a[3].i))                            \
-    X(4, 0x2, (i64, f64, i64, i64), (a[0].i, a[1].d, a[2].i, a[3].i))                            \
-    X(4, 0x3, (f64, f64, i64, i64), (a[0].d, a[1].d, a[2].i, a[3].i))                            \
-    X(4, 0x4, (i64, i64, f64, i64), (a[0].i, a[1].i, a[2].d, a[3].i))                            \
-    X(4, 0x5, (f64, i64, f64, i64), (a[0].d, a[1].i, a[2].d, a[3].i))                            \
-    X(4, 0x6, (i64, f64, f64, i64), (a[0].i, a[1].d, a[2].d, a[3].i))                            \
-    X(4, 0x7, (f64, f64, f64, i64), (a[0].d, a[1].d, a[2].d, a[3].i))                            \
-    X(4, 0x8, (i64, i64, i64, f64), (a[0].i, a[1].i, a[2].i, a[3].d))                            \
-    X(4, 0x9, (f64, i64, i64, f64), (a[0].d, a[1].i, a[2].i, a[3].d))                            \
-    X(4, 0xA, (i64, f64, i64, f64), (a[0].i, a[1].d, a[2].i, a[3].d))                            \
-    X(4, 0xB, (f64, f64, i64, f64), (a[0].d, a[1].d, a[2].i, a[3].d))                            \
-    X(4, 0xC, (i64, i64, f64, f64), (a[0].i, a[1].i, a[2].d, a[3].d))                            \
-    X(4, 0xD, (f64, i64, f64, f64), (a[0].d, a[1].i, a[2].d, a[3].d))                            \
-    X(4, 0xE, (i64, f64, f64, f64), (a[0].i, a[1].d, a[2].d, a[3].d))                            \
+    X(4, 0x0, (gpr, gpr, gpr, gpr), (a[0].i, a[1].i, a[2].i, a[3].i))                            \
+    X(4, 0x1, (f64, gpr, gpr, gpr), (a[0].d, a[1].i, a[2].i, a[3].i))                            \
+    X(4, 0x2, (gpr, f64, gpr, gpr), (a[0].i, a[1].d, a[2].i, a[3].i))                            \
+    X(4, 0x3, (f64, f64, gpr, gpr), (a[0].d, a[1].d, a[2].i, a[3].i))                            \
+    X(4, 0x4, (gpr, gpr, f64, gpr), (a[0].i, a[1].i, a[2].d, a[3].i))                            \
+    X(4, 0x5, (f64, gpr, f64, gpr), (a[0].d, a[1].i, a[2].d, a[3].i))                            \
+    X(4, 0x6, (gpr, f64, f64, gpr), (a[0].i, a[1].d, a[2].d, a[3].i))                            \
+    X(4, 0x7, (f64, f64, f64, gpr), (a[0].d, a[1].d, a[2].d, a[3].i))                            \
+    X(4, 0x8, (gpr, gpr, gpr, f64), (a[0].i, a[1].i, a[2].i, a[3].d))                            \
+    X(4, 0x9, (f64, gpr, gpr, f64), (a[0].d, a[1].i, a[2].i, a[3].d))                            \
+    X(4, 0xA, (gpr, f64, gpr, f64), (a[0].i, a[1].d, a[2].i, a[3].d))                            \
+    X(4, 0xB, (f64, f64, gpr, f64), (a[0].d, a[1].d, a[2].i, a[3].d))                            \
+    X(4, 0xC, (gpr, gpr, f64, f64), (a[0].i, a[1].i, a[2].d, a[3].d))                            \
+    X(4, 0xD, (f64, gpr, f64, f64), (a[0].d, a[1].i, a[2].d, a[3].d))                            \
+    X(4, 0xE, (gpr, f64, f64, f64), (a[0].i, a[1].d, a[2].d, a[3].d))                            \
     X(4, 0xF, (f64, f64, f64, f64), (a[0].d, a[1].d, a[2].d, a[3].d))                            \
-    X(5, 0x0, (i64, i64, i64, i64, i64), (a[0].i, a[1].i, a[2].i, a[3].i, a[4].i))               \
-    X(6, 0x0, (i64, i64, i64, i64, i64, i64), (a[0].i, a[1].i, a[2].i, a[3].i, a[4].i, a[5].i))
+    X(5, 0x0, (gpr, gpr, gpr, gpr, gpr), (a[0].i, a[1].i, a[2].i, a[3].i, a[4].i))               \
+    X(6, 0x0, (gpr, gpr, gpr, gpr, gpr, gpr), (a[0].i, a[1].i, a[2].i, a[3].i, a[4].i, a[5].i))
+
+static int table_type(unsigned type)
+{
+    return type != MISER_FOREIGN_TYPE_FLOAT &&
+           (sizeof(gpr) == 8 || (type != MISER_FOREIGN_TYPE_U64 && type != MISER_FOREIGN_TYPE_S64));
+}
 
 /* Call f with n arguments and put its result in *r. Return 0 if the
  * table has no such signature. */
@@ -196,11 +202,11 @@ static int call(void (*f)(void), unsigned result_type, unsigned n, int fixed,
     const union slot *a = args->slots;
     unsigned mask = 0, i;
 
-    if (fixed >= 0 || result_type == MISER_FOREIGN_TYPE_FLOAT || n > 6) {
+    if (fixed >= 0 || !table_type(result_type) || n > 6) {
         return 0;
     }
     for (i = 0; i < n; i++) {
-        if (args->types[i] == MISER_FOREIGN_TYPE_FLOAT) {
+        if (!table_type(args->types[i])) {
             return 0;
         }
         mask |= (unsigned)(args->types[i] == MISER_FOREIGN_TYPE_DOUBLE) << i;
@@ -215,7 +221,7 @@ static int call(void (*f)(void), unsigned result_type, unsigned n, int fixed,
         } else if (result_type == MISER_FOREIGN_TYPE_DOUBLE) {            \
             r->d = ((f64 (*) types)f) values;                               \
         } else {                                                          \
-            r->i = ((i64 (*) types)f) values;                               \
+            r->i = ((gpr (*) types)f) values;                               \
         }                                                                 \
         return 1;
         SIGNATURES(X)
@@ -234,7 +240,7 @@ static ffi_type *const ffi_types[] = {
 };
 
 /* Large scalar calls and the struct arena each store all three arrays in
- * one allocation. Slots and pointers are all word-sized and word-aligned. */
+ * one allocation, with the widest slots first. */
 static size_t argument_bytes(size_t n)
 {
     return n * (sizeof(union slot) + sizeof(ffi_type *) + sizeof(void *));
@@ -325,13 +331,13 @@ static void enter_callback(ffi_cif *cif, void *ret, void **args, void *data)
     if (type != MISER_FOREIGN_TYPE_VOID && !store_value(type, s.bytes, result)) {
         vm_fatal("a callback returned a value that is not of its foreign type");
     }
-    if (type < MISER_FOREIGN_TYPE_FLOAT) {
+    if (type < MISER_FOREIGN_TYPE_FLOAT && cif->rtype->size < sizeof(ffi_arg)) {
         /* libffi returns small integers as a whole ffi_arg. */
         ffi_arg x = (ffi_arg)extended(type, &s);
 
         memcpy(ret, &x, sizeof x);
     } else if (type != MISER_FOREIGN_TYPE_VOID) {
-        memcpy(ret, s.bytes, type == MISER_FOREIGN_TYPE_FLOAT ? sizeof(float) : 8);
+        memcpy(ret, s.bytes, cif->rtype->size);
     }
     th->foreign_errno = saved_foreign_errno;
     enter_safe(th);
@@ -480,13 +486,13 @@ static int invoke_foreign(struct thread *th, value fn, value signature, int fixe
             status = unsupported(th, signature);
             goto done;
         }
-        s->i = 0;
+        s->integer = 0;
         if (!store_value(type, s->bytes, x)) {
             status = value_error(th, x, type);
             goto done;
         }
         if (type < MISER_FOREIGN_TYPE_FLOAT) {
-            s->i = extended(type, s);
+            s->integer = extended(type, s);
         }
 #ifdef MISER_NO_FFI
         args.types[i] = (unsigned char)type;
@@ -566,7 +572,7 @@ static ffi_type *parse_type_desc(struct type_arena *arena, value desc, int allow
         return code >= 0 && code <= limit ? ffi_types[code] : 0;
     }
     if (is_type(desc, MISER_WIDETAG_SIMPLE_VECTOR)) {
-        size_t count = header_info(obj(desc)[0]);
+        size_t count = header_length(obj(desc)[0]);
         ffi_type *st, **elems;
         size_t i;
 
@@ -688,7 +694,7 @@ static int foreign_call_struct(struct thread *th, value *args, value *result)
                     return value_error(th, x, code);
                 }
                 if (code < MISER_FOREIGN_TYPE_FLOAT) {
-                    call_args.slots[i].i = extended(code, &call_args.slots[i]);
+                    call_args.slots[i].integer = extended(code, &call_args.slots[i]);
                 }
                 call_args.values[i] = &call_args.slots[i];
             }
@@ -738,7 +744,22 @@ static int foreign_call_struct(struct thread *th, value *args, value *result)
 #endif
 }
 
-/* FFI-INFO: (). */
+/* On i386 a struct member can have less alignment than a standalone
+ * scalar. Measure the padding the compiler actually gives each field. */
+struct int64_field { char pad; int64_t x; };
+struct double_field { char pad; double x; };
+
+/* Keep FFI-INFO's four fields and describe departures from the original
+ * ABI in its capability mask. See kernel/system.lisp and ext/ffi.lisp. */
+enum {
+    CAP_POINTER_32 = 4,
+    CAP_ALIGN_INT64_4 = 8,
+    CAP_ALIGN_DOUBLE_4 = 16,
+    ABI_CAPS = (sizeof(void *) == 4 ? CAP_POINTER_32 : 0) |
+               (offsetof(struct int64_field, x) == 4 ? CAP_ALIGN_INT64_4 : 0) |
+               (offsetof(struct double_field, x) == 4 ? CAP_ALIGN_DOUBLE_4 : 0)
+};
+
 static int ffi_info(struct thread *th, value *result)
 {
     value v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 4);
@@ -750,7 +771,7 @@ static int ffi_info(struct thread *th, value *result)
 #ifndef MISER_NO_FFI
     caps |= MISER_FFI_CAP_LIBFFI;
 #endif
-    obj(v)[1] = make_fixnum(caps);
+    obj(v)[1] = make_fixnum(caps | ABI_CAPS);
     obj(v)[2] = make_fixnum((int64_t)sizeof(long));
     obj(v)[3] = make_fixnum((int64_t)sizeof(wchar_t));
     obj(v)[4] = make_fixnum(CHAR_SIGNED);
@@ -882,7 +903,10 @@ static int memory_access(struct thread *th, int set, value *args, value *result)
     if (!address) {
         return value_error(th, args[0], MISER_FOREIGN_TYPE_POINTER);
     }
-    address += fixnum_value(offset);
+    if (fixnum_value(offset) < PTRDIFF_MIN || fixnum_value(offset) > PTRDIFF_MAX) {
+        return value_error(th, offset, MISER_FOREIGN_TYPE_S32);
+    }
+    address += (ptrdiff_t)fixnum_value(offset);
     if (!set) {
         return load(th, (unsigned)fixnum_value(type), address, result);
     }
@@ -928,11 +952,14 @@ int ffi_prim(struct thread *th, unsigned prim, value *args, value *result)
         leave_safe(th);
         *result = status == 0 ? vm.t : vm.nil;
         return PRIM_OK;
-    case MISER_PRIM_MAKE_FOREIGN_POINTER:
-        if (!store_value(MISER_FOREIGN_TYPE_U64, s.bytes, args[0])) {
-            return value_error(th, args[0], MISER_FOREIGN_TYPE_U64);
+    case MISER_PRIM_MAKE_FOREIGN_POINTER: {
+        unsigned type = sizeof(uintptr_t) == 4 ? MISER_FOREIGN_TYPE_U32 : MISER_FOREIGN_TYPE_U64;
+
+        if (!store_value(type, s.bytes, args[0])) {
+            return value_error(th, args[0], type);
         }
-        return foreign_pointer(th, (uint64_t)extended(MISER_FOREIGN_TYPE_U64, &s), result);
+        return load(th, MISER_FOREIGN_TYPE_POINTER, s.bytes, result);
+    }
     case MISER_PRIM_FOREIGN_POINTER_ADDRESS:
         if (!is_type(args[0], MISER_WIDETAG_FOREIGN_POINTER)) {
             return value_error(th, args[0], MISER_FOREIGN_TYPE_POINTER);
@@ -945,8 +972,11 @@ int ffi_prim(struct thread *th, unsigned prim, value *args, value *result)
         if (!is_fixnum(args[0]) || word_less(args[0], 0)) {
             return prim_type_error(th, args[0], MISER_CLASS_FIXNUM);
         }
-        p = malloc(args[0] == make_fixnum(0) ? 1 : (size_t)fixnum_value(args[0]));
         *result = vm.nil;
+        if ((uint64_t)fixnum_value(args[0]) > SIZE_MAX) {
+            return PRIM_OK;
+        }
+        p = malloc(args[0] == make_fixnum(0) ? 1 : (size_t)fixnum_value(args[0]));
         return p ? foreign_pointer(th, (uintptr_t)p, result) : PRIM_OK;
     case MISER_PRIM_FOREIGN_FREE:
         if (!is_type(args[0], MISER_WIDETAG_FOREIGN_POINTER)) {
