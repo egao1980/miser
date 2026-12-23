@@ -661,6 +661,18 @@
       (check (handler-case (progn (located-b y) nil) (unbound-slot () t)))
       (setf (located-b y) 4)
       (check (= 4 (located-b y)))
+      ;; Direct accessor calls need no argument lists. The MOP still
+      ;; exposes the ordinary two-argument method functions.
+      (let* ((class (find-class 'located))
+             (reader (find-method #'located-b nil (list class)))
+             (writer (find-method #'(setf located-b) nil (list (find-class t) class))))
+        (check (= 4 (funcall (mop:method-function writer) (list 4 y) nil)))
+        (check (= 4 (funcall (mop:method-function reader) (list y) nil))))
+      (miser-ext:gc)
+      (let ((before (miser-ext:get-bytes-consed)))
+        (dotimes (i 2000)
+          (setf (located-b y) (located-b y)))
+        (check (< (- (miser-ext:get-bytes-consed) before) 16384)))
       ;; A new subclass slot moves the inherited ones, whose readers keep their
       ;; caches; the instance still migrates before it is read.
       (setf *obsolete-count* 0)

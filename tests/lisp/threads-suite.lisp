@@ -74,6 +74,16 @@
     (check (zerop (%snapshot buffer 1)))))
 
 (defun run-thread-suite ()
+  ;; Suppression is local to this thread and survives a nested unwind.
+  (let ((enabled (miser-jit:jit-enabled-p)))
+    (check (equal (multiple-value-list
+                   (miser-jit:without-jit
+                     (catch 'out (miser-jit:without-jit (throw 'out nil)))
+                     (values (miser-jit:jit-enabled-p)
+                             (mt:join-thread (mt:make-thread #'miser-jit:jit-enabled-p)))))
+                  (list nil enabled)))
+    (check (eq enabled (miser-jit:jit-enabled-p))))
+
   ;; thread-basics
   (let ((thread (mt:make-thread (lambda (a b) (values (+ a b) mt:*current-thread*))
                                 :name "adder" :arguments '(1 2))))

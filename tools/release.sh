@@ -9,8 +9,8 @@
 #       every platform shares, build/miser.mir, and ASDF ported to Miser,
 #       build/libraries/miser-asdf/asdf.lisp (from sbcl --script
 #       tools/libraries.lisp asdf), make build/miser-PLATFORM-ASSET-VERSION.zip
-#       of the directory miser/: the miser executable, README.md, LICENSE,
-#       the on-demand modules, including ASDF and its license,
+#       of the directory miser/: the miser executable, README.md, NOTICES,
+#       the on-demand modules, including ASDF,
 #       and toolkit/, which holds the bare VM and the world as cl.mir.
 #       PLATFORM is linux-ARCH-glibc, linux-ARCH-musl, windows-ARCH-static,
 #       windows-ARCH-ucrt (ARCH is x64 or arm64), or macos-arm64.
@@ -120,6 +120,7 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
 EOF
     fi
 }
+
 readme() {
     # readme SYSTEM VERSION LIBC: the release's README.md, from
     # tools/release-readme.md, for SYSTEM and its choice of C runtime.
@@ -164,14 +165,8 @@ package() {
     mkdir -p "$directory/modules" "$directory/toolkit"
     cp build/miser-vm$exe "$directory/toolkit/miser-vm$exe"
     cp build/miser.mir "$directory/toolkit/cl.mir"
-    cp LICENSE "$directory/LICENSE"
+    cp NOTICES "$directory/"
     cp modules/miser-*.asd "$directory/modules/"
-    # The license of ASDF, as its source states it.
-    sed -n '/^;;; -- LICENSE START/,/^;;; -- LICENSE END/p' build/libraries/miser-asdf/asdf.lisp \
-        | sed -e '1d' -e '$d' -e 's/^;;; \{0,1\}//' > "$directory/modules/asdf-LICENSE"
-    if ! grep -q 'Permission is hereby granted' "$directory/modules/asdf-LICENSE"; then
-        die "cannot find the license of ASDF in build/libraries/miser-asdf/asdf.lisp"
-    fi
     ./build/miser-vm$exe build/miser.mir tools/build-executable.lisp \
         "$directory/miser$exe" build/miser.mir build/miser-vm$exe
     # UIOP decides at compile time which system it is on, so each platform
@@ -266,7 +261,7 @@ check() {
     rm -rf build/check
     mkdir -p build/check
     miser=build/check/miser
-    expected="LICENSE README.md miser$exe modules/asdf-LICENSE modules/asdf.tape "
+    expected="NOTICES README.md miser$exe modules/asdf.tape "
     for module in miser-concurrency miser-deflate miser-ffi miser-gray miser-prof miser-socket miser-term miser-thread; do
         expected="${expected}modules/$module.asd modules/$module.tape "
     done

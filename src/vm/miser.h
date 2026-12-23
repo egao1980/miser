@@ -79,6 +79,39 @@ struct region {
 
 #define THREAD_HANDLES 1024
 
+#ifdef MISER_JIT
+struct native_code {
+    value template;             /* weak */
+    const unsigned char *pc;
+    size_t loop_bytes;          /* different back edges can share pc */
+    size_t code_bytes;          /* executable space reported by SLJIT */
+    void *code;                 /* C entry point */
+    uintptr_t body;             /* entry from another native frame */
+    unsigned long last_use;     /* most recent GC interval */
+};
+
+#define JIT_SETS 128
+#define JIT_BLOCKS 128
+#define JIT_THRESHOLD 256
+#define JIT_REUSE_BYTES 128
+#define JIT_DEPTH 64
+
+struct jit_site {
+    const unsigned char *pc;
+    struct native_code *compiled;
+    unsigned countdown;
+};
+
+/* A single optional continuation, invalidated with the site cache.
+ * Losing it (including to a nested exit) just means interpreting. */
+struct jit_continuation {
+    const unsigned char *pc;
+    value *fp;
+    void *code;
+    uintptr_t address;
+};
+#endif
+
 /* The interpreter keeps acc, fn, fp, and pc in local variables and
  * stores them here before anything that can collect or trap. */
 struct thread {
@@ -126,6 +159,20 @@ struct thread {
         value string, layout;
         size_t character, offset;
     } string_cache[2];
+#ifdef MISER_JIT
+    int jit_inhibited;          /* dynamic extent of WITHOUT-JIT */
+    struct jit_site sites[JIT_SETS][2];
+    struct jit_continuation jit_resume;
+    uintptr_t jit_next;         /* a side exit's successor, or zero */
+    /* Native returns belong to the running code or its continuation.
+     * The Lisp frames always contain ordinary bytecode return offsets. */
+    struct {
+        uintptr_t address;
+        value *top;
+    } jit_returns[JIT_DEPTH];
+    unsigned jit_depth;
+    uint64_t jit_entries;
+#endif
     /* The thread's values of special variables, by thread-local index,
      * with tls_words of them committed. */
     value *tls;
@@ -243,6 +290,12 @@ struct vm {
     value *callbacks;             /* the functions that foreign callbacks call */
     size_t callback_count, callback_capacity;
     void *callback_list;          /* the callbacks, which ffi.c frees */
+#ifdef MISER_JIT
+    int jit_enabled;            /* changed only with the world stopped */
+    struct native_code jit[JIT_BLOCKS];
+    size_t njit;
+    uint64_t jit_compilations, jit_evictions;
+#endif
 };
 
 extern struct vm vm;
@@ -348,6 +401,17 @@ static inline size_t template_frame_size(value *template)
     return (size_t)fixnum_value(template[MISER_TEMPLATE_FRAME_SIZE]);
 }
 
+/* A return can expose slots above a smaller callee's sp. Nothing live
+ * across a call is above its header, and a collection may have freed the
+ * objects in these unscanned slots. */
+static inline void raise_sp(struct thread *th, value *top, value nil)
+{
+    while (th->sp < top) {
+        *th->sp++ = nil;
+    }
+    th->sp = top;
+}
+
 /* Lower bound on the automatic collection threshold, in bytes. */
 #define GC_MIN_THRESHOLD ((size_t)1024 * 1024)
 
@@ -445,7 +509,58 @@ int weak_trace(value *p, int (*live)(value), int (*keep)(value));
 int weak_clear(value *p, int (*live)(value));
 _Noreturn void vm_fatal(const char *message);
 
+#ifdef MISER_JIT
+/* Interpreter operations that cannot trigger a collection. */
+value jit_callee(value f);
+value jit_eql(value a, value b);
+value jit_type_code(value v);
+value jit_typep(value v, unsigned class);
+int jit_step(struct thread *th, const unsigned char *pc, value acc);
+int jit_vector_ref(value v, value index, struct thread *th);
+int jit_vector_set(value v, value index, value x, struct thread *th);
+int jit_replace_vector(struct thread *th, const value *args);
+
+/* Include the low bits: an entry and its loop can be two bytes apart. */
+static inline size_t jit_set_index(const unsigned char *pc)
+{
+    uintptr_t key = (uintptr_t)pc;
+
+    return ((key >> 3) ^ (key >> 10) ^ (key << 4)) % JIT_SETS;
+}
+
+/* On a miss the caller can replace the first slot. Preserve its
+ * warmup count or native body for alternating calls to the same set. */
+static inline struct jit_site *jit_site(struct thread *th, const unsigned char *pc, int insert)
+{
+    struct jit_site *pair = th->sites[jit_set_index(pc)];
+
+    if (pair[0].pc == pc) {
+        return pair;
+    }
+    if (pair[1].pc == pc) {
+        return pair + 1;
+    }
+    if (insert) {
+        pair[1] = pair[0];
+    }
+    return pair;
+}
+
+/* jit.c */
+static inline int jit_enabled(const struct thread *th)
+{
+    return vm.jit_enabled && !th->jit_inhibited;
+}
+
+/* A zero span selects a function body after argument setup, not a loop. */
+void jit_run(struct thread *th, value *tp, size_t bytes);
+void jit_resume(struct thread *th);
+void jit_sweep(int all);
+int jit_prim(struct thread *th, unsigned prim, const value *args, value *result);
+#endif
+
 /* interp.c */
+int fixnum_arithmetic(unsigned op, value a, value b, value *result);
 /* Set up a thread and list it in the given state; thread_init lists it
  * as running, for the thread that calls it. */
 int thread_setup(struct thread *th, size_t stack_bytes, int state);
@@ -524,6 +639,23 @@ value string_layout(value s);
 value string_new_layout(value s);
 
 /* array.c */
+/* A simple or numeric vector with a valid index. As an unsigned word a
+ * negative fixnum exceeds every vector length. */
+static inline unsigned indexed_widetag(value v, value index)
+{
+    if (is_headered(v) && is_fixnum(index)) {
+        value h = word_load(obj(v));
+        unsigned w = header_widetag(h);
+
+        if ((w == MISER_WIDETAG_SIMPLE_VECTOR ||
+             (w >= MISER_WIDETAG_U8_VECTOR && w <= MISER_WIDETAG_DOUBLE_FLOAT_VECTOR)) &&
+            index < header_info(h) << MISER_FIXNUM_TAG_BITS) {
+            return w;
+        }
+    }
+    return 0;
+}
+
 /* Numeric vectors and unaligned foreign loads share the same little-endian
  * representation. Use constant-size copies, not casts through typed pointers.
  * On a miss leave *result untouched: it may be a callback argument on
@@ -596,6 +728,19 @@ static inline int immediate_element(unsigned w, const unsigned char *data, size_
 int element_load(struct thread *th, unsigned w, const unsigned char *b, size_t i, value *result);
 /* Store x at numeric element i of b; return 0 if it does not fit. */
 int element_store(unsigned w, unsigned char *b, size_t i, value x);
+/* No collection or change to the vector on failure. */
+static inline int store_element(value v, value index, value x, int simple_only)
+{
+    unsigned w = indexed_widetag(v, index);
+    size_t i = (size_t)(index >> MISER_FIXNUM_TAG_BITS);
+
+    if (w == MISER_WIDETAG_SIMPLE_VECTOR) {
+        store(&obj(v)[1 + i], x);
+        return 1;
+    }
+    return w && !simple_only && element_store(w, (unsigned char *)(obj(v) + 1), i, x);
+}
+
 /* General AREF1 and SET-AREF1, including displaced vectors. Return
  * PRIM_OK or a trap. */
 int vector_ref(struct thread *th, value v, value index, value *result);

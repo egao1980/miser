@@ -429,11 +429,60 @@ build/lisp-test-compiler/."))
 (defun %entry-caller (x)
   (multiple-value-list (%entry-target x)))
 
+(defun %walk-entries (list step)
+  (let ((count 0))
+    (do () ((endp list) count)
+      (setq list (funcall step (%entry-target list)))
+      (incf count))))
+
+(defun %summer (start)
+  (lambda (n)
+    (let ((sum start))
+      (dotimes (i n sum) (incf sum i)))))
+
+(deftest jit-controls
+  (let ((enabled (miser-jit:jit-enabled-p))
+        (available (not (null (member ':miser-jit *features*))))
+        (sum (%summer 0))
+        (other (%summer 1)))
+    (unwind-protect
+         (progn
+           (miser-jit:disable-jit)
+           (miser-jit:clear-cache)
+           (check (not (miser-jit:jit-enabled-p)))
+           (check (= 523776 (funcall sum 1024)))
+           (check (not (miser-jit:compiled-p sum)))
+           (miser-jit:enable-jit)
+           (check (eq available (miser-jit:jit-enabled-p)))
+           (check (= 523776 (funcall sum 1024)))
+           (check (eq available (miser-jit:compiled-p other)))
+           (miser-jit:disable-jit)
+           (check (eq available (not (null (member ':miser-jit *features*)))))
+           (let ((before (getf (miser-jit:debug-info) ':native-entries)))
+             (check (= 523777 (funcall other 1024)))
+             (check (eql before (getf (miser-jit:debug-info) ':native-entries))))
+           (let ((info (miser-jit:debug-info sum)))
+             (cond (available
+                    (check (plusp (getf info ':compiled-loops)))
+                    (check (plusp (getf info ':code-bytes))))
+                   (t (check (null info)))))
+           (miser-jit:clear-cache)
+           (check (not (miser-jit:compiled-p sum))))
+      (if enabled (miser-jit:enable-jit) (miser-jit:disable-jit)))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect
          (progn
            (check (equal '(5 4) (%entry-caller 4)))
+           ;; Both the global and the indirect target can change after
+           ;; a loop has inlined calls to CDR.
+           (let ((list (make-list 2400)))
+             (setf (symbol-function '%entry-target) #'cdr)
+             (check (= 1200 (%walk-entries list #'cdr)))
+             (check (= 800 (%walk-entries list #'cddr)))
+             (setf (symbol-function '%entry-target) #'cddr)
+             (check (= 600 (%walk-entries list #'cddr))))
            (setf (symbol-function '%entry-target) (lambda (x &optional (y 5)) (+ x y)))
            (check (equal '(9) (%entry-caller 4)))
            (let ((n 7))

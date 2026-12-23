@@ -840,6 +840,9 @@ void image_unload(void)
     struct image *im = &vm.image;
     unsigned long relocations = im->relocations;
 
+#ifdef MISER_JIT
+    jit_sweep(1);
+#endif
     if (im->base) {
         unmap_objects(im->base, im->span, im->copied);
     }

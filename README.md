@@ -95,6 +95,7 @@ and performance.
   startup and exit hooks, and interrupts.
 - `MISER-DEBUG`: [stack inspection, evaluation in a frame, stepping, and
   breakpoints](docs/manual.md#debugging).
+- `MISER-JIT`: [native execution controls and diagnostics](docs/manual.md#just-in-time-compilation).
 - `MISER-THREAD`: threads, mutexes, condition variables, semaphores, timeouts,
   atomics, and interrupt control.
 - `MISER-MOP`: the metaobject protocol.
@@ -153,6 +154,22 @@ A build reports the version `dev` unless the environment variable
 `set MISER_VERSION=0.1.0` before `build.bat`; the VM and the world must be
 built with the same one.
 
+### Just-in-time compilation
+
+On x64 and ARM64, Miser includes a just-in-time (JIT) compiler by default.
+It can substantially speed up Lisp programs while adding about 128 KiB to
+the executable on x64 Linux. For smaller executables on systems that don't
+need or can't have a JIT, you can disable it at build time.
+
+To build the JIT, Miser downloads and verifies a pinned
+[SLJIT](https://github.com/zherczeg/sljit) source archive and links it
+directly into the VM. For an offline build, set `SLJIT_DIR` to a checkout
+containing `sljit_src/`.
+
+To omit SLJIT altogether, use `make JIT=0 release`, or `set JIT=0`
+before `build.bat` on Windows. Other architectures, 32-bit builds and
+WebAssembly use the interpreter automatically.
+
 ### 32-bit builds
 
 Miser supports 32-bit builds without changing any data layouts or
@@ -199,7 +216,9 @@ single-threaded and use Node's filesystem directly, not a browser's.
 
 ## Testing
 
-`make test` runs the C VM tests. With SBCL installed, `make test-lisp`
+`make test` runs the C VM tests, including native loops, calls and exits
+when the JIT is built. `make JIT=0 test` tests the interpreter-only build.
+With SBCL installed, `make test-lisp`
 runs the Lisp tests, `make test-xc` the cross-compiler tests, and
 `make test-subsets` the subset builds and delivery checks.
 `make self-host` checks that Miser rebuilds itself byte for byte.

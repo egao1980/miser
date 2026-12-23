@@ -323,22 +323,24 @@ static int find_element(struct thread *th, value v, value index, value *data, si
     k = (uint64_t)fixnum_value(index);
     while (w != vm.nil && !is_data_vector(w)) {
         value *p = obj(w);
+        value displacement;
         uint64_t size = 1, axis;
 
         if (!is_type(w, MISER_WIDETAG_ARRAY_HEADER) || (top && header_info(p[0]) != 1)) {
             return prim_type_error(th, v, MISER_CLASS_VECTOR);
         }
         for (axis = 0; axis < header_info(p[0]); axis++) {
-            size *= (uint64_t)fixnum_value(p[MISER_ARRAY_HEADER_FIXED_WORDS + axis]);
+            size *= (uint64_t)fixnum_value(word_load(&p[MISER_ARRAY_HEADER_FIXED_WORDS + axis]));
         }
         if (k >= size) {
             return prim_index_error(th, v, index, size > offset ? size - offset : 0);
         }
-        if (is_fixnum(p[MISER_ARRAY_HEADER_DISPLACEMENT])) {
-            k += (uint64_t)fixnum_value(p[MISER_ARRAY_HEADER_DISPLACEMENT]);
-            offset += (uint64_t)fixnum_value(p[MISER_ARRAY_HEADER_DISPLACEMENT]);
+        displacement = word_load(&p[MISER_ARRAY_HEADER_DISPLACEMENT]);
+        if (is_fixnum(displacement)) {
+            k += (uint64_t)fixnum_value(displacement);
+            offset += (uint64_t)fixnum_value(displacement);
         }
-        w = p[MISER_ARRAY_HEADER_DATA];
+        w = word_load(&p[MISER_ARRAY_HEADER_DATA]);
         top = 0;
     }
     if (w != vm.nil && k >= header_info(obj(w)[0])) {
@@ -374,6 +376,44 @@ int vector_set(struct thread *th, value v, value index, value x)
     }
     return status == PRIM_OK ? data_set(th, data, i, x) : status;
 }
+
+#ifdef MISER_JIT
+/* Keep displaced views on the same bounds and offset path as AREF1.
+ * Boxing a numeric read or resizing a string could collect, so leave
+ * those cases to the interpreter before changing anything. */
+int jit_vector_ref(value v, value index, struct thread *th)
+{
+    value data;
+    size_t i;
+    unsigned w = indexed_widetag(v, index);
+
+    if (w) {
+        data = v;
+        i = (size_t)(index >> MISER_FIXNUM_TAG_BITS);
+    } else {
+        if (find_element(th, v, index, &data, &i) != PRIM_OK || data == vm.nil) {
+            return 0;
+        }
+        w = widetag_of(data);
+    }
+    if (w >= MISER_WIDETAG_U8_VECTOR) {
+        return immediate_element(w, (const unsigned char *)(obj(data) + 1), i, &th->acc);
+    }
+    return data_ref(th, data, i, &th->acc) == PRIM_OK;
+}
+
+int jit_vector_set(value v, value index, value x, struct thread *th)
+{
+    value data;
+    size_t i;
+
+    if (store_element(v, index, x, 0)) {
+        return 1;
+    }
+    return find_element(th, v, index, &data, &i) == PRIM_OK && data != vm.nil &&
+           !is_type(data, MISER_WIDETAG_STRING) && data_set(th, data, i, x) == PRIM_OK;
+}
+#endif
 
 /* Check that start and end bound a range of the data vector v. */
 static int check_range(struct thread *th, value v, value start, value end, size_t *from,
@@ -412,13 +452,70 @@ int fill_vector(struct thread *th, value *args, value *result)
     return status;
 }
 
+static int replacement_range(struct thread *th, const value *args, size_t *to, size_t *start,
+                             size_t *end)
+{
+    size_t limit;
+    int status = check_range(th, args[2], args[3], args[4], start, end);
+
+    if (status != PRIM_OK) {
+        return status;
+    }
+    if (!is_fixnum(args[1])) {
+        return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
+    }
+    return check_range(th, args[0], args[1], args[1] + make_fixnum((int64_t)(*end - *start)),
+                       to, &limit);
+}
+
+/* Only matching numeric formats and inline ASCII strings can be moved
+ * as raw bytes. Tagged elements need a write barrier. */
+static int move_elements(value target, size_t to, value source, size_t start, size_t count)
+{
+    unsigned w = widetag_of(target);
+    size_t n;
+
+    if (w != widetag_of(source)) {
+        return 0;
+    }
+    if (w >= MISER_WIDETAG_U8_VECTOR) {
+        n = element_bytes(w);
+    } else if (w == MISER_WIDETAG_STRING) {
+        value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
+
+        if ((word_load(obj(target)) & mask) != HEADER_FLAG(MISER_FLAG_ASCII) ||
+            (word_load(obj(source)) & mask) != HEADER_FLAG(MISER_FLAG_ASCII)) {
+            return 0;
+        }
+        n = 1;
+    } else {
+        return 0;
+    }
+    memmove((unsigned char *)(obj(target) + 1) + to * n,
+            (unsigned char *)(obj(source) + 1) + start * n, count * n);
+    return 1;
+}
+
+#ifdef MISER_JIT
+int jit_replace_vector(struct thread *th, const value *args)
+{
+    size_t to, start, end;
+
+    if (replacement_range(th, args, &to, &start, &end) != PRIM_OK ||
+        !move_elements(args[0], to, args[2], start, end - start)) {
+        return 0;
+    }
+    th->acc = args[0];
+    return 1;
+}
+#endif
+
 /* REPLACE-VECTOR: (target target-start source source-start source-end). */
 int replace_vector(struct thread *th, value *args, value *result)
 {
     value target = args[0], source = args[2], x = vm.nil;
-    size_t target_start, target_end, start, end, count, i, at, length;
+    size_t target_start, start, end, count, i, at, length;
     int status;
-    unsigned w;
 
     *result = target;
     if (target == vm.nil || source == vm.nil) {
@@ -429,29 +526,16 @@ int replace_vector(struct thread *th, value *args, value *result)
         status = source == vm.nil ? PRIM_OK : vector_ref(th, source, args[3], &x);
         return status == PRIM_OK ? element_error(th, x, vm.nil) : status;
     }
-    status = check_range(th, source, args[3], args[4], &start, &end);
+    status = replacement_range(th, args, &target_start, &start, &end);
     if (status != PRIM_OK) {
         return status;
     }
     count = end - start;
-    if (!is_fixnum(args[1])) {
-        return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
-    }
-    status = check_range(th, target, args[1], args[1] + make_fixnum((int64_t)count),
-                         &target_start, &target_end);
-    if (status != PRIM_OK || count == 0) {
-        return status;
-    }
-    w = widetag_of(target);
-    if (w == MISER_WIDETAG_STRING) {
-        return string_replace(th, target, target_start, source, start, end);
-    }
-    if (w == widetag_of(source) && w >= MISER_WIDETAG_U8_VECTOR) {
-        size_t n = element_bytes(w);
-
-        memmove((unsigned char *)(obj(target) + 1) + target_start * n,
-                (unsigned char *)(obj(source) + 1) + start * n, count * n);
+    if (!count || move_elements(target, target_start, source, start, count)) {
         return PRIM_OK;
+    }
+    if (is_type(target, MISER_WIDETAG_STRING)) {
+        return string_replace(th, target, target_start, source, start, end);
     }
     if (is_type(source, MISER_WIDETAG_STRING)) {
         const unsigned char *bytes = string_bytes(source, &length);

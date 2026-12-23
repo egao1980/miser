@@ -104,6 +104,7 @@ worlds of every subset, so their image headers must not change."
     ("ext/miser-sys.lisp" :host t :target t)
     ("ext/miser-mop.lisp" :host t :target t :feature :clos)
     ("ext/miser-exe.lisp" :host t :target t)
+    ("ext/miser-jit.lisp" :host t :target t)
     ("kernel/early-macros.lisp" :host t :target t)
     ("kernel/widetags.lisp" :host t :target t)
     ("kernel/environment.lisp" :host nil :target t)
@@ -146,6 +147,7 @@ worlds of every subset, so their image headers must not change."
     ("kernel/stepping.lisp" :host nil :target t)
     ("kernel/tools.lisp" :host nil :target t :feature :development-tools)
     ("ext/float.lisp" :host nil :target t)
+    ("ext/jit.lisp" :host nil :target t)
     ("ext/executables.lisp" :host nil :target t)
     ("ext/stripping.lisp" :host nil :target t)
     ("ext/worlds.lisp" :host nil :target t)
@@ -157,8 +159,8 @@ early-macros installs simple LOOP, and compiling loop/ restores the full
 expander needed by the rest of the build.
 
 The public packages of src/ext/ in the base world, MISER-EXT, MISER-DEBUG,
-MISER-SYS, MISER-MOP, and MISER-EXE, come first, so that they own the symbols they
-export; the files that define those symbols import them. MISER-GRAY and
+MISER-SYS, MISER-MOP, MISER-EXE, and MISER-JIT, come first, so that they own the
+symbols they export; the files that define those symbols import them. MISER-GRAY and
 MISER-THREAD are compiled into on-demand modules (modules/miser-gray.tape and
 modules/miser-thread.tape). The host loads the base public packages too, since
 files that it loads, such as the reader, import from them. The

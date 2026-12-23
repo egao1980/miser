@@ -99,6 +99,14 @@ void vm_init(void)
 #endif
     os_init();
     memset(&vm, 0, sizeof vm);
+#ifdef MISER_JIT
+    {
+        char *jit = os_getenv("MISER_JIT");
+
+        vm.jit_enabled = !jit || strcmp(jit, "0") != 0;
+        free(jit);
+    }
+#endif
     vm.argv = os_arguments(&vm.argc, 0);
     vm.first_argument = 1;
     heap_init();
@@ -291,6 +299,13 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
 
     memset(th, 0, sizeof *th);
     atomic_init(&th->pending, 0);
+#ifdef MISER_JIT
+    /* Native code polls with an aligned load. MSVC reports "sometimes
+     * lock-free" even on targets where this particular word qualifies. */
+    if (!atomic_is_lock_free(&th->pending)) {
+        vm_fatal("the JIT requires lock-free interrupt flags");
+    }
+#endif
     atomic_init(&th->fn, vm.nil);
     th->mv_buf = malloc((MISER_MULTIPLE_VALUES_LIMIT - 1) * sizeof *th->mv_buf);
     th->tls = os_reserve(MISER_TLS_INDEX_LIMIT * WORD_BYTES, os_page_size());
@@ -358,6 +373,14 @@ void thread_release(struct thread *th)
     th->mv_buf = 0;
 }
 
+static void bind_special(struct thread *th, value symbol, unsigned slot, value v)
+{
+    th->bsp[0] = symbol;
+    th->bsp[1] = th->tls[slot];
+    th->bsp += 2;
+    th->tls[slot] = v;
+}
+
 static void unbind_to(struct thread *th, value *to)
 {
     while (th->bsp > to) {
@@ -369,6 +392,10 @@ static void unbind_to(struct thread *th, value *to)
 void thread_reset(struct thread *th)
 {
     unbind_to(th, th->binds.base);
+#ifdef MISER_JIT
+    th->jit_resume.pc = NULL;
+    th->jit_inhibited = 0;
+#endif
     th->sp = th->regs.base;
     th->csp = th->ctl.base;
     th->nhandles = 0;
@@ -576,7 +603,7 @@ static unsigned type_code(value v)
 /* Return the template or closure that a call of f runs, or 0 if f is not
  * callable. Store the symbol or function name called through, if any,
  * in *name. */
-static value callable(value f, value *name)
+static inline value callable(value f, value *name)
 {
     for (;;) {
         if (is_function(f)) {
@@ -603,6 +630,41 @@ static value *undefined_template(void)
     return is_function(f) ? template_of(f) : 0;
 }
 
+static inline value global_function(value cell, value *name)
+{
+    if (is_type(cell, MISER_WIDETAG_FUNCTION_CELL)) {
+        *name = obj(cell)[MISER_FUNCTION_CELL_NAME];
+        return word_load(&obj(cell)[MISER_FUNCTION_CELL_FUNCTION]);
+    }
+    *name = cell;
+    return word_load(&obj(cell)[MISER_SYMBOL_FUNCTION]);
+}
+
+#ifdef MISER_JIT
+/* Leave traps, including the name of an undefined function, to run(). */
+value jit_callee(value f)
+{
+    value name, callee = callable(f, &name);
+
+    return callee && template_of(callee) != undefined_template() ? callee : 0;
+}
+
+value jit_eql(value a, value b)
+{
+    return eql(a, b) ? vm.t : vm.nil;
+}
+
+value jit_type_code(value v)
+{
+    return make_fixnum(type_code(v));
+}
+
+value jit_typep(value v, unsigned class)
+{
+    return typep_class(v, class) ? vm.t : vm.nil;
+}
+#endif
+
 /* Multiply two fixnums; return 0 if the product is not a fixnum. */
 static int fixnum_multiply(value a, value b, value *product)
 {
@@ -625,7 +687,7 @@ static int fixnum_multiply(value a, value b, value *product)
 /* The fast paths of LOGAND, LOGIOR, LOGXOR, ASH, QUOTIENT, and
  * REMAINDER on two fixnums. Return 0 if the result is not a fixnum or
  * the divisor is zero. */
-static int fixnum_arithmetic(unsigned op, value a, value b, value *result)
+int fixnum_arithmetic(unsigned op, value a, value b, value *result)
 {
     int64_t x = fixnum_value(a);
     int64_t y = fixnum_value(b);
@@ -829,6 +891,39 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
         }                                                                 \
     } while (0)
 
+#ifdef MISER_JIT
+/* Count short loops across invocations, even when they call other loops.
+ * Without warmup, only reuse a compiled body: a miss must not displace
+ * another site. A zero count with no code means compilation was declined. */
+static inline int hot_site(struct thread *th, const unsigned char *pc, int warmup)
+{
+    struct jit_site *site = jit_site(th, pc, warmup);
+
+    if (!warmup && (site->pc != pc || !site->compiled)) {
+        return 0;
+    }
+    if (site->pc != pc) {
+        *site = (struct jit_site){pc, NULL, JIT_THRESHOLD};
+    }
+    if (site->countdown > 1) {
+        site->countdown--;
+        return 0;
+    }
+    return site->countdown || site->compiled;
+}
+
+/* Only at the completion of operations which can split a native region,
+ * not in the dispatch loop. A nonlocal exit need not return here. */
+#define RESUME_NATIVE()                                                   \
+    do {                                                                  \
+        if (pc == th->jit_resume.pc && fp == th->jit_resume.fp) {         \
+            goto resume_native;                                           \
+        }                                                                 \
+    } while (0)
+#else
+#define RESUME_NATIVE() ((void)0)
+#endif
+
 #define TRAP1(number, a0)                                                 \
     do {                                                                  \
         th->trap_args[0] = (a0);                                          \
@@ -864,21 +959,6 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
         }                                                                 \
     } while (0)
 
-/* Set sp to top, the end of the frame being returned or exited to.
- * The registers that sp rises over were above sp, and so not scanned,
- * while frames that ended inside this one ran, and may refer to objects
- * that a collection freed. The register allocator keeps live values
- * below the callee's frame header, so we can clear these registers. */
-#define RAISE_SP(top)                                                     \
-    do {                                                                  \
-        value *top_ = (top);                                              \
-                                                                          \
-        while (th->sp < top_) {                                           \
-            *th->sp++ = nil;                                              \
-        }                                                                 \
-        th->sp = top_;                                                    \
-    } while (0)
-
 /* Return to the frame and cleanup depth recorded in control stack
  * entry e. */
 #define RESUME(e)                                                         \
@@ -891,7 +971,7 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
         fp = base + fixnum_value((e)[ENTRY_FP]);                          \
         unbind_to(th, th->binds.base + 2 * fixnum_value((e)[ENTRY_BINDINGS])); \
         th->cleanup_depth = (size_t)fixnum_value((e)[ENTRY_DEPTH]);       \
-        RAISE_SP(fp + template_frame_size(tp));                           \
+        raise_sp(th, fp + template_frame_size(tp), nil);                  \
     } while (0)
 
 /* Use local doubles for comparisons. Taking the addresses of run's x and
@@ -1002,6 +1082,189 @@ static int structure_of(value v, value name, size_t *slots)
     return 1;
 }
 
+static inline int store_structure_slot(value object, value name, size_t index, value x)
+{
+    size_t slots;
+
+    if (!structure_of(object, name, &slots) || index >= slots) {
+        return 0;
+    }
+    store(&obj(object)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + index], x);
+    return 1;
+}
+
+#ifdef MISER_JIT
+/* A miss must precede any store. Leave traps, assigning a TLS index and
+ * growing a stack or allocation region to the interpreter at this PC. */
+int jit_step(struct thread *th, const unsigned char *pc, value acc)
+{
+    value fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
+    const value *k = template_constants(template_of(fn));
+    value v = acc, name, object;
+    size_t slots;
+
+    switch (*pc) {
+    case MISER_OP_BIND:
+    case MISER_OP_BIND_X: {
+        unsigned slot;
+
+        name = *pc == MISER_OP_BIND ? k[pc[1]] : th->fp[pc[1]];
+        if (!is_type(name, MISER_WIDETAG_SYMBOL) || !(slot = tls_index(name)) ||
+            th->binds.fast - th->bsp < 2) {
+            return 0;
+        }
+        bind_special(th, name, slot, acc);
+        break;
+    }
+    case MISER_OP_UNBIND:
+        if (th->bsp - th->binds.base < 2 * pc[1]) {
+            return 0;
+        }
+        unbind_to(th, th->bsp - 2 * pc[1]);
+        break;
+    case MISER_OP_STA_SPECIAL:
+        store(special_cell(th, k[pc[1]]), acc);
+        break;
+    case MISER_OP_LDA_SPECIAL:
+        v = word_load(special_cell(th, k[pc[1]]));
+        if (v == MISER_UNBOUND_MARKER) {
+            return 0;
+        }
+        break;
+    case MISER_OP_LDA_FUNCTION:
+        v = global_function(k[pc[1]], &name);
+        if (is_function(v) && template_of(v) == undefined_template()) {
+            return 0;
+        }
+        break;
+    case MISER_OP_CELL_REF:
+        if (!is_type(acc, MISER_WIDETAG_VALUE_CELL)) {
+            return 0;
+        }
+        v = word_load(&obj(acc)[MISER_VALUE_CELL_VALUE]);
+        break;
+    case MISER_OP_ALLOCATE:
+    case MISER_OP_ALLOCATE_VECTOR: {
+        uint64_t info;
+        size_t words;
+
+        /* Only alloc_raw's bump path is safe with native returns. */
+        if (!is_fixnum(acc) || word_less(acc, 0)) {
+            return 0;
+        }
+        info = (uint64_t)fixnum_value(acc);
+        words = layout_words(pc[1], info);
+        if (!words || words >= MISER_LARGE_OBJECT_BYTES / WORD_BYTES ||
+            words > (th->small.limit - th->small.ptr) / WORD_BYTES) {
+            return 0;
+        }
+        v = alloc_object(th, pc[1], info);
+        break;
+    }
+    case MISER_OP_OBJECT_REF:
+    case MISER_OP_OBJECT_SET:
+    case MISER_OP_OBJECT_REF_X: {
+        int64_t index = *pc == MISER_OP_OBJECT_REF_X ? fixnum_value(acc) : pc[2];
+
+        object = th->fp[pc[1]];
+        if ((*pc == MISER_OP_OBJECT_REF_X && !is_fixnum(acc)) || !object_word(object, index)) {
+            return 0;
+        }
+        if (*pc == MISER_OP_OBJECT_SET) {
+            store(&obj(object)[index], acc);
+        } else {
+            v = word_load(&obj(object)[index]);
+        }
+        break;
+    }
+    case MISER_OP_HEADER_INFO:
+        if (!is_headered(acc)) {
+            return 0;
+        }
+        v = make_fixnum((int64_t)header_info(word_load(obj(acc))));
+        break;
+    case MISER_OP_STRUCT_TYPEP:
+        v = structure_of(acc, k[pc[1]], &slots) ? vm.t : vm.nil;
+        break;
+    case MISER_OP_STRUCT_REF:
+        if (!structure_of(acc, k[pc[1]], &slots) || pc[2] >= slots) {
+            return 0;
+        }
+        v = word_load(&obj(acc)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + pc[2]]);
+        break;
+    case MISER_OP_STRUCT_SET:
+        if (!store_structure_slot(th->fp[pc[1]], k[pc[2]], pc[3], acc)) {
+            return 0;
+        }
+        break;
+    case MISER_OP_CONS:
+        if (th->conses.limit - th->conses.ptr < 2 * WORD_BYTES) {
+            return 0;
+        }
+        v = make_cons(th, th->fp[pc[1]], acc);
+        break;
+    case MISER_OP_SET_CAR:
+    case MISER_OP_SET_CDR:
+        object = th->fp[pc[1]];
+        if (!is_cons(object)) {
+            return 0;
+        }
+        store(&obj(object)[*pc == MISER_OP_SET_CDR], acc);
+        break;
+    case MISER_OP_ASH:
+    case MISER_OP_QUOTIENT:
+    case MISER_OP_REMAINDER:
+        object = th->fp[pc[1]];
+        return is_fixnum(object) && is_fixnum(acc) &&
+               fixnum_arithmetic(*pc, object, acc, &th->acc);
+    case MISER_OP_BYTE_REF:
+    case MISER_OP_BYTE_LENGTH: {
+        size_t length;
+        const unsigned char *bytes = byte_data(*pc == MISER_OP_BYTE_REF ? th->fp[pc[1]] : acc,
+                                               &length);
+
+        if (!bytes) {
+            return 0;
+        }
+        if (*pc == MISER_OP_BYTE_LENGTH) {
+            v = make_fixnum((int64_t)length);
+        } else {
+            if (!is_fixnum(acc) || acc >= make_fixnum((int64_t)length)) {
+                return 0;
+            }
+            v = make_fixnum(bytes[acc >> MISER_FIXNUM_TAG_BITS]);
+        }
+        break;
+    }
+    case MISER_OP_BYTE_SET:
+        object = th->fp[pc[1]];
+        if (!is_type(object, MISER_WIDETAG_U8_VECTOR) ||
+            !store_element(object, th->fp[pc[2]], acc, 0)) {
+            return 0;
+        }
+        break;
+    case MISER_OP_SCHAR:
+        object = th->fp[pc[1]];
+        if (!is_type(object, MISER_WIDETAG_STRING) || !is_fixnum(acc) ||
+            acc >= header_info(obj(object)[0]) << MISER_FIXNUM_TAG_BITS) {
+            return 0;
+        }
+        v = make_character(string_char(th, object, (size_t)fixnum_value(acc)));
+        break;
+    case MISER_OP_VECTOR_LENGTH:
+        if (!is_data_vector(acc)) {
+            return 0;
+        }
+        v = make_fixnum((int64_t)header_info(obj(acc)[0]));
+        break;
+    default:
+        return 0;
+    }
+    th->acc = v;
+    return 1;
+}
+#endif
+
 /* Set *length to the number of elements of list, which APPLY of function
  * spreads after fixed other arguments, and return -1; or, if list is
  * improper, circular, or makes CALL-ARGUMENTS-LIMIT arguments or more,
@@ -1044,23 +1307,6 @@ static int can_forward_rest(value *tp, size_t fixed)
     return is_fixnum(rest) && (uint64_t)fixnum_value(rest) <= fixed;
 }
 
-/* A simple or numeric vector with a valid index. As an unsigned word a
- * negative fixnum exceeds every vector length. */
-static inline unsigned indexed_widetag(value v, value index)
-{
-    if (is_headered(v) && is_fixnum(index)) {
-        value h = word_load(obj(v));
-        unsigned w = header_widetag(h);
-
-        if ((w == MISER_WIDETAG_SIMPLE_VECTOR ||
-             (w >= MISER_WIDETAG_U8_VECTOR && w <= MISER_WIDETAG_DOUBLE_FLOAT_VECTOR)) &&
-            index < header_info(h) << MISER_FIXNUM_TAG_BITS) {
-            return w;
-        }
-    }
-    return 0;
-}
-
 /* Pass fn rather than reloading it next to th->acc. Otherwise GCC can
  * keep the pair in a vector and repack it on every trip to dispatch. */
 static int run(struct thread *th, value fn)
@@ -1088,6 +1334,9 @@ static int run(struct thread *th, value fn)
     unsigned op = 0, slot = 0;
     int64_t displacement;
     double x = 0, y = 0, d = 0;
+#ifdef MISER_JIT
+    int recursive = 0;
+#endif
 
     for (;;) {
 #ifdef MISER_PROFILE_DISPATCH
@@ -1207,13 +1456,7 @@ static int run(struct thread *th, value fn)
             f = k[pc[0]];
             pc += 1;
         lda_function:
-            name = f;
-            if (is_type(f, MISER_WIDETAG_FUNCTION_CELL)) {
-                name = obj(f)[MISER_FUNCTION_CELL_NAME];
-                acc = word_load(&obj(f)[MISER_FUNCTION_CELL_FUNCTION]);
-            } else {
-                acc = word_load(&obj(f)[MISER_SYMBOL_FUNCTION]);
-            }
+            acc = global_function(f, &name);
             if (is_function(acc) && template_of(acc) == undefined) {
                 TRAP1(MISER_TRAP_UNDEFINED_FUNCTION, name);
             }
@@ -1229,6 +1472,7 @@ static int run(struct thread *th, value fn)
             }
             p[MISER_VALUE_CELL_VALUE] = acc;
             acc = tag_pointer(p, MISER_OBJECT_LOWTAG);
+            RESUME_NATIVE();
             continue;
         }
         case MISER_OP_CELL_REF:
@@ -1286,6 +1530,12 @@ static int run(struct thread *th, value fn)
             pc += displacement;
             if (displacement < 0) {
                 POLL();
+#ifdef MISER_JIT
+                if (jit_enabled(th) && hot_site(th, pc, 1)) {
+                    count = (size_t)-displacement;
+                    goto hot;
+                }
+#endif
                 FOLLOW(LD_LESS, ld_less);
                 FOLLOW(LDA, load_acc);
                 FOLLOW(LDA_FIXNUM, load_fixnum);
@@ -1420,7 +1670,8 @@ static int run(struct thread *th, value fn)
                 }
                 th->nread_deadlines = kept;
             }
-            RAISE_SP(fp + template_frame_size(tp));
+            raise_sp(th, fp + template_frame_size(tp), nil);
+            RESUME_NATIVE();
             FOLLOW(JUMP_IF_NIL, conditional_jump);
             FOLLOW(STLD4, stld4);
             continue;
@@ -1453,6 +1704,17 @@ static int run(struct thread *th, value fn)
                 TRAP2(MISER_TRAP_WRONG_ARGUMENT_COUNT, fn, make_fixnum(nargs));
             }
             POLL();
+#ifdef MISER_JIT
+            /* Only self calls warm up here. Other calls can reuse a long
+             * body compiled by a native caller. Keeping a site live across
+             * frame setup can make Clang spill pc on every dispatch. */
+            if (jit_enabled(th) &&
+                (recursive || tp[MISER_TEMPLATE_BYTECODE_LENGTH] >= make_fixnum(JIT_REUSE_BYTES)) &&
+                hot_site(th, code, recursive)) {
+                count = 0;
+                goto hot;
+            }
+#endif
             FOLLOW(MOVE4, move4);
             FOLLOW(LDA, load_acc);
             FOLLOW(LDA_FIXNUM, load_fixnum);
@@ -1485,6 +1747,7 @@ static int run(struct thread *th, value fn)
                 p[MISER_CLOSURE_FIXED_WORDS + i] = fp[first + i];
             }
             acc = tag_pointer(p, MISER_FUNCTION_LOWTAG);
+            RESUME_NATIVE();
             continue;
         }
 
@@ -1577,13 +1840,11 @@ static int run(struct thread *th, value fn)
                     goto stack_problem;
                 }
             }
-            th->bsp[0] = f;
-            th->bsp[1] = th->tls[slot];
-            th->bsp += 2;
-            th->tls[slot] = acc;
+            bind_special(th, f, slot, acc);
             if (status != STACK_OK) {
                 goto stack_problem;
             }
+            RESUME_NATIVE();
             continue;
         case MISER_OP_UNBIND:
             unbind_to(th, th->bsp - 2 * (size_t)pc[0]);
@@ -1722,6 +1983,7 @@ static int run(struct thread *th, value fn)
                 goto exhausted;
             }
             acc = b;
+            RESUME_NATIVE();
             continue;
         case MISER_OP_SET_CAR:
         case MISER_OP_SET_CDR:
@@ -1986,6 +2248,7 @@ static int run(struct thread *th, value fn)
                 TRAP1(MISER_TRAP_HEAP_EXHAUSTED, make_fixnum((int64_t)bytes));
             }
             acc = b;
+            RESUME_NATIVE();
             continue;
         case MISER_OP_CALL_PRIM:
         case MISER_OP_CALL_PRIM_W: {
@@ -2009,6 +2272,7 @@ static int run(struct thread *th, value fn)
                 goto trap;
             }
             acc = b;
+            RESUME_NATIVE();
             continue;
         }
         case MISER_OP_CHAR_CODE:
@@ -2109,13 +2373,7 @@ static int run(struct thread *th, value fn)
             f = fp[pc[0]];
             a = fp[pc[1]];
             pc += 2;
-            op = indexed_widetag(f, a);
-            if (op == MISER_WIDETAG_SIMPLE_VECTOR) {
-                store(&obj(f)[1 + (a >> MISER_FIXNUM_TAG_BITS)], acc);
-                continue;
-            }
-            if (op && element_store(op, (unsigned char *)(obj(f) + 1),
-                                    (size_t)(a >> MISER_FIXNUM_TAG_BITS), acc)) {
+            if (store_element(f, a, acc, 0)) {
                 continue;
             }
             SAVE();
@@ -2152,10 +2410,9 @@ static int run(struct thread *th, value fn)
             count = pc[2];
             pc += 3;
         struct_set:
-            if (!structure_of(a, b, &first) || count >= first) {
+            if (!store_structure_slot(a, b, count, acc)) {
                 TRAP2(MISER_TRAP_STRUCTURE_TYPE_ERROR, a, b);
             }
-            store(&obj(a)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count], acc);
             continue;
         case MISER_OP_STRUCT_TYPEP:
             acc = structure_of(acc, k[pc[0]], &first) ? t : nil;
@@ -2311,6 +2568,14 @@ static int run(struct thread *th, value fn)
             goto trap;
         }
         POLL();
+#ifdef MISER_JIT
+        /* Arguments from the interpreter, including APPLY's shared
+         * tail, are already in place. Only compile the body. */
+        if (code[0] == MISER_OP_ENTRY && jit_enabled(th) && hot_site(th, code, 1)) {
+            count = 0;
+            goto hot;
+        }
+#endif
         continue;
     }
 
@@ -2387,6 +2652,11 @@ static int run(struct thread *th, value fn)
         }
         nargs = (unsigned)count;
     enter:
+#ifdef MISER_JIT
+        /* A tail call keeps the caller's header, so compare before
+         * changing fn rather than looking at the saved function. */
+        recursive = fn == callee;
+#endif
         if (fn != callee) {
             fn = callee;
             tp = ctp;
@@ -2401,6 +2671,10 @@ static int run(struct thread *th, value fn)
         continue;
 
     unwind:
+#ifdef MISER_JIT
+        /* A later activation can reuse the abandoned frame and PC. */
+        th->jit_resume.pc = NULL;
+#endif
         /* Exit to control stack entry number target with the current
          * values, running the cleanups of unwind-protects on the way.
          * The target's own entry stays; the landing code removes it. */
@@ -2487,6 +2761,26 @@ static int run(struct thread *th, value fn)
         acc = v;
         continue;
     }
+
+#ifdef MISER_JIT
+    resume_native:
+        SAVE();
+        jit_resume(th);
+        goto native_exit;
+    hot:
+        SAVE();
+        jit_run(th, tp, count);
+    native_exit:
+        /* A side exit can be in a callee, or after a tail call. */
+        fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
+        tp = template_of(fn);
+        k = template_constants(tp);
+        code = template_code(tp);
+        fp = th->fp;
+        pc = th->pc;
+        acc = th->acc;
+        continue;
+#endif
 
     poll: {
         /* A safepoint. The handler of a pending interrupt or of pending

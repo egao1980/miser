@@ -8,6 +8,7 @@
                 #:condition-type-p #:condition-of-type-p #:condition-type-name #:conditionp)
   (:export
    #:address
+   #:mark-specialization
    #:pathname-key-length
    #:allocate-structure)
   (:documentation
@@ -100,6 +101,11 @@ have the same number of active elements, and TEST is true of each pair."
              (return nil))))))
 
 ;;;; Functions
+
+(defun mark-specialization (function descriptor)
+  "Attach a native shortcut to this definition, not to its global name."
+  (when (= (%type-code function) +widetag-template+)
+    (%object-set function ':template ':flags descriptor)))
 
 (defun functionp (object) "True if OBJECT is a function." (functionp object))
 
