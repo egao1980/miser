@@ -260,7 +260,7 @@
 +      (%handle-if-exists error-output if-error-output-exists))
 +    #+miser
 +    (let ((process-info (make-instance 'process-info))
-+          (process (miser-sys:run-program
++          (process (apply #'miser-sys:run-program
 +                    command
 +                    :input (%normalize-io-specifier input :input)
 +                    :output (%normalize-io-specifier output :output)
@@ -269,8 +269,8 @@
 +                    :if-output-exists :append
 +                    :if-error-exists :append
 +                    :directory directory :wait nil
-+                    :element-type element-type :external-format external-format)))
-+      keys ; the other keywords are UIOP's own
++                    :element-type element-type :external-format external-format
++                    (let ((e (member :environment keys))) (and e (list :environment (second e)))))))
 +      (setf (slot-value process-info 'process) process
 +            (slot-value process-info 'input-stream) (miser-sys:process-input process)
 +            (slot-value process-info 'output-stream) (miser-sys:process-output process)
