@@ -157,6 +157,16 @@
   (check "process-alive-p after exit" (not (uiop:process-alive-p process)))
   (uiop:close-streams process))
 
+(let ((process (uiop:launch-program
+                (cond ((windows-p) '("cmd.exe" "/d" "/c" "echo [%UIOP_CHECK%]"))
+                      (t '("/bin/sh" "-c" "echo [$UIOP_CHECK]")))
+                :output :stream
+                :environment (list* "UIOP_CHECK=one" (miser-sys:environment)))))
+  (check "launch-program environment"
+         (search "[one]" (read-line (uiop:process-info-output process))))
+  (uiop:wait-process process)
+  (uiop:close-streams process))
+
 ;;;; Backtraces, REQUIRE, quitting, and dumping images
 
 (check "print-backtrace"
