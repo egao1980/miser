@@ -15,6 +15,15 @@
    #:set-floating-point-modes
    #:with-float-traps-masked
    #:with-compilation-policy
+   #:type-conflict-warning
+   #:type-conflict-warning-declared-type
+   #:type-conflict-warning-derived-type
+   #:type-conflict-warning-context
+   #:type-conflict-warning-variable
+   #:type-conflict-warning-function
+   #:type-conflict-warning-argument
+   #:type-conflict-warning-file
+   #:type-conflict-warning-position
    #:compile-and-load-string
    #:macroexpand-all
    #:concatenate-tapes
@@ -85,8 +94,8 @@
    #:symbol-global-value)
   (:documentation
    "Miser's general extensions: global variables (DEFGLOBAL), compilation policy,
-compiling strings, recursive macro expansion, concatenating tapes, the
-debugger hook and switches, backtraces, the SIMPLE- condition types of
+type conflict warnings, compiling strings, recursive macro expansion,
+concatenating tapes, the debugger hook and switches, backtraces, the SIMPLE- condition types of
 Miser's own errors and the errors of external formats, package locks,
 package-local nicknames, weak objects, finalization, garbage collection, and
 hash table extensions, IEEE float bits and constants, per-thread float traps,

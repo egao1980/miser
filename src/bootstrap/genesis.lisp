@@ -1,9 +1,10 @@
 (defpackage #:miser-internal/bootstrap/genesis
   (:use #:cl)
+  #-miser (:import-from #:miser-internal/compiler/tape #:fnv-1a)
   (:local-nicknames (#:layout #:miser-internal/layout)
                     (#:target #:miser-internal/compiler/target)
                     (#:assemble #:miser-internal/compiler/assemble)
-                    (#:regalloc #:miser-internal/compiler/regalloc)
+                    (#:insn #:miser-internal/compiler/instructions)
                     (#:tape #:miser-internal/compiler/tape)
                     (#:load #:miser-internal/compiler/load)
                     (#:ir #:miser-internal/compiler/ir)
@@ -35,10 +36,10 @@ and image header fields in layout.lisp by keywords with their names.
 
 Packages are structure instances whose layout slot holds the symbol PACKAGE,
 with the slots listed in *PACKAGE-SLOTS*. Each symbol table is a simple vector:
-element 0 is the number of symbols, and then come pairs of a symbol's name
-hash, as a fixnum, and the symbol, with NIL for an empty pair; the number of
-pairs is a power of two at least twice the count, and a symbol is found by
-probing linearly from its hash modulo that number. Root LISP-ROOTS is a
+element 0 is the number of symbols, and then come the slots, with 0 for an
+empty slot; the number of slots is a power of two at least twice the count, and
+a symbol is found from the name hash in its header by probing linearly modulo
+that number. Root LISP-ROOTS is a
 simple vector whose element 0 is the list of all packages. The trap vector
 is NIL for now. The function cell of each (setf name) function is the
 property SETF-FUNCTION-CELL of the symbol. The debug info records of
@@ -118,12 +119,9 @@ tagged pointers, or :undefined-function."
 (defun %immediate (payload subtag)
   (logior (ash payload (layout-constant ':immediate-payload-shift)) subtag))
 
+#+miser
 (defun fnv-1a (string)
-  "Return the 32-bit FNV-1a hash of the UTF-8 bytes of STRING."
-  (let ((hash 2166136261))
-    (loop :for byte :across (tape:utf-8-encode string)
-          :do (setf hash (ldb (byte 32 0) (* (logxor hash byte) 16777619))))
-    hash))
+  (miser-internal/kernel/symbols:name-hash string))
 
 (defun flonum-word (double)
   "Return the flonum word for DOUBLE, or NIL if it must be boxed."
@@ -484,14 +482,14 @@ COMMON-LISP-USER, and :ALLOW-OTHER-KEYS, which is a root."
 (defun %table (entries)
   "Return a heap symbol table of ENTRIES, a list of (name . symbol)."
   (let* ((capacity (max 8 (ash 1 (integer-length (* 2 (length entries))))))
-         (words (make-array (1+ (* 2 capacity)) :initial-element *nil*)))
+         (empty (%fixnum-word 0))
+         (words (make-array (1+ capacity) :initial-element empty)))
     (setf (aref words 0) (%fixnum-word (length entries)))
     (dolist (entry entries)
       (let ((index (logand (fnv-1a (car entry)) (1- capacity))))
-        (loop :until (eq (aref words (1+ (* 2 index))) *nil*)
+        (loop :until (eql (aref words (1+ index)) empty)
               :do (setf index (logand (1+ index) (1- capacity))))
-        (setf (aref words (1+ (* 2 index))) (%fixnum-word (fnv-1a (car entry)))
-              (aref words (+ 2 (* 2 index))) (cdr entry))))
+        (setf (aref words (1+ index)) (cdr entry))))
     (%vector (coerce words 'list))))
 
 (defun %fill-package (package)
@@ -541,8 +539,8 @@ COMMON-LISP-USER, and :ALLOW-OTHER-KEYS, which is a root."
 (defun %call-thunk (name arguments)
   "Return a host template that calls the global function NAME with ARGUMENTS."
   (let ((template (assemble:make-template nil))
-        (area (regalloc:make-area (make-list (length arguments)) 3)))
-    (setf (regalloc:area-base area) 3)
+        (area (insn:make-area (make-list (length arguments)) 3)))
+    (setf (insn:area-base area) 3)
     (assemble:assemble template
                        (append '((:entry-exact 0))
                                (loop :for argument :in arguments
@@ -583,8 +581,8 @@ use LOAD-TIME-VALUE instead."))
 (defun %initial-function (thunks)
   "Return a host template that calls each of the heap functions THUNKS in order."
   (let ((template (assemble:make-template ':cold-init))
-        (area (regalloc:make-area '() 3)))
-    (setf (regalloc:area-base area) 6)
+        (area (insn:make-area '() 3)))
+    (setf (insn:area-base area) 6)
     (assemble:assemble template
                        `((:entry-exact 0)
                          (:lda-const 0) (:sta 1)

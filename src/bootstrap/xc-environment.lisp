@@ -129,8 +129,15 @@ the host's COMMON-LISP or of MISER-XC."
     (declare (ignore environment))
     (funcall expander form nil)))
 
+(defun %forget-structure-function (name)
+  (let ((package (find-package '#:miser-internal/kernel/defstruct)))
+    (when package
+      (remprop (cond ((symbolp name) name) (t (second name)))
+               (find-symbol "STRUCTURE-FUNCTION" package)))))
+
 (defun prim:%defmacro (name expander)
   (setf (gethash name *macros*) expander)
+  (%forget-structure-function name)
   (when (%host-symbol-p name)
     (setf (macro-function name) (%host-macro expander)))
   name)
@@ -216,6 +223,7 @@ the host's COMMON-LISP or of MISER-XC."
 
 (defun prim:%defun (name function)
   (remhash name *macros*)
+  (%forget-structure-function name)
   (when (%host-symbol-p name)
     (setf (fdefinition name) function))
   name)

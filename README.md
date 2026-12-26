@@ -21,7 +21,7 @@ Executable sizes and launch times:
 
 ![Standalone executable sizes and launch times, ranked smallest to largest for each program](tests/bench/sizes.svg)
 
-The [application benchmarks](tests/bench) use Miser `f6572ce` on Linux
+The [application benchmarks](tests/bench) use Miser `b193667` on Linux
 x86-64 under WSL2. The [results](tests/bench/comparison.tsv) are medians
 of three runs. Bold numbers mark the lowest values.
 

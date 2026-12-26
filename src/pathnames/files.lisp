@@ -61,6 +61,11 @@ must not be wild, its physical pathname, and PATHSPEC merged with
   "Return #(kind size write-date) for the file NAME, or NIL if there is none."
   (%check (%primitive 'os-stat name) pathname "find"))
 
+(defun %directory-exists-p (name)
+  "True if NAME can be found and names a directory."
+  (let ((stat (%primitive 'os-stat name)))
+    (and (vectorp stat) (= (svref stat 0) 1))))
+
 ;;;; Opening files
 
 (defconstant +open-input+ #.(miser-internal/layout:constant-value 'miser-internal/layout::open-input))
@@ -319,9 +324,23 @@ NIL if it does not exist."
   (truename pathspec)
   nil)
 
+(defun %ensure-directory (name pathname)
+  "Return true if this call created the directory NAME."
+  (let ((stat (%stat name pathname)))
+    (when stat
+      (unless (= (svref stat 0) 1)
+        (%file-error pathname "~A is not a directory." name))
+      (return-from %ensure-directory nil)))
+  (let ((result (%primitive 'os-make-directory name)))
+    (cond ((zerop result) t)
+          ;; Another caller may have made it since %STAT. Keep the creation
+          ;; error if we can't confirm that the directory now exists.
+          ((%directory-exists-p name) nil)
+          (t (%check result pathname "make the directory")))))
+
 (defun ensure-directories-exist (pathspec &key verbose)
   "Make the directories of PATHSPEC that do not exist, and return PATHSPEC and
-true if it made any."
+true if this call made any."
   (let* ((pathname (%physical pathspec))
          (directory (pathname-directory pathname))
          (created nil))
@@ -333,8 +352,7 @@ true if it made any."
       (let* ((prefix (make-pathname :directory (subseq directory 0 count) :name nil :type nil
                                     :version nil :defaults pathname))
              (name (%native-name prefix)))
-        (unless (%stat name prefix)
-          (%check (%primitive 'os-make-directory name) prefix "make the directory")
+        (when (%ensure-directory name prefix)
           (when verbose
             (format *standard-output* "~&Created directory ~A~%" name))
           (setq created t))))
@@ -400,9 +418,8 @@ whose names match the component WILD."
   (let ((result '()))
     (dolist (name (%entries directory) (nreverse result))
       (when (component-match-p wild name)
-        (let* ((subdirectory (%subdirectory directory name))
-               (stat (%primitive 'os-stat (%native-name subdirectory))))
-          (when (and (vectorp stat) (= (svref stat 0) 1))
+        (let ((subdirectory (%subdirectory directory name)))
+          (when (%directory-exists-p (%native-name subdirectory))
             (push subdirectory result)))))))
 
 (defun %inferiors (directory)

@@ -85,9 +85,6 @@ long os_open(const char *path, unsigned flags);
  * lasts until the last descriptor and mapping are released. */
 long os_open_temporary_file(void);
 long os_close(long fd);
-/* The operating system's own handle for fd: fd itself on POSIX, the
- * HANDLE or SOCKET on Windows; or a negative error code. */
-long os_native_handle(long fd);
 long os_read(long fd, void *buf, size_t bytes);
 long os_write(long fd, const void *buf, size_t bytes);
 /* Whence is 0 for the start, 1 for the current position, 2 for the
@@ -219,6 +216,15 @@ long os_socket_option(long fd, int option, int64_t value);
 long os_get_socket_option(long fd, int option, int64_t *value);
 /* Stop receiving (how 0), sending (1), or both (2). */
 long os_shutdown(long fd, int how);
+/* Store in *native the operating system's own descriptor of the socket fd:
+ * fd itself on POSIX, the SOCKET on Windows. Return 0, or a negative error
+ * code if fd is not an open socket. */
+long os_socket_descriptor(long fd, uintptr_t *native);
+/* Forget the socket fd, whose own descriptor is native, without closing it,
+ * as os_close forgets a descriptor that it closes: fd is then free, and the
+ * caller owns native. Return 0, or a negative error code, having changed
+ * nothing, if fd is not an open socket with that descriptor. */
+long os_socket_detach(long fd, uintptr_t native);
 /* Classify a negative OS error code into a MISER_SOCKET_ERROR_* kind. */
 int os_socket_error_kind(long code);
 /* Descriptor kinds for interruptible reads. */

@@ -116,6 +116,15 @@ signal an error. Return NAME."
               (when status
                 (push symbol symbols)))))))))
 
+(defun %name-matches-p (pattern name)
+  "True if NAME, a package's name, is PATTERN, a string designator, or starts
+with what precedes the * that ends PATTERN."
+  (let* ((pattern (string pattern))
+         (end (- (length pattern) 1)))
+    (cond ((and (>= end 0) (char= (char pattern end) #\*))
+           (and (>= (length name) end) (string= pattern name :end1 end :end2 end)))
+          (t (string= pattern name)))))
+
 (defun %constant-p (symbol)
   (or (keywordp symbol) (nth-value 1 (%global-constant symbol))))
 
@@ -268,18 +277,18 @@ nested docstrings."
 (define-executable-feature ':source-locations
   :level 1)
 
-;;; Removing the compiler keeps LOAD of tapes, whose package,
-;;; MISER-INTERNAL/COMPILER/LOAD, uses no other compiler package. Code that
+;;; All compiler packages are present by now. Keep only the tape loader
+;;; rather than maintaining a second inventory of compiler files. Code that
 ;;; WITH-COMPILATION-UNIT expanded into still calls CALL-WITH-COMPILATION-UNIT,
 ;;; which, with nothing left to compile, just calls its function. The
 ;;; interactive functions of restarts that read and evaluate forms go too.
 (define-executable-feature ':compiler
   :level 2
-  :packages '("MISER-INTERNAL/COMPILER/ANALYZE" "MISER-INTERNAL/COMPILER/ASSEMBLE" "MISER-INTERNAL/COMPILER/CODEGEN"
-              "MISER-INTERNAL/COMPILER/COMPILE-FILE" "MISER-INTERNAL/COMPILER/CONTIFY" "MISER-INTERNAL/COMPILER/CONVERT"
-              "MISER-INTERNAL/COMPILER/DISASSEMBLE" "MISER-INTERNAL/COMPILER/ENV" "MISER-INTERNAL/COMPILER/EVAL"
-              "MISER-INTERNAL/COMPILER/IR" "MISER-INTERNAL/COMPILER/REGALLOC" "MISER-INTERNAL/COMPILER/TAPE"
-              "MISER-INTERNAL/COMPILER/TARGET")
+  :packages (loop :for package :in (list-all-packages)
+                  :for name := (package-name package)
+                  :when (and (%name-matches-p "MISER-INTERNAL/COMPILER/*" name)
+                             (not (string= name "MISER-INTERNAL/COMPILER/LOAD")))
+                    :collect name)
   :keep '(("MISER-INTERNAL/COMPILER/COMPILE-FILE" "CALL-WITH-COMPILATION-UNIT"))
   :hook (lambda ()
           (%replace-with-stubs '(eval compile compile-file compile-file-pathname
@@ -508,15 +517,6 @@ each package keeps."
         (loop :for i :below (miser-ext:weak-vector-length names)
               :for name := (weak-vector-ref names i)
               :when (and name (condition-type-p name)) :collect name)))
-
-(defun %name-matches-p (pattern name)
-  "True if NAME, a package's name, is PATTERN, a string designator, or starts
-with what precedes the * that ends PATTERN."
-  (let* ((pattern (string pattern))
-         (end (- (length pattern) 1)))
-    (cond ((and (>= end 0) (char= (char pattern end) #\*))
-           (and (>= (length name) end) (string= pattern name :end1 end :end2 end)))
-          (t (string= pattern name)))))
 
 (defun %droppable-p (package patterns)
   "True if one of PATTERNS matches the name or a nickname of PACKAGE, and it is

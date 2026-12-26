@@ -171,26 +171,12 @@ departs from a literal reading of that rule. SBCL makes the same choice.
 
 ## Known issues
 
-These are the 50 failures at the revision above, grouped by cause. Names in
-parentheses identify the tests. Some tests require more than the standard does.
-
-### Evaluation and macros
-
-- When assigning to symbol macros, `psetq` and `multiple-value-setq` evaluate
-  the subforms of the places after the value forms instead of evaluating
-  everything from left to right (`psetq.7`, `multiple-value-setq.5`,
-  `multiple-value-setq.8`).
-- `(values-list '(a b c . d))` signals a `type-error` with `list` as the
-  expected type. The reported datum is the entire dotted list, which
-  satisfies that type (`values-list.error.4`).
-- A free `special` declaration in the body of `dolist` does not extend to
-  its result form (`dolist.17`). In `with-output-to-string`, it does not
-  extend to the `:element-type` form (`with-output-to-string.16`).
+These are the remaining known failures from the run above, grouped by cause.
+Names in parentheses identify the tests. Some tests require more than the
+standard does.
 
 ### `loop`
 
-- In `when x collect it and collect it`, the second `it` refers to the
-  value of the test rather than to a user variable named `it` (`loop.14.29`).
 - In `for x from 1 to 5`, Miser increments `x` once more before the loop
   ends. The `finally` clause sees `6` rather than `5`. With
   `of-type (integer 1 5)`, that last step takes `x` outside its declared
@@ -203,27 +189,18 @@ parentheses identify the tests. Some tests require more than the standard does.
   and initialization forms do not run in the order their dependencies
   require (`make-load-form.order.8`, `make-load-form.order.13`,
   `make-load-form.order.14`).
-- Given a relative pathname, `compile-file` leaves `*compile-file-truename*`
-  and related pathnames relative (`compile-file.16`).
-- The message printed by `(load stream :verbose t)` differs from what the
-  test expects (`load.8`).
 
 ### Types
 
 - `upgraded-array-element-type` does not preserve the subtype relationship
   for some pairs of types in the suite (`upgraded-array-element-type.8`).
-- `subtypep` gives an incorrect answer for complex types with bounded
-  component types (`subtypep-complex.8`).
-- For a positive bignum, `type-of` returns a type that is not a subtype of
-  `unsigned-byte`, even though the number itself is an `unsigned-byte`
-  (`type-of.1`).
-- CLOS represents the built-in stream classes as instances of
-  `structure-class`, but the type system does not recognize `stream` as a
-  subtype of `structure-object`
-  (`all-structure-classes-are-subtypes-of-structure-object`,
-  `all-structure-classes-are-subtypes-of-structure-object.2`).
+- `subtypep` compares `(complex t1)` and `(complex t2)` set-theoretically via
+  their upgraded part types, as SBCL does, rather than testing the un-upgraded
+  part types (`subtypep-complex.8`).
 - When `x` is an empty `(vector nil)`, `(stringp x)` and `(typep x 'string)`
-  disagree. Under Miser's policy, both should return `nil` (`stringp.1`).
+  disagree, and `(type-of x)` is not a subtype of `string` or `base-string`.
+  Under Miser's policy, both predicates should return `nil` (`stringp.1`,
+  `type-of.1`).
 
 ### Union result types
 
@@ -233,42 +210,12 @@ The tests expect an error. Whether Miser should reject these result types
 remains an open policy question (`make-sequence.error.15`, `map.error.10`,
 `concatenate.error.6`, `coerce.error.10`).
 
-### Streams
-
-- Given a non-stream, `read-byte`, `write-byte`, `clear-input`, `clear-output`,
-  `finish-output`, and `force-output` dispatch to Gray stream methods before
-  checking the argument's type. When no method applies, they signal a
-  `simple-error` instead of a `type-error` (`read-byte.error.5`,
-  `write-byte.error.4`, `clear-input.error.5`, `clear-output.error.3`,
-  `finish-output.error.3`, `force-output.error.3`).
-- In the run above, `peek-char` with a peek type of `t` skipped a fixed set
-  of whitespace characters (`peek-char.20`, `peek-char.21`). It now uses
-  the current readtable.
-- On an empty broadcast stream, `fresh-line` returns `t` instead of `nil`
-  (`make-broadcast-stream.4`).
-- When the first component of a concatenated stream is exhausted, `listen`
-  returns `nil` instead of checking the next component
-  (`make-concatenated-stream.30`).
-
-### Pathnames
-
-In the run above, physical pathnames with only a `:wild` or `:newest`
-version printed as `#P""` and were not `equal` to the pathname read back
-(`pathnames-print-and-read-properly`). Miser now ignores physical versions
-in `equal`, as described under [Implementation choices](#implementation-choices).
-
 ### Results the standard permits
 
 - On underflow, `exp` and `expt` return zero instead of signaling
   `floating-point-underflow`. The CLHS leaves this choice to the
   implementation. The suite flags these tests with a note (`exp.error.8`
   through `exp.error.11`, `expt.error.8` through `expt.error.11`).
-- In the run above, `max` and `min` converted the selected fixnum to a
-  float (`max.2`, `min.2`). This also affected the `max` method combination
-  (`defgeneric-method-combination.max.5`). Miser now returns the selected
-  argument unchanged, even when mixing rationals and floats or different
-  float formats. The [CLHS](https://www.lispworks.com/documentation/HyperSpec/Body/f_max_m.htm)
-  permits either choice.
 - `vector-push-extend` grows a displaced vector to 10 elements where the
   test expects exactly 9. The `extension` argument specifies a minimum
   increase, not an exact one (`vector-push-extend.24`).

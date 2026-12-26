@@ -23,10 +23,16 @@ _Static_assert(sizeof(_Atomic value) == MISER_WORD_BYTES &&
 
 /* The program can change a word with COMPARE-AND-SWAP or ATOMIC-ADD while
  * other threads read or write it, so the VM accesses the words of objects
- * that hold values, and their headers, through these, as atomic objects:
- * relaxed, except for the read-modify-write operations, which are
- * sequentially consistent. Code that runs with the world stopped, or on an
- * object that no other thread can reach yet, accesses words directly. */
+ * that hold values, and their headers, through these, as atomic objects.
+ * Stores use release ordering so an object's header and contents are
+ * visible before a pointer to it is; ordinary loads stay relaxed and rely
+ * on hardware address-dependency ordering for reads through the loaded
+ * pointer (callers must dereference the loaded value, not an equal
+ * constant). Low-level OBJECT-REF and OBJECT-REF-X loads use acquire
+ * ordering so multi-word protocols such as CLOS wrapper and slot-vector
+ * updates stay ordered across sibling slots. Read-modify-write operations
+ * are sequentially consistent. Code that runs with the world stopped, or on
+ * an object that no other thread can reach yet, accesses words directly. */
 static inline value word_load(const value *p)
 {
     return atomic_load_explicit((const _Atomic value *)p, memory_order_relaxed);
@@ -39,7 +45,7 @@ static inline value word_load_acquire(const value *p)
 
 static inline void word_store(value *p, value v)
 {
-    atomic_store_explicit((_Atomic value *)p, v, memory_order_relaxed);
+    atomic_store_explicit((_Atomic value *)p, v, memory_order_release);
 }
 
 /* Set *p to new if it holds *old, and return whether it did; else store
@@ -166,19 +172,30 @@ static inline double bits_double(uint64_t u)
     return d;
 }
 
-/* Return the flonum for d, or 0 if d must be boxed. */
-static inline value flonum_encode(double d)
+/* Both zeros and magnitudes strictly between 0x3000... and 0x5000...
+ * are immediate. Test the open interval with one unsigned comparison. */
+static inline int flonum_fits(double d)
+{
+    uint64_t magnitude = double_bits(d) & ~SIGN_BIT;
+
+    return !magnitude || magnitude - (MISER_FLONUM_EXCLUDED_BITS + 1) < (UINT64_C(1) << 61) - 1;
+}
+
+/* Only for a value already checked by flonum_fits. */
+static inline value flonum_pack(double d)
 {
     uint64_t b = double_bits(d);
-    unsigned top = (unsigned)(b >> 60) & 7;
 
-    if (top - 3u <= 1u && (b & ~SIGN_BIT) != MISER_FLONUM_EXCLUDED_BITS) {
-        return (((b << 3) | (b >> 61)) & ~(value)3) | MISER_FLONUM_TAG;
-    }
     if ((b & ~SIGN_BIT) == 0) {
         return b ? MISER_FLONUM_NEGATIVE_ZERO : MISER_FLONUM_POSITIVE_ZERO;
     }
-    return 0;
+    return (((b << 3) | (b >> 61)) & ~(value)3) | MISER_FLONUM_TAG;
+}
+
+/* Return the flonum for d, or 0 if d must be boxed. */
+static inline value flonum_encode(double d)
+{
+    return flonum_fits(d) ? flonum_pack(d) : 0;
 }
 
 static inline double flonum_value(value v)
@@ -221,21 +238,30 @@ static inline int is_single_float(value v)
     return subtag(v) == MISER_SINGLE_FLOAT_SUBTAG;
 }
 
-static inline value make_single_float(float f)
+static inline uint32_t single_bits(float f)
 {
     uint32_t u;
 
     memcpy(&u, &f, sizeof u);
-    return (value)u << MISER_IMMEDIATE_PAYLOAD_SHIFT | MISER_SINGLE_FLOAT_SUBTAG;
+    return u;
 }
 
-static inline float single_float_value(value v)
+static inline float bits_single(uint32_t u)
 {
-    uint32_t u = (uint32_t)(v >> MISER_IMMEDIATE_PAYLOAD_SHIFT);
     float f;
 
     memcpy(&f, &u, sizeof f);
     return f;
+}
+
+static inline value make_single_float(float f)
+{
+    return (value)single_bits(f) << MISER_IMMEDIATE_PAYLOAD_SHIFT | MISER_SINGLE_FLOAT_SUBTAG;
+}
+
+static inline float single_float_value(value v)
+{
+    return bits_single((uint32_t)(v >> MISER_IMMEDIATE_PAYLOAD_SHIFT));
 }
 
 /* Headers. */
@@ -279,6 +305,31 @@ static inline unsigned widetag_of(value v)
 static inline int is_type(value v, unsigned widetag)
 {
     return is_headered(v) && widetag_of(v) == widetag;
+}
+
+/* The widetag of a headered object, or the code of any other value. */
+static inline unsigned type_code(value v)
+{
+    if (is_fixnum(v)) {
+        return MISER_TYPE_CODE_FIXNUM;
+    }
+    if (is_flonum(v)) {
+        return MISER_TYPE_CODE_FLONUM;
+    }
+    if (is_cons(v)) {
+        return MISER_TYPE_CODE_CONS;
+    }
+    if (is_headered(v)) {
+        return widetag_of(v);
+    }
+    if (is_character(v)) {
+        return MISER_TYPE_CODE_CHARACTER;
+    }
+    if (is_single_float(v)) {
+        return MISER_TYPE_CODE_SINGLE_FLOAT;
+    }
+    return v == MISER_UNBOUND_MARKER ? MISER_TYPE_CODE_UNBOUND_MARKER
+                                     : MISER_TYPE_CODE_TOMBSTONE_MARKER;
 }
 
 static inline value car(value cons)

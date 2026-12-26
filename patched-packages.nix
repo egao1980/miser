@@ -82,29 +82,23 @@ final: prev: {
   });
 
   ironclad = prev.ironclad.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./tests/bench/deps/ironclad/miser.patch ];
     src = builtins.fetchGit {
       url = "https://github.com/sharplispers/ironclad.git";
-      rev = "e84310410471bfbd5de47119617a5e606d4391a7";
-      #      hash = "sha256-jsyRjdSIkSvvxHHu0F4CbsAdgjFdQzyrVJ5Ek/63oc0=";
+      rev = "d48f111853f1c8fa7361672bd56204c1ca624f65";
     };
   });
 
   named-readtables = prev.named-readtables.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./tests/bench/deps/named-readtables/miser.patch ];
     src = builtins.fetchGit {
       url = "https://github.com/melisgl/named-readtables.git";
-      rev = "d1978a418fa851471b9948eb486404c849d40b5d";
-      #      hash = "sha256-6V5WtVG9fMytV/+BwtzAQvDNb37BFg3ZEXgY941nXvg=";
+      rev = "f33f09a4a49e40bc5f5944bdd1dd8d5a4cf4cdf3";
     };
   });
 
   serapeum = prev.serapeum.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./tests/bench/deps/serapeum/miser.patch ];
     src = builtins.fetchGit {
       url = "https://github.com/ruricolist/serapeum.git";
-      rev = "c13e29f9ec99f0d71a4dc4c3632ae7816c5176b7";
-      #      hash = "sha256-ip6i3/Fo3RTqkVYfKDwUD9+eHJO1D5au6E5eEDrRjEg=";
+      rev = "e0ea9db336c23750bf90d8e755a19ad97865a74f";
     };
   });
 
@@ -136,20 +130,16 @@ final: prev: {
   });
 
   trivial-garbage = prev.trivial-garbage.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./tests/bench/deps/trivial-garbage/miser.patch ];
     src = builtins.fetchGit {
       url = "https://github.com/trivial-garbage/trivial-garbage.git";
-      rev = "f0663f7b0c900ed78ac19f6db306e7c6cac999fd";
-      #      hash = "sha256-isi1TM9ZpDS0C9V70C7NFt7qvxxUD8bC4npMDTKq4wU=";
+      rev = "888b2d64a1c615b3e8dcaee0de244374641a0357";
     };
   });
 
   trivial-gray-streams = prev.trivial-gray-streams.overrideAttrs (old: {
-    patches = (old.patches or [ ]) ++ [ ./tests/bench/deps/trivial-gray-streams/miser.patch ];
     src = builtins.fetchGit {
       url = "https://github.com/trivial-gray-streams/trivial-gray-streams.git";
-      rev = "257d73ec36958beb7d49eba5567d5409827197b7";
-      #      hash = "sha256-uDXpYwE6I4AkOQMHi0caR0jTCozcoLzIkJPHmWsW5Zo=";
+      rev = "f72f374cefce2fbbf2fb4184b617e8eb939f8f45";
     };
   });
 

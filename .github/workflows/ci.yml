@@ -79,6 +79,15 @@ jobs:
       - name: Lisp tests with i386 libffi
         if: matrix.i386
         run: make test-lisp CC=gcc
+      - name: Typed vector, numeric, and thread operations on the ARM64 JIT
+        if: matrix.vm == 'linux-arm64-glibc'
+        run: |
+          build/miser-vm build/miser.mir tools/build-module.lisp \
+            build/modules/miser-thread.tape src/ext/miser-thread.lisp src/threads/threads.lisp
+          build/miser-vm build/miser.mir -e '(assert (miser-jit:jit-enabled-p))' \
+            -l tests/lisp/harness.lisp -l tests/lisp/arrays.lisp -l tests/lisp/numbers.lisp \
+            -l tests/lisp/threads.lisp \
+            -e '(miser-internal/tests/lisp/harness:run-tests)'
       - name: Round-trip a loaded FFI module through x86-64 and Clang i386
         if: matrix.i386
         run: |
@@ -128,8 +137,8 @@ jobs:
           path: build/miser-vm
           retention-days: 3
 
-  wasm32:
-    name: WebAssembly (32-bit pointers)
+  wasm:
+    name: WebAssembly (32- and 64-bit pointers)
     needs: world
     runs-on: ubuntu-latest
     steps:
@@ -164,6 +173,20 @@ jobs:
           build/miser-vm build/wasm.mir \
             -e "(assert (= 8 (miser-ffi:foreign-type-size ':pointer)))" \
             -e '(assert (equal *pair* (cons most-positive-fixnum (ash 1 100))))'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26'
+      - name: Check wasm64 foreign call signatures
+        run: |
+          # The SDK puts an older Node without memory64 table support on PATH.
+          node26=$(command -v node)
+          . build/emsdk/emsdk_env.sh
+          make wasm LDFLAGS=-sMEMORY64=1
+          "$node26" build/miser.js --control-stack-size 16 build/miser.mir \
+            -l build/ffi.tape -l tests/lisp/harness.lisp -l tests/lisp/ffi.lisp \
+            -e "(assert (member ':wasm64 *features*))" \
+            -e "(assert (miser-internal/tests/lisp/harness::%run-test
+                         'miser-internal/tests/lisp/ffi::ffi-memory-functions))"
 
   windows:
     name: ${{ matrix.os }} ${{ matrix.tool }}${{ matrix.crt == 'ucrt' && ' system UCRT' || '' }}${{ matrix.no_jit && ' no-jit' || '' }}

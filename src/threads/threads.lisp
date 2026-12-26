@@ -20,7 +20,9 @@
                 #:abort-thread #:thread-error #:thread-error-thread #:join-thread-error
                 #:join-thread-problem #:interrupt-thread-error #:mutex #:mutexp
                 #:make-mutex #:mutex-name #:mutex-owner #:grab-mutex
-                #:release-mutex #:holding-mutex-p #:with-mutex #:with-recursive-lock
+                #:release-mutex #:holding-mutex-p #:with-mutex
+                #:recursive-lock #:recursive-lock-p #:make-recursive-lock #:recursive-lock-name
+                #:grab-recursive-lock #:release-recursive-lock #:with-recursive-lock
                 #:waitqueue #:make-waitqueue #:waitqueue-name #:condition-wait
                 #:condition-notify #:condition-broadcast #:semaphore #:semaphorep
                 #:make-semaphore #:semaphore-name #:semaphore-count #:signal-semaphore
@@ -30,19 +32,18 @@
                 #:without-interrupts #:with-interrupts #:allow-with-interrupts
                 #:with-local-interrupts)
   (:documentation
-   "Threads: threads, mutexes, condition variables, and semaphores, made of the
-VM's threads, PARK and UNPARK, and compare-and-swap, and the atomic updates
-of places, COMPARE-AND-SWAP, ATOMIC-INCF, and ATOMIC-DECF. Special bindings
-are already per thread in the VM.
+   "Implement MISER-THREAD using the VM's thread and atomic primitives.
+The VM maintains each thread's special bindings.
 
-A mutex is a word that holds NIL or its owner, which a thread takes with
-compare-and-swap, parking while another thread holds it. A condition variable
-is a counter that waiters park on and notifiers increment. A semaphore is a
-count that waiters decrease with compare-and-swap. A thread's state word,
-which JOIN-THREAD parks on, is :RUNNING until it ends, :FINISHED or :ABORTED.
-The VM's thread is joined exactly once, when JOIN-THREAD first succeeds or
-when MAKE-THREAD reaps the threads that ended, so threads need not be joined.
-Timeouts are in seconds."))
+A thread uses compare-and-swap to claim a free mutex and parks on the
+owner slot while another thread holds it. Only the owner updates a
+recursive lock's acquisition count. Each waiter on a condition variable
+parks on its own notification flag. Semaphore waiters use compare-and-swap
+to decrement a shared count.
+
+JOIN-THREAD waits for the thread's state to change from :RUNNING to
+:FINISHED or :ABORTED. Either JOIN-THREAD or a later MAKE-THREAD joins
+the underlying VM thread, so callers need not join every thread."))
 
 (in-package #:miser-internal/threads/threads)
 
@@ -53,14 +54,13 @@ Timeouts are in seconds."))
 ;;; Adding zero reads a counter atomically.
 
 (defun %deadline (timeout)
-  "Return the internal real time at which TIMEOUT seconds from now end, or NIL
-if TIMEOUT is."
+  "Convert TIMEOUT in seconds to a deadline in internal real time.
+Return NIL if TIMEOUT is NIL."
   (and timeout (+ (get-internal-real-time) (round (* timeout internal-time-units-per-second)))))
 
 (defun %park (object index expected deadline)
-  "Wait while word INDEX of OBJECT is EXPECTED, until it is unparked or
-DEADLINE passes. Return NIL if DEADLINE passed, else T, which can also happen
-for no reason."
+  "Wait while word INDEX of OBJECT holds EXPECTED. Return NIL when DEADLINE
+expires and T on a wakeup, which can be spurious."
   (cond ((null deadline) (%primitive 'park object index expected nil))
         (t (let ((left (- deadline (get-internal-real-time))))
              (and (> left 0)
@@ -92,7 +92,7 @@ for no reason."
 
 (%set-documentation 'threadp 'function (%cold-string "True if OBJECT is a thread."))
 (%set-documentation 'thread-name 'function
-                    (%cold-string "Return the name of INSTANCE, a thread, as MAKE-THREAD gave it."))
+                    (%cold-string "Return the thread's name, or NIL if the thread is unnamed."))
 
 (defconstant +thread-state+ 2)
 (defconstant +thread-interrupts+ 3)
@@ -213,9 +213,11 @@ joined."
       (%primitive 'unpark thread +thread-state+))))
 
 (defun make-thread (function &key name arguments)
-  "Start a thread that calls FUNCTION with ARGUMENTS, a list, and return it.
-The thread has its own special bindings, and sees the global values of the
-variables it does not bind."
+  "Start a thread that runs (APPLY FUNCTION ARGUMENTS) and return the thread.
+NAME must be a string or NIL. NIL, the default, leaves the thread unnamed.
+The new thread does not inherit the caller's special bindings. It sees the
+global values of variables it does not bind."
+  (check-type name (or null string))
   (%reap)
   (let ((thread (%make-thread name)))
     (%push-atomically thread *all-threads*)
@@ -231,9 +233,10 @@ variables it does not bind."
       thread)))
 
 (defun join-thread (thread &key (default nil default-p) timeout)
-  "Wait until THREAD ends, for at most TIMEOUT seconds if it is given, and
-return the values of its function. If it was aborted or the time ran out,
-return DEFAULT if it is given, or else signal JOIN-THREAD-ERROR."
+  "Wait for THREAD to finish and return the values of its function.
+TIMEOUT is in seconds; NIL means wait indefinitely. On timeout, abort,
+or self-join, return DEFAULT if supplied. Otherwise these failures
+signal JOIN-THREAD-ERROR."
   (flet ((fail (problem)
            (cond (default-p (return-from join-thread default))
                  (t (error 'join-thread-error :thread thread :problem problem)))))
@@ -254,8 +257,9 @@ return DEFAULT if it is given, or else signal JOIN-THREAD-ERROR."
   (%primitive 'thread-yield))
 
 (defun interrupt-thread (thread function)
-  "Make THREAD call FUNCTION, a function of no arguments, at its next
-safepoint, and return T."
+  "Ask THREAD to call FUNCTION with no arguments at its next interruptible
+safepoint. Return T on success. Signal INTERRUPT-THREAD-ERROR if THREAD
+has already ended."
   (loop
     (let ((old (thread-interrupts thread)))
       (when (eq (%primitive 'compare-and-swap thread +thread-interrupts+ old (cons function old)) old)
@@ -278,7 +282,7 @@ instead if ALLOW-EXIT, or else signal an error."
         (t (error "The main thread cannot be aborted."))))
 
 (defun terminate-thread (thread)
-  "Make THREAD abort at its next safepoint."
+  "Use INTERRUPT-THREAD to request that THREAD call ABORT-THREAD."
   (interrupt-thread thread 'abort-thread))
 
 (defvar *interactive-interrupt* (trap-handler 'interrupt)
@@ -357,13 +361,14 @@ CAUSE, if it is not NIL."
     (setq *finalizers-due* nil)
     (run-pending-finalizers)))
 
+(defun %deferred-p ()
+  (or (thread-deferred *current-thread*) *finalizers-due*))
+
 (defun %rearm-deferred ()
-  "Make the current thread, whose interrupts are enabled again, take the
-interrupts that it deferred, and run the finalizers that came due, at its
-next safepoint, which is once no cleanup runs."
-  (let ((thread *current-thread*))
-    (when (or (thread-deferred thread) *finalizers-due*)
-      (%primitive 'interrupt-thread (thread-id thread)))))
+  "Arrange for the current thread to handle deferred interrupts and
+finalizers at its next safepoint outside a cleanup."
+  (when (%deferred-p)
+    (%primitive 'interrupt-thread (thread-id *current-thread*))))
 
 (defun %finalizers-pending ()
   "Run the finalizers of the objects that died, unless the current thread is not
@@ -377,11 +382,10 @@ enables interrupts or starts."
 (set-trap-handler 'finalizers-pending '%finalizers-pending)
 
 (defmacro without-interrupts (&body body)
-  "Evaluate BODY with interrupts deferred until it ends, and return its values.
-Within it, WITH-LOCAL-INTERRUPTS evaluates forms with interrupts enabled again,
-and so does WITH-INTERRUPTS within ALLOW-WITH-INTERRUPTS, if they were enabled
-outside. However BODY ends, if interrupts were enabled outside, what was
-deferred is handled once it has ended."
+  "Defer interrupts while evaluating BODY and return its values.
+If interrupts were enabled on entry, resume delivery on normal or nonlocal
+exit. Within BODY, use WITH-LOCAL-INTERRUPTS to restore the prior interrupt
+state or ALLOW-WITH-INTERRUPTS to let called functions do so."
   (let ((outer (gensym "OUTER")))
     `(let ((,outer *interrupts-enabled*))
        (unwind-protect
@@ -399,19 +403,21 @@ deferred is handled once it has ended."
            (%rearm-deferred))))))
 
 (defmacro allow-with-interrupts (&body body)
-  "Within WITHOUT-INTERRUPTS, evaluate BODY so that WITH-INTERRUPTS may enable
-interrupts."
+  "Permit WITH-INTERRUPTS in BODY or in functions it calls to enable interrupts
+if they were enabled on entry to the enclosing WITHOUT-INTERRUPTS. This
+does not itself enable interrupts."
   (declare (ignore body))
   (error "~S is valid only within ~S." 'allow-with-interrupts 'without-interrupts))
 
 (defmacro with-local-interrupts (&body body)
-  "Within WITHOUT-INTERRUPTS, evaluate BODY with interrupts enabled again."
+  "Evaluate BODY with the interrupt state in effect on entry to the
+enclosing WITHOUT-INTERRUPTS."
   (declare (ignore body))
   (error "~S is valid only within ~S." 'with-local-interrupts 'without-interrupts))
 
 (defmacro with-interrupts (&body body)
-  "Evaluate BODY with interrupts enabled, handling those that were deferred, if
-they are allowed, and return its values."
+  "If allowed, enable interrupts and handle deferred interrupts before
+evaluating BODY. Otherwise leave interrupts deferred. Return BODY's values."
   `(let ((*interrupts-enabled* (or *interrupts-enabled* *allow-with-interrupts*)))
      (when *interrupts-enabled*
        (%run-deferred))
@@ -445,9 +451,9 @@ they are allowed, and return its values."
   (eq (mutex-owner mutex) *current-thread*))
 
 (defun grab-mutex (mutex &key (waitp t) timeout)
-  "Take MUTEX for the current thread, waiting while another thread holds it if
-WAITP, for at most TIMEOUT seconds if it is given. Return true if the thread
-took it."
+  "Acquire MUTEX and return T. Signal an error if this thread already holds it.
+If another thread holds MUTEX, wait up to TIMEOUT seconds (NIL means
+indefinitely) or try once with :WAITP NIL. Return NIL on failure."
   (let ((self *current-thread*)
         (deadline (%deadline timeout)))
     (when (eq (mutex-owner mutex) self)
@@ -484,40 +490,107 @@ does not hold it, IF-NOT-OWNER says what to do: :PUNT nothing, :WARN warn,
           ((eq if-not-owner ':error) (error "~S is not held by ~S." mutex self))))
   nil)
 
+(defmacro %with-lock-held ((acquire release) &body body)
+  "Defer interrupts while recording a successful acquisition and during
+RELEASE. Allow them while waiting and in BODY if enabled on entry."
+  (let ((taken (gensym "TAKEN")))
+    `(let ((,taken nil))
+       (without-interrupts
+         (unwind-protect
+              (when (setq ,taken (allow-with-interrupts ,acquire))
+                (with-local-interrupts ,@body))
+           (when ,taken ,release))))))
+
 (defun %call-with-mutex (function mutex waitp timeout)
-  "Call FUNCTION holding MUTEX, if GRAB-MUTEX takes it. Interrupts are deferred
-from the moment the mutex is taken until FUNCTION is called, and while it is
-released, so that an interrupt that unwinds cannot leave it held."
-  (let ((taken nil))
-    (without-interrupts
-      (unwind-protect
-           (when (setq taken (allow-with-interrupts
-                               (grab-mutex mutex :waitp waitp :timeout timeout)))
-             (with-local-interrupts (funcall function)))
-        (when taken
-          (release-mutex mutex))))))
+  (%with-lock-held ((grab-mutex mutex :waitp waitp :timeout timeout)
+                    (release-mutex mutex))
+    (funcall function)))
 
 (defmacro with-mutex ((mutex &key (wait-p t) timeout) &body body)
-  "Evaluate BODY holding MUTEX, and return its values, or return NIL without
-evaluating it if MUTEX could not be taken, as GRAB-MUTEX says."
+  "Evaluate BODY holding MUTEX and return its values. Release MUTEX even
+if BODY exits nonlocally. Return NIL without evaluating BODY if the wait
+times out or if WAIT-P is false and MUTEX is unavailable."
   `(%call-with-mutex (lambda () ,@body) ,mutex ,wait-p ,timeout))
 
-(defmacro with-recursive-lock ((mutex &key (wait-p t) timeout) &body body)
-  "Like WITH-MUTEX, except that if the current thread holds MUTEX already, just
-evaluate BODY."
+;;;; Recursive locks
+
+(defstruct (recursive-lock (:constructor %make-recursive-lock (mutex))
+                           (:copier nil))
+  "A lock that its owner can acquire repeatedly without blocking.
+Each acquisition requires a matching release."
+  (mutex nil :read-only t)
+  (depth 0))
+
+(%set-documentation 'recursive-lock-p 'function
+                    (%cold-string "True if OBJECT is a recursive lock."))
+
+(defun make-recursive-lock (&key name)
+  "Return a new, unlocked recursive lock with the optional name NAME."
+  (%make-recursive-lock (make-mutex :name name)))
+
+(defun recursive-lock-name (lock)
+  "Return the name supplied when LOCK was created, or NIL if omitted."
+  (mutex-name (recursive-lock-mutex lock)))
+
+;; Only the owner of the mutex reads or changes the depth.
+(defun %grab-recursive-lock (lock waitp timeout)
+  (let ((mutex (recursive-lock-mutex lock)))
+    (when (or (holding-mutex-p mutex)
+              (grab-mutex mutex :waitp waitp :timeout timeout))
+      (incf (recursive-lock-depth lock))
+      t)))
+
+(defun grab-recursive-lock (lock &key (waitp t) timeout)
+  "Acquire LOCK and return T. If this thread already holds LOCK, count
+another acquisition without waiting. Each success requires a release.
+
+If another thread holds LOCK, wait up to TIMEOUT seconds (NIL means
+indefinitely) or try once with :WAITP NIL. Return NIL on failure."
+  ;; A second WITHOUT-INTERRUPTS would mask the caller's ALLOW-WITH-INTERRUPTS.
+  (cond (*interrupts-enabled*
+         (without-interrupts
+           (allow-with-interrupts (%grab-recursive-lock lock waitp timeout))))
+        (t (%grab-recursive-lock lock waitp timeout))))
+
+(defun %release-recursive-lock (lock)
+  (let ((mutex (recursive-lock-mutex lock)))
+    (unless (holding-mutex-p mutex)
+      (error "~S is not held by ~S." lock *current-thread*))
+    (when (zerop (decf (recursive-lock-depth lock)))
+      (release-mutex mutex))))
+
+(defun release-recursive-lock (lock)
+  "Release one acquisition of LOCK. Only the last release lets another
+thread acquire it. Signal an error if the current thread does not hold LOCK."
+  (without-interrupts (%release-recursive-lock lock)))
+
+(defun %call-with-recursive-lock (function lock waitp timeout)
+  (cond ((mutexp lock) (%call-with-mutex function lock waitp timeout))
+        (t (%with-lock-held ((%grab-recursive-lock lock waitp timeout)
+                             (%release-recursive-lock lock))
+             (funcall function)))))
+
+(defmacro with-recursive-lock ((lock &key (wait-p t) timeout) &body body)
+  "Evaluate BODY holding LOCK and return its values. Release one acquisition
+even if BODY exits nonlocally. Return NIL without evaluating BODY if the
+wait times out or if WAIT-P is false and LOCK is unavailable.
+
+LOCK can also be an ordinary mutex. If this thread already holds that
+mutex, evaluate BODY without acquiring or releasing it."
   (let ((function (gensym "FUNCTION"))
-        (lock (gensym "MUTEX")))
+        (value (gensym "LOCK")))
     `(let ((,function (lambda () ,@body))
-           (,lock ,mutex))
-       (cond ((holding-mutex-p ,lock) (funcall ,function))
-             (t (%call-with-mutex ,function ,lock ,wait-p ,timeout))))))
+           (,value ,lock))
+       (cond ((and (mutexp ,value) (holding-mutex-p ,value)) (funcall ,function))
+             (t (%call-with-recursive-lock ,function ,value ,wait-p ,timeout))))))
 
 ;;;; Condition variables
 
 (defstruct (waitqueue (:constructor make-waitqueue (&key name))
                       (:copier nil))
-  "A condition variable, which threads wait on until another notifies them."
-  (counter 0)
+  "A condition variable for threads waiting for a change in shared state."
+  (lock (make-mutex) :read-only t)
+  (waiters '())
   (name nil))
 
 (%set-documentation 'make-waitqueue 'function
@@ -525,54 +598,128 @@ evaluate BODY."
 (%set-documentation 'waitqueue-name 'function
                     (%cold-string "Return the name of INSTANCE, a condition variable."))
 
-(defconstant +waitqueue-counter+ 2)
-
 (defun %check-waitqueue (queue)
   (unless (waitqueue-p queue)
     (error 'type-error :datum queue :expected-type 'waitqueue)))
 
-(defun condition-wait (queue mutex &key timeout)
-  "Let MUTEX, which the current thread must hold, go, wait on QUEUE until
-CONDITION-NOTIFY or CONDITION-BROADCAST, or for no reason, take MUTEX again,
-and return T. If TIMEOUT seconds pass first, counting the time to take MUTEX
-again, return NIL without it. If an interrupt unwinds out of the wait, MUTEX
-is taken again first."
+(defmacro %with-queue-locked ((queue) &body body)
+  "Hold the queue's private mutex. The caller already defers interrupts."
+  (let ((lock (gensym "LOCK")))
+    `(let ((,lock (waitqueue-lock ,queue)))
+       (grab-mutex ,lock)
+       (unwind-protect (progn ,@body)
+         (release-mutex ,lock)))))
+
+;; One cons per wait. Its CAR is the word to park on, its CDR the older
+;; waiters. PARK may return just because an unrelated word shares its bucket.
+(defun %notify-waiters (waiters n)
+  "With the queue locked, notify up to N waiters, skipping those already
+notified. NIL means all remaining waiters."
+  (do ((waiter waiters (cdr waiter)))
+      ((or (null waiter) (eql n 0)))
+    (unless (car waiter)
+      (setf (car waiter) t)
+      (%primitive 'unpark waiter 0)
+      (when n (decf n)))))
+
+(defun %unlink-waiter (queue waiter success)
+  (do ((tail (waitqueue-waiters queue) (cdr tail))
+       (previous nil tail))
+      ((null tail))
+    (when (eq tail waiter)
+      (cond (previous (setf (cdr previous) (cdr tail)))
+            (t (setf (waitqueue-waiters queue) (cdr tail))))
+      ;; Pass a cancelled notification only to a thread that was already
+      ;; waiting when it was sent. Newer arrivals are ahead of WAITER.
+      (when (and (not success) (car waiter))
+        (%notify-waiters (cdr waiter) 1))
+      (return))))
+
+(defun %remove-waiter (queue waiter success)
+  ;; An interrupt deferred while taking either mutex can still cancel the
+  ;; wait. Run it outside the queue lock, with WAITER still linked.
+  (loop
+    (%with-queue-locked (queue)
+      (unless (and *allow-with-interrupts* (%deferred-p))
+        (%unlink-waiter queue waiter success)
+        (return)))
+    (with-interrupts)))
+
+(defun condition-wait (queue mutex &key timeout reacquire-on-timeout)
+  "Atomically release MUTEX and start waiting for notification on QUEUE.
+The caller must hold MUTEX. On success, return T with MUTEX held.
+Recheck the protected state: another thread may have changed it.
+
+TIMEOUT is in seconds; NIL means wait indefinitely. By default it covers
+both waiting for notification and reacquiring MUTEX. If either wait times
+out, return NIL without holding MUTEX.
+
+With :REACQUIRE-ON-TIMEOUT T, only the wait for notification is timed.
+Reacquire MUTEX even on timeout. In either mode, an interrupt that
+aborts the wait leaves the caller holding MUTEX."
   (%check-waitqueue queue)
   (unless (holding-mutex-p mutex)
     (error "~S is not held by ~S." mutex *current-thread*))
   (let ((deadline (%deadline timeout))
-        (counter (%primitive 'atomic-add queue +waitqueue-counter+ 0))
-        (released nil))
+        (waiter nil)
+        (success nil)
+        (completed nil)
+        (enabled *interrupts-enabled*)
+        ;; Keep the caller's permission to enable interrupts while blocked.
+        (*interrupts-enabled* nil))
+    (unwind-protect
+         (progn
+           (%with-queue-locked (queue)
+             (setq waiter (cons nil (waitqueue-waiters queue)))
+             (setf (waitqueue-waiters queue) waiter)
+             (release-mutex mutex))
+           (when (with-interrupts
+                   (loop
+                     (unless (%park waiter 0 nil deadline)
+                       (return nil))
+                     (when (car waiter)
+                       (return t))))
+             (let ((remaining (and deadline (not reacquire-on-timeout)
+                                   (/ (max 0 (- deadline (get-internal-real-time)))
+                                      internal-time-units-per-second))))
+               (setq success (grab-mutex mutex :timeout remaining))))
+           (%remove-waiter queue waiter success)
+           (setq completed t))
+      ;; On an unwind there is no normal return to rearm deferred work.
+      (unless completed
+        (setq *interrupts-enabled* enabled))
+      (when (or (not completed) (and (not success) reacquire-on-timeout))
+        (without-interrupts
+          (when (and waiter (not completed))
+            (%remove-waiter queue waiter nil))
+          (unless (holding-mutex-p mutex)
+            (grab-mutex mutex)))))
+    ;; CLEANUP-END polls before returning. Keep interrupts deferred through
+    ;; that poll once the wait has committed, then rearm them for the caller.
+    (when enabled (%rearm-deferred))
+    success))
+
+(defun %notify-queue (queue n)
+  (%check-waitqueue queue)
+  (when (waitqueue-waiters queue)
     (without-interrupts
-      (unwind-protect
-           (progn
-             (release-mutex mutex)
-             (setq released t)
-             (cond ((and (with-local-interrupts
-                           (%park queue +waitqueue-counter+ counter deadline))
-                         (allow-with-interrupts
-                           (grab-mutex mutex
-                                       :timeout (and deadline
-                                                     (/ (max 0 (- deadline (get-internal-real-time)))
-                                                        internal-time-units-per-second)))))
-                    (setq released nil)
-                    t)
-                   (t (setq released nil)
-                      nil)))
-        (when released
-          (grab-mutex mutex))))))
+      (%with-queue-locked (queue)
+        (let ((waiters (waitqueue-waiters queue)))
+          (unless n (setf (waitqueue-waiters queue) '()))
+          (%notify-waiters waiters n)))))
+  nil)
 
 (defun condition-notify (queue &optional (n 1))
-  "Wake at least N of the threads that wait on QUEUE."
-  (declare (ignore n))
-  (condition-broadcast queue))
+  "Notify up to N threads waiting on QUEUE and return NIL. N must be a
+nonnegative integer and defaults to one. If a selected waiter times out
+or unwinds, another thread already waiting when the notification was sent
+can receive it instead. Notifications are not saved for future waiters."
+  (check-type n (integer 0))
+  (%notify-queue queue n))
 
 (defun condition-broadcast (queue)
-  "Wake the threads that wait on QUEUE."
-  (%check-waitqueue queue)
-  (%primitive 'atomic-add queue +waitqueue-counter+ 1)
-  (%primitive 'unpark queue +waitqueue-counter+)
-  nil)
+  "Notify all threads currently waiting on QUEUE and return NIL."
+  (%notify-queue queue nil))
 
 ;;;; Semaphores
 
@@ -727,10 +874,9 @@ when told to, or when no timeout has been set for +TIMER-IDLE+ seconds."
             (return))
           (let ((until (or next (+ idle-since (* +timer-idle+ internal-time-units-per-second)))))
             (setq *timer-wake* until)
-            (unless (condition-wait *timer-queue* *timer-lock*
-                                    :timeout (/ (max 0 (- until now)) internal-time-units-per-second))
-              ;; The time ran out, and the mutex was not taken again.
-              (grab-mutex *timer-lock*))
+            (condition-wait *timer-queue* *timer-lock*
+                            :timeout (/ (max 0 (- until now)) internal-time-units-per-second)
+                            :reacquire-on-timeout t)
             (setq *timer-wake* nil)))))))
 
 (defun %stop-timer ()

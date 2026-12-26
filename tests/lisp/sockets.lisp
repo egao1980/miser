@@ -200,47 +200,259 @@ in the runtime socket test package."
 
 (deftest socket-descriptor
   (%eval-socket-forms "
-  (flet ((descriptor (socket)
-           (sock:with-socket-descriptor (d socket) d))
-         (errorp (thunk)
-           (handler-case (progn (funcall thunk) nil)
-             (sock:socket-error () t))))
-    ;; The scoped form.
-    (let ((a (sock:tcp-listen \"127.0.0.1\" 0))
-          (b (sock:tcp-listen \"127.0.0.1\" 0)))
-      (sock:with-socket-descriptor (d a)
-        (check (and (integerp d) (>= d 0)))
-        (check (eql d (descriptor a)))
-        (check (/= d (descriptor b)))
-        ;; Closed inside the scope: the descriptor is kept, so a new socket
-        ;; cannot get the same one.
-        (check (sock:socket-close a))
-        (check (not (sock:socket-open-p a)))
-        (let ((c (sock:tcp-listen \"127.0.0.1\" 0)))
-          (check (/= d (descriptor c)))
-          (sock:socket-close c)))
-      (sock:socket-close b)
-      (check (errorp (lambda () (descriptor a)))))
-    ;; The acquire and release pair.
-    (let* ((a (sock:tcp-listen \"127.0.0.1\" 0))
-           (d (sock:acquire-socket-descriptor a)))
-      (check (eql d (descriptor a)))
-      (check (eql d (sock:acquire-socket-descriptor a)))
-      (check (sock:socket-close a))
-      (check (errorp (lambda () (sock:acquire-socket-descriptor a))))
-      (check (null (sock:release-socket-descriptor a)))
-      (let ((c (sock:tcp-listen \"127.0.0.1\" 0)))
-        (check (/= d (descriptor c)))
-        (sock:socket-close c))
-      (check (null (sock:release-socket-descriptor a)))
-      (check (errorp (lambda () (sock:release-socket-descriptor a)))))
-    ;; Released before the close: the socket closes as usual.
-    (let ((a (sock:tcp-listen \"127.0.0.1\" 0)))
-      (sock:acquire-socket-descriptor a)
-      (sock:release-socket-descriptor a)
-      (check (sock:socket-open-p a))
-      (check (errorp (lambda () (sock:release-socket-descriptor a))))
-      (check (sock:socket-close a))))"))
+  (require \"miser-ffi\")
+
+  (defvar *native-functions* nil
+    \"The system's getsockname and its function that closes a socket, each
+followed by its signature; or NIL where the test cannot call them.\")
+
+  (defun call-with-native-functions (function)
+    \"Call FUNCTION with *NATIVE-FUNCTIONS* bound where shared libraries can be
+opened and the two functions have the C calling convention, which they do not
+on 32-bit Windows.\"
+    (let* ((windows (member ':win32 *features*))
+           (usable (and (member ':miser-ffi-libraries *features*)
+                        (not (and windows (member ':x86 *features*)))))
+           (library (and usable windows (miser-ffi:open-foreign-library \"ws2_32.dll\")))
+           (descriptor (if windows ':uintptr-t ':int)))
+      (unwind-protect
+           (flet ((entry (name)
+                    (if library
+                        (miser-ffi:foreign-symbol-pointer name :library library)
+                        (miser-ffi:foreign-symbol-pointer name))))
+             (let ((*native-functions*
+                     (and usable
+                          (list (entry \"getsockname\")
+                                (miser-ffi:make-foreign-signature
+                                 ':int (list descriptor ':pointer ':pointer))
+                                (entry (if windows \"closesocket\" \"close\"))
+                                (miser-ffi:make-foreign-signature ':int (list descriptor))))))
+               (funcall function)))
+        (when library
+          (miser-ffi:close-foreign-library library)))))
+
+  (defun native-port (descriptor)
+    \"Return the port that the operating system reports for DESCRIPTOR, or NIL
+if that is not an open socket.\"
+    (let ((address (make-array 28 :element-type '(unsigned-byte 8) :initial-element 0))
+          (length (make-array 4 :element-type '(unsigned-byte 8) :initial-element 0)))
+      (setf (aref length 0) 28)
+      (miser-ffi:with-vector-data-pointer (a address)
+        (miser-ffi:with-vector-data-pointer (n length)
+          (when (zerop (miser-ffi:foreign-call (first *native-functions*)
+                                               (second *native-functions*)
+                                               descriptor a n))
+            (+ (* 256 (aref address 2)) (aref address 3)))))))
+
+  (defun native-close (descriptor)
+    (miser-ffi:foreign-call (third *native-functions*) (fourth *native-functions*) descriptor))
+
+  (defvar *detaching* nil
+    \"True in a thread while its catch of STOP around a detachment is active.\")
+
+  (defun socket-descriptor-checks ()
+    (flet ((descriptor (socket)
+             (sock:with-socket-descriptor (d socket) d))
+           (port (socket)
+             (nth-value 1 (sock:socket-local-address socket)))
+           (listener ()
+             (sock:tcp-listen \"127.0.0.1\" 0))
+           (error-kind (socket thunk)
+             ;; The kind of the SOCKET-ERROR about SOCKET that THUNK signals.
+             (handler-case (progn (funcall thunk) nil)
+               (sock:socket-error (c)
+                 (and (eq (sock:socket-error-socket c) socket)
+                      (sock:socket-error-kind c)))))
+           (type-error-p (datum thunk)
+             (handler-case (progn (funcall thunk) nil)
+               (type-error (c) (eql (type-error-datum c) datum)))))
+      ;; Only a socket has a descriptor.
+      (check (type-error-p 5 (lambda () (descriptor 5))))
+      (check (type-error-p nil (lambda () (sock:detach-socket-descriptor nil))))
+      ;; The descriptor is the one by which the operating system knows the
+      ;; socket, for each kind of socket.
+      (sock:with-socket (l (listener))
+        (sock:with-socket (c (sock:tcp-connect \"127.0.0.1\" (port l) :element-type nil))
+          (sock:with-socket (u (sock:udp-open :local-host \"127.0.0.1\"))
+            (dolist (socket (list l c u))
+              (sock:with-socket-descriptor (d socket)
+                (check (and (integerp d) (>= d 0)))
+                (check (eql d (descriptor socket)))
+                (when *native-functions*
+                  (check (eql (native-port d) (port socket))))))
+            (check (/= (descriptor l) (descriptor c)))
+            (check (/= (descriptor l) (descriptor u)))
+            (dolist (socket (list c u l))
+              (check (sock:socket-close socket))
+              (check (eq (error-kind socket (lambda () (descriptor socket)))
+                         ':bad-file-descriptor))))))
+      (when *native-functions*
+        ;; A borrowed descriptor outlives a collection, even of a socket that
+        ;; nothing else refers to. Its finalizer closes that one.
+        (let ((expected nil))
+          (sock:with-socket-descriptor (d (let ((socket (listener)))
+                                            (setq expected (port socket))
+                                            socket))
+            (miser-ext:gc :full t)
+            (check (eql (native-port d) expected))))
+        ;; Closed by another thread within nested borrows: the descriptor stays
+        ;; until the last of them ends.
+        (sock:with-socket (socket (listener))
+          (let ((expected (port socket))
+                (kept nil))
+            (sock:with-socket-descriptor (outer socket)
+              (setq kept outer)
+              (sock:with-socket-descriptor (inner socket)
+                (check (eql inner outer))
+                (th:join-thread (th:make-thread (lambda () (sock:socket-close socket))))
+                (check (not (sock:socket-open-p socket)))
+                (check (eql (native-port inner) expected)))
+              (check (eql (native-port outer) expected))
+              (check (eq (error-kind socket (lambda () (descriptor socket)))
+                         ':bad-file-descriptor)))
+            (check (null (native-port kept)))))
+        ;; A nonlocal exit ends a borrow.
+        (sock:with-socket (socket (listener))
+          (let ((expected (port socket))
+                (kept nil))
+            (catch 'out
+              (sock:with-socket-descriptor (d socket)
+                (setq kept d)
+                (throw 'out nil)))
+            (check (sock:socket-open-p socket))
+            (check (eql (native-port kept) expected))
+            (catch 'out
+              (sock:with-socket-descriptor (d socket)
+                (sock:socket-close socket)
+                (check (eql (native-port d) expected))
+                (throw 'out nil)))
+            (check (null (native-port kept)))))
+        ;; Detaching leaves the descriptor open and makes the socket and its
+        ;; copies closed. Neither closing them nor collecting them touches the
+        ;; descriptor, which the test then closes as its owner.
+        (sock:with-socket (l (listener))
+          (dolist (make (list #'listener
+                              (lambda ()
+                                (sock:tcp-connect \"127.0.0.1\" (port l) :element-type nil))
+                              (lambda () (sock:udp-open :local-host \"127.0.0.1\"))))
+            (let* ((socket (funcall make))
+                   (copy (copy-structure socket))
+                   (expected (port socket))
+                   (d (descriptor socket))
+                   (owned nil))
+              (unwind-protect
+                   (progn
+                     (check (eql d (sock:detach-socket-descriptor socket)))
+                     (setq owned t)
+                     (check (not (sock:socket-open-p socket)))
+                     (check (not (sock:socket-open-p copy)))
+                     (check (eq (error-kind copy (lambda () (descriptor copy)))
+                                ':bad-file-descriptor))
+                     (check (eq (error-kind copy (lambda () (sock:detach-socket-descriptor copy)))
+                                ':bad-file-descriptor))
+                     (check (null (sock:socket-close socket)))
+                     (check (null (sock:socket-close copy)))
+                     (setq socket nil copy nil)
+                     (miser-ext:gc :full t)
+                     (check (eql (native-port d) expected))
+                     (setq owned nil)
+                     (check (zerop (native-close d)))
+                     (check (null (native-port d))))
+                (cond (owned (native-close d))
+                      (socket (sock:socket-close socket)))))))
+        ;; Once its owner has closed a detached descriptor, new sockets can get
+        ;; its number; the detached socket has nothing to do with them.
+        (sock:with-socket (old (listener))
+          (let ((d (sock:detach-socket-descriptor old))
+                (new '()))
+            (check (zerop (native-close d)))
+            (unwind-protect
+                 (progn
+                   (dotimes (i 4)
+                     (push (listener) new))
+                   (when (member ':unix *features*)
+                     (check (member d (mapcar #'descriptor new))))
+                   (check (null (sock:socket-close old)))
+                   (setq old nil)
+                   (miser-ext:gc :full t)
+                   (dolist (socket new)
+                     (check (eql (native-port (descriptor socket)) (port socket)))))
+              (dolist (socket new)
+                (sock:socket-close socket)))))
+        ;; An interrupt that unwinds a detachment does so before the transfer,
+        ;; and the socket is open and keeps the descriptor, or after the caller
+        ;; has the descriptor: it is never left with neither.
+        (let* ((lost 0)
+               (done nil)
+               (stop nil)
+               (pending nil)
+               (native *native-functions*)
+               (worker
+                 (th:make-thread
+                  (lambda ()
+                    (unwind-protect
+                         (dotimes (i 200)
+                           (when stop
+                             (return))
+                           (sock:with-socket (socket (listener))
+                             (let ((*native-functions* native)
+                                   (expected (port socket))
+                                   (before (descriptor socket))
+                                   (d nil))
+                               (catch 'stop
+                                 (let ((*detaching* t))
+                                   (setq d (sock:detach-socket-descriptor socket))))
+                               (unless (cond ((sock:socket-open-p socket)
+                                              (and (null d)
+                                                   (eql (native-port before) expected)
+                                                   (sock:socket-close socket)
+                                                   (null (native-port before))))
+                                             (t
+                                              (let ((ok (and (eql d before)
+                                                             (eql (native-port before) expected))))
+                                                (and (zerop (native-close before)) ok))))
+                                 (setq lost (+ lost 1))))))
+                      (setq done t))))))
+          (unwind-protect
+               (loop
+                 (when done
+                   (return))
+                 ;; One interrupt at a time, so that their handlers do not nest.
+                 (cond (pending
+                        (th:thread-yield))
+                       (t
+                        (setq pending t)
+                        (ignore-errors
+                         (th:interrupt-thread worker (lambda ()
+                                                       (setq pending nil)
+                                                       (when *detaching*
+                                                         (throw 'stop nil))))))))
+            (setq stop t)
+            (th:join-thread worker))
+          (check (zerop lost))))
+      ;; A socket with an attached stream, with an operation in progress, or
+      ;; closed is not detached, and stays as it was.
+      (sock:with-socket (l (listener))
+        (sock:with-socket (c (sock:tcp-connect \"127.0.0.1\" (port l)))
+          (check (eq (error-kind c (lambda () (sock:detach-socket-descriptor c)))
+                     ':invalid-argument))
+          (check (sock:socket-open-p c))
+          (check (open-stream-p (sock:socket-stream c)))
+          (sock:with-socket-descriptor (d l)
+            (check (eq (error-kind l (lambda () (sock:detach-socket-descriptor l)))
+                       ':invalid-argument))
+            (check (eql d (descriptor l))))
+          (check (sock:socket-open-p l))
+          (sock:with-socket (accepted (sock:tcp-accept l))
+            (check (sock:socket-open-p accepted)))
+          (check (sock:socket-close c)))
+        (check (sock:socket-close l))
+        (check (eq (error-kind l (lambda () (sock:detach-socket-descriptor l)))
+                   ':bad-file-descriptor))
+        (check (null (sock:socket-close l))))))
+
+  (call-with-native-functions #'socket-descriptor-checks)"
+                      :threads t))
 
 (deftest tcp-ipv6-loopback
   (%eval-socket-forms "

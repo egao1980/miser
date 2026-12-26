@@ -87,18 +87,36 @@ contagion; rational quotients and their rounding are exact."))
       (setq result (if (or (eql x 0) (eql result 0)) 0
                       (rep:i-abs (rep:i* (rep:i-divide result (rep:i-gcd result x)) x)))))))
 
+(defun %isqrt-estimate (n bits)
+  "Return an integer differing from the square root of positive N by less than one.
+BITS is the bit length of the floor of the root."
+  (cond ((prim:%typep n ':fixnum)
+         (let ((x (ash 1 bits)))
+           (loop
+             (let ((next (ash (+ x (prim:%quotient n x)) -1)))
+               (when (>= next x)
+                 (return x))
+               (setq x next)))))
+        (t
+         ;; The high root X, shifted up K bits, misses by less than 2^K.
+         ;; Since X >= 2^(K-1), one Newton step misses by less than one
+         ;; before rounding down. Shift the dividend instead of the divisor.
+         (let* ((k (ash bits -1))
+                (x (%isqrt-estimate (rep:i-ash n (* -2 k)) (- bits k))))
+           (rep:i+ (rep:i-ash x (1- k))
+                   (rep:i-divide (rep:i-ash n (- (1+ k))) x))))))
+
 (defun isqrt (integer)
   "Return the floor of the square root of the nonnegative INTEGER."
   (rep:check-integer integer)
   (when (minusp integer)
     (error 'type-error :datum integer :expected-type '(integer 0 *)))
-  (cond ((< integer 2) integer)
-        (t (let ((x (rep:i-ash 1 (rep:i-ash (rep:i+ (integer-length integer) 1) -1))))
-             (loop
-               (let ((next (rep:i-ash (rep:i+ x (rep:i-divide integer x)) -1)))
-                 (when (not (eql (rep:i-compare next x) -1))
-                   (return x))
-                 (setq x next)))))))
+  (cond ((eql integer 0) 0)
+        (t (let ((x (%isqrt-estimate integer (ash (1+ (integer-length integer)) -1))))
+             (if (and (not (prim:%typep integer ':fixnum))
+                      (eql (rep:i-compare (rep:i* x x) integer) 1))
+                 (1- x)
+                 x)))))
 
 (defun integer-decode-float (float)
   "Return FLOAT's integer significand, binary exponent, and sign.

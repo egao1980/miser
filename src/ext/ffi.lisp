@@ -1,10 +1,11 @@
 (defpackage #:miser-internal/ext/ffi
   (:use #:cl)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives))
-  (:import-from #:miser-internal/kernel/widetags #:+widetag-foreign-pointer+)
+  (:import-from #:miser-internal/kernel/widetags
+                #:+widetag-foreign-pointer+ #:+widetag-bit-vector+ #:+widetag-double-float-vector+)
   (:import-from #:miser-internal/kernel/traps #:set-trap-handler)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
-  (:import-from #:miser-internal/kernel/system #:*system-init-functions*)
+  (:import-from #:miser-internal/kernel/system #:*platform-features* #:*system-init-functions*)
   (:import-from #:miser-sys #:native-namestring)
   (:import-from #:miser-ext #:simple-storage-condition)
   (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock)
@@ -31,6 +32,7 @@
                 #:foreign-alloc
                 #:foreign-free
                 #:foreign-ref
+                #:vector-data-pointer
                 #:with-vector-data-pointer
                 #:foreign-library
                 #:foreign-library-p
@@ -50,9 +52,8 @@
                 #:foreign-callbacks-supported-p)
   (:documentation
    "Implementation of MISER-FFI: foreign conditions and trap handlers, fixed-width
-and runtime C type resolution, foreign pointers and memory access, vector
-pinning, shared library management, foreign calls, per-thread OS error capture,
-and C callbacks."))
+and runtime C type resolution, foreign pointers and memory access, shared
+library management, foreign calls, per-thread OS error capture, and C callbacks."))
 
 (in-package #:miser-internal/ext/ffi)
 
@@ -85,6 +86,8 @@ and C callbacks."))
 (defvar *type-alignments* nil "Alignment in bytes by VM foreign type code.")
 
 (defvar *ffi-caps* 0 "Cached VM FFI capability bitmask from FFI-INFO.")
+(defvar *symbol-search-order* nil
+  "Where to look for symbols first, or NIL without a dynamic loader.")
 (defvar *long-bytes* 8 "Cached sizeof(long) on the running VM.")
 (defvar *wchar-bytes* 4 "Cached sizeof(wchar_t) on the running VM.")
 (defvar *char-signed-p* t "True if C char is signed on the running VM.")
@@ -97,6 +100,10 @@ and C callbacks."))
          (int64 (if (logtest caps +cap-align-int64-4+) 4 8))
          (double (if (logtest caps +cap-align-double-4+) 4 8)))
     (setq *ffi-caps* caps
+          *symbol-search-order* (when (member ':miser-ffi-libraries *platform-features*)
+                                  (if (member ':win32 *platform-features*)
+                                      ':libraries-first
+                                      ':process-first))
           *type-sizes* (vector 1 1 2 2 4 4 8 8 4 8 pointer 0)
           *type-alignments* (vector 1 1 2 2 4 4 int64 int64 4 double pointer 0)
           *long-bytes* (svref info 1)
@@ -298,7 +305,7 @@ descriptors for (:STRUCT ...)."
                    (ldb (byte (* 8 (foreign-type-size ':pointer)) 0)
                         (+ (prim:%primitive 'foreign-pointer-address pointer) offset))))
 
-;;;; Foreign memory and pinning
+;;;; Foreign memory and vector data
 
 (defun foreign-alloc (bytes)
   "Allocate BYTES bytes of foreign memory and return a foreign pointer to it.
@@ -328,14 +335,27 @@ Signal SIMPLE-STORAGE-CONDITION if allocation fails."
   "Write VALUE as foreign TYPE at OFFSET bytes from POINTER, and return VALUE."
   (prim:%primitive 'foreign-set pointer offset (%resolve-type type nil) value))
 
+(defun vector-data-pointer (vector)
+  "Return a foreign pointer to the data of VECTOR, a simple one-dimensional
+array specialized for bits, integers, or floats. The address stays valid
+across garbage collections as long as VECTOR remains reachable. The pointer
+does not keep VECTOR alive. Do not pass it to FOREIGN-FREE."
+  (unless (<= +widetag-bit-vector+ (prim:%type-code vector) +widetag-double-float-vector+)
+    (error 'type-error :datum vector
+                       :expected-type '(and (simple-array * (*))
+                                            (not (or simple-vector string (vector nil))))))
+  (prim:%primitive 'vector-data-pointer vector))
+
 (defun %keep-live (object)
   (declare (ignore object))
   nil)
 
 (defmacro with-vector-data-pointer ((var vector) &body body)
-  "Pin VECTOR, a specialized vector or string, bind VAR to a foreign pointer to
-its elements or NUL-terminated UTF-8 bytes, and evaluate BODY. VECTOR stays
-reachable across BODY."
+  "Bind VAR to a foreign pointer to VECTOR's data and keep VECTOR alive
+while evaluating BODY. Use the pointer only within the dynamic extent of BODY.
+In addition to the vectors accepted by VECTOR-DATA-POINTER, VECTOR may be a
+simple string. In that case VAR points to its NUL-terminated UTF-8 bytes.
+Do not modify the string or its bytes during BODY."
   (let ((holder (gensym "VECTOR")))
     `(let ((,holder ,vector))
        (unwind-protect
@@ -458,7 +478,8 @@ current process) and return a FOREIGN-LIBRARY handle."
 not found. With LIBRARY, search only that FOREIGN-LIBRARY. Otherwise search
 named libraries most recently opened first, and the process before them on
 POSIX or after them on Windows. The Windows process handle also searches
-Kernel32 and the system Universal CRT."
+Kernel32 and the system Universal CRT. Without LIBRARY, the VM supplies
+memcpy, memmove, and memset if the search fails or there is no dynamic loader."
   (unless (stringp name)
     (error 'type-error :datum name :expected-type 'string))
   (let ((simple (ensure-simple-string name)))
@@ -470,10 +491,11 @@ Kernel32 and the system Universal CRT."
                (error 'foreign-library-error :path (%foreign-library-path library)
                                              :message "library is closed"))
              (prim:%primitive 'foreign-library-symbol (%foreign-library-handle library) simple)))
-          ((member ':win32 *features*)
-           (or (%named-library-symbol simple) (%process-symbol simple)))
           (t
-           (or (%process-symbol simple) (%named-library-symbol simple))))))
+           (or (case *symbol-search-order*
+                 (:process-first (or (%process-symbol simple) (%named-library-symbol simple)))
+                 (:libraries-first (or (%named-library-symbol simple) (%process-symbol simple))))
+               (prim:%primitive 'foreign-library-symbol nil simple))))))
 
 ;;;; Signatures, calls, errors, and callbacks
 

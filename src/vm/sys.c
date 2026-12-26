@@ -80,7 +80,8 @@ static const char *signature(unsigned prim)
     case MISER_PRIM_OS_ERROR_MESSAGE:
     case MISER_PRIM_OS_SOCKET_ERROR_KIND:
     case MISER_PRIM_OS_LOCAL_TIME_ZONE:
-    case MISER_PRIM_OS_NATIVE_HANDLE:
+    case MISER_PRIM_OS_SOCKET_DESCRIPTOR:
+    case MISER_PRIM_OS_DETACH_SOCKET:
         return "f";
     case MISER_PRIM_OS_UNIVERSAL_TIME:
     case MISER_PRIM_OS_UNIX_TIME_MICROSECONDS:
@@ -134,6 +135,20 @@ static long small(value v)
 {
     return is_fixnum(v) && v >= make_fixnum(0) && v <= make_fixnum(INT32_MAX)
                ? (long)fixnum_value(v) : -1;
+}
+
+/* Forget the deadlines of reads from fd that the thread would resume: fd is
+ * closed or detached, or its receive timeout changes. */
+static void forget_read_deadlines(struct thread *th, long fd)
+{
+    unsigned kept = 0, i;
+
+    for (i = 0; i < th->nread_deadlines; i++) {
+        if (th->read_deadlines[i].fd != fd) {
+            th->read_deadlines[kept++] = th->read_deadlines[i];
+        }
+    }
+    th->nread_deadlines = kept;
 }
 
 /* The result is a new string of s. */
@@ -713,14 +728,8 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
         break;
     case MISER_PRIM_OS_CLOSE: {
         long fd = small(args[0]);
-        unsigned kept = 0, i;
 
-        for (i = 0; i < th->nread_deadlines; i++) {
-            if (th->read_deadlines[i].fd != fd) {
-                th->read_deadlines[kept++] = th->read_deadlines[i];
-            }
-        }
-        th->nread_deadlines = kept;
+        forget_read_deadlines(th, fd);
         *result = make_fixnum(os_close(fd));
         break;
     }
@@ -983,15 +992,7 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
             *result = make_fixnum(os_socket_option(small(args[0]), (int)n, args[2] != vm.nil));
         } else if (n >= MISER_SOCKET_RECEIVE_TIMEOUT && n <= MISER_SOCKET_SEND_BUFFER) {
             if (n == MISER_SOCKET_RECEIVE_TIMEOUT) {
-                long fd = small(args[0]);
-                unsigned kept = 0, i;
-
-                for (i = 0; i < th->nread_deadlines; i++) {
-                    if (th->read_deadlines[i].fd != fd) {
-                        th->read_deadlines[kept++] = th->read_deadlines[i];
-                    }
-                }
-                th->nread_deadlines = kept;
+                forget_read_deadlines(th, small(args[0]));
             }
             if (args[2] == vm.nil &&
                 (n == MISER_SOCKET_RECEIVE_TIMEOUT || n == MISER_SOCKET_SEND_TIMEOUT)) {
@@ -1024,9 +1025,32 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_OS_SOCKET_ERROR_KIND:
         *result = make_fixnum(os_socket_error_kind((long)fixnum_value(args[0])));
         break;
-    case MISER_PRIM_OS_NATIVE_HANDLE:
-        *result = make_fixnum(os_native_handle(small(args[0])));
+    case MISER_PRIM_OS_SOCKET_DESCRIPTOR:
+    case MISER_PRIM_OS_DETACH_SOCKET: {
+        long fd = small(args[0]);
+        uintptr_t native = 0;
+
+        code = os_socket_descriptor(fd, &native);
+
+        /* Make the integer first, so that nothing can fail once the VM
+         * has given the descriptor up. */
+        if (code == 0) {
+            status = integer_from_u64(th, native, result);
+            if (status != PRIM_OK) {
+                break;
+            }
+            if (prim == MISER_PRIM_OS_DETACH_SOCKET) {
+                code = os_socket_detach(fd, native);
+                if (code == 0) {
+                    forget_read_deadlines(th, fd);
+                }
+            }
+        }
+        if (code < 0) {
+            *result = make_fixnum(code);
+        }
         break;
+    }
     case MISER_PRIM_OS_LOCAL_TIME_ZONE: {
         int64_t west = 0;
         int dst = 0;

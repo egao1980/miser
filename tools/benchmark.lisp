@@ -43,6 +43,12 @@ Times are microseconds; the work counts are identical on both Lisps."))
       (setq x (* (+ x 0.25d0) 0.5d0)))
     x))
 
+(defun %double-sum (vector)
+  (declare (type (simple-array double-float (*)) vector))
+  (let ((sum 0d0))
+    (dotimes (i (length vector) sum)
+      (incf sum (aref vector i)))))
+
 (defun %measure (name function iterations expected)
   (let ((result (funcall function)))
     (unless (eql result expected)
@@ -73,6 +79,8 @@ Times are microseconds; the work counts are identical on both Lisps."))
 (%measure "consing" (lambda () (%consing 10000)) 50 49995000)
 (%measure "strings" (lambda () (%strings 10000)) 20 60000)
 (%measure "floats" (lambda () (%floats 1000000)) 1 0.25d0)
+(let ((vector (make-array 100000 :element-type 'double-float :initial-element 0.25d0)))
+  (%measure "double-vector" (lambda () (%double-sum vector)) 50 25000d0))
 
 (cond
   ((and (macro-function 'defgeneric) (macro-function 'defmethod))

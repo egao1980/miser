@@ -24,6 +24,11 @@ generic arithmetic and comparison handlers (src/numbers/arithmetic.lisp)."))
                (let ((name (symbol-name (first entry))))
                  (cond ((string= name "STRUCTURE") 'structure-object)
                        ((string= name "U8-VECTOR") '(simple-array (unsigned-byte 8) (*)))
+                       ((string= name "U8") '(unsigned-byte 8))
+                       ((string= name "U16") '(unsigned-byte 16))
+                       ((string= name "U32") '(unsigned-byte 32))
+                       ((string= name "U64") '(unsigned-byte 64))
+                       ((string= name "S64") '(signed-byte 64))
                        ;; The objects with a header, but for boxed double-floats,
                        ;; which no type tells from immediate ones.
                        ((string= name "HEADERED")

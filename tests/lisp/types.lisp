@@ -304,7 +304,29 @@
       (check (%check-sub 'fixnum (find-class 'integer) t t))
       (check (%check-sub (find-class 'integer) (find-class 'rational) t t)))))
 
+(deftest classes-of-streams
+  (dolist (name '(stream file-stream string-stream synonym-stream broadcast-stream
+                  concatenated-stream two-way-stream echo-stream))
+    (let* ((class (find-class name))
+           (proto (miser-mop:class-prototype class)))
+      (check (eq (class-of class) (find-class 'built-in-class)))
+      (check (subtypep name 'stream))
+      (check (not (subtypep name 'structure-object)))
+      (check (typep proto name))))
+  (check (not (open-stream-p (miser-mop:class-prototype (find-class 'file-stream)))))
+  (check (typep (miser-mop:class-prototype (find-class 'logical-pathname)) 'logical-pathname))
+  (check (typep (miser-mop:class-prototype (find-class 'restart)) 'restart))
+  (dolist (s (list (make-string-input-stream "") (make-string-output-stream)))
+    (let ((class (class-of s)))
+      (check (eq (class-of (miser-mop:class-prototype class)) class))))
+  (check (typep (class-of *terminal-io*) 'built-in-class)))
+
 (deftest type-of-and-upgrading
+  (dolist (integer (list 0 1 2 most-positive-fixnum (1+ most-positive-fixnum) (expt 2 100)))
+    (check (typep integer (type-of integer)))
+    (check (subtypep (type-of integer) 'unsigned-byte)))
+  (check (eq (type-of (1+ most-positive-fixnum)) (type-of (expt 2 100))))
+  (check (eq (type-of (1- most-negative-fixnum)) 'bignum))
   (dolist (obj (list 0 1 42 -5 (1+ most-positive-fixnum) 3/4 1.0f0 2.0d0
                      #c(1 2) #c(1.0f0 2.0f0) #c(1.0d0 2.0d0)
                      #\a 'nil 't ':kw 'sym '(1 . 2)
@@ -399,7 +421,10 @@
 (deftest open-coded-typep-agrees-with-typep
   ;; Each type is compiled into a test, which the compiler macro of TYPEP
   ;; open-codes as far as it can, and must agree with TYPEP of the type as data.
-  (let ((objects (list 0 1 -1 100 101 most-positive-fixnum (expt 2 64) (- (expt 2 64)) 1/2
+  (let ((objects (list 0 1 -1 100 101 255 256 65535 65536 #xffffffff #x100000000
+                       most-positive-fixnum #x7fffffffffffffff #x8000000000000000
+                       #x-8000000000000000 #x-8000000000000001 #xffffffffffffffff
+                       (expt 2 64) (- (expt 2 64)) 1/2
                        1.5f0 1.5d0 #c(1 2) #c(1.0f0 2.0f0) #c(1.0d0 2.0d0) #\a nil t ':key 'foo
                        "abc" (make-array 3 :element-type 'character :adjustable t
                                            :initial-element #\a)
@@ -410,7 +435,8 @@
                        (make-condition 'type-test-condition)
                        (make-type-test-parent) (make-type-test-child) (make-%condition)))
         (types '(t nil fixnum bit (integer 0 100) (integer (0) (100)) (integer * 0)
-                 (integer 0 *) (unsigned-byte 64) (signed-byte 8) (mod 3) integer bignum
+                 (integer 0 *) (unsigned-byte 8) (unsigned-byte 16) (unsigned-byte 32)
+                 (unsigned-byte 64) (signed-byte 8) (signed-byte 64) (mod 3) integer bignum
                  ratio rational float real number complex character base-char symbol
                  keyword boolean null list cons atom sequence string simple-string vector
                  simple-vector (simple-vector 2) array (simple-array (unsigned-byte 8) (*))
@@ -442,6 +468,57 @@
   (check (eq (ecase t (t 'yes)) 'yes))
   (let ((place 1))
     (check (%signals-p 'type-error (lambda () (ccase place (otherwise nil)))))))
+
+(deftest case-symbols
+  ;; Keys with the same name have the same hash, not necessarily the same arm.
+  (let ((calls 0))
+    (flet ((select (x)
+             (ecase (progn (incf calls) x)
+               ((a b c) (values 'first x))
+               ((:a :b c) (values 'second x))
+               ((nil) 'empty)
+               (t 'true)
+               (otherwise 'other))))
+      (check (equal (multiple-value-list (select 'c)) '(first c)))
+      (check (equal (multiple-value-list (select ':a)) '(second :a)))
+      (check (eq (select nil) 'empty))
+      (check (eq (select t) 'true))
+      (check (eq (select 'otherwise) 'other))
+      (let ((key (make-symbol "A")))
+        (check (handler-case (progn (select key) nil)
+                 (type-error (e)
+                   (and (eq key (type-error-datum e))
+                        (type= (type-error-expected-type e)
+                               '(member a b c :a :b nil t otherwise)))))))
+      (check (= calls 6))))
+  (let* ((keys (loop :repeat 257 :collect (gensym)))
+         (fn (compile nil `(lambda (x)
+                             (case x
+                               ,@(loop :for k :in keys :for i :from 0 :collect (list k i)))))))
+    (check (eql 256 (funcall fn (car (last keys)))))
+    (check (null (funcall fn (make-symbol (symbol-name (first keys))))))))
+
+(deftest case-ranges
+  (flet ((select (x)
+           (case x
+             ((-3 -1 1) 'odd)
+             ((0 1 2) 'other)
+             (3 (values))
+             (otherwise 'miss))))
+    (check (eq (select 1) 'odd))
+    (check (eq (select 0) 'other))
+    (check (null (multiple-value-list (select 3))))
+    (dolist (x (list -4 -2 4 1d0 #\A (ash 1 80) most-negative-fixnum most-positive-fixnum))
+      (check (eq (select x) 'miss))))
+  (let ((fn (compile nil `(lambda (x)
+                            (case x
+                              ,@(loop :for i :below 48 :collect (list (code-char (+ #x3b1 i)) i)))))))
+    (dotimes (i 1024)
+      (let ((offset (mod i 48)))
+        (check (eql (funcall fn (code-char (+ #x3b1 offset))) offset))))
+    (check (null (funcall fn #x3b1)))
+    (check (null (funcall fn (code-char #x3b0))))
+    (check (null (funcall fn (code-char (+ #x3b1 48)))))))
 
 (deftest float-bound-projection-and-adjacency
   (multiple-value-bind (s c) (subtypep '(eql 1.0f0) '(real 16777217/16777216 *))

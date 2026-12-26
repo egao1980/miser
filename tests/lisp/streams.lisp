@@ -97,6 +97,65 @@
     (check (string= (%string 98 233) (read-line in))))
   (delete-file *file*))
 
+(defun %text-lines (text)
+  "Return a list of the values of READ-LINE for each line of TEXT."
+  (let ((lines '())
+        (start 0))
+    (loop
+      (when (= start (length text))
+        (return (nreverse lines)))
+      (let ((end (position #\Newline text :start start)))
+        (push (list (subseq text start end) (null end)) lines)
+        (setq start (cond (end (+ end 1)) (t (length text))))))))
+
+(defun %file-lines (format)
+  "Return a list of the values of READ-LINE for each line of the file in FORMAT."
+  (with-open-file (in *file* :external-format format)
+    (loop :for values := (multiple-value-list (read-line in nil))
+          :while (first values)
+          :collect values)))
+
+(deftest lines-across-buffers
+  ;; The stream's buffer holds 4096 bytes. Move newlines, returns that are not
+  ;; part of one, and characters of every size across its end.
+  (let ((unicode (%string 233 13 8364 10 120 10 10 13 #x1F600 10 #xD800 13))
+        (latin (%string 233 13 255 10 120 10 10 13 233 10 128 13)))
+    (dolist (case (list (list ':utf-8 unicode)
+                        (list '(:utf-8 :newline :crlf) unicode)
+                        (list ':utf-16le unicode)
+                        (list ':latin-1 latin)
+                        (list '(:latin-1 :newline :crlf) latin)))
+      (destructuring-bind (format end) case
+        (dolist (count (cons 10000 (loop :for i :from 4066 :to 4096 :collect i)))
+          (let ((text (concatenate 'string (make-string count :initial-element #\a) end)))
+            (%encode text format)
+            (check (equal (%file-lines format) (%text-lines text))))))))
+  ;; The position and the characters read singly agree with the lines.
+  (%encode (concatenate 'string (make-string 4094 :initial-element #\a) (%string 8364 10 233 98 10))
+           ':utf-8)
+  (with-open-file (in *file*)
+    (unread-char (read-char in) in)
+    (check (= (length (read-line in)) 4095))
+    (check (= (file-position in) 4098))
+    (check (char= (read-char in) (code-char 233)))
+    (check (string= (read-line in) "b"))
+    (check (equal (multiple-value-list (read-line in nil 'end)) '(end t))))
+  (delete-file *file*))
+
+(deftest malformed-lines
+  (let ((bytes '(97 #xC3 98 #xED #xA0 #x80 99 #xE2 #x82 10 100 #xF0 10)))
+    (check (string= (%decode bytes '(:utf-8 :replacement "<>"))
+                    (format nil "a<>b~Cc<>~%d<>~%" (code-char #xD800))))
+    (check (equal (%file-lines '(:utf-8 :replacement "<>"))
+                  (list (list (format nil "a<>b~Cc<>" (code-char #xD800)) nil) '("d<>" nil))))
+    (check (equal (%file-lines '(:ascii :replacement #\?)) '(("a?b???c??" nil) ("d?" nil))))
+    (with-open-file (in *file*)
+      (check (handler-case (read-line in)
+               (stream-decoding-error (condition)
+                 (equalp (stream-decoding-error-octets condition) #(#xC3)))))
+      (check (char= (read-char in) #\b))))
+  (delete-file *file*))
+
 (deftest external-format-queries
   (with-open-file (out *file* :direction :output :if-exists :supersede
                               :external-format '(:latin1 :replacement #\? :newline :crlf))
@@ -140,7 +199,8 @@
     (check (equal (list (file-length empty) (file-position empty) (file-string-length empty "abc")
                         (stream-external-format empty) (stream-element-type empty)
                         (output-stream-p empty) (input-stream-p empty))
-                  '(0 0 1 :default t t nil))))
+                  '(0 0 1 :default t t nil)))
+    (check (null (fresh-line empty))))
   (let* ((out (make-string-output-stream))
          (broadcast (make-broadcast-stream out)))
     (write-string "abc" broadcast)
@@ -153,6 +213,18 @@
                         (length (concatenated-stream-streams concatenated)))
                   '(#\a #\b 2 #\c 1))))
   (check (eq (read-char (make-concatenated-stream) nil ':eof) ':eof))
+  (check (null (listen (make-concatenated-stream))))
+  (let ((concatenated (make-concatenated-stream
+                       (make-string-input-stream "")
+                       (make-concatenated-stream (make-string-input-stream ""))
+                       (make-string-input-stream "a")
+                       (make-string-input-stream ""))))
+    (check (listen concatenated))
+    (check (char= (read-char concatenated) #\a))
+    (check (null (listen concatenated))))
+  (with-open-file (out *file* :direction :output :if-exists :supersede))
+  (with-open-file (in *file*)
+    (check (listen (make-concatenated-stream in (make-string-input-stream "a")))))
   (check (handler-case (progn (make-two-way-stream (make-string-output-stream) *standard-output*) nil)
            (type-error () t)))
   (check (handler-case (progn (make-broadcast-stream (make-string-input-stream "")) nil)
@@ -228,11 +300,11 @@
          (loopback (%bytes '(127 0 0 1))))
     (%primitive 'os-bind listener loopback 0)
     (%primitive 'os-listen listener 1)
-    (let ((client (%primitive 'os-socket 4 nil)))
-      (%primitive 'os-connect client loopback
+    (let ((client-fd (%primitive 'os-socket 4 nil)))
+      (%primitive 'os-connect client-fd loopback
                   (svref (%primitive 'os-socket-address listener nil) 1))
       (let ((server (make-fd-stream (%primitive 'os-accept listener) :direction :io))
-            (client (make-fd-stream client :direction :io)))
+            (client (make-fd-stream client-fd :direction :io)))
         (write-string (format nil "one~%two~%") server)
         (finish-output server)
         (check (string= (read-line client) "one"))
@@ -245,8 +317,22 @@
         (finish-output client)
         (check (string= (read-line client) "two"))
         (check (string= (read-line server) "reply"))
+        ;; LISTEN on a concatenated stream must not skip a waiting component,
+        ;; and must advance once that component reaches EOF.
+        (let ((concatenated (make-concatenated-stream client (make-string-input-stream "a"))))
+          (check (null (listen concatenated)))
+          (write-char #\x server)
+          (finish-output server)
+          (%primitive 'os-poll (vector client-fd) 1000000)
+          (check (listen concatenated))
+          (check (char= (read-char concatenated) #\x))
+          (check (null (listen concatenated)))
+          (close server)
+          (%primitive 'os-poll (vector client-fd) 1000000)
+          (check (listen concatenated))
+          (check (char= (read-char concatenated) #\a))
+          (check (null (listen concatenated))))
         (close client)
-        (close server)
         (%primitive 'os-close listener)))))
 
 (deftest string-stream-states
@@ -416,6 +502,15 @@
            (error () t)))
   (check (handler-case (progn (read-char 42) nil)
            (type-error () t)))
+  ;; A package is a structure like most streams, and a class an instance like Gray streams.
+  (dolist (object (list 42 (find-package '#:cl) (find-class 'list-input)))
+    (dolist (function (list 'read-byte (lambda (stream) (write-byte 0 stream)) 'clear-input
+                            'clear-output 'finish-output 'force-output 'fresh-line 'listen
+                            'file-position 'stream-column
+                            (lambda (stream) (read-sequence \"\" stream))
+                            (lambda (stream) (write-sequence #() stream))))
+      (check (eq object (handler-case (progn (funcall function object) nil)
+                          (type-error (condition) (type-error-datum condition)))))))
   (check (char= (read-char (make-instance 'callable-input :characters (list #\\z))) #\\z))
   (check (close in))
   (check (not (open-stream-p in))))

@@ -1,20 +1,22 @@
 (defpackage #:miser-internal/clos/classes
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
+  (:import-from #:miser-ext #:defglobal)
   (:import-from #:miser-internal/clos/syntax #:clos-program-error #:note-class #:set-class-source)
-  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%set-object-source)
+  (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
   (:local-nicknames (#:mop #:miser-mop))
   (:export #:bootstrap-classes #:standard-cpl #:effective-slot #:effective-slots #:assign-slot-locations
            #:effective-defaults #:finalize-class #:obsolete-class #:ensure-class-definition #:initialize-class
            #:canonical-class-args #:empty-class #:condition-class #:set-class-source
            #:new-slot #:initialize-slot #:refresh-slot-flags #:*slot-overrides*
-           #:*accessor-installer*)
+           #:*accessor-installer* #:*accessor-prechecker*)
   (:documentation "Class finalization, shared slot ownership and the initial class graph."))
 
 (in-package #:miser-internal/clos/classes)
 
-(defvar *slot-overrides* nil
+(defglobal *slot-overrides* nil
   "First-argument class specializers (or EQL specializers) overriding slot access.")
-(defvar *accessor-installer* nil "Installs or removes the methods requested by DEFCLASS.")
+(defglobal *accessor-installer* nil "Installs or removes the methods requested by DEFCLASS.")
+(defglobal *accessor-prechecker* nil "Checks DEFCLASS accessor targets before taking *CLOS-LOCK*.")
 
 (defun %ancestry (class)
   (let ((pending (list class)) (seen nil))
@@ -140,28 +142,43 @@
 (defun %set-precedence-list (class cpl)
   ;; COMPUTE-SLOTS can call TYPEP before the new wrapper is installed.
   (setf (c-cpl class) cpl)
-  (incf *constructor-epoch*))
+  (next-constructor-epoch)
+  (flush-constructor-caches))
 
 (defun finalize-class (class)
   "Finalize CLASS. Old wrappers retain just enough information for lazy migration."
-  (dolist (super (c-supers class))
-    (unless (c-cpl super) (mop:finalize-inheritance super)))
-  (%set-precedence-list class (if *booting* (standard-cpl class)
-                                 (mop:compute-class-precedence-list class)))
-  (let* ((slots (if *booting* (assign-slot-locations class (effective-slots class))
-                    (mop:compute-slots class)))
-         (old (c-wrapper class))
-         (new (make-wrapper class slots (%size slots))))
-    (when old
-      (%primitive 'memory-barrier)
-      (setf (wrapper-successor old) new))
-    (setf (c-wrapper class) new
-          (c-defaults class) (if *booting* (effective-defaults class)
-                                 (mop:compute-default-initargs class))
-          (c-prototype class) nil)
-    (unless *booting* (setf (c-fast-slots class) (%fast-slots-p class)))
-    (incf *slot-epoch*))
-  class)
+  (dolist (anc (%ancestry class))
+    (when (instance-of-p anc 'mop:forward-referenced-class)
+      (error "Unresolved superclass ~S." (c-name anc))))
+  (with-clos-lock
+    (dolist (super (c-supers class))
+      (unless (c-cpl super) (mop:finalize-inheritance super)))
+    (let ((old-cpl (c-cpl class))
+          (done nil))
+      (unwind-protect
+           (progn
+             (%set-precedence-list class (if *booting* (standard-cpl class)
+                                             (mop:compute-class-precedence-list class)))
+             (let* ((slots (if *booting* (assign-slot-locations class (effective-slots class))
+                               (mop:compute-slots class)))
+                    (defaults (cond (*booting* (effective-defaults class))
+                                    (t (let ((*finalizing-slots*
+                                               (cons (cons class slots) *finalizing-slots*)))
+                                         (mop:compute-default-initargs class)))))
+                    (old (c-wrapper class))
+                    (new (make-wrapper class slots (%size slots))))
+               (setf (c-defaults class) defaults
+                     (c-prototype class) nil)
+               (unless *booting* (setf (c-fast-slots class) (%fast-slots-p class)))
+               (when old
+                 (setf (wrapper-successor old) new))
+               (setf (c-wrapper class) new)
+               (next-slot-epoch)
+               (when old (flush-constructor-caches))
+               (setq done t)))
+        (unless done
+          (%set-precedence-list class old-cpl))))
+    class))
 
 (defun %overrides-p (meta specializer)
   (cond ((instance-of-p specializer 'mop:eql-specializer)
@@ -175,13 +192,12 @@
 
 (defun refresh-slot-flags ()
   "Disable direct slot access whenever a metaclass may have a nonstandard method."
-  (maphash (lambda (name meta)
-             (declare (ignore name))
-             (setf (c-fast-slots meta) (%fast-slots-p meta)))
-           *classes*)
-  (incf *slot-epoch*))
+  (map-classes (lambda (name meta)
+                 (declare (ignore name))
+                 (setf (c-fast-slots meta) (%fast-slots-p meta))))
+  (flush-dispatch-caches))
 
-(defvar *kernel-graph*
+(defglobal *kernel-graph*
   '((t built-in-class)
     (standard-object standard-class t)
     (mop:metaobject standard-class standard-object)
@@ -264,7 +280,10 @@
            (error 'type-error :datum super :expected-type 'class))
          super)
         ((find-class super nil))
-        (t (setf (find-class super) (empty-class super (find-class 'mop:forward-referenced-class))))))
+        (t (with-clos-lock
+             (or (find-class super nil)
+                 (setf (find-class super)
+                       (empty-class super (find-class 'mop:forward-referenced-class))))))))
 
 (defun note-class (name)
   "Make NAME, which a DEFCLASS form of the file being compiled defines, a class for
@@ -285,6 +304,7 @@ refers to it. Return NAME."
          (let ((old (find (s-name slot) (c-direct-slots class) :key 's-name)))
            (setf (s-location slot)
                  (cond ((and old (eq (s-allocation old) ':class)) (s-location old))
+                       ((consp (s-location slot)) (s-location slot))
                        (t (list (if (s-initfunction slot) (funcall (s-initfunction slot)) *unbound*))))))))
       (otherwise
        (when (member (class-of class) (list (find-class 'standard-class)
@@ -315,9 +335,11 @@ refers to it. Return NAME."
 
 (defun obsolete-class (class)
   "Invalidate instances of CLASS and of every subclass, including multiple-inheritance descendants."
-  (flush-dispatch-caches)
-  (%refinalize class)
-  class)
+  (with-clos-lock
+    (flush-dispatch-caches)
+    (%refinalize class)
+    (flush-dispatch-caches)
+    class))
 
 (defun canonical-class-args (args)
   "Resolve named superclasses and metaclasses before calling ENSURE-CLASS-USING-CLASS."
@@ -328,34 +350,160 @@ refers to it. Return NAME."
       (setf (getf copy ':direct-superclasses) (mapcar #'%resolve-super (getf args ':direct-superclasses))))
     copy))
 
+(defun %check-proposed-cpl (name meta existing supers)
+  (let ((effective-supers
+          (or supers
+              (list (find-class (if (subclassp meta (find-class 'mop:funcallable-standard-class))
+                                    'mop:funcallable-standard-object
+                                    'standard-object))))))
+    (labels ((supers-of (c)
+               (if (and existing (eq c existing)) effective-supers (c-supers c)))
+             (ancestors (self roots)
+               (let ((pending (copy-list roots))
+                     (seen nil))
+                 (loop
+                   (unless pending (return seen))
+                   (let ((next (pop pending)))
+                     (when (eq next self)
+                       (error "Circular class graph at ~S." name))
+                     (unless (member next seen)
+                       (push next seen)
+                       (setq pending (append (supers-of next) pending)))))))
+             (check-one (self self-name root-supers)
+               (let* ((others (ancestors self root-supers))
+                      (pending (cons self others))
+                      (constraints
+                        (cons (cons self root-supers)
+                              (mapcar (lambda (c) (cons c (supers-of c))) others)))
+                      (recent nil))
+                 (loop
+                   (unless pending (return))
+                   (let* ((blocked (mapcan (lambda (order) (copy-list (cdr order))) constraints))
+                          (choices (remove-if (lambda (c) (member c blocked)) pending)))
+                     (unless choices
+                       (error "Inconsistent precedence constraints for ~S." self-name))
+                     (let ((next (block choose
+                                   (dolist (class recent (car choices))
+                                     (let ((parents (if (eq class self) root-supers (supers-of class))))
+                                       (dolist (parent parents)
+                                         (when (member parent choices)
+                                           (return-from choose parent))))))))
+                       (push next recent)
+                       (setq pending (remove next pending)
+                             constraints (mapcar (lambda (order)
+                                                   (if (eq next (car order)) (cdr order) order))
+                                                 constraints))))))))
+      (check-one (or existing ':new) name effective-supers)
+      (when existing
+        (dolist (desc (remove existing (%descendants existing)))
+          (check-one desc (c-name desc) (c-supers desc)))))))
+
+(defun %precheck-class-args (name meta existing args)
+  (let* ((supers (getf args ':direct-superclasses *unbound*))
+         (defs (getf args ':direct-slots *unbound*))
+         (names (and (not (eq defs *unbound*)) (mapcar (lambda (s) (getf s ':name)) defs))))
+    (when (and (not (eq names nil)) (/= (length names) (length (remove-duplicates names))))
+      (clos-program-error "Duplicate direct slot or superclass of ~S." name))
+    (unless (eq supers *unbound*)
+      (unless (= (length supers) (length (remove-duplicates supers)))
+        (clos-program-error "Duplicate direct slot or superclass of ~S." name))
+      (when (or (and existing (eq meta (class-of existing)))
+                (member meta (list *standard-class*
+                                   (find-class 'mop:funcallable-standard-class))))
+        (let ((sample (or (and existing (not (instance-of-p existing 'mop:forward-referenced-class))
+                               (eq meta (class-of existing))
+                               existing)
+                          (mop:class-prototype meta))))
+          (dolist (super supers)
+            (unless (or (instance-of-p super 'mop:forward-referenced-class)
+                        (mop:validate-superclass sample super))
+              (error "Invalid superclass ~S for ~S." (c-name super) name)))))
+      (%check-proposed-cpl name meta existing supers))
+    (when (and (not (eq defs *unbound*))
+               (member meta (list *standard-class* (find-class 'mop:funcallable-standard-class))))
+      (dolist (def defs)
+        (let ((alloc (getf def ':allocation ':instance)))
+          (unless (member alloc '(:instance :class))
+            (clos-program-error "Invalid slot allocation ~S." alloc)))))
+    (when (and (not (eq defs *unbound*)) *accessor-prechecker*)
+      (dolist (def defs)
+        (dolist (r (getf def ':readers))
+          (funcall *accessor-prechecker* r nil))
+        (dolist (w (getf def ':writers))
+          (funcall *accessor-prechecker* w t))))))
+
+(defun %prepare-shared-slots (existing meta args)
+  "Evaluate new :ALLOCATION :CLASS initforms outside *CLOS-LOCK*."
+  (let ((defs (getf args ':direct-slots *unbound*)))
+    (cond ((or (eq defs *unbound*) (subclassp meta (find-class 'condition-class)))
+           args)
+          (t
+           (let ((old-slots (and existing
+                                 (not (instance-of-p existing 'mop:forward-referenced-class))
+                                 (c-direct-slots existing)))
+                 (changed nil)
+                 (prepared nil))
+             (dolist (def defs)
+               (let* ((sname (getf def ':name))
+                      (old (and old-slots (find sname old-slots :key 's-name))))
+                 (cond ((and (eq (getf def ':allocation) ':class)
+                             (not (consp (getf def ':location)))
+                             (not (and old (eq (s-allocation old) ':class))))
+                        (let* ((initfn (getf def ':initfunction))
+                               (cell (list (if initfn (funcall initfn) *unbound*)))
+                               (copy (copy-list def)))
+                          (setf (getf copy ':location) cell
+                                changed t)
+                          (push copy prepared)))
+                       (t (push def prepared)))))
+             (when changed
+               (setf (getf args ':direct-slots) (nreverse prepared)))
+             args)))))
+
 (defun ensure-class-definition (existing name args)
   "Use the ordinary initialization protocol to create or reinitialize a named class."
   (when (and existing (assoc name *kernel-graph*))
     (error "Cannot redefine kernel class ~S." name))
-  (let* ((args (copy-list args))
+  (let* ((recheck (and (null existing) name (eq name *ensuring-absent-name*)))
+         (*ensuring-absent-name* nil)
+         (args (copy-list args))
          (forward (and existing (instance-of-p existing 'mop:forward-referenced-class)))
-         (meta (class-for (getf args ':metaclass
-                                (if (and existing (not forward)) (class-of existing) 'standard-class)))))
+         (explicit-meta (getf args ':metaclass *unbound*))
+         (meta (class-for (cond ((not (eq explicit-meta *unbound*)) explicit-meta)
+                                ((and existing (not forward)) (class-of existing))
+                                (t 'standard-class)))))
     (remf args ':metaclass)
     (remf args ':environment)
-    (when (and existing (not (eq meta (class-of existing))))
-      (cond (forward
-             (let ((shell (empty-class name meta)))
-               (setf (c-subs shell) (c-subs existing)
-                     (raw-wrapper existing) (raw-wrapper shell)
-                     (raw-slots existing) (raw-slots shell))))
-            (t (change-class existing meta))))
-    (let ((class (cond (existing (apply #'reinitialize-instance existing :name name args) existing)
-                       (t (apply #'make-instance meta :name name args)))))
-      (unless (or existing (c-cpl class)) (%refinalize class))
-      (setf (find-class name) class)
-      class)))
+    (%precheck-class-args name meta existing args)
+    (setq args (%prepare-shared-slots existing meta args))
+    (with-clos-lock
+      (when (and recheck (null existing))
+        (let ((found (find-class name nil)))
+          (when (and found (eq name (c-name found)))
+            (setq existing found
+                  forward (instance-of-p existing 'mop:forward-referenced-class))
+            (when (eq explicit-meta *unbound*)
+              (unless forward
+                (setq meta (class-of existing)))))))
+      (when (and existing (not (eq meta (class-of existing))))
+        (cond (forward
+               (let ((shell (empty-class name meta)))
+                 (setf (c-subs shell) (c-subs existing)
+                       (raw-wrapper existing) (raw-wrapper shell)
+                       (raw-slots existing) (raw-slots shell))))
+              (t (change-class existing meta))))
+      (let ((class (cond (existing (apply #'reinitialize-instance existing :name name args) existing)
+                         (t (apply #'make-instance meta :name name args)))))
+        (unless (or existing (c-cpl class)) (%refinalize class))
+        (setf (find-class name) class)
+        class))))
 
 (defun initialize-class (class args newp)
   "Complete SHARED-INITIALIZE of CLASS after its metaclass's ordinary slots are initialized."
   (when newp
-    (dotimes (i 13) (setf (mop:standard-instance-access class i) nil))
-    (setf (c-fast-slots class) (null *slot-overrides*)))
+    (with-clos-lock
+      (dotimes (i 13) (setf (mop:standard-instance-access class i) nil))
+      (setf (c-fast-slots class) (null *slot-overrides*))))
   (let* ((name (getf args ':name (c-name class)))
          (supers (or (getf args ':direct-superclasses (c-supers class))
                      (list (find-class (if (instance-of-p class 'mop:funcallable-standard-class)
@@ -369,26 +517,49 @@ refers to it. Return NAME."
       (unless (or (instance-of-p super 'mop:forward-referenced-class)
                   (mop:validate-superclass class super))
         (error "Invalid superclass ~S for ~S." (c-name super) name)))
-    (let ((slots (if (eq defs *unbound*) (c-direct-slots class)
-                     (mapcar (lambda (s) (%direct-slot class s)) defs)))
-          (old-supers (c-supers class)) (valid nil))
-      (setf (c-name class) name (c-supers class) supers
-            (meta-documentation class) (getf args ':documentation (meta-documentation class)))
-      (unwind-protect
-           (progn
-             (dolist (desc (%descendants class)) (standard-cpl desc))
-             (setf valid t))
-        (unless valid (setf (c-supers class) old-supers)))
-      (dolist (super old-supers) (mop:remove-direct-subclass super class))
-      (dolist (super (c-supers class)) (mop:add-direct-subclass super class))
-      (setf (c-direct-slots class) slots
-            (c-direct-defaults class) (getf args ':direct-default-initargs (c-direct-defaults class)))
-      (when *accessor-installer* (funcall *accessor-installer* class))
+    (let ((prepared-slots (and (not (eq defs *unbound*))
+                               (mapcar (lambda (s) (%direct-slot class s)) defs)))
+          (bad-cpl nil))
+      (with-clos-lock
+        (when prepared-slots
+          (dolist (slot prepared-slots)
+            (when (and (eq (s-allocation slot) ':class)
+                       (not (instance-of-p class 'condition-class)))
+              (let ((old (find (s-name slot) (c-direct-slots class) :key 's-name)))
+                (when (and old (eq (s-allocation old) ':class))
+                  (setf (s-location slot) (s-location old)))))))
+        (let ((slots (if (eq defs *unbound*) (c-direct-slots class) prepared-slots))
+              (old-name (c-name class))
+              (old-doc (meta-documentation class))
+              (old-supers (c-supers class))
+              (valid nil))
+          (setf (c-name class) name (c-supers class) supers
+                (meta-documentation class) (getf args ':documentation (meta-documentation class)))
+          (unwind-protect
+               (handler-case
+                   (progn
+                     (dolist (desc (%descendants class)) (standard-cpl desc))
+                     (setf valid t))
+                 (error (c)
+                   (setq bad-cpl c)))
+            (unless valid
+              (setf (c-name class) old-name
+                    (c-supers class) old-supers
+                    (meta-documentation class) old-doc)))
+          (when valid
+            (dolist (super old-supers) (mop:remove-direct-subclass super class))
+            (dolist (super (c-supers class)) (mop:add-direct-subclass super class))
+            (setf (c-direct-slots class) slots
+                  (c-direct-defaults class) (getf args ':direct-default-initargs (c-direct-defaults class)))
+            (when *accessor-installer* (funcall *accessor-installer* class)))))
+      (when bad-cpl
+        (error bad-cpl))
       class)))
 
 (defun set-class-source (class source-file source-position)
   "Record SOURCE-FILE and SOURCE-POSITION on CLASS and its generated accessor
 methods, or clear them when SOURCE-FILE is NIL. Return CLASS."
-  (%set-object-source class source-file source-position)
-  (dolist (method (c-accessors class) class)
-    (%set-object-source method source-file source-position t)))
+  (with-clos-lock
+    (%set-object-source class source-file source-position)
+    (dolist (method (c-accessors class) class)
+      (%set-object-source method source-file source-position t))))

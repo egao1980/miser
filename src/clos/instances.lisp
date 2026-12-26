@@ -1,7 +1,9 @@
 (defpackage #:miser-internal/clos/instances
   (:use #:cl #:miser-internal/clos/metaobjects #:miser-internal/clos/storage)
   (:import-from #:miser-internal/clos/syntax
-                #:cached-slot-value #:cached-slot-boundp #:clos-program-error #:start-instance)
+                #:cached-slot-value #:cached-slot-boundp #:clos-program-error
+                #:start-instance #:finish-instance)
+  (:import-from #:miser-internal/kernel/hash-tables #:published)
   (:local-nicknames (#:mop #:miser-mop) (#:dispatch #:miser-internal/clos/dispatch)
                     (#:struct #:miser-internal/clos/structures))
   (:export #:read-slot #:write-slot #:bound-slot-p #:unbind-slot #:cached-slot-value
@@ -42,6 +44,23 @@
 (defun read-slot (class instance slot)
   "Read effective SLOT, invoking SLOT-UNBOUND when necessary."
   (let ((value (%value instance slot)))
+    (when (eq value *unbound*)
+      (let ((name (s-name slot)))
+        (loop
+          (let* ((waited (await-instance-migration instance))
+                 (w (current-wrapper instance))
+                 (c (wrapper-class w))
+                 (s (%slot w name)))
+            (cond ((null s)
+                   (return-from read-slot (values (slot-missing c instance name 'slot-value))))
+                  ((and (not (eq s slot)) (not (c-fast-slots (class-of c))))
+                   (return-from read-slot (values (mop:slot-value-using-class c instance s))))
+                  (t
+                   (setq class c
+                         slot s
+                         value (%value instance s))
+                   (when (or (not (eq value *unbound*)) (not waited))
+                     (return))))))))
     (if (eq value *unbound*) (values (slot-unbound class instance (s-name slot))) value)))
 
 (defun %slot (wrapper name)
@@ -75,26 +94,26 @@
 
 (defun cached-slot-value (object name cache)
   "Read NAME through CACHE, a cons holding up to two slot locations by wrapper."
-  (declare (inline raw-slots))
+  (declare (inline instance-slots))
   (let ((location (%cached-location object name cache)))
     (if location
-        (let ((value (svref (raw-slots object) location)))
+        (let ((value (svref (instance-slots object) location)))
           (if (eq value *unbound*) (slot-value object name) value))
         (slot-value object name))))
 
 (defun (setf cached-slot-value) (value object name cache)
-  (declare (inline raw-slots))
+  (declare (inline instance-slots))
   (let ((location (%cached-location object name cache)))
     (if location
-        (setf (svref (raw-slots object) location) value)
+        (setf (svref (instance-slots object) location) value)
         (setf (slot-value object name) value))))
 
 (defun cached-slot-boundp (object name cache)
   "Test whether NAME is bound, caching its location as CACHED-SLOT-VALUE does."
-  (declare (inline raw-slots))
+  (declare (inline instance-slots))
   (let ((location (%cached-location object name cache)))
     (if location
-        (not (eq (svref (raw-slots object) location) *unbound*))
+        (not (eq (svref (instance-slots object) location) *unbound*))
         (slot-boundp object name))))
 
 (defun slot-value (object name)
@@ -189,7 +208,7 @@ or CLASS's own class changes."
 
 (defun make-standard (class initargs)
   "Allocate and initialize an instance using the class's effective default initargs."
-  (unless (c-cpl class) (mop:finalize-inheritance class))
+  (ensure-class-finalized class)
   (let ((args (%defaulted class initargs)))
     (when args
       (%check-initarg-list args)
@@ -199,49 +218,96 @@ or CLASS's own class changes."
       (apply #'initialize-instance object args)
       object)))
 
-(defstruct (constructor (:constructor %constructor (epoch slot-epoch wrapper meta locations))
+(defstruct (constructor (:constructor %constructor
+                            (epoch slot-epoch wrapper meta template locations inits initarg-mask))
                         (:copier nil) (:predicate nil))
-  epoch slot-epoch wrapper meta locations)
+  epoch slot-epoch wrapper meta template locations inits initarg-mask)
 
-(defun %constructor-locations (wrapper keys)
-  ;; Each supplied key must initialize exactly one local slot. Leave defaults,
-  ;; unsupplied initforms, shared slots and ambiguous keys to the protocol.
-  (let ((locations (make-array (length keys) :initial-element nil)))
-    (dolist (slot (wrapper-slots wrapper))
-      (unless (eq (s-allocation slot) ':instance) (return-from %constructor-locations nil))
-      (let ((i (position-if (lambda (key) (member key (s-initargs slot))) keys)))
-        (cond (i (when (svref locations i) (return-from %constructor-locations nil))
-                 (setf (svref locations i) (s-location slot)))
-              ((s-initfunction slot) (return-from %constructor-locations nil)))))
-    (and (every #'identity locations) locations)))
+(defun %constructor-defaults (class keys slots)
+  "Return unsupplied default initargs of CLASS as (key . value) pairs when all
+are valid constant initargs, or :INVALID to fall back to MAKE-INSTANCE."
+  (let ((defaults nil))
+    (dolist (default (c-defaults class) (nreverse defaults))
+      (let ((key (first default)))
+        (unless (member key keys)
+          (when (eq key ':allow-other-keys) (return ':invalid))
+          (unless (some (lambda (slot) (member key (s-initargs slot))) slots)
+            (return ':invalid))
+          (multiple-value-bind (value constantp) (constant-initfunction-value (third default))
+            (unless constantp (return ':invalid))
+            (push (cons key value) defaults)))))))
+
+(defun %constructor-plan (class wrapper keys)
+  ;; Each supplied key must initialize one local slot. Constant defaults and
+  ;; initforms go in the slot template; other slot initforms run afterward.
+  (let* ((slots (wrapper-slots wrapper))
+         (defaults (%constructor-defaults class keys slots)))
+    (when (eq defaults ':invalid) (return-from %constructor-plan nil))
+    (let ((locations (make-array (length keys) :initial-element nil))
+          (template (make-array (wrapper-size wrapper) :initial-element *unbound*))
+          (inits nil)
+          (initarg-mask 0))
+      (dolist (slot slots)
+        (unless (eq (s-allocation slot) ':instance) (return-from %constructor-plan nil))
+        (let ((loc (s-location slot))
+              (i (position-if (lambda (key) (member key (s-initargs slot))) keys)))
+          (cond (i
+                 (when (svref locations i) (return-from %constructor-plan nil))
+                 (setf (svref locations i) loc
+                       (svref template loc) nil
+                       initarg-mask (logior initarg-mask (ash 1 loc))))
+                (t
+                 (let ((default (find-if (lambda (d) (member (car d) (s-initargs slot))) defaults))
+                       (initfn (s-initfunction slot)))
+                   (cond (default
+                          (setf (svref template loc) (cdr default)
+                                initarg-mask (logior initarg-mask (ash 1 loc))))
+                         (initfn
+                          (multiple-value-bind (value constantp) (constant-initfunction-value initfn)
+                            (cond (constantp (setf (svref template loc) value))
+                                  (t (push slot inits)))))))))))
+      (when (every #'identity locations)
+        (values (if (every #'null template) (wrapper-size wrapper) template)
+                locations
+                (nreverse inits)
+                initarg-mask)))))
 
 (defun %plan-constructor (name keys)
   (let* ((epoch *constructor-epoch*)
          (slot-epoch *slot-epoch*)
          (class (find-class name nil))
-         (wrapper (and class (c-cpl class) (not (c-defaults class))
-                       (dispatch:standard-construction-p class) (c-wrapper class)))
-         (locations (and wrapper (%constructor-locations wrapper keys))))
-    (%constructor epoch slot-epoch (and locations wrapper) (and locations (wrapper-of class)) locations)))
+         (wrapper (and class (c-cpl class) (dispatch:standard-construction-p class)
+                       (c-wrapper class))))
+    (multiple-value-bind (template locations inits initarg-mask)
+        (and wrapper (%constructor-plan class wrapper keys))
+      (%constructor epoch slot-epoch (and locations wrapper)
+                    (and locations (wrapper-of class)) template locations inits initarg-mask))))
 
-(defun start-instance (name keys cache)
-  "Return a fresh instance, its slots and the positions for KEYS, or NIL to call MAKE-INSTANCE."
-  (declare (inline allocate-slots raw-instance))
-  (let ((plan (car cache)))
+(defun start-instance (name keys cache &optional deferred-p)
+  "Return a fresh instance, its slots, the positions for KEYS, and any remaining
+plan, or NIL to call MAKE-INSTANCE."
+  (declare (inline copy-slot-template raw-instance))
+  (let ((plan (published (car cache)))
+        (slot-epoch *slot-epoch*))
     (cond ((and plan (eql (constructor-epoch plan) *constructor-epoch*)
-                (eql (constructor-slot-epoch plan) *slot-epoch*))
-           (let ((wrapper (constructor-wrapper plan)))
-             (when (and wrapper (eq (constructor-meta plan) (wrapper-of (wrapper-class wrapper)))
+                (eql (constructor-slot-epoch plan) slot-epoch))
+           (let ((wrapper (constructor-wrapper plan))
+                 (inits (constructor-inits plan)))
+             (when (and wrapper (or deferred-p (null inits))
+                        (eq (constructor-meta plan) (wrapper-of (wrapper-class wrapper)))
                         (constructor-bindings-p))
-               (let ((slots (allocate-slots (wrapper-size wrapper) *unbound*)))
-                 (values (raw-instance wrapper slots nil) slots (constructor-locations plan))))))
-          ((eql (cdr cache) *slot-epoch*)
+               (let ((slots (copy-slot-template (constructor-template plan))))
+                 (values (raw-instance wrapper slots nil) slots (constructor-locations plan)
+                         (and inits plan))))))
+          ((eql (cdr cache) slot-epoch)
            ;; Publish the whole plan, including a negative result, at once.
-           (setf (car cache) (%plan-constructor name keys))
+           (let ((next (%plan-constructor name keys)))
+             (publish-constructor-plan cache plan (constructor-epoch next)
+                                       (constructor-slot-epoch next) next))
            nil)
           (t
            ;; Don't compute applicable methods at one-shot call sites.
-           (setf (cdr cache) *slot-epoch*)
+           (setf (cdr cache) slot-epoch)
            nil))))
 
 (defun %slot-initarg (args keys)
@@ -256,6 +322,34 @@ or CLASS's own class changes."
   ;; An initform can change the class or install a slot access method.
   (and (eq epoch *slot-epoch*) (eq wrapper (wrapper-of instance))
        (c-fast-slots (class-of (wrapper-class wrapper)))))
+
+(defun %finish-redefined (instance slots plan current value)
+  (let* ((after (cdr (member current (wrapper-slots (constructor-wrapper plan)))))
+         (mask (constructor-initarg-mask plan))
+         (saved (mapcar (lambda (s)
+                          (let ((loc (s-location s)))
+                            (prog1 (and (logbitp loc mask) (svref slots loc))
+                              (setf (svref slots loc) *unbound*))))
+                        after)))
+    (setf (slot-value instance (s-name current)) value)
+    (mapc (lambda (s arg)
+            (cond ((logbitp (s-location s) mask)
+                   (setf (slot-value instance (s-name s)) arg))
+                  ((and (s-initfunction s) (not (slot-boundp instance (s-name s))))
+                   (setf (slot-value instance (s-name s))
+                         (funcall (s-initfunction s))))))
+          after saved)
+    instance))
+
+(defun finish-instance (instance slots plan)
+  "Evaluate non-constant slot initforms for INSTANCE according to PLAN."
+  (let ((epoch (constructor-slot-epoch plan))
+        (wrapper (constructor-wrapper plan)))
+    (dolist (slot (constructor-inits plan) instance)
+      (let ((value (funcall (s-initfunction slot))))
+        (cond ((%direct-init-p instance wrapper epoch)
+               (setf (svref slots (s-location slot)) value))
+              (t (return (%finish-redefined instance slots plan slot value))))))))
 
 (defun shared-init (instance names args)
   "Apply supplied initargs to all slots and evaluate initforms for unbound slots in NAMES."
@@ -291,6 +385,8 @@ or CLASS's own class changes."
         (when (and (eq (s-allocation s) ':instance) from (member (s-allocation from) '(:instance :class)))
           (write-slot (%value previous from) class new s))))
     (setf (raw-wrapper object) wrapper (raw-slots object) (raw-slots new))
+    (when (or (instance-of-p object 'class) (instance-of-p object 'generic-function))
+      (flush-dispatch-caches))
     (apply #'update-instance-for-different-class previous object args)
     object))
 

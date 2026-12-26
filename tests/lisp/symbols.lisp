@@ -439,7 +439,109 @@
     (check (handler-bind ((package-error 'continue))
              (delete-package package)))
     (check (null (package-use-list user)))
-    (delete-package user)))
+    (delete-package user))
+  ;; Single return values, non-simple strings in SHADOW, NIL conflicts,
+  ;; conflict handlers that mutate state, and deleted *PACKAGE* reads/prints.
+  (let* ((p1 (make-package "MISER-TEST-NIL-1" :use '()))
+         (p2 nil)
+         (fake-nil (intern "NIL" p1)))
+    (unwind-protect
+         (progn
+           (export (list fake-nil) p1)
+           (check (= (length (multiple-value-list (rename-package p1 "MISER-TEST-NIL-1" '("MTN1")))) 1))
+           (check (= (length (multiple-value-list
+                              (miser-ext:add-package-local-nickname "LNN" "COMMON-LISP" p1)))
+                     1))
+           (check (= (length (multiple-value-list
+                              (miser-ext:remove-package-local-nickname "LNN" p1)))
+                     1))
+           (let ((g (multiple-value-list (gentemp "GT" p1))))
+             (check (= (length g) 1))
+             (check (equal (multiple-value-list (unintern (first g) p1)) '(t))))
+           ;; MAKE-PACKAGE catches conflict between CL:NIL and P1:NIL.
+           (let ((conflicts 0))
+             (setq p2 (handler-bind ((package-error (lambda (c)
+                                                      (declare (ignore c))
+                                                      (incf conflicts)
+                                                      (continue))))
+                        (make-package "MISER-TEST-NIL-2" :use (list "COMMON-LISP" p1))))
+             (check (= conflicts 1))
+             (check (eq (find-symbol "NIL" p2) nil))
+             (check (equal (package-shadowing-symbols p2) '(nil))))
+           ;; USE-PACKAGE resolves NIL conflict on CONTINUE without looping.
+           (unuse-package p1 p2)
+           (unintern nil p2)
+           (handler-bind ((package-error 'continue))
+             (use-package p1 p2))
+           (check (eq (find-symbol "NIL" p2) nil))
+           ;; Handler that uninterns the old symbol before CONTINUE does not resurrect it.
+           (let* ((old (intern "FRESH-CONFLICT" p2))
+                  (inc (intern "FRESH-CONFLICT" p1)))
+             (handler-bind ((package-error (lambda (c)
+                                             (declare (ignore c))
+                                             (unintern old p2)
+                                             (continue))))
+               (export inc p1))
+             (check (null (symbol-package old)))
+             (check (eq (find-symbol "FRESH-CONFLICT" p2) inc)))
+           ;; Non-simple string in SHADOW.
+           (let ((non-simple (make-array 6 :element-type 'character
+                                           :initial-contents "SHADXX" :fill-pointer 4)))
+             (check (eq (shadow non-simple p2) t))
+             (check (find-symbol "SHAD" p2)))
+           ;; Re-evaluating unchanged DEFPACKAGE :nicknames on a locked package does not signal,
+           ;; while deleting a package used by a locked package checks the user's lock.
+           (miser-ext:lock-package p2)
+           (check (eq (eval '(defpackage "MISER-TEST-NIL-2"
+                               (:use "COMMON-LISP" "MISER-TEST-NIL-1")
+                               (:shadow "NIL" "SHAD")))
+                      p2))
+           (miser-ext:lock-package p1)
+           (check (eq (eval '(defpackage "MISER-TEST-NIL-1"
+                               (:use)
+                               (:nicknames "MTN1")
+                               (:export "NIL" "FRESH-CONFLICT")))
+                      p1))
+           (miser-ext:unlock-package p1)
+           (check (handler-case
+                      (handler-bind ((package-error
+                                       (lambda (c)
+                                         (unless (typep c 'miser-ext:package-locked-error)
+                                           (continue c)))))
+                        (delete-package p1)
+                        nil)
+                    (miser-ext:package-locked-error () t)))
+           (miser-ext:unlock-package p2))
+      (when (and p2 (package-name p2))
+        (miser-ext:unlock-package p2)
+        (delete-package p2))
+      (when (package-name p1)
+        (miser-ext:unlock-package p1)
+        (delete-package p1))))
+  ;; Deleted *PACKAGE* permits read-only lookups and symbol printing, while
+  ;; mutating operations reject the deleted package.
+  (let* ((dead (make-package "MISER-TEST-DEAD" :use '()))
+         (sym (intern "ORPHAN" dead)))
+    (check (equal (multiple-value-list (delete-package dead)) '(t)))
+    (check (equal (multiple-value-list (find-symbol "ORPHAN" dead)) '(nil nil)))
+    (let ((*package* dead))
+      (check (stringp (prin1-to-string 'car)))
+      (check (stringp (prin1-to-string sym))))
+    (dolist (thunk (list (lambda () (intern "X" dead))
+                         (lambda () (rename-package dead "MISER-TEST-REVIVED"))
+                         (lambda () (use-package "COMMON-LISP" dead))))
+      (check (handler-case (progn (funcall thunk) nil)
+               (package-error () t)))))
+  ;; INTERN hit on an existing symbol allocates nothing.
+  (let ((pkg (find-package "COMMON-LISP-USER")))
+    (intern "EXISTING-ZERO-ALLOC" pkg)
+    (miser-ext:gc)
+    (let ((before (miser-ext:get-bytes-consed)))
+      (dotimes (i 1000)
+        (intern "EXISTING-ZERO-ALLOC" pkg))
+      ;; Even one 24-byte exit point per call would allocate 24,000 bytes.
+      (check (< (- (miser-ext:get-bytes-consed) before) 16384)))
+    (unintern (find-symbol "EXISTING-ZERO-ALLOC" pkg) pkg)))
 
 (defun intern-unreferenced (&rest packages)
   (dolist (package packages)

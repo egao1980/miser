@@ -919,7 +919,7 @@ static void collect(struct thread *th, int trim)
     process_ephemerons();
     died = clear_weak();
 #ifdef MISER_JIT
-    jit_sweep(0);
+    jit_sweep(0, gc.live);
 #endif
     if (gc.image_marks) {
         scan_cards();
@@ -947,6 +947,9 @@ static void collect(struct thread *th, int trim)
             stack_trim(&t->regs, t->sp);
             stack_trim(&t->binds, t->bsp);
             stack_trim(&t->ctl, t->csp);
+#ifdef MISER_JIT
+            jit_clear_stack(t);
+#endif
         }
     }
     now = os_real_time();

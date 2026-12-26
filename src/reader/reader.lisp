@@ -310,10 +310,11 @@ true, or NIL otherwise. Return NIL."
   (let ((position (file-position stream)))
     (and position (1- position)))
   #-miser-xc-host
-  (progn
-    (unread-char char stream)
-    (prog1 (file-position stream)
-      (read-char stream t nil t))))
+  (cond ((miser-internal/streams/fd:file-stream-p stream)
+         (miser-internal/streams/fd:fd-char-start-position stream))
+        (t (unread-char char stream)
+           (prog1 (file-position stream)
+             (read-char stream t nil t)))))
 
 (defun %read (stream eof-error-p eof-value recursive-p &optional end-char)
   "Read an object from STREAM. Return *DOT* for a consing dot, and *END* if the
@@ -370,7 +371,7 @@ first significant character is END-CHAR."
 that the whitespace ending a token is left unread.")
 
 (defvar *token-buffer* nil
-  "A string that %COLLECT-TOKEN may collect a token into, which each call of the
+  "A buffer that %COLLECT-TOKEN may collect a token into, which each call of the
 reader that is not recursive binds, so that the tokens of an object share it.
 It is NIL while a token is collected into it, and outside the reader.")
 
@@ -383,7 +384,9 @@ is NIL."
          (object (cond (recursive-p (%read-recursive stream))
                        (t (let ((*labels* '())
                                 (*preserve-whitespace* preserve-whitespace-p)
-                                (*token-buffer* (make-string 32)))
+                                (*token-buffer* #+miser-xc-host (make-string 32)
+                                                #-miser-xc-host
+                                                (miser-internal/kernel/strings:make-builder 64)))
                             (%read stream eof-error-p *eof* nil))))))
     (cond ((eq object *eof*) eof-value)
           (*read-suppress* nil)
@@ -434,13 +437,16 @@ labels."
          (list (cond (recursive-p (%read-delimited stream char nil))
                      (t (let ((*labels* '())
                               (*preserve-whitespace* nil)
-                              (*token-buffer* (make-string 32)))
+                              (*token-buffer* #+miser-xc-host (make-string 32)
+                                              #-miser-xc-host
+                                              (miser-internal/kernel/strings:make-builder 64)))
                           (%read-delimited stream char nil))))))
     (cond (*read-suppress* nil)
           (t list))))
 
 ;;;; Tokens
 
+#+miser-xc-host
 (defun %grow-string (string)
   "Return a string twice as long as STRING that starts with its characters."
   (replace (make-string (* 2 (length string))) string))
@@ -475,7 +481,7 @@ all have the same case."
                                       (t (char-downcase (schar token i))))))))
     token))
 
-(declaim (inline %invalid-constituent-p %upcase))
+(declaim (inline %invalid-constituent-p #+miser-xc-host %upcase))
 (defun %invalid-constituent-p (char)
   "True if CHAR has the invalid constituent trait (section 2.1.4.2 of the
 standard): Backspace, Tab, Newline, Linefeed, Page, Return, Space, or Rubout."
@@ -483,6 +489,7 @@ standard): Backspace, Tab, Newline, Linefeed, Page, Return, Space, or Rubout."
     (and (or (<= code 32) (= code 127))
          (member code '(8 9 10 12 13 32 127)))))
 
+#+miser-xc-host
 (defun %upcase (char)
   "Return CHAR-UPCASE of CHAR, without a call if CHAR is an ASCII character."
   (let ((code (char-code char)))
@@ -498,10 +505,14 @@ whether any character was escaped. A terminating macro character that ends
 the token is left unread, and so is a whitespace character if
 *PRESERVE-WHITESPACE*."
   (let* ((syntax (readtable-syntax *readtable*))
-         (mode (readtable-case *readtable*))
+         (mode (readtable-mode *readtable*))
          (reused *token-buffer*)
-         (buffer (or reused (make-string 16)))
-         (size (length buffer))
+         #+miser-xc-host (buffer (or reused (make-string 16)))
+         #+miser-xc-host (size (length buffer))
+         #-miser-xc-host (builder (or reused (miser-internal/kernel/strings:make-builder 32)))
+         #-miser-xc-host (buffer (car builder))
+         #-miser-xc-host (size (miser-internal/kernel/primitives:%header-info buffer))
+         #-miser-xc-host (fill 0)
          (length 0)
          (escaped nil)
          (any-escape-p escape-first-p)
@@ -544,24 +555,49 @@ the token is left unread, and so is a whitespace character if
                                   char))
                          (t (setq escape 0))))))
         (when escape
-          (when (= length size)
-            (setq buffer (%grow-string buffer)
-                  size (* 2 size)))
-          (setf (schar buffer length) (cond ((= escape 1) char)
-                                            ((eq mode ':upcase) (%upcase char))
-                                            ((eq mode ':downcase) (char-downcase char))
-                                            (t char)))
+          #+miser-xc-host
+          (progn
+            (when (= length size)
+              (setq buffer (%grow-string buffer)
+                    size (* 2 size)))
+            (setf (schar buffer length) (cond ((= escape 1) char)
+                                              ((eq mode ':upcase) (%upcase char))
+                                              ((eq mode ':downcase) (char-downcase char))
+                                              (t char))))
+          #-miser-xc-host
+          (let ((code (char-code char)))
+            (cond ((and (< code #x80) (< fill size))
+                   (miser-internal/kernel/primitives:%byte-set
+                    buffer fill
+                    (cond ((= escape 1) code)
+                          ((and (eq mode ':upcase) (<= 97 code 122)) (- code 32))
+                          ((and (eq mode ':downcase) (<= 65 code 90)) (+ code 32))
+                          (t code)))
+                   (setq fill (+ fill 1)))
+                  (t (rplacd builder fill)
+                     (miser-internal/kernel/strings:builder-add-char
+                      builder
+                      (cond ((= escape 1) char)
+                            ((eq mode ':upcase) (char-upcase char))
+                            ((eq mode ':downcase) (char-downcase char))
+                            (t char)))
+                     (setq buffer (car builder)
+                           fill (cdr builder)
+                           size (miser-internal/kernel/primitives:%header-info buffer)))))
           (when (or escaped (= escape 1))
             (setq escaped (%note-escape escaped length escape)))
           (setq length (+ length 1))))
       (setq char (read-char stream nil nil t)))
-    (let ((token (subseq buffer 0 length)))
+    (let ((token (unless *read-suppress*
+                   (let ((raw #+miser-xc-host (subseq buffer 0 length)
+                              #-miser-xc-host
+                              (miser-internal/kernel/primitives:%primitive
+                               'string-from-bytes buffer 0 fill)))
+                     (cond ((eq mode ':invert) (%invert-case raw escaped))
+                           (t raw))))))
       (when reused
-        (setq *token-buffer* buffer))
-      (values (cond ((eq mode ':invert) (%invert-case token escaped))
-                    (t token))
-              escaped
-              any-escape-p))))
+        (setq *token-buffer* #+miser-xc-host buffer #-miser-xc-host builder))
+      (values token escaped any-escape-p))))
 
 (defun %read-token (stream char)
   (multiple-value-bind (token escaped any-escape-p) (%collect-token stream char nil)
@@ -806,6 +842,7 @@ starts with a sign, a decimal point, or a digit."
   (values))
 
 (defun %read-string (stream char)
+  #+miser-xc-host
   (let ((syntax (readtable-syntax *readtable*))
         (buffer (make-string 32))
         (size 32)
@@ -819,7 +856,19 @@ starts with a sign, a decimal point, or a digit."
           (setq buffer (%grow-string buffer)
                 size (* 2 size)))
         (setf (schar buffer length) next)
-        (setq length (+ length 1))))))
+        (setq length (+ length 1)))))
+  #-miser-xc-host
+  (let ((syntax (readtable-syntax *readtable*))
+        (builder (and (not *read-suppress*)
+                      (miser-internal/kernel/strings:make-builder 32))))
+    (loop
+      (let ((next (read-char stream t nil t)))
+        (cond ((char= next char)
+               (return (and builder (miser-internal/kernel/strings:builder-string builder))))
+              ((eq (%char-syntax next syntax) ':single-escape)
+               (setq next (read-char stream t nil t))))
+        (when builder
+          (miser-internal/kernel/strings:builder-add-char builder next))))))
 
 ;;;; Backquote
 

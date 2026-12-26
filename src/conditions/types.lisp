@@ -313,18 +313,33 @@ WRITERP is true, while it accesses the slots of other types as before."
     (%set-object-source fn source-file source-position t)
     name))
 
+(defun %next-condition-definition ()
+  (loop
+    (let* ((old *definitions*)
+           (new (+ old 1)))
+      (when (eql (%primitive 'cas-symbol-value '*definitions* old new) old)
+        (return new)))))
+
+(defun %record-condition-name (name)
+  (loop
+    (let ((names *condition-class-names*))
+      (when (member name names)
+        (return))
+      (when (eq (%primitive 'cas-symbol-value '*condition-class-names* names (cons name names))
+                names)
+        (return)))))
+
 (defun %define-condition (name supers slots default-initargs report documentation
                           &optional source-file source-position)
   "Define the condition type NAME as DEFINE-CONDITION does, with the direct
 supertypes SUPERS, the direct SLOTS, the DEFAULT-INITARGS, the REPORT, and the
 DOCUMENTATION that a CONDITION-CLASS holds; initialize its new shared slots;
 and install the readers and writers of its slots. Return NAME."
-  (setq *definitions* (+ *definitions* 1))
   (let ((class (%make-condition-class name supers (%precedence name supers) slots
                                       default-initargs report documentation)))
     (setf (get name 'condition-class) class)
-    (unless (member name *condition-class-names*)
-      (push name *condition-class-names*))
+    (%record-condition-name name)
+    (%next-condition-definition)
     (%set-object-source class source-file source-position)
     (dolist (entry (%effective-slots class))
       (let ((slot (car entry))
@@ -396,9 +411,9 @@ so that the forms after its definition can use the type."
               (dolist (super supers nil)
                 (unless (find-condition-class super)
                   (return t))))
-    (setq *definitions* (+ *definitions* 1))
     (setf (get name 'condition-class)
-          (%make-condition-class name supers (%precedence name supers) '() '() nil nil)))
+          (%make-condition-class name supers (%precedence name supers) '() '() nil nil))
+    (%next-condition-definition))
   name)
 
 (defmacro define-condition (name parent-types slot-specs &rest options &environment env)
@@ -511,8 +526,9 @@ initfunction), one for each slot name: SLOT is the most specific direct slot of
 that name, INITARGS are the initargs of all of them, and INITFUNCTION is that
 of the most specific one that has an initform. The list is computed again only
 after a condition type is defined."
-  (let ((cache (condition-class-effective class)))
-    (cond ((and cache (eql (car cache) *definitions*)) (cdr cache))
+  (let ((epoch *definitions*)
+        (cache (condition-class-effective class)))
+    (cond ((and cache (eql (car cache) epoch)) (cdr cache))
           (t (let ((entries '()))
                (dolist (type (condition-class-precedence class))
                  (dolist (slot (condition-class-slots (find-condition-class type t)))
@@ -525,7 +541,8 @@ after a condition type is defined."
                                       (append (car (cdr entry)) (condition-slot-initargs slot)))
                               (unless (car (cdr (cdr entry)))
                                 (rplaca (cdr (cdr entry)) (condition-slot-initfunction slot))))))))
-               (setf (condition-class-effective class) (cons *definitions* entries))
+               (when (eql epoch *definitions*)
+                 (setf (condition-class-effective class) (cons epoch entries)))
                entries)))))
 
 (defun make-condition (type &rest initargs)

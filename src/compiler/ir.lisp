@@ -1,13 +1,21 @@
 (defpackage #:miser-internal/compiler/ir
   (:use #:cl)
-  (:import-from #:miser-ext #:defglobal)
+  (:import-from #:miser-ext
+                #:defglobal
+                #:type-conflict-warning
+                #:type-conflict-warning-declared-type #:type-conflict-warning-derived-type
+                #:type-conflict-warning-context #:type-conflict-warning-variable
+                #:type-conflict-warning-function #:type-conflict-warning-argument
+                #:type-conflict-warning-file #:type-conflict-warning-position)
+  (:import-from #:miser-internal/kernel/primitives #:%set-documentation #:%cold-string)
   (:export
    #:var #:make-var #:var-p #:var-name #:var-special-p #:var-lambda #:var-captured-p
    #:var-assigned-p #:var-constant #:var-cell-p #:var-type #:var-type-verified-p
+   #:var-entry-check #:map-entry-checks
    #:var-ignore #:var-uses #:var-local-function
    #:node #:node-p #:node-debug-site
    #:constant-node #:make-constant-node #:constant-node-p #:constant-node-value
-   #:ref-node #:make-ref-node #:ref-node-p #:ref-node-var
+   #:ref-node #:make-ref-node #:ref-node-p #:ref-node-var #:simple-operand-p
    #:set-node #:make-set-node #:set-node-p #:set-node-var #:set-node-value
    #:global-ref-node #:make-global-ref-node #:global-ref-node-p #:global-ref-node-symbol
    #:global-ref-node-global-p
@@ -19,7 +27,8 @@
    #:let-node #:make-let-node #:let-node-p #:let-node-vars #:let-node-values
    #:let-node-body #:let-node-recursive-p #:let-node-functions-p
    #:lambda-node #:make-lambda-node #:lambda-node-p #:lambda-node-name
-   #:lambda-node-required #:lambda-node-optional #:lambda-node-rest #:lambda-node-key-p
+   #:lambda-node-required #:lambda-node-optional #:lambda-node-rest #:lambda-node-rest-inputs
+   #:lambda-node-key-p #:map-lambda-initializers
    #:lambda-node-keys #:lambda-node-allow-other-keys-p #:lambda-node-body
    #:lambda-node-parent #:lambda-node-free-vars #:lambda-node-template
    #:lambda-node-lambda-list #:lambda-node-documentation #:lambda-node-debug
@@ -47,7 +56,7 @@
    #:progv-node #:make-progv-node #:progv-node-p #:progv-node-symbols #:progv-node-values
    #:progv-node-body
    #:the-node #:make-the-node #:the-node-p #:the-node-form #:the-node-type #:the-node-check
-   #:the-node-binding-p #:the-node-var
+   #:the-node-binding-p #:the-node-var #:the-node-name #:the-node-contract #:make-argument-assertion
    #:ltv-node #:make-ltv-node #:ltv-node-p #:ltv-node-cell
    #:block-info #:make-block-info #:block-info-lambda
    #:block-info-escapes-p #:block-info-token
@@ -60,6 +69,8 @@
    #:cold-string #:make-cold-string #:cold-string-p #:cold-string-text
    #:map-children #:copy-inline-lambda
    #:simple-style-warning
+   #:ftype-arity-warning #:ftype-arity-warning-function #:ftype-arity-warning-expected
+   #:ftype-arity-warning-actual #:ftype-arity-warning-context
    #:recursive-inlining-warning #:recursive-inlining-warning-names
    #:undefined-function-warning #:undefined-function-warning-name
    #:undefined-function-warning-user #:undefined-function-warning-file)
@@ -83,6 +94,70 @@ undefined at the end of a compilation unit."))
 (define-condition simple-style-warning (style-warning simple-condition)
   ()
   (:documentation "A style warning described by a format control and its arguments."))
+
+(define-condition type-conflict-warning (warning)
+  ((declared-type :initarg :declared-type :reader type-conflict-warning-declared-type)
+   (derived-type :initarg :derived-type :reader type-conflict-warning-derived-type)
+   (context :initarg :context :reader type-conflict-warning-context)
+   (variable :initarg :variable :reader type-conflict-warning-variable)
+   (function :initarg :function :reader type-conflict-warning-function)
+   (argument :initarg :argument :reader type-conflict-warning-argument)
+   (file :initarg :file :reader type-conflict-warning-file)
+   (position :initarg :position :reader type-conflict-warning-position))
+  (:report (lambda (condition stream)
+             (format stream "The derived type ~S conflicts with the declared type ~S"
+                     (type-conflict-warning-derived-type condition)
+                     (type-conflict-warning-declared-type condition))
+             (let ((name (type-conflict-warning-variable condition))
+                   (file (type-conflict-warning-file condition)))
+               (ecase (type-conflict-warning-context condition)
+                 ((:binding) (format stream " in the binding of ~S" name))
+                 ((:assignment) (format stream " in the assignment to ~S" name))
+                 ((:argument) (format stream " for argument ~D of ~S"
+                                      (type-conflict-warning-argument condition)
+                                      (type-conflict-warning-function condition)))
+                 ((:result) (format stream " for the result of ~S"
+                                    (type-conflict-warning-function condition)))
+                 ((:the) (write-string " in THE" stream)))
+               (when file (format stream " in ~A" file)))
+             (write-char #\. stream)))
+  (:documentation
+   "A type declaration or assertion is disjoint from the derived type."))
+
+#+miser
+(progn
+  (%set-documentation 'type-conflict-warning-declared-type 'function
+                      (%cold-string "Return the type required by the declaration or assertion."))
+  (%set-documentation 'type-conflict-warning-derived-type 'function
+                      (%cold-string "Return the type inferred before applying the assertion."))
+  (%set-documentation 'type-conflict-warning-context 'function
+                      (%cold-string "Return :BINDING, :ASSIGNMENT, :THE, :ARGUMENT or :RESULT."))
+  (%set-documentation 'type-conflict-warning-variable 'function
+                      (%cold-string "Return the variable being bound or assigned, or NIL."))
+  (%set-documentation 'type-conflict-warning-function 'function
+                      (%cold-string "Return the function named in the FTYPE proclamation, or NIL."))
+  (%set-documentation 'type-conflict-warning-argument 'function
+                      (%cold-string "Return the one-based argument number, or NIL."))
+  (%set-documentation 'type-conflict-warning-file 'function
+                      (%cold-string "Return the source name of the form being compiled, or NIL."))
+  (%set-documentation 'type-conflict-warning-position 'function
+                      (%cold-string "Return the form's zero-based offset in bytes for a file or
+characters for a string, or NIL if unknown.")))
+
+(define-condition ftype-arity-warning (warning)
+  ((function :initarg :function :reader ftype-arity-warning-function)
+   (context :initarg :context :reader ftype-arity-warning-context)
+   (expected :initarg :expected :reader ftype-arity-warning-expected)
+   (actual :initarg :actual :reader ftype-arity-warning-actual))
+  (:report (lambda (condition stream)
+             (let ((name (ftype-arity-warning-function condition))
+                   (expected (ftype-arity-warning-expected condition)))
+               (cond ((eq (ftype-arity-warning-context condition) ':definition)
+                      (format stream "The definition of ~S cannot accept the ~D arguments declared by its FTYPE."
+                              name expected))
+                     (t (format stream "The call of ~S has ~D arguments, but its FTYPE declares ~D."
+                                name (ftype-arity-warning-actual condition) expected))))))
+  (:documentation "A call or definition disagrees with a proclaimed fixed arity."))
 
 (define-condition recursive-inlining-warning (style-warning)
   ((names :initarg :names :reader recursive-inlining-warning-names))
@@ -129,6 +204,9 @@ if they are known."))
   ;; variable checks it.
   (type nil)
   (type-verified-p t)
+  ;; An FTYPE constrains the incoming argument, not assignments to it.
+  ;; An unchecked inline argument has a diagnostic-only THE here.
+  (entry-check nil)
   ;; NIL, IGNORE, or IGNORABLE, as declared; variables that the compiler makes
   ;; are IGNORABLE.
   (ignore 'ignorable)
@@ -154,6 +232,11 @@ if they are known."))
 (defstruct (ref-node (:include node) (:constructor make-ref-node (var)))
   "A reference to a lexical variable."
   var)
+
+(defun simple-operand-p (node)
+  "A literal or lexical read has no side effects. The variable can still
+be assigned between two reads."
+  (or (constant-node-p node) (ref-node-p node)))
 
 (defstruct (set-node (:include node) (:constructor make-set-node (var value)))
   "An assignment of a lexical variable."
@@ -199,6 +282,9 @@ of (keyword var default supplied-var)."
   (required '())
   (optional '())
   (rest nil)
+  ;; Temporary inputs for the positions of a fixed FTYPE beyond the
+  ;; optional parameters. The rest list holds them in call order.
+  (rest-inputs '())
   (key-p nil)
   (keys '())
   (allow-other-keys-p nil)
@@ -298,12 +384,15 @@ VALUES around BODY."
   symbols values body)
 
 (defstruct (the-node (:include node)
-                     (:constructor make-the-node (form type check binding-p &optional var)))
-  "The value of FORM, checked to be of TYPE except in tail position. CHECK is a
-type class, as a keyword, for a CHECK-CLASS instruction, or a node that checks
-the value of the variable VAR and returns it. BINDING-P says that the check
-verifies the binding of a variable, so that it is never omitted."
-  form type check binding-p var)
+                     (:constructor make-the-node (form type check binding-p &optional var name contract))
+                     (:constructor make-argument-assertion (form type name contract)))
+  "The value of FORM, asserted to be of TYPE. CHECK is a type class for
+CHECK-CLASS, a node that checks the value of VAR and returns it, or NIL for
+a diagnostic only. BINDING-P says that a check verifies a binding and must
+not be omitted. NAME is the source variable of a binding or assignment, or
+the function named by an FTYPE. In the latter case CONTRACT is a one-based
+argument number or :RESULT for a check on the return values."
+  form type check binding-p var name contract)
 
 (defstruct (ltv-node (:include node) (:constructor make-ltv-node (cell)))
   "The value of a load-time value, held in CELL."
@@ -346,6 +435,25 @@ cold world, the offset of a record of TEXT in the image's cold section, and
 TEXT itself everywhere else."
   text)
 
+(defun map-entry-checks (function vars)
+  "Call FUNCTION on the run-time FTYPE checks of VARS, in parameter order."
+  (dolist (var vars)
+    (let ((check (var-entry-check var)))
+      (when (and check (the-node-check check))
+        (funcall function check)))))
+
+(defun map-lambda-initializers (function node)
+  "Visit entry checks and defaults in binding order. An optional
+parameter runs either its input check or its default, never both."
+  (map-entry-checks function (lambda-node-required node))
+  (dolist (entry (lambda-node-optional node))
+    (let ((check (var-entry-check (first entry))))
+      (when check (funcall function check)))
+    (funcall function (second entry)))
+  (map-entry-checks function (lambda-node-rest-inputs node))
+  (dolist (entry (lambda-node-keys node))
+    (funcall function (third entry))))
+
 (defun copy-inline-lambda (lambda caller)
   "Copy LAMBDA before analysis for inlining in CALLER. Give every binding
 in the copy a fresh identity, leaving references to enclosing bindings
@@ -357,7 +465,10 @@ and load-time values alone. CALLER owns the outermost bindings."
                (when var
                  (let ((copy (copy-var var)))
                    (setf (var-lambda copy) (resolve (var-lambda var))
-                         (gethash var copies) copy))))
+                         (gethash var copies) copy)
+                   (when (var-entry-check var)
+                     (setf (var-entry-check copy) (walk (var-entry-check var))))
+                   copy)))
              (optional (entry)
                (list (bind (first entry)) (walk (second entry)) (bind (third entry))))
              (copy-lambda (node)
@@ -367,6 +478,7 @@ and load-time values alone. CALLER owns the outermost bindings."
                        (lambda-node-required copy) (mapcar #'bind (lambda-node-required node))
                        (lambda-node-optional copy) (mapcar #'optional (lambda-node-optional node))
                        (lambda-node-rest copy) (bind (lambda-node-rest node))
+                       (lambda-node-rest-inputs copy) (mapcar #'bind (lambda-node-rest-inputs node))
                        (lambda-node-keys copy)
                        (mapcar (lambda (entry) (cons (first entry) (optional (rest entry))))
                                (lambda-node-keys node))
@@ -447,7 +559,8 @@ and load-time values alone. CALLER owns the outermost bindings."
                                  (check (the-node-check node)))
                              (make-the-node (walk (the-node-form node)) (the-node-type node)
                                             (if (node-p check) (walk check) check)
-                                            (the-node-binding-p node) var))))))
+                                            (the-node-binding-p node) var (the-node-name node)
+                                            (the-node-contract node)))))))
       (copy-lambda lambda))))
 
 (defun map-children (function node)
@@ -463,16 +576,14 @@ nodes are tested in about the order of how common they are."
     (let-node
      (dolist (child (let-node-values node))
        (funcall function child))
+     (map-entry-checks function (let-node-vars node))
      (funcall function (let-node-body node)))
     (if-node
      (funcall function (if-node-test node))
      (funcall function (if-node-then node))
      (funcall function (if-node-else node)))
     (lambda-node
-     (dolist (entry (lambda-node-optional node))
-       (funcall function (second entry)))
-     (dolist (entry (lambda-node-keys node))
-       (funcall function (third entry)))
+     (map-lambda-initializers function node)
      (funcall function (lambda-node-body node)))
     (block-node (funcall function (block-node-body node)))
     (progn-node

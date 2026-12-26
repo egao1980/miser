@@ -336,7 +336,67 @@
 #define MISER_OP_JUMP_IF_UNBOUND_W 164
 /* Wide STORE-JUMP. */
 #define MISER_OP_STORE_JUMP_W 165
-#define MISER_OP_COUNT 166
+/* Select one of the following count jumps, all JUMP or all JUMP-W, by acc. On a miss continue past them. The constant is the lowest fixnum or character, or #(structurep slots key...) for symbols or structure names in clause order. SLOTS holds a power of two one-based key indices (zero if empty), then one zero-based jump index per key. Elements are bytes up to 255 keys, then u16. Probe linearly by name hash; take the earliest matching arm. */
+#define MISER_OP_SWITCH 166
+/* ADD of fixnums, promoting on overflow. */
+#define MISER_OP_ADD_FX 167
+/* SUB of fixnums, promoting on overflow. */
+#define MISER_OP_SUB_FX 168
+/* MUL of fixnums, promoting on overflow. */
+#define MISER_OP_MUL_FX 169
+/* LDA then ADD-FX. */
+#define MISER_OP_LD_ADD_FX 170
+/* ADD of double-floats. */
+#define MISER_OP_ADD_F64 171
+/* SUB of double-floats. */
+#define MISER_OP_SUB_F64 172
+/* MUL of double-floats. */
+#define MISER_OP_MUL_F64 173
+/* Double-float addition: acc := acc + register. */
+#define MISER_OP_ADD_RIGHT_F64 174
+/* Double-float subtraction: acc := acc - register. */
+#define MISER_OP_SUB_RIGHT_F64 175
+/* Double-float multiplication: acc := acc * register. */
+#define MISER_OP_MUL_RIGHT_F64 176
+/* LDA then ADD-F64. */
+#define MISER_OP_LD_ADD_F64 177
+/* AREF1 of a double-float vector. */
+#define MISER_OP_AREF1_F64 178
+/* LDA then AREF1-F64. */
+#define MISER_OP_LD_AREF1_F64 179
+/* ADD of single-floats. */
+#define MISER_OP_ADD_F32 180
+/* SUB of single-floats. */
+#define MISER_OP_SUB_F32 181
+/* MUL of single-floats. */
+#define MISER_OP_MUL_F32 182
+/* Single-float addition: acc := acc + register. */
+#define MISER_OP_ADD_RIGHT_F32 183
+/* Single-float subtraction: acc := acc - register. */
+#define MISER_OP_SUB_RIGHT_F32 184
+/* Single-float multiplication: acc := acc * register. */
+#define MISER_OP_MUL_RIGHT_F32 185
+/* LDA then ADD-F32. */
+#define MISER_OP_LD_ADD_F32 186
+/* AREF1 of a single-float vector. */
+#define MISER_OP_AREF1_F32 187
+/* LDA then AREF1-F32. */
+#define MISER_OP_LD_AREF1_F32 188
+/* ADD of machine integers, promoting on overflow. */
+#define MISER_OP_ADD_WORD 189
+/* SUB of machine integers, promoting on overflow. */
+#define MISER_OP_SUB_WORD 190
+/* MUL of machine integers, promoting on overflow. */
+#define MISER_OP_MUL_WORD 191
+/* LOGAND of machine integers. */
+#define MISER_OP_LOGAND_WORD 192
+/* LOGIOR of machine integers. */
+#define MISER_OP_LOGIOR_WORD 193
+/* LOGXOR of machine integers. */
+#define MISER_OP_LOGXOR_WORD 194
+/* STLD into a temporary used only as the left operand after the next AREF1. */
+#define MISER_OP_STLD_ARG 195
+#define MISER_OP_COUNT 196
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -505,6 +565,36 @@
     X(JUMP_IF_EQ_W, 162, "rJ", 6) \
     X(JUMP_IF_NOT_EQ_W, 163, "rJ", 6) \
     X(JUMP_IF_UNBOUND_W, 164, "rJ", 6) \
-    X(STORE_JUMP_W, 165, "rJ", 6)
+    X(STORE_JUMP_W, 165, "rJ", 6) \
+    X(SWITCH, 166, "KN", 5) \
+    X(ADD_FX, 167, "r", 2) \
+    X(SUB_FX, 168, "r", 2) \
+    X(MUL_FX, 169, "r", 2) \
+    X(LD_ADD_FX, 170, "rr", 3) \
+    X(ADD_F64, 171, "r", 2) \
+    X(SUB_F64, 172, "r", 2) \
+    X(MUL_F64, 173, "r", 2) \
+    X(ADD_RIGHT_F64, 174, "r", 2) \
+    X(SUB_RIGHT_F64, 175, "r", 2) \
+    X(MUL_RIGHT_F64, 176, "r", 2) \
+    X(LD_ADD_F64, 177, "rr", 3) \
+    X(AREF1_F64, 178, "r", 2) \
+    X(LD_AREF1_F64, 179, "rr", 3) \
+    X(ADD_F32, 180, "r", 2) \
+    X(SUB_F32, 181, "r", 2) \
+    X(MUL_F32, 182, "r", 2) \
+    X(ADD_RIGHT_F32, 183, "r", 2) \
+    X(SUB_RIGHT_F32, 184, "r", 2) \
+    X(MUL_RIGHT_F32, 185, "r", 2) \
+    X(LD_ADD_F32, 186, "rr", 3) \
+    X(AREF1_F32, 187, "r", 2) \
+    X(LD_AREF1_F32, 188, "rr", 3) \
+    X(ADD_WORD, 189, "rc", 3) \
+    X(SUB_WORD, 190, "rc", 3) \
+    X(MUL_WORD, 191, "rc", 3) \
+    X(LOGAND_WORD, 192, "rc", 3) \
+    X(LOGIOR_WORD, 193, "rc", 3) \
+    X(LOGXOR_WORD, 194, "rc", 3) \
+    X(STLD_ARG, 195, "rr", 3)
 
 #endif

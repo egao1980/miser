@@ -63,8 +63,6 @@
 #define MISER_HEADER_INFO_BITS 48
 /* Header flag: the object is a large object with its own allocation. */
 #define MISER_FLAG_LARGE 0
-/* Header flag: the object must not move. */
-#define MISER_FLAG_PINNED 1
 /* Header flag of a string: every character is below 128. */
 #define MISER_FLAG_ASCII 2
 /* Header flag of a string: its first data word points to a string buffer. */
@@ -651,7 +649,17 @@
 #define MISER_CLASS_HEADERED 19
 /* A number: fixnum, bignum, ratio, float, or complex. */
 #define MISER_CLASS_NUMBER 20
-#define MISER_CLASS_COUNT 21
+/* An (unsigned-byte 8). */
+#define MISER_CLASS_U8 21
+/* An (unsigned-byte 16). */
+#define MISER_CLASS_U16 22
+/* An (unsigned-byte 32). */
+#define MISER_CLASS_U32 23
+/* An (unsigned-byte 64), a fixnum or bignum. */
+#define MISER_CLASS_U64 24
+/* A (signed-byte 64), a fixnum or bignum. */
+#define MISER_CLASS_S64 25
+#define MISER_CLASS_COUNT 26
 
 /* Traps. */
 /* An operand is not of the expected type class. */
@@ -1046,7 +1054,7 @@
 #define MISER_PRIM_REPLACE_BYTES 123
 /* Open the shared library named by the string PATH, or the program itself if PATH is NIL, and return a foreign pointer to it, or a string that says why it cannot be opened. */
 #define MISER_PRIM_FOREIGN_LIBRARY_OPEN 124
-/* Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL. */
+/* Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL. If LIBRARY is NIL, search only the VM's built-in symbols. */
 #define MISER_PRIM_FOREIGN_LIBRARY_SYMBOL 125
 /* Close LIBRARY, and return T, or NIL if it cannot be closed. */
 #define MISER_PRIM_FOREIGN_LIBRARY_CLOSE 126
@@ -1062,7 +1070,7 @@
 #define MISER_PRIM_FOREIGN_ALLOC 131
 /* Free the foreign memory that FOREIGN-ALLOC gave, and return NIL. */
 #define MISER_PRIM_FOREIGN_FREE 132
-/* Pin VECTOR, a specialized vector or a string, and return a foreign pointer to its first element, or to the string's UTF-8 bytes, which end with a zero byte. */
+/* Return a foreign pointer to the data of a simple specialized vector or the NUL-terminated UTF-8 bytes of a simple string. The pointer does not keep VECTOR alive. */
 #define MISER_PRIM_VECTOR_DATA_POINTER 133
 /* Call the foreign FUNCTION with the simple vector of ARGUMENTS, as SIGNATURE, a u8-vector of the FOREIGN-TYPE- result type and argument types, says, and return its result, NIL for VOID. */
 #define MISER_PRIM_FOREIGN_CALL 134
@@ -1152,9 +1160,13 @@
 #define MISER_PRIM_JIT_COMPILED_P 176
 /* For NIL return #(blocks bytes compilations evictions thread-entries); for a function, return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp. */
 #define MISER_PRIM_JIT_DEBUG_INFO 177
-/* Return the operating system's own handle for descriptor FD: the file descriptor itself on POSIX, the HANDLE or SOCKET as an integer on Windows; or a negative error code. */
-#define MISER_PRIM_OS_NATIVE_HANDLE 178
-#define MISER_PRIM_COUNT 179
+/* Return the nonnegative greatest common divisor of two integers, zero if both are zero. */
+#define MISER_PRIM_INTEGER_GCD 178
+/* Return the operating system's own descriptor of the socket FD, a non-negative integer: FD itself on POSIX, the SOCKET on Windows; or a negative error code if FD is not an open socket. */
+#define MISER_PRIM_OS_SOCKET_DESCRIPTOR 179
+/* Forget the socket FD without closing it, as OS-CLOSE forgets a descriptor that it closes, and return the operating system's own descriptor of it, as OS-SOCKET-DESCRIPTOR does: the caller then owns that descriptor. Return a negative error code, having changed nothing, if FD is not an open socket. */
+#define MISER_PRIM_OS_DETACH_SOCKET 180
+#define MISER_PRIM_COUNT 181
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1333,7 +1345,9 @@
 #define MISER_PRIM_JIT_CLEAR_CACHE_ARGS 0
 #define MISER_PRIM_JIT_COMPILED_P_ARGS 1
 #define MISER_PRIM_JIT_DEBUG_INFO_ARGS 1
-#define MISER_PRIM_OS_NATIVE_HANDLE_ARGS 1
+#define MISER_PRIM_INTEGER_GCD_ARGS 2
+#define MISER_PRIM_OS_SOCKET_DESCRIPTOR_ARGS 1
+#define MISER_PRIM_OS_DETACH_SOCKET_ARGS 1
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1515,7 +1529,9 @@
     X(JIT_CLEAR_CACHE, "jit-clear-cache", 0) \
     X(JIT_COMPILED_P, "jit-compiled-p", 1) \
     X(JIT_DEBUG_INFO, "jit-debug-info", 1) \
-    X(OS_NATIVE_HANDLE, "os-native-handle", 1)
+    X(INTEGER_GCD, "integer-gcd", 2) \
+    X(OS_SOCKET_DESCRIPTOR, "os-socket-descriptor", 1) \
+    X(OS_DETACH_SOCKET, "os-detach-socket", 1)
 
 /* Image roots. */
 /* The symbol NIL. */

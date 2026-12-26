@@ -242,13 +242,16 @@ call, and clear them."
                                      (t (char-offset string end)))
                                base start base)))
 
-(defmacro with-output-to-string ((variable &optional string &key element-type) &body body)
+(defmacro with-output-to-string ((variable &optional string &key (element-type nil element-type-p))
+                                 &body body)
   "Evaluate BODY with VARIABLE bound to a string output stream, which is closed
 afterward. Return the string written to it; or, if STRING is given, add the
 output to STRING, which has a fill pointer, and return the values of BODY."
-  (declare (ignore element-type))
   (multiple-value-bind (declarations forms) (parse-body body)
-    `(let ((,variable ,(cond (string `(%make-fill-pointer-output-stream ,string))
+    `(let ((,variable ,(cond ((and string element-type-p)
+                              `(%make-fill-pointer-output-stream (prog1 ,string ,element-type)))
+                             (string `(%make-fill-pointer-output-stream ,string))
+                             (element-type-p `(make-string-output-stream :element-type ,element-type))
                              (t '(make-string-output-stream)))))
        ,@declarations
        (unwind-protect ,(cond (string `(progn ,@forms))

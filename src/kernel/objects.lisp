@@ -3,7 +3,7 @@
   (:import-from #:miser-internal/kernel/defstruct #:find-layout #:layout-of #:layout-includes-p
                 #:layout-slots #:slot-description-name #:slot-description-index #:structure-ref
                 #:layout-length #:layout-name)
-  (:import-from #:miser-internal/kernel/strings #:non-simple-string-p)
+  (:import-from #:miser-internal/kernel/strings #:non-simple-string-p #:simple-string=)
   (:import-from #:miser-internal/conditions/types
                 #:condition-type-p #:condition-of-type-p #:condition-type-name #:conditionp)
   (:export
@@ -45,8 +45,10 @@ the version of physical pathnames."
         ((and (%typep a ':fixnum) (%typep b ':fixnum)) nil)
         ((eql a b) t)
         ((consp a) (and (consp b) (equal (car a) (car b)) (equal (cdr a) (cdr b))))
-        ((%string-p a) (and (%string-p b) (string= a b)))
-        ((bit-vector-p a) (and (bit-vector-p b) (%equal-elements-p a b 'eql)))
+        ((vectorp a)
+         (cond ((and (simple-string-p a) (simple-string-p b)) (simple-string= a b))
+               ((%string-p a) (and (%string-p b) (string= a b)))
+               ((bit-vector-p a) (and (bit-vector-p b) (%equal-elements-p a b 'eql)))))
         ((and (%typep a ':structure) (pathnamep a))
          (let ((layout (layout-of a)))
            (and (eq (layout-of b) layout)
@@ -103,7 +105,7 @@ have the same number of active elements, and TEST is true of each pair."
 ;;;; Functions
 
 (defun mark-specialization (function descriptor)
-  "Attach a native shortcut to this definition, not to its global name."
+  "Attach a VM shortcut to this definition, not to its global name."
   (when (= (%type-code function) +widetag-template+)
     (%object-set function ':template ':flags descriptor)))
 

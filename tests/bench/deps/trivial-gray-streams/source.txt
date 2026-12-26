@@ -1,1 +1,1 @@
-https://github.com/trivial-gray-streams/trivial-gray-streams.git 257d73ec36958beb7d49eba5567d5409827197b7
+https://github.com/trivial-gray-streams/trivial-gray-streams.git f72f374cefce2fbbf2fb4184b617e8eb939f8f45

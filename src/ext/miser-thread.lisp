@@ -29,6 +29,12 @@
    #:release-mutex
    #:holding-mutex-p
    #:with-mutex
+   #:recursive-lock
+   #:recursive-lock-p
+   #:make-recursive-lock
+   #:recursive-lock-name
+   #:grab-recursive-lock
+   #:release-recursive-lock
    #:with-recursive-lock
    #:waitqueue
    #:make-waitqueue
@@ -55,6 +61,6 @@
    #:allow-with-interrupts
    #:with-local-interrupts)
   (:documentation
-   "Miser's threads: threads, mutexes, condition variables, semaphores,
-timeouts, atomic updates of places, and control of interrupts. Special
-bindings are per thread."))
+   "Native threads, mutexes, recursive locks, condition variables, semaphores,
+timeouts, atomic updates, and interrupt control. Each thread has its own
+special bindings."))

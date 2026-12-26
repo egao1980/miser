@@ -51,12 +51,13 @@ the DEFSTRUCT form is loaded, and its constructors are compiled functions.
 The structure's description, a property list, is recorded on its name at
 compile time as well as load time, so that :INCLUDE works in later forms of
 the same file. After loading a structure with a layout, only the fields for
-:INCLUDE and #S are retained. At compile time only, the property
-STRUCTURE-FUNCTION of each accessor of a structure without :TYPE is set to (structure
-index writable-p), and that of its predicate to (structure), so that the
+:INCLUDE, #S, and redefinition are retained. At compile time and load time,
+the property STRUCTURE-FUNCTION of each accessor of a structure without :TYPE
+is set to (structure . code), where (ash code -1) is the slot index and bit 0
+is 1 when writable, and that of its predicate to structure, so that the
 compiler can open-code later calls of them as STRUCT-REF, STRUCT-SET, and
-STRUCT-TYPEP instructions, as the standard allows; images that merely load the
-structure carry no such property.
+STRUCT-TYPEP instructions, as the standard allows; redefining such a function
+removes the property, and stripping removes it with the compiler.
 
 This file is loaded into the host as well as cross-compiled, so it defines
 no function of COMMON-LISP; COPY-STRUCTURE is in objects.lisp."))
@@ -352,10 +353,16 @@ has a :TYPE, and install its accessors, predicate, and copier. Return its name."
          (predicate (getf description ':predicate))
          (copier (getf description ':copier))
          (layout (and (not type) (%ensure-layout name include slots))))
+    (%clear-structure-functions name)
     (setf (get name 'structure-description)
-          (if type
-              description
-              (list ':include include ':slots slots ':constructor (getf description ':constructor))))
+          (cond (type description)
+                (predicate
+                 (list ':include include ':slots slots
+                       ':constructor (getf description ':constructor)
+                       ':predicate predicate))
+                (t
+                 (list ':include include ':slots slots
+                       ':constructor (getf description ':constructor)))))
     (cond (layout
            (%set-object-source layout source-file source-position)
            (let ((hook (and (boundp '*structure-class-redefined-hook*)
@@ -404,6 +411,8 @@ has a :TYPE, and install its accessors, predicate, and copier. Return its name."
                                   (eq (%aref1 object index) name))))))))
         (%defun predicate fn)
         (%set-object-source fn source-file source-position t)))
+    (when layout
+      (%note-structure-functions description))
     (when copier
       (let ((fn (cond (layout (%copier layout))
                       ((eq type 'list) (%typed-copier #'copy-list))
@@ -412,20 +421,47 @@ has a :TYPE, and install its accessors, predicate, and copier. Return its name."
         (%set-object-source fn source-file source-position t)))
     name))
 
+(defun %forget-if-owned (symbol name)
+  (let ((record (and symbol (get symbol 'structure-function))))
+    (when (and record (eq (cond ((consp record) (car record)) (t record)) name))
+      (remprop symbol 'structure-function))))
+
+(defun %clear-structure-functions (name)
+  "Remove the property STRUCTURE-FUNCTION from the accessors and predicate
+recorded for the structure NAME."
+  (let ((old (get name 'structure-description)))
+    (when (and old (not (getf old ':type)))
+      (dolist (slot (getf old ':slots))
+        (%forget-if-owned (slot-description-accessor slot) name))
+      (%forget-if-owned (getf old ':predicate) name))))
+
 (defun %note-structure-functions (description)
-  "Set the property STRUCTURE-FUNCTION of the accessors and predicate of the
-structure DESCRIPTION, unless it has a :TYPE, at compile time."
-  (unless (getf description ':type)
-    (let ((name (getf description ':name))
-          (predicate (getf description ':predicate)))
-      (dolist (slot (getf description ':slots))
-        (let ((accessor (slot-description-accessor slot)))
-          (when (and accessor (not (%inherited-accessor-p (getf description ':include) slot)))
-            (setf (get accessor 'structure-function)
-                  (list name (slot-description-index slot)
-                        (not (slot-description-read-only slot)))))))
-      (when predicate
-        (setf (get predicate 'structure-function) (list name))))))
+  "Update the property STRUCTURE-FUNCTION for the functions that DESCRIPTION
+defines: set it on the own accessors and predicate of an untyped structure, and
+clear it on any other functions DESCRIPTION defines."
+  (let ((name (getf description ':name))
+        (type (getf description ':type))
+        (include (getf description ':include))
+        (predicate (getf description ':predicate))
+        (copier (getf description ':copier)))
+    (dolist (slot (getf description ':slots))
+      (let ((accessor (slot-description-accessor slot)))
+        (when (and accessor (not (%inherited-accessor-p include slot)))
+          (cond (type
+                 (when (get accessor 'structure-function)
+                   (remprop accessor 'structure-function)))
+                (t (setf (get accessor 'structure-function)
+                         (cons name
+                               (logior (ash (slot-description-index slot) 1)
+                                       (cond ((slot-description-read-only slot) 0)
+                                             (t 1))))))))))
+    (when predicate
+      (cond (type
+             (when (get predicate 'structure-function)
+               (remprop predicate 'structure-function)))
+            (t (setf (get predicate 'structure-function) name))))
+    (when (and copier (get copier 'structure-function))
+      (remprop copier 'structure-function))))
 
 (defun %inherited-accessor-p (parent slot)
   "True if the structure PARENT, or one it includes, has an accessor of the
@@ -738,6 +774,7 @@ a type."
           (documentation (find-if 'stringp slot-specs)))
       `(progn
          (eval-when (:compile-toplevel)
+           (%clear-structure-functions ',name)
            (setf (get ',name 'structure-description) ',description)
            (%note-structure-functions ',description))
          (%define-structure ',description
@@ -763,3 +800,10 @@ a type."
   (cond ((member option '(nil t)) nil)
         ((symbolp option) (list 'quote option))
         (t (list 'function option))))
+
+;;; Files compiled before packages.lisp, hash-tables.lisp, and pathnames.lisp
+;;; call these standard predicates, which a self-hosting image already knows as
+;;; structure predicates.
+#+miser-xc-host
+(dolist (entry '((packagep . package) (hash-table-p . hash-table) (pathnamep . pathname)))
+  (setf (get (car entry) 'structure-function) (cdr entry)))

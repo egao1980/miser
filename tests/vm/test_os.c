@@ -5,8 +5,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef _WIN32
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#else
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 #include "test.h"
@@ -662,6 +669,112 @@ int test_os_sockets(void)
     return 0;
 }
 
+/* The port that the operating system reports for its own descriptor of a
+ * socket, or -1. */
+static int native_port(uintptr_t native)
+{
+    struct sockaddr_in a;
+#ifdef _WIN32
+    int n = sizeof a;
+
+    if (getsockname((SOCKET)native, (struct sockaddr *)&a, &n) != 0) {
+        return -1;
+    }
+#else
+    socklen_t n = sizeof a;
+
+    if (getsockname((int)native, (struct sockaddr *)&a, &n) != 0) {
+        return -1;
+    }
+#endif
+    return ntohs(a.sin_port);
+}
+
+static int native_close(uintptr_t native)
+{
+#ifdef _WIN32
+    return closesocket((SOCKET)native);
+#else
+    return close((int)native);
+#endif
+}
+
+int test_os_socket_descriptors(void)
+{
+    value here, server, v;
+    uintptr_t native = 0, other = 0;
+    uint64_t gen;
+    long fd, file;
+    int port;
+
+    test_vm_init(&th, 1 << 20);
+    here = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 4);
+    handle_push(&th, here);
+    memcpy(obj(here) + 1, "\x7f\0\0\x01", 4);
+    server = P(MISER_PRIM_OS_SOCKET, 2, FIX(4), vm.nil);
+    CHECK(P(MISER_PRIM_OS_BIND, 3, server, here, FIX(0)) == FIX(0));
+    fd = (long)fixnum_value(server);
+    port = (int)fixnum_value(port_of(server));
+
+    /* The descriptor is the one by which the operating system knows the
+     * socket. */
+    CHECK(os_socket_descriptor(fd, &native) == 0 && native_port(native) == port);
+    v = P(MISER_PRIM_OS_SOCKET_DESCRIPTOR, 1, server);
+    CHECK(is_fixnum(v) && (uintptr_t)fixnum_value(v) == native);
+#ifndef _WIN32
+    CHECK(native == (uintptr_t)fd);
+#endif
+
+    /* Only an open socket has one, and only it is detached. */
+    file = os_open_temporary_file();
+    CHECK(file > 2);
+    CHECK(os_socket_descriptor(file, &other) < 0);
+    CHECK(is_code(P(MISER_PRIM_OS_DETACH_SOCKET, 1, FIX(file))));
+    CHECK(os_file_size(file) == 0);
+    CHECK(os_close(file) == 0);
+    CHECK(os_socket_descriptor(file, &other) < 0);
+    CHECK(is_code(P(MISER_PRIM_OS_SOCKET_DESCRIPTOR, 1, FIX(-1))));
+    CHECK(is_code(P(MISER_PRIM_OS_DETACH_SOCKET, 1, FIX(-1))));
+
+    /* A detachment that names another descriptor changes nothing. */
+    gen = os_fd_generation(fd);
+    CHECK(os_socket_detach(fd, native + 1) < 0);
+    CHECK(os_fd_generation(fd) == gen && port_of(server) == FIX(port));
+
+    /* A detached socket stays open, and the VM has forgotten it. */
+    v = P(MISER_PRIM_OS_DETACH_SOCKET, 1, server);
+    CHECK(is_fixnum(v) && (uintptr_t)fixnum_value(v) == native);
+    CHECK(os_fd_generation(fd) != gen);
+    CHECK(native_port(native) == port);
+#ifdef _WIN32
+    CHECK(is_code(P(MISER_PRIM_OS_SOCKET_DESCRIPTOR, 1, server)));
+    CHECK(is_code(P(MISER_PRIM_OS_DETACH_SOCKET, 1, server)));
+    CHECK(is_code(P(MISER_PRIM_OS_CLOSE, 1, server)));
+    CHECK(native_port(native) == port);
+#endif
+
+    /* Its owner closes it. What gets its number next is what it is, and not
+     * what the VM last saw there. */
+    CHECK(native_close(native) == 0);
+#ifdef _WIN32
+    file = os_open_temporary_file();
+    CHECK(file == fd && os_fd_kind(file) == OS_FD_OTHER);
+    CHECK(os_socket_descriptor(file, &other) < 0);
+    CHECK(os_close(file) == 0);
+#else
+    CHECK(os_fd_kind(fd) == OS_FD_OTHER && os_socket_descriptor(fd, &other) < 0);
+    file = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(file == fd && os_fd_kind(file) == OS_FD_SOCKET);
+    CHECK(os_socket_detach(file, (uintptr_t)file) == 0 && close((int)file) == 0);
+    file = open("/dev/null", O_RDONLY);
+    CHECK(file == fd && os_fd_kind(file) == OS_FD_OTHER);
+    CHECK(os_socket_descriptor(file, &other) < 0);
+    CHECK(close((int)file) == 0);
+#endif
+    test_vm_free(&th);
+    return 0;
+}
+
 /* Shared by the threads of test_os_threads. */
 static struct {
     void *mutex, *cond, *ready;
@@ -915,6 +1028,15 @@ int test_foreign(void)
         CHECK(P(MISER_PRIM_FOREIGN_LIBRARY_CLOSE, 1, self) == vm.t);
     }
 #endif
+    /* Resolve the VM's own memset even when a loader could supply it. */
+    buffer = kept(alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 8));
+    p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, buffer));
+    q = kept(P(MISER_PRIM_FOREIGN_LIBRARY_SYMBOL, 2, vm.nil, S("memset")));
+    q = P(MISER_PRIM_FOREIGN_CALL, 3, q, TYPES(4, F(POINTER), F(POINTER), F(S32), F_SIZE),
+          VALUES(3, p, FIX('A'), FIX(4)));
+    CHECK(q && P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, q) ==
+                   P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, p));
+    CHECK(memcmp(obj(buffer) + 1, "AAAA\0\0\0\0", 8) == 0);
     lib = kept(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, C_LIBRARY));
     CHECK(is_type(P(MISER_PRIM_FOREIGN_LIBRARY_OPEN, 1, S("miser-no-such-library")),
                   MISER_WIDETAG_STRING));
@@ -927,7 +1049,6 @@ int test_foreign(void)
         CHECK(FUNCTION("miser_no_such_symbol") == vm.nil);
         s = S("h\xc3\xa9llo");
         p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, s));
-        CHECK(obj(s)[0] & HEADER_FLAG(MISER_FLAG_PINNED));
         CHECK(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("strlen"), TYPES(2, F_SIZE, F(POINTER)),
                 VALUES(1, p)) == FIX(6));
         p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, S("-42")));
@@ -939,14 +1060,6 @@ int test_foreign(void)
         CHECK(number(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("ldexp"),
                        TYPES(3, F(DOUBLE), F(DOUBLE), F(S32)),
                        VALUES(2, make_double(&th, 3.0), FIX(-1)))) == 1.5);
-        buffer = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 8);
-        handle_push(&th, buffer);
-        p = kept(P(MISER_PRIM_VECTOR_DATA_POINTER, 1, buffer));
-        q = P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("memset"),
-              TYPES(4, F(POINTER), F(POINTER), F(S32), F_SIZE), VALUES(3, p, FIX('A'), FIX(4)));
-        CHECK(q && P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, q) ==
-                       P(MISER_PRIM_FOREIGN_POINTER_ADDRESS, 1, p));
-        CHECK(memcmp(obj(buffer) + 1, "AAAA\0\0\0\0", 8) == 0);
         q = P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("sqrtf"), TYPES(2, F(FLOAT), F(FLOAT)),
               VALUES(1, make_single_float(4.0f)));
 #ifdef MISER_NO_FFI

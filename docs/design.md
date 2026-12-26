@@ -5,173 +5,178 @@ targets a single bytecode register machine, favoring code density and
 portability over execution speed. Generating bytecode requires no executable
 memory.
 
-An executable consists of two parts:
+An executable pairs a [virtual machine](../src/vm) (VM) with a *world*,
+a saved Lisp heap with an entry function. The VM implements the
+instruction set, memory management, and operating system interface in
+ISO C11. The standard world contains the compiler, library, and debugger,
+all written in Common Lisp. Only the VM is platform-specific. The same
+release world runs on every supported platform.
 
-- The **virtual machine** (VM) implements the instruction set, memory
-  management, and operating system interface in ISO C11.
-- The **world** is a saved heap with an entry point. The standard world
-  contains the compiler, runtime library, and development environment,
-  all written in Common Lisp.
+## Functions and frames
 
-Only the VM is platform-specific. The same release world runs on every
-supported platform.
+[`compile` and `compile-file`](../src/compiler/compile-file.lisp)
+share a compiler. [`eval`](../src/compiler/eval.lisp) handles simple
+forms directly and compiles the rest.
 
-[layout.lisp](../src/layout.lisp) defines the Lisp/C interface: object
-layouts, opcodes, primitives, traps, and image roots. Both the compiler's
-target tables and the VM's generated headers derive from these definitions.
-Table positions determine the numeric encodings, so entries are append-only
-within a release. Compiled files and worlds carry an ABI fingerprint
-computed from the headers.
+The [front end](../src/compiler/convert.lisp) expands macros and resolves
+lexical references. Lexical scope alone doesn't tell us which variables
+a function must capture:
 
-## Compiler
+```lisp
+(defun lookup (key alist)
+  (labels ((scan (pairs)
+             (when pairs
+               (when (eq key (caar pairs))
+                 (return-from lookup (cdar pairs)))
+               (scan (cdr pairs)))))
+    (scan alist))
+  (error "No entry for ~S." key))
+```
 
-`compile`, `compile-file`, and `eval` share one [compiler](../src/compiler).
-There is no separate interpreter for Lisp forms.
+`scan` has just one call site in `lookup` and recurs only in tail
+position. By default, [contification](../src/compiler/contify.lisp)
+turns it into a loop in `lookup`'s frame. Although `key` is free in
+`scan`, the loop reads it directly, and `return-from` becomes an
+ordinary return.
 
-The compiler decides which functions share a frame before it
-[analyzes captures](../src/compiler/analyze.lisp). For example,
-[contification](../src/compiler/contify.lisp) can turn mutually
-tail-recursive local functions with a common continuation into labels
-and jumps in the enclosing frame. They can then use the enclosing
-function's registers directly. Likewise, a `block` or `tagbody` needs
-a runtime exit point only if an exit crosses a frame boundary.
+With `(declare (optimize (debug 2)))` in `lookup`, `scan` gets its
+own restartable frame. Its closure now captures `key` and an exit
+point for `lookup`'s implicit block. The compiler must therefore decide
+which functions share a frame before it
+[analyzes captures and nonlocal exits](../src/compiler/analyze.lisp).
 
-A code template contains bytecode, a constant pool, a frame size, and
-optional debug information. A template with no free variables is directly
-callable. A closure pairs a template with a flat sequence of captured
-values. Closures that capture the same assignable binding share a cell.
+A *template* is a heap object holding bytecode, constants, and a frame
+size. With nothing to capture, the compiler uses the template itself
+as the function. Otherwise it pairs the template with a flat sequence
+of captured values to make a closure. Closures that capture the same
+assignable binding share a cell.
 
-The [code generator](../src/compiler/codegen.lisp) distinguishes four
-contexts: effect, single value, multiple values, and tail position.
-It emits instructions with virtual registers and symbolic labels.
-The [assembler](../src/compiler/assemble.lisp) chooses compact encodings
-after [register allocation](../src/compiler/regalloc.lisp) assigns
-frame slots.
+## Calls and returns
 
-## Execution model
+The [code generator](../src/compiler/codegen.lisp) emits
+[symbolic instructions](../src/compiler/instructions.lisp) that name
+virtual registers. Before unrelated values can share a stack slot,
+[type propagation](../src/compiler/type-propagation.lisp) follows
+assignments and branches. Where paths meet, it keeps only facts true
+on every incoming path. These facts select instructions, not storage
+representations.
 
-The [bytecode interpreter](../src/vm/interp.c) makes Lisp calls without
-recursing in C. Each thread has a register stack, a dynamic binding
-stack, and a control stack. The accumulator holds the primary value;
-secondary values occupy a per-thread buffer.
+Before [warning about a type conflict](../src/compiler/type-conflicts.lisp),
+the compiler checks whether the preceding tests rule out that path.
+It never uses this narrower view to select instructions. Even a branch
+that looks unreachable must contain valid bytecode.
 
-Registers are slots in a Lisp stack frame. The caller places arguments
-in consecutive slots just above the new frame header. These become the
-callee's first registers without copying. Every word on the register
-stack is tagged, including the frame headers, so the collector needs
-no stack maps.
+The [allocator](../src/compiler/regalloc.lisp) assigns the registers
+stack slots, letting the [assembler](../src/compiler/assemble.lisp)
+use short encodings for low register numbers. An implicit accumulator
+saves operand bytes and holds the primary return value. Additional
+values go in a per-thread buffer.
+
+For an ordinary call, the allocator reserves a frame header above the
+values that must survive the call. The caller puts the arguments just
+above the header. The [interpreter](../src/vm/interp.c) changes the
+frame pointer, making the arguments the callee's first registers
+without copying them or recursing in C.
+
+The header holds the caller's function and two fixnums: the return
+offset in its bytecode and the index of its frame. The collector can
+therefore scan the entire register stack as tagged Lisp values without
+stack maps.
 
 On x86-64 and ARM64 the [JIT](../src/vm/jit.c) normally compiles hot
 loops and function bodies from the same bytecode. Native code uses the
-same tagged frames and bytecode return offsets. If a guard fails, the
-interpreter resumes at the original instruction with its inputs intact.
+same tagged frames and bytecode return offsets. Both engines can keep
+intermediate results unboxed. If a guard fails, the interpreter must
+have the tagged inputs to the instruction it resumes. It can restart
+a sequence only if doing so won't repeat an observable effect.
+
 The VM never saves native code in a tape or world, so a world can move
 between VMs [with and without a JIT](manual.md#just-in-time-compilation).
 
-A tail call reuses the caller's frame regardless of the callee's identity
-or arity. The frame must stay live if the caller still has a dynamic
-binding to restore, a `catch` to honor, or a cleanup to run.
+A tail call moves its arguments down and reuses the header, regardless
+of the callee's identity or arity. The caller must keep its frame if it
+has a dynamic binding to restore, a `catch` to honor, or a cleanup to run.
 
-The [debugger](../src/conditions/frames.lisp) relies on this rule.
-To make a frame restartable, the compiler wraps the function body in a
-private `catch`. Restarting the frame throws a thunk to that `catch`,
-so ordinary unwinding runs the intervening cleanups before the function
-is called again.
+At `debug` 2, for instance, the compiler wraps `scan`'s body in a
+private `catch`, so each recursive call leaves a frame for the
+[debugger](../src/conditions/frames.lisp). To restart a call, the
+debugger throws a thunk to its `catch`. Ordinary unwinding runs the
+intervening cleanups before the thunk calls `scan` again.
 
-Both [generic function dispatch](../src/clos/dispatch.lisp) and VM traps
-use ordinary Lisp calls. A generic function's discriminating function
-selects and tail-calls an effective method. When a fixnum addition
-overflows, the VM calls a Lisp handler and uses its bignum result as
-the value of the instruction.
+VM traps use the same calling convention. Knowing that two operands
+are fixnums lets the compiler select a fixnum addition, but doesn't
+imply that the sum is a fixnum. On overflow, the VM calls a
+[Lisp handler](../src/numbers/arithmetic.lisp)
+and resumes at the next instruction with a bignum in the accumulator.
 
-## Storage management
+## Tapes and worlds
 
-To share worlds across platforms, Miser uses the same tagged 64-bit
-little-endian words even on a 32-bit VM. Pointers are tagged machine
-addresses. Fixnums, characters, and single-floats are immediate. Most
-double-floats of moderate magnitude also fit in one word by exploiting
-[redundant exponent bits](../src/vm/value.h). The rest are boxed.
-UTF-8 keeps ASCII strings compact and directly indexable. Finding a
-character by index in a non-ASCII string can require a scan.
+`compile-file` writes a *tape* of instructions for extending a running
+Lisp. A world starts one.
 
-The [mark-region collector](../src/vm/gc.c) is precise and nonmoving.
-Threads allocate from private regions of a shared heap and stop for
-collection. The collector reclaims whole lines within blocks. A live
-object can keep a partly occupied line in use, but the VM need not
-reserve space for a second copy of the live heap.
+For a global call to `lookup`, the caller's constant pool holds the
+symbol, not its current definition. The VM fetches the definition at
+each call. That definition may predate an `ftype` proclamation, so the
+caller checks the primary value before relying on its proclaimed type.
 
-The [image loader](../src/vm/image.c) maps the saved heap copy-on-write.
-At its preferred address the image needs no relocation. Otherwise the
-VM adjusts the tagged pointers. Docstrings and debug information occupy
-a separate, demand-paged section.
+A tape identifies the symbol by package and name. The
+[loader](../src/compiler/load.lisp) builds objects as it executes
+top-level forms, so a `defpackage` can run before the loader interns
+symbols in that package. It needs no compiler.
 
-Tracing the whole image on every collection would bring in pages the
-program never uses. Ordinary collections treat image objects as live.
-A write barrier marks the regions of the image (*cards*) that may now
-point into the dynamic heap. Only those cards need scanning. A full
-collection traces the image as well.
+The VM saves the objects reachable from the world's roots, including
+the new entry function. Objects reachable only from the saving thread's
+stacks are left behind. [Stripping](../src/ext/stripping.lisp) can
+temporarily weaken the links from packages to symbols. Otherwise,
+keeping `lookup`'s package would keep its definition even if nothing
+called it. The [executable writer](../src/ext/executables.lisp) embeds
+the new world in a copy of the running VM without invoking a linker.
 
-## Compiled files and saved worlds
+## The mapped heap
 
-A compiled file, or *tape*, describes how to construct objects in an
-existing Lisp. A world contains the objects themselves.
+Sharing a world across platforms requires more than portable bytecode.
+Even on a 32-bit VM, [Lisp values](../src/vm/value.h) occupy tagged
+64-bit little-endian words. [layout.lisp](../src/layout.lisp) defines
+the object layouts and instruction set once, for both the compiler and
+the VM's [generated headers](../tools/gen-headers.lisp). The VM checks
+their fingerprint when loading a world.
 
-The [tape loader](../src/compiler/load.lisp) builds objects as it
-executes top-level forms. A `defpackage` can therefore run before the
-loader resolves symbols in that package. An object table preserves
-sharing, cycles, and the identity of uninterned symbols. Loading a tape
-requires no compiler.
+Pointers are tagged machine addresses. When the
+[image loader](../src/vm/image.c) maps the heap copy-on-write at its
+preferred address, processes can share pages without any pointer
+fixups. Mapping it elsewhere requires relocating the pointers.
 
-Saving a world lays out reachable objects in breadth-first order,
-independently of their original addresses. [Stripping](../src/ext/stripping.lisp)
-changes what the roots retain. For example, a package normally keeps
-every interned symbol alive, and each symbol can keep a function alive.
-Weakening the package table lets an unused function and its name
-disappear together.
+The precise, nonmoving [mark-region collector](../src/vm/gc.c) stops
+Lisp threads and marks the fixed-size *lines* occupied by live objects.
+Within a heap block it can reclaim only whole lines, but it needs no
+space for a second copy of the live heap.
 
-[Implementation subsets](manual.md#implementation-subsets) share the
-VM's image ABI. Tapes also depend on the selected language features:
-a macro expansion can refer to a helper absent from another subset.
-Stripping a world does not change its tape ABI.
+Tracing the image on every collection would bring in pages the program
+never uses. Only a store can make an image object point into the
+dynamic heap. When `lookup` is redefined, for example, a
+[write barrier](../src/vm/miser.h) marks the region of the image
+(*card*) where the symbol now points to the new function. Ordinary
+collections treat the image as live and scan only dirty cards for
+such pointers. A full collection traces the image as well.
 
-The [executable writer](../src/ext/executables.lisp) replaces the world
-in a copy of the running VM. No linker is needed.
+## Building the first world
 
-## Bootstrapping and self-hosting
+The [host Lisp](../src/bootstrap/host.lisp), SBCL or Clozure CL, loads
+Miser's reader and compiler from source. Miser's reader then reads the
+target sources, including its own, and the compiler translates them to
+tapes. A separate
+[compilation environment](../src/bootstrap/xc-environment.lisp) lets
+the host run macro expanders without substituting its own macros for
+Miser's.
 
-The bootstrap runs Miser's compiler as a cross-compiler under SBCL or
-Clozure CL. It requires no preexisting Miser binary.
+[Genesis](../src/bootstrap/genesis.lisp) reuses the tape loader to
+build a simulated heap. It creates packages and installs functions
+without executing target bytecode. The *cold world* it writes has an
+entry function that runs the remaining load-time forms in order.
+The release build runs it once on the VM and saves the initialized
+world. [Process initialization](../src/kernel/system.lisp) supplies
+the standard streams and platform features at startup.
 
-```
-Host Lisp:  sources  --compile-->  tapes  --genesis-->  cold.mir
-Miser VM:   cold.mir  --initialize and save-->  miser.mir
-```
-
-The [build order](../src/build-order.lisp) groups sources into stages.
-Each Lisp source file starts with a `defpackage` whose dependencies
-determine file order within the stage. Package names follow file paths
-except for `COMMON-LISP`, `MISER-XC`, and the public extension packages.
-Lisp sources follow the [Common Lisp and Coalton style guide](https://github.com/stylewarning/lisp-coalton-style).
-
-Stages can load into the host (`:host`), compile into the new world
-(`:target`), or both. The reader and compiler do both, so their source
-cannot depend directly on target-only packages. Conversely, the build
-can use extended `loop` even for a world with only simple `loop`.
-
-The [host loader](../src/bootstrap/host.lisp) substitutes `MISER-XC`
-for `COMMON-LISP` in package definitions. The host reads the
-cross-compiler's source; Miser's reader reads target source, including
-its own. Macro expansion runs in the host but uses Miser's definitions
-from a separate [compilation environment](../src/bootstrap/xc-environment.lisp).
-
-[Genesis](../src/bootstrap/genesis.lisp) builds a heap from the tapes
-without executing target bytecode. It leaves the remaining load-time
-forms for the VM to run in source order. The release world thus contains
-an initialized Lisp system, but each process establishes its own standard
-streams and platform features at startup.
-
-The [self-hosting build](../tools/self-host.lisp) must reproduce the
-cross-compiled world byte for byte. Neither host state nor build paths
-may affect the result. Even definition order matters: a compiler macro
-defined late in the build may already be available when Miser compiles
-itself but absent at the same point in the cross-compilation.
+The two hosts must produce identical tapes and cold worlds. In the
+[self-hosting build](../tools/self-host.lisp), the cross-compiled world
+must reproduce itself byte for byte.

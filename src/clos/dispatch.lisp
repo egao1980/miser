@@ -1,12 +1,12 @@
 (defpackage #:miser-internal/clos/dispatch
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
-  (:import-from #:miser-ext #:make-weak-pointer #:weak-pointer-value #:simple-program-error
+  (:import-from #:miser-ext #:defglobal #:make-weak-pointer #:weak-pointer-value #:simple-program-error
                 #:make-weak-vector #:weak-vector-ref)
   (:import-from #:miser-internal/kernel/hash-tables #:make-ephemeron #:object-definition-source #:published)
   (:import-from #:miser-internal/kernel/locks #:cas-car)
   (:import-from #:miser-internal/conditions/types #:*condition-class-names* #:find-condition-class)
   (:import-from #:miser-internal/clos/syntax #:required-args #:section-parameters #:install-method
-                #:define-generic #:clos-program-error #:cached-slot-value #:direct-method-arity-p)
+                #:define-generic #:clos-program-error #:direct-method-arity-p)
   (:local-nicknames (#:mop #:miser-mop) (#:classes #:miser-internal/clos/classes)
                     (#:comb #:miser-internal/clos/combination) (#:prim #:miser-internal/kernel/primitives))
   (:export #:weaken-class-links #:restore-class-links #:weaken-methods #:restore-methods
@@ -15,26 +15,27 @@
            #:method-keys #:initialize-method #:install-method-entry #:standard-construction-p
            #:standard-ensure-generic #:initialize-generic #:standard-add #:standard-remove #:standard-find-method
            #:applicable #:applicable-classes #:effective-method-function #:discriminator #:warm-dispatch
-           #:*boot-generics* #:accessor-methods)
+           #:*boot-generics* #:accessor-methods #:precheck-accessor-name)
   (:documentation "Generic functions, specializers, method maintenance and bounded dispatch caches."))
 
 (in-package #:miser-internal/clos/dispatch)
 
-(defvar *eql-specializers* nil)
-(defvar *boot-generics* nil "Kernel generic functions awaiting their precomputed caches.")
+(defglobal *eql-specializers* nil)
+(defglobal *boot-generics* nil "Kernel generic functions awaiting their precomputed caches.")
 (defvar *computing* nil)
 (defvar *replacing* nil)
 
 (defun mop:intern-eql-specializer (object)
   "Return the unique EQL specializer for OBJECT."
-  (setf *eql-specializers* (delete-if-not #'weak-pointer-value *eql-specializers*))
-  (dolist (ref *eql-specializers*)
-    (let ((s (weak-pointer-value ref)))
-      (when (and s (eql object (e-object s))) (return-from mop:intern-eql-specializer s))))
-  (let ((s (allocate-raw (find-class 'mop:eql-specializer))))
-    (setf (e-object s) object (direct-methods s) nil)
-    (push (make-weak-pointer s) *eql-specializers*)
-    s))
+  (with-clos-lock
+    (setf *eql-specializers* (delete-if-not #'weak-pointer-value *eql-specializers*))
+    (dolist (ref *eql-specializers*)
+      (let ((s (weak-pointer-value ref)))
+        (when (and s (eql object (e-object s))) (return-from mop:intern-eql-specializer s))))
+    (let ((s (allocate-raw (find-class 'mop:eql-specializer))))
+      (setf (e-object s) object (direct-methods s) nil)
+      (push (make-weak-pointer s) *eql-specializers*)
+      s)))
 
 ;;;; Stripping
 
@@ -65,10 +66,9 @@ meanwhile."
   (let ((specializers '())
         (classes (make-hash-table :test 'eq :weakness ':key))
         (conditions (%weak-list *condition-class-names*)))
-    (maphash (lambda (name class)
-               (setf (gethash name classes) class)
-               (push class specializers))
-             *classes*)
+    (map-classes (lambda (name class)
+                   (setf (gethash name classes) class)
+                   (push class specializers)))
     (dolist (ref *eql-specializers*)
       (let ((specializer (weak-pointer-value ref)))
         (when specializer
@@ -91,9 +91,9 @@ meanwhile."
   "Make the links that WEAKEN-CLASS-LINKS weakened, with HOLDERS, which it
 returned, strong again, without what died meanwhile, or the names of condition
 types whose definitions stripping removed."
-  (let ((classes (make-hash-table :test 'eq)))
-    (maphash (lambda (name class) (setf (gethash name classes) class)) *classes*)
-    (setq *classes* classes))
+  (let ((weak *classes*))
+    (reset-classes)
+    (maphash (lambda (name class) (set-lookup-class name class)) weak))
   (setq *condition-class-names* (remove-if-not 'find-condition-class (%strong-list (car holders))))
   (dolist (holder (cdr holders))
     (let ((specializer (weak-pointer-value (svref holder 0))))
@@ -139,10 +139,9 @@ method (including inline and detached methods), and method combination."
                          (visit slot))))
                    (dolist (sub (c-subs class))
                      (visit-class sub))))))
-      (maphash (lambda (name class)
-                 (declare (ignore name))
-                 (visit-class class))
-               *classes*)
+      (map-classes (lambda (name class)
+                     (declare (ignore name))
+                     (visit-class class)))
       (map-generics (lambda (gf)
                       (visit gf)
                       (when (instance-of-p gf 'generic-function)
@@ -353,7 +352,7 @@ of those that lost methods or dispatched on EQL specializers."
                         mop:slot-makunbound-using-class)) 0)
         (t nil)))
 
-(defvar *kernel-slot-methods* nil)
+(defglobal *kernel-slot-methods* nil)
 
 (defun %slot-method-change (gf method adding)
   (let ((pos (%slot-dispatch-position (g-name gf))))
@@ -367,9 +366,9 @@ of those that lost methods or dispatched on EQL specializers."
                                 (remove spec classes:*slot-overrides* :count 1))))
                  (classes:refresh-slot-flags)))))))
 
-(defvar *dispatch-overrides* nil)
-(defvar *fast-meta-methods* nil)
-(defvar *fast-meta-names*
+(defglobal *dispatch-overrides* nil)
+(defglobal *fast-meta-methods* nil)
+(defglobal *fast-meta-names*
   '(compute-applicable-methods mop:compute-applicable-methods-using-classes
     mop:compute-effective-method mop:compute-effective-method-function))
 
@@ -406,110 +405,228 @@ of those that lost methods or dispatched on EQL specializers."
          (%kernel-call-p #'initialize-instance class)
          (%kernel-call-p #'shared-initialize class symbol))))
 
-(defun %invalidate (gf &optional all-positions)
-  ;; Stamp the old cell with a fresh epoch so any in-flight %RECORD on it aborts
-  ;; and the old discriminator misses until the new one is installed.
+(defun %begin-invalidation (gf)
+  "Stamp GF's cache cell and clear G-CACHE before changing its methods or interface."
   (let ((epoch (next-dispatch-epoch))
         (cell (g-cache gf)))
     (when cell
       (setf (car cell) epoch))
-    (setf (g-profile gf) (%profile gf all-positions)
-          (g-cache gf) nil))
-  (when (or (eq (g-name gf) 'mop:compute-discriminating-function)
-            (member (g-name gf) *fast-meta-names*))
-    (flush-dispatch-caches))
-  (when (member (g-name gf) '(allocate-instance initialize-instance shared-initialize))
-    (incf *initarg-epoch*))
-  (mop:set-funcallable-instance-function gf
-    (if *booting* (discriminator gf) (mop:compute-discriminating-function gf)))
-  (when (and (not *booting*) (eq (g-name gf) 'mop:compute-discriminating-function))
-    (map-generics (lambda (other)
-                    (unless (eq gf other)
-                      (mop:set-funcallable-instance-function
-                       other (mop:compute-discriminating-function other)))))))
+    (setf (g-cache gf) nil)
+    (prim:%primitive 'memory-barrier)))
+
+(defun %invalidate (gf &optional all-positions)
+  ;; Stamp any remaining cell, recompute GF's profile, and install a fresh
+  ;; discriminating function. Leave G-CACHE NIL if installation does not finish,
+  ;; so the next %MISS completes invalidation under *CLOS-LOCK*.
+  (let ((old-cell (g-cache gf))
+        (profile (%profile gf all-positions))
+        (epoch (next-dispatch-epoch))
+        (installed nil))
+    (when old-cell
+      (setf (car old-cell) epoch))
+    (setf (g-profile gf) profile
+          (g-cache gf) nil)
+    (prim:%primitive 'memory-barrier)
+    (when (or (eq (g-name gf) 'mop:compute-discriminating-function)
+              (member (g-name gf) *fast-meta-names*))
+      (flush-dispatch-caches))
+    (when (member (g-name gf) '(allocate-instance initialize-instance shared-initialize))
+      (next-initarg-epoch))
+    (when (assoc gf *constructor-generics*)
+      (flush-constructor-caches))
+    (unwind-protect
+         (let ((fn (if *booting* (discriminator gf) (mop:compute-discriminating-function gf))))
+           (unless (g-cache gf)
+             (setf (g-cache gf) (list (next-dispatch-epoch))))
+           (mop:set-funcallable-instance-function gf fn)
+           (setq installed t))
+      (unless installed
+        (let ((cell (g-cache gf)))
+          (when cell
+            (setf (car cell) (next-dispatch-epoch))))
+        (setf (g-cache gf) nil)))
+    (when (and (not *booting*) (eq (g-name gf) 'mop:compute-discriminating-function))
+      (map-generics (lambda (other)
+                      (unless (eq gf other)
+                        (mop:set-funcallable-instance-function
+                         other (mop:compute-discriminating-function other))))))))
 
 (defun standard-remove (gf method)
   "Remove METHOD from GF and invalidate derived dispatch state."
-  (when (eq (m-gf method) gf)
-    (setf (g-methods gf) (remove method (g-methods gf)) (m-gf method) nil)
-    (dolist (s (m-specializers method))
-      (if *booting* (setf (direct-methods s) (remove method (direct-methods s)))
-          (mop:remove-direct-method s method)))
-    (%slot-method-change gf method nil)
-    (%dispatch-method-change gf method nil)
-    (unless (eq gf *replacing*) (%invalidate gf))
-    (notify-dependents gf (list 'remove-method method)))
-  gf)
+  (let ((replacing (eq method *replacing*))
+        (removed nil))
+    (with-clos-lock
+      (when (eq (m-gf method) gf)
+        (setq removed t)
+        (cond (replacing
+               (setf (m-gf method) nil))
+              (t
+               (%begin-invalidation gf)
+               (setf (g-methods gf) (remove method (g-methods gf))
+                     (m-gf method) nil)))
+        (dolist (s (m-specializers method))
+          (cond (*booting* (setf (direct-methods s) (remove method (direct-methods s))))
+                (t (mop:remove-direct-method s method))))
+        (unless replacing
+          (%slot-method-change gf method nil)
+          (%dispatch-method-change gf method nil)
+          (%invalidate gf))))
+    (when (and removed (not replacing))
+      (notify-dependents gf (list 'remove-method method)))
+    gf))
 
 (defun standard-add (gf method)
   "Add METHOD to GF, replacing an agreeing method and invalidating the cache."
-  (when (and (m-gf method) (not (eq (m-gf method) gf))) (error "Method already has a generic function."))
+  (when (and (m-gf method) (not (eq (m-gf method) gf)))
+    (error "Method already has a generic function."))
   (unless (%congruent-p (g-lambda-list gf) (m-lambda-list method))
     (error "Incongruent method lambda list ~S for ~S." (m-lambda-list method) (g-name gf)))
-  (let ((old (standard-find-method gf (m-qualifiers method) (m-specializers method) nil))
-        (*replacing* gf))
-    (when old
-      (cond (*booting* (standard-remove gf old))
-            (t (remove-method gf old)))))
-  (push method (g-methods gf))
-  (setf (m-gf method) gf)
-  (dolist (s (m-specializers method))
-    (cond (*booting* (pushnew method (direct-methods s)))
-          (t (mop:add-direct-method s method))))
-  (%slot-method-change gf method t)
-  (%dispatch-method-change gf method t)
-  (%invalidate gf)
-  (notify-dependents gf (list 'add-method method))
-  gf)
+  (let ((problem nil)
+        (replaced nil)
+        (added nil))
+    (with-clos-lock
+      (cond ((and (m-gf method) (not (eq (m-gf method) gf)))
+             (setq problem ':already-attached))
+            ((not (%congruent-p (g-lambda-list gf) (m-lambda-list method)))
+             (setq problem (list ':incongruent (m-lambda-list method) (g-name gf))))
+            (t
+             (let ((old (standard-find-method gf (m-qualifiers method) (m-specializers method) nil)))
+               (unless (eq old method)
+                 (setq added t)
+                 (when old
+                   (setq replaced old)
+                   (let ((*replacing* old))
+                     (cond (*booting* (standard-remove gf old))
+                           (t (remove-method gf old)))))
+                 (%begin-invalidation gf)
+                 (%slot-method-change gf method t)
+                 (%dispatch-method-change gf method t)
+                 (when old
+                   (%slot-method-change gf old nil)
+                   (%dispatch-method-change gf old nil))
+                 (setf (m-gf method) gf
+                       (g-methods gf) (cons method (if old (remove old (g-methods gf)) (g-methods gf))))
+                 (dolist (s (m-specializers method))
+                   (cond (*booting* (pushnew method (direct-methods s)))
+                         (t (mop:add-direct-method s method))))
+                 (%invalidate gf))))))
+    (when problem
+      (ecase (if (consp problem) (car problem) problem)
+        ((:already-attached) (error "Method already has a generic function."))
+        ((:incongruent)
+         (error "Incongruent method lambda list ~S for ~S." (second problem) (third problem)))))
+    (when replaced
+      (notify-dependents gf (list 'remove-method replaced)))
+    (when added
+      (notify-dependents gf (list 'add-method method)))
+    gf))
 
 (defun initialize-generic (gf args newp)
   "Initialize the standard GF slots, validate its interface, and install its discriminator."
-  (when newp
-    (dotimes (i 12) (setf (mop:standard-instance-access gf i) nil))
-    (record-generic gf))
-  (let* ((name (getf args ':name (g-name gf)))
-         (ll (getf args ':lambda-list (g-lambda-list gf)))
-         (required (required-args ll))
-         (order (getf args ':argument-precedence-order
-                      (if (and (not newp) (equal ll (g-lambda-list gf))) (g-order gf) required)))
-         (mc (getf args ':method-combination)))
-    (unless (and (= (length order) (length required)) (subsetp required order))
-      (clos-program-error "Invalid argument precedence order ~S for ~S." order name))
-    (dolist (m (g-methods gf))
-      (unless (%congruent-p ll (m-lambda-list m)) (error "Existing methods are incongruent with ~S." ll)))
-    (setf (g-name gf) name (g-lambda-list gf) ll (g-order gf) order
-          (meta-documentation gf) (getf args ':documentation (meta-documentation gf))
-          (g-indices gf) (mapcar (lambda (var) (position var required)) order)
-          (g-method-class gf) (class-for (getf args ':method-class (or (g-method-class gf) 'standard-method)))
-          (g-declarations gf) (getf args ':declarations (g-declarations gf))
-          (g-combination gf)
-          (cond ((and mc (instance-kind mc)) mc)
-                ((or mc (not (g-combination gf)))
-                 (funcall (if *booting* #'comb:combination-for #'mop:find-method-combination)
-                          gf (if mc (car mc) 'standard) (cdr mc)))
-                (t (g-combination gf))))
-    (%invalidate gf)
+  (let* ((mc (getf args ':method-combination))
+         (method-class (and (getf args ':method-class) (class-for (getf args ':method-class))))
+         (pre-combination (and mc (not (instance-kind mc)) *booting*
+                               (comb:combination-for gf (car mc) (cdr mc))))
+         (bad-order nil)
+         (incongruent nil))
+    (when (and mc (not (instance-kind mc)) (not *booting*) (not (eq (car mc) 'standard)))
+      ;; Fail outside *CLOS-LOCK* on an unknown method combination for standard GFs.
+      (when (eq (class-of gf) (find-class 'standard-generic-function))
+        (setq pre-combination (mop:find-method-combination gf (car mc) (cdr mc)))))
+    (with-clos-lock
+      (when newp
+        (dotimes (i 12) (setf (mop:standard-instance-access gf i) nil))
+        (record-generic gf))
+      (let* ((name (getf args ':name (g-name gf)))
+             (ll (getf args ':lambda-list (g-lambda-list gf)))
+             (required (required-args ll))
+             (order (getf args ':argument-precedence-order
+                          (if (and (not newp) (equal ll (g-lambda-list gf))) (g-order gf) required))))
+        (cond ((not (and (= (length order) (length required)) (subsetp required order)))
+               (setq bad-order (list order name)))
+              ((some (lambda (m) (not (%congruent-p ll (m-lambda-list m)))) (g-methods gf))
+               (setq incongruent ll))
+              (t
+               (let ((resolved-method-class
+                       (or method-class (class-for (or (g-method-class gf) 'standard-method))))
+                     (combination
+                       (cond ((and mc (instance-kind mc)) mc)
+                             (pre-combination pre-combination)
+                             ((or mc (not (g-combination gf)))
+                              (funcall (if *booting* #'comb:combination-for #'mop:find-method-combination)
+                                       gf (if mc (car mc) 'standard) (cdr mc)))
+                             (t (g-combination gf)))))
+                 (unless newp
+                   (%begin-invalidation gf))
+                 (setf (g-name gf) name (g-lambda-list gf) ll (g-order gf) order
+                       (meta-documentation gf) (getf args ':documentation (meta-documentation gf))
+                       (g-indices gf) (mapcar (lambda (var) (position var required)) order)
+                       (g-method-class gf) resolved-method-class
+                       (g-declarations gf) (getf args ':declarations (g-declarations gf))
+                       (g-combination gf) combination)
+                 (%invalidate gf))))))
+    (when bad-order
+      (clos-program-error "Invalid argument precedence order ~S for ~S."
+                          (first bad-order) (second bad-order)))
+    (when incongruent
+      (error "Existing methods are incongruent with ~S." incongruent))
     (unless newp (notify-dependents gf args))
     gf))
+
+(defun %precheck-generic-args (name existing class args)
+  (when (getf args ':method-class)
+    (class-for (getf args ':method-class)))
+  (unless (eq (getf args ':argument-precedence-order *unbound*) *unbound*)
+    (let* ((ll (getf args ':lambda-list (and existing (g-lambda-list existing))))
+           (required (required-args ll))
+           (order (getf args ':argument-precedence-order)))
+      (unless (and (= (length order) (length required)) (subsetp required order))
+        (clos-program-error "Invalid argument precedence order ~S for ~S." order name))))
+  (let ((mc (getf args ':method-combination)))
+    (when (and mc (not (instance-kind mc)) (not *booting*) (not (eq (car mc) 'standard))
+               (eq class (find-class 'standard-generic-function)))
+      (mop:find-method-combination (or existing (mop:class-prototype class)) (car mc) (cdr mc)))))
 
 (defun standard-ensure-generic (existing name args)
   "Create or reconfigure the funcallable generic function named NAME."
   (when (and existing (null args)) (return-from standard-ensure-generic existing))
-  (let* ((class (class-for (getf args ':generic-function-class
+  (let* ((recheck (and (null existing) name (eq name *ensuring-absent-name*)))
+         (*ensuring-absent-name* nil)
+         (class (class-for (getf args ':generic-function-class
                                  (if existing (class-of existing) 'standard-generic-function))))
-         (args (list* ':name name (copy-list args))))
-    (remf args ':generic-function-class)
-    (remf args ':environment)
-    (when (and existing (not (eq class (class-of existing)))) (change-class existing class))
-    (let ((gf (cond (*booting*
-                     (let ((gf (or existing (allocate-raw class))))
-                       (initialize-generic gf args (null existing))
-                       (pushnew gf *boot-generics*)
-                       gf))
-                    (existing (apply #'reinitialize-instance existing args) existing)
-                    (t (apply #'make-instance class args)))))
-      (when name (setf (fdefinition name) gf))
-      gf)))
+         (copied (list* ':name name (copy-list args))))
+    (remf copied ':generic-function-class)
+    (remf copied ':environment)
+    (%precheck-generic-args name existing class copied)
+    (when (and existing (not (eq class (class-of existing))))
+      (with-clos-lock (change-class existing class)))
+    (cond (*booting*
+           (with-clos-lock
+             (let ((gf (or existing (allocate-raw class))))
+               (initialize-generic gf copied (null existing))
+               (pushnew gf *boot-generics*)
+               (when name
+                 (setf (fdefinition name) gf))
+               gf)))
+          (existing
+           (apply #'reinitialize-instance existing copied)
+           (when name
+             (with-clos-lock
+               (setf (fdefinition name) existing)))
+           existing)
+          (t
+           (let ((raced nil)
+                 (created nil))
+             (with-clos-lock
+               (let ((found (and recheck name (fboundp name) (fdefinition name))))
+                 (cond ((and found (instance-of-p found 'generic-function))
+                        (setq raced found))
+                       (t
+                        (setq created (apply #'make-instance class copied))
+                        (when name
+                          (setf (fdefinition name) created))))))
+             (cond (raced (standard-ensure-generic raced name args))
+                   (t created)))))))
 
 (defun %implicit-lambda-list (ll)
   (append (required-args ll)
@@ -522,13 +639,23 @@ of those that lost methods or dispatched on EQL specializers."
   ;; The contextual entry is used for calls through the MOP and for
   ;; arbitrary method combinations. Preserve the actual current method,
   ;; even if it is not the first method in CONTEXT.
-  (ecase (length ll)
-    ((1) (lambda (args next self context)
-           (funcall direct (car args) next self context)))
-    ((2) (lambda (args next self context)
-           (funcall direct (car args) (cadr args) next self context)))
-    ((3) (lambda (args next self context)
-           (funcall direct (car args) (cadr args) (third args) next self context)))))
+  (let ((req (length (required-args ll))))
+    (cond ((not (%restp ll))
+           (ecase req
+             ((1) (lambda (args next self context)
+                    (funcall direct (car args) next self context)))
+             ((2) (lambda (args next self context)
+                    (funcall direct (car args) (cadr args) next self context)))
+             ((3) (lambda (args next self context)
+                    (funcall direct (car args) (cadr args) (third args) next self context)))))
+          (t
+           (ecase req
+             ((1) (lambda (args next self context)
+                    (apply direct (car args) next self context (cdr args))))
+             ((2) (lambda (args next self context)
+                    (apply direct (car args) (cadr args) next self context (cddr args))))
+             ((3) (lambda (args next self context)
+                    (apply direct (car args) (cadr args) (third args) next self context (cdddr args)))))))))
 
 (defun install-method-entry (gf class ll specializers entry &optional qualifiers extra)
   "Add ENTRY to GF, using raw method allocation until MAKE-INSTANCE can dispatch."
@@ -545,13 +672,17 @@ of those that lost methods or dispatched on EQL specializers."
     ;; An initializing method may have replaced or wrapped the public :FUNCTION.
     (when (and contextual (eq (m-code method) function))
       (setf (m-code method) (cons entry (if direct (cons function direct) function))))
-    (if *booting* (standard-add gf method) (add-method gf method))
+    (cond (*booting* (standard-add gf method))
+          (t (add-method gf method)))
     method))
 
 (defun install-method (name qualifiers specializers ll fn &rest extra)
   "Install a compiled method function, creating its generic function if necessary."
-  (let ((gf (if (fboundp name) (ensure-generic-function name)
-                (ensure-generic-function name :lambda-list (%implicit-lambda-list ll)))))
+  (when (and (fboundp name) (not (instance-of-p (fdefinition name) 'generic-function)))
+    (ensure-generic-function name))
+  (let ((gf (with-clos-lock
+              (cond ((fboundp name) (ensure-generic-function name))
+                    (t (ensure-generic-function name :lambda-list (%implicit-lambda-list ll)))))))
     (install-method-entry gf (g-method-class gf) ll specializers fn qualifiers extra)))
 
 (defun mop:ensure-method (gf expression &key (method-class (mop:generic-function-method-class gf))
@@ -566,14 +697,26 @@ of those that lost methods or dispatched on EQL specializers."
 
 (defun define-generic (name initargs create &optional source-file source-position)
   "Remove old inline methods before checking lambda-list congruence; keep free-standing methods."
-  (when (and (fboundp name) (instance-of-p (fdefinition name) 'generic-function))
-    (let ((old (fdefinition name)))
-      (dolist (m (g-inline-methods old))
-        (when (eq (m-gf m) old) (remove-method old m)))))
-  (let ((gf (apply #'ensure-generic-function name initargs)))
-    (setf (g-inline-methods gf) (funcall create))
-    (prim:%set-object-source gf source-file source-position)
-    gf))
+  (let ((old-inline nil))
+    (when (and (fboundp name) (instance-of-p (fdefinition name) 'generic-function))
+      (let* ((old (fdefinition name))
+             (has-ll (not (eq (getf initargs ':lambda-list *unbound*) *unbound*)))
+             (ll (getf initargs ':lambda-list)))
+        (setq old-inline (with-clos-lock (copy-list (g-inline-methods old))))
+        (dolist (m old-inline)
+          (when (and (eq (m-gf m) old) has-ll (not (%congruent-p ll (m-lambda-list m))))
+            (remove-method old m)))))
+    (let* ((gf (apply #'ensure-generic-function name initargs))
+           (new-inline (funcall create)))
+      (dolist (m old-inline)
+        (when (and (eq (m-gf m) gf) (not (member m new-inline)))
+          (remove-method gf m)))
+      (with-clos-lock
+        (setf (g-inline-methods gf)
+              (remove-if-not (lambda (m) (eq (m-gf m) gf))
+                             (union new-inline (g-inline-methods gf)))))
+      (prim:%set-object-source gf source-file source-position)
+      gf)))
 
 ;;; A generic function's cache cell, shared with its discriminator, holds NIL,
 ;;; one entry (keys . target), or an open-addressed vector of entries.
@@ -693,16 +836,22 @@ Return FUNCTION."
       :report "Pass the original arguments unchanged for this call only.")))
 
 (defun %check-keys (name plist keys rest-only-p)
-  (when (oddp (length plist))
-    (error 'simple-program-error :format-control "Odd keyword arguments to ~S." :format-arguments (list name)))
-  (unless (getf plist ':allow-other-keys)
+  (do ((tail plist (cddr tail)))
+      ((null tail))
+    (unless (cdr tail)
+      (error 'simple-program-error :format-control "Odd keyword arguments to ~S."
+             :format-arguments (list name)))
+    (unless (symbolp (car tail))
+      (error 'simple-program-error :format-control "Invalid keyword ~S to ~S."
+             :format-arguments (list (car tail) name))))
+  (unless (or (eq keys t) (getf plist ':allow-other-keys))
     (do ((tail plist (cddr tail))
          (unknown '()))
         ((null tail)
          (when unknown (%rest-keyword-error name (nreverse unknown))))
       (let ((key (car tail)))
         (cond ((or (eq key ':allow-other-keys) (member key keys)))
-              ((and rest-only-p (symbolp key)) (pushnew key unknown))
+              (rest-only-p (pushnew key unknown))
               (t (error 'simple-program-error :format-control "Invalid keyword ~S to ~S."
                         :format-arguments (list key name))))))))
 
@@ -710,17 +859,26 @@ Return FUNCTION."
   (let ((ll (m-lambda-list method)))
     (and (member '&rest ll) (not (member '&key ll)))))
 
+(defun %allowed-keys (gf methods)
+  (let ((ll (g-lambda-list gf)))
+    (cond ((or (member '&allow-other-keys ll)
+               (some (lambda (m) (member '&allow-other-keys (m-lambda-list m))) methods))
+           t)
+          (t (remove-duplicates
+              (append (method-keys ll)
+                      (mapcan (lambda (m) (method-keys (m-lambda-list m))) methods)
+                      (list ':allow-other-keys))
+              :test #'eq :from-end t)))))
+
 (defun %keyword-checker (gf methods fn)
   (let ((ll (g-lambda-list gf)))
-    (cond ((or (not (%restp ll)) (member '&allow-other-keys ll)
-               (some (lambda (m) (member '&allow-other-keys (m-lambda-list m))) methods)
+    (cond ((or (not (%restp ll))
                (not (or (member '&key ll)
                         (some (lambda (m) (member '&key (m-lambda-list m))) (g-methods gf)))))
            fn)
           (t
            (let ((start (+ (length (g-indices gf)) (length (section-parameters ll '&optional))))
-                 (keys (append (method-keys ll)
-                               (mapcan (lambda (m) (method-keys (m-lambda-list m))) methods)))
+                 (keys (%allowed-keys gf methods))
                  (rest-only-p (every #'%rest-only-method-p methods)))
              (lambda (args)
                (%check-keys (g-name gf) (nthcdr start args) keys rest-only-p)
@@ -753,16 +911,54 @@ Return FUNCTION."
                    (comb:cached-effective-function form gf options context)
                    (%custom-effective gf form options context))))))))
 
-(defun %direct-target (gf methods)
+(defun %standard-reader-entry (object next self context)
+  (declare (ignore next context))
+  (slot-value object (s-name (m-slot self))))
+
+(defun %standard-writer-entry (value object next self context)
+  (declare (ignore next context))
+  (setf (slot-value object (s-name (m-slot self))) value))
+
+(defun %accessor-slot-location (method object wrapper writer)
+  (when (and (eq (direct-entry method)
+                 (if writer #'%standard-writer-entry #'%standard-reader-entry))
+             (instance-kind object)
+             (wrapper-p wrapper)
+             (null (wrapper-successor wrapper)))
+    (let ((class (wrapper-class wrapper)))
+      (when (c-fast-slots (class-of class))
+        (let* ((direct-slot (m-slot method))
+               (slot (and direct-slot
+                          (find (s-name direct-slot) (wrapper-slots wrapper) :key #'s-name)))
+               (loc (and slot (eq (s-allocation slot) ':instance) (s-location slot))))
+          (when (and (prim:%typep loc ':fixnum) (<= 0 loc) (< loc (wrapper-size wrapper)))
+            loc))))))
+
+(defun %direct-target (gf methods args keys mode)
   ;; Only the standard combination of primary methods takes the rest of
   ;; METHODS as its next methods. Keep that context even after invalidation.
-  (when (and methods (eq (mc-name (g-combination gf)) 'standard)
+  (when (and mode methods (eq (mc-name (g-combination gf)) 'standard)
              (notany #'m-qualifiers methods))
-    (let ((entry (direct-entry (car methods))))
+    (let* ((primary (car methods))
+           (entry (direct-entry primary)))
       (when entry
-        (list* entry gf methods)))))
+        (case mode
+          ((:reader)
+           (or (%accessor-slot-location primary (car args) (car keys) nil)
+               (list* entry gf methods)))
+          ((:writer)
+           (or (%accessor-slot-location primary (cadr args) (car keys) t)
+               (list* entry gf methods)))
+          ((:key)
+           (list* entry (%allowed-keys gf methods) gf methods))
+          (otherwise
+           (list* entry gf methods)))))))
 
-(defun %miss (gf args &optional fixed-cell)
+(defun %unbound-slot-hit (gf object)
+  (let ((args (list object)))
+    (funcall (%effective gf (applicable gf args) (%standard-protocol-p gf)) args)))
+
+(defun %miss (gf args &optional fixed-cell mode)
   ;; Ground the recursive link, and the exact standard protocol when no
   ;; overrides apply. Only a customized generic pays for meta-dispatch.
   (let* ((recursive (member gf *computing*))
@@ -777,12 +973,16 @@ Return FUNCTION."
           (dolist (desc profile)
             (%key (nth (car desc) args) (cdr desc)))
           (when (eq profile (g-profile gf))
-            (return)))))
-    (let* ((ground (or *booting* recursive (%standard-protocol-p gf)))
+            (return))))
+      (unless (or *booting* (g-cache gf))
+        (with-clos-lock
+          (unless (g-cache gf)
+            (%invalidate gf)))))
+    (let* ((epoch *dispatch-epoch*)
+           (ground (or *booting* recursive (%standard-protocol-p gf)))
            (profile (g-profile gf))
            (keys (unless recursive (%keys profile args)))
-           (cell (g-cache gf))
-           (epoch *dispatch-epoch*))
+           (cell (g-cache gf)))
       (multiple-value-bind (methods cacheable)
           (cond (ground (values (applicable gf args) (not recursive)))
                 (t (multiple-value-bind (methods certain)
@@ -793,21 +993,26 @@ Return FUNCTION."
           (when (and cacheable
                      cell
                      (eq cell (g-cache gf))
+                     (eq profile (g-profile gf))
                      (eql epoch *dispatch-epoch*)
                      (every (lambda (desc key)
                               (eq key (%key (nth (car desc) args) (cdr desc))))
                             profile keys))
             ;; A custom class-based protocol can inspect even positions whose methods all specialize on T.
             (cond ((and (not ground) (< (length (g-profile gf)) (length (g-indices gf))))
-                   (%invalidate gf t)
-                   (let ((new-cell (g-cache gf))
-                         (new-epoch *dispatch-epoch*)
-                         (new-keys (%keys (g-profile gf) args)))
-                     (when new-cell
-                       (%record gf new-cell new-epoch new-keys fn))))
+                   (with-clos-lock
+                     (let ((fresh (eql epoch *dispatch-epoch*)))
+                       (when (< (length (g-profile gf)) (length (g-indices gf)))
+                         (%invalidate gf t))
+                       (let ((new-cell (g-cache gf))
+                             (new-epoch *dispatch-epoch*)
+                             (new-keys (%keys (g-profile gf) args)))
+                         (when (and fresh new-cell)
+                           (%record gf new-cell new-epoch new-keys fn))))))
                   ((or (null fixed-cell) (eq fixed-cell cell))
                    (%record gf cell epoch keys
-                            (or (and ground fixed-cell (%direct-target gf methods))
+                            (or (and ground fixed-cell
+                                     (%direct-target gf methods args keys (or mode ':direct)))
                                 fn)))))
           fn)))))
 
@@ -896,10 +1101,9 @@ Return FUNCTION."
                args)))
 
 (defun %fixed-discriminator (gf min profile cell)
-  "Pass ordinary arguments on a direct hit. The miss and every other
-effective method still use a list."
-  (let ((pos (caar profile))
-        (builtins *built-in-wrappers*))
+  "Pass ordinary arguments on a direct hit, or read/write a cached instance
+slot location directly for standard reader and writer effective methods."
+  (let ((pos (caar profile)))
     (macrolet ((fixed-none (parameters)
                  `(lambda ,parameters
                     (let ((hit (and (eq cell (g-cache gf)) (%unspecialized-hit cell))))
@@ -907,23 +1111,49 @@ effective method still use a list."
                              (let ((context (cdr hit)))
                                (funcall (car hit) ,@parameters (cddr context) (cadr context) context)))
                             (t (let ((args (list ,@parameters)))
-                                 (funcall (or hit (%miss gf args cell)) args)))))))
+                                 (funcall (or hit (%miss gf args cell ':direct)) args)))))))
                (fixed (parameters argument)
                  `(lambda ,parameters
-                    (let ((hit (prim:%primitive 'clos-lookup-1 cell builtins ,argument)))
+                    (let ((hit (prim:%primitive 'clos-lookup-1 cell *built-in-wrappers* ,argument)))
                       (when (eq hit t)
                         (setq hit (%fixed-lookup-1 gf cell ,argument)))
                       (cond ((consp hit)
                              (let ((context (cdr hit)))
                                (funcall (car hit) ,@parameters (cddr context) (cadr context) context)))
                             (t (let ((args (list ,@parameters)))
-                                 (funcall (or hit (%miss gf args cell)) args))))))))
+                                 (funcall (or hit (%miss gf args cell ':direct)) args))))))))
       (ecase min
-        ((1) (if pos (fixed (x) x) (fixed-none (x))))
+        ((1) (if pos
+                 (lambda (x)
+                   (declare (inline instance-slots))
+                   (let ((hit (prim:%primitive 'clos-lookup-1 cell *built-in-wrappers* x)))
+                     (when (eq hit t)
+                       (setq hit (%fixed-lookup-1 gf cell x)))
+                     (cond ((prim:%typep hit ':fixnum)
+                            (let ((val (svref (instance-slots x) hit)))
+                              (if (eq val *unbound*) (%unbound-slot-hit gf x) val)))
+                           ((consp hit)
+                            (let ((context (cdr hit)))
+                              (funcall (car hit) x (cddr context) (cadr context) context)))
+                           (t (let ((args (list x)))
+                                (funcall (or hit (%miss gf args cell ':reader)) args))))))
+                 (fixed-none (x))))
         ((2) (case pos
                ((nil) (fixed-none (x y)))
                ((0) (fixed (x y) x))
-               (otherwise (fixed (x y) y))))
+               (otherwise
+                (lambda (x y)
+                  (declare (inline instance-slots))
+                  (let ((hit (prim:%primitive 'clos-lookup-1 cell *built-in-wrappers* y)))
+                    (when (eq hit t)
+                      (setq hit (%fixed-lookup-1 gf cell y)))
+                    (cond ((prim:%typep hit ':fixnum)
+                           (setf (svref (instance-slots y) hit) x))
+                          ((consp hit)
+                           (let ((context (cdr hit)))
+                             (funcall (car hit) x y (cddr context) (cadr context) context)))
+                          (t (let ((args (list x y)))
+                               (funcall (or hit (%miss gf args cell ':writer)) args)))))))))
         ((3) (case pos
                ((nil) (fixed-none (x y z)))
                ((0) (fixed (x y z) x))
@@ -934,18 +1164,17 @@ effective method still use a list."
   "Pass ordinary arguments on a direct hit for 2-key generic functions without
 EQL specializers, avoiding &REST list consing on every dispatch."
   (let ((pos1 (caar profile))
-        (pos2 (caadr profile))
-        (builtins *built-in-wrappers*))
+        (pos2 (caadr profile)))
     (macrolet ((fixed2 (parameters a1 a2)
                  `(lambda ,parameters
-                    (let ((hit (prim:%primitive 'clos-lookup-2 cell builtins ,a1 ,a2)))
+                    (let ((hit (prim:%primitive 'clos-lookup-2 cell *built-in-wrappers* ,a1 ,a2)))
                       (when (eq hit t)
                         (setq hit (%fixed-lookup-2 gf cell ,a1 ,a2)))
                       (cond ((consp hit)
                              (let ((context (cdr hit)))
                                (funcall (car hit) ,@parameters (cddr context) (cadr context) context)))
                             (t (let ((args (list ,@parameters)))
-                                 (funcall (or hit (%miss gf args cell)) args))))))))
+                                 (funcall (or hit (%miss gf args cell ':direct)) args))))))))
       (ecase min
         ((2) (if (eql pos1 0)
                  (fixed2 (x y) x y)
@@ -954,24 +1183,111 @@ EQL specializers, avoiding &REST list consing on every dispatch."
                      (case pos1 ((0) x) ((1) y) (otherwise z))
                      (case pos2 ((0) x) ((1) y) (otherwise z))))))))
 
+(defconstant +missing-arg+
+  (if (boundp '+missing-arg+) (symbol-value '+missing-arg+) (make-symbol "MISSING")))
+
+(defun %valid-key-rest-p (key keys)
+  (if (eq keys t)
+      (symbolp key)
+      (dolist (k (cdr keys) nil)
+        (when (eq k key) (return t)))))
+
+(declaim (inline %valid-key-p))
+(defun %valid-key-p (key keys)
+  (or (and (consp keys) (eq key (car keys)))
+      (%valid-key-rest-p key keys)))
+
+(defun %key-slow (gf cell hit req k1 v1 more)
+  (let ((tail (cond (more (list* k1 v1 more))
+                    ((not (eq v1 +missing-arg+)) (list k1 v1))
+                    ((not (eq k1 +missing-arg+)) (list k1))
+                    (t nil))))
+    (cond ((consp hit)
+           (%check-keys (g-name gf) tail (cadr hit) nil)
+           (let ((context (cddr hit)))
+             (ecase (length req)
+               ((1) (apply (car hit) (car req) (cddr context) (cadr context) context tail))
+               ((2) (apply (car hit) (car req) (cadr req) (cddr context) (cadr context) context tail))
+               ((3) (apply (car hit) (car req) (cadr req) (third req)
+                           (cddr context) (cadr context) context tail)))))
+          (t
+           (let ((args (nconc req tail)))
+             (funcall (or hit (%miss gf args cell ':key)) args))))))
+
+(defun %lookup-other (gf cell pos1 pos2 a0 a1 a2)
+  (macrolet ((pick (p) `(case ,p ((0) a0) ((1) a1) (otherwise a2))))
+    (cond (pos2
+           (let* ((x1 (pick pos1))
+                  (x2 (pick pos2))
+                  (h (prim:%primitive 'clos-lookup-2 cell *built-in-wrappers* x1 x2)))
+             (if (eq h t) (%fixed-lookup-2 gf cell x1 x2) h)))
+          (pos1
+           (let* ((x1 (pick pos1))
+                  (h (prim:%primitive 'clos-lookup-1 cell *built-in-wrappers* x1)))
+             (if (eq h t) (%fixed-lookup-1 gf cell x1) h)))
+          ((eq cell (g-cache gf))
+           (%unspecialized-hit cell)))))
+
+(defun %key-discriminator (gf min profile cell)
+  "Pass required and up to one keyword pair directly on a cache hit."
+  (let* ((pos1 (caar profile))
+         (pos2 (caadr profile))
+         (fast2 (and pos2 (eql pos1 0))))
+    (macrolet ((key-body (req lookup-form)
+                 `(lambda (,@req &optional (k1 +missing-arg+) (v1 +missing-arg+) &rest more)
+                    (declare (optimize (debug 1)))
+                    (let ((hit ,lookup-form))
+                      (if (consp hit)
+                          (let ((context (cddr hit)))
+                            (cond ((eq k1 +missing-arg+)
+                                   (funcall (car hit) ,@req (cddr context) (cadr context) context))
+                                  ((and (null more)
+                                        (not (eq v1 +missing-arg+))
+                                        (%valid-key-p k1 (cadr hit)))
+                                   (funcall (car hit) ,@req (cddr context) (cadr context) context k1 v1))
+                                  (t (%key-slow gf cell hit (list ,@req) k1 v1 more))))
+                          (%key-slow gf cell hit (list ,@req) k1 v1 more)))))
+               (lookup-1 (arg)
+                 `(let ((h (prim:%primitive 'clos-lookup-1 cell *built-in-wrappers* ,arg)))
+                    (if (eq h t) (%fixed-lookup-1 gf cell ,arg) h)))
+               (lookup-2 (a1 a2)
+                 `(let ((h (prim:%primitive 'clos-lookup-2 cell *built-in-wrappers* ,a1 ,a2)))
+                    (if (eq h t) (%fixed-lookup-2 gf cell ,a1 ,a2) h))))
+      (ecase min
+        ((1) (key-body (x)
+                       (if pos1
+                           (lookup-1 x)
+                           (%lookup-other gf cell nil nil x nil nil))))
+        ((2) (key-body (x y)
+                       (if fast2
+                           (lookup-2 x y)
+                           (%lookup-other gf cell pos1 pos2 x y nil))))
+        ((3) (key-body (x y z)
+                       (%lookup-other gf cell pos1 pos2 x y z)))))))
+
 (defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
   (let* ((ll (g-lambda-list gf)) (min (length (g-indices gf)))
-         (max (and (not (%restp ll)) (+ min (length (section-parameters ll '&optional)))))
+         (opt (length (section-parameters ll '&optional)))
+         (restp (%restp ll))
+         (max (and (not restp) (+ min opt)))
          (profile (g-profile gf))
+         (1-key-p (and (null (cdr profile)) (null (cdar profile))))
+         (2-key-p (and (or (= min 2) (= min 3))
+                       (consp profile) (consp (cdr profile)) (null (cddr profile))
+                       (null (cdar profile)) (null (cdadr profile))))
+         (directp (and (direct-method-arity-p min) (or 1-key-p 2-key-p)
+                       (some #'direct-entry (g-methods gf))))
          (cell (or (g-cache gf) (setf (g-cache gf) (list *dispatch-epoch*)))))
     (flet ((count-error (args)
              (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                     :format-arguments (list (g-name gf) (length args)))))
-      (cond ((and (eql min max) (direct-method-arity-p min)
-                  (null (cdr profile)) (null (cdar profile))
-                  (some #'direct-entry (g-methods gf)))
-             (%fixed-discriminator gf min profile cell))
-            ((and (eql min max) (or (= min 2) (= min 3))
-                  (consp profile) (consp (cdr profile)) (null (cddr profile))
-                  (null (cdar profile)) (null (cdadr profile))
-                  (some #'direct-entry (g-methods gf)))
-             (%fixed-discriminator-2 gf min profile cell))
+      (cond ((and directp (eql min max))
+             (if 1-key-p
+                 (%fixed-discriminator gf min profile cell)
+                 (%fixed-discriminator-2 gf min profile cell)))
+            ((and directp restp (zerop opt))
+             (%key-discriminator gf min profile cell))
             ;; With one required argument only the first position can contribute a key.
             ((and (= min 1) (or (null max) (= max 1)))
              (lambda (&rest args)
@@ -1022,6 +1338,16 @@ EQL specializers, avoiding &REST list consing on every dispatch."
                        (mapcar (lambda (desc) (c-wrapper (nth (car desc) classes))) (g-profile gf))
                        (%effective gf methods t)))))))))
 
+(defun precheck-accessor-name (name writer)
+  "Validate NAME as a DEFCLASS reader or writer target outside *CLOS-LOCK*."
+  (when (fboundp name)
+    (let ((existing (fdefinition name))
+          (ll (if writer '(value object) '(object))))
+      (unless (instance-of-p existing 'generic-function)
+        (ensure-generic-function name))
+      (unless (%congruent-p (g-lambda-list existing) ll)
+        (error "Incongruent method lambda list ~S for ~S." ll (g-name existing))))))
+
 (defun %accessor (class slot name writer)
   (let* ((ll (if writer '(value object) '(object)))
          (gf (if (fboundp name) (ensure-generic-function name) (ensure-generic-function name :lambda-list ll)))
@@ -1029,32 +1355,37 @@ EQL specializers, avoiding &REST list consing on every dispatch."
          (slot-name (s-name slot))
          (method-class (funcall (if writer #'mop:writer-method-class #'mop:reader-method-class)
                                 class slot))
-         ;; Each method caches its slot's location, by wrapper, as SLOT-VALUE does at a call site.
-         (cache (list nil))
-         (entry (if writer
-                    (lambda (value object next self context)
-                      (declare (ignore next self context))
-                      (setf (cached-slot-value object slot-name cache) value))
-                    (lambda (object next self context)
-                      (declare (ignore next self context))
-                      (cached-slot-value object slot-name cache)))))
+         (standard-p (subclassp method-class (find-class 'mop:standard-accessor-method)))
+         (entry (cond ((and standard-p writer) #'%standard-writer-entry)
+                      (standard-p #'%standard-reader-entry)
+                      (writer (lambda (value object next self context)
+                                (declare (ignore next self context))
+                                (setf (slot-value object slot-name) value)))
+                      (t (lambda (object next self context)
+                           (declare (ignore next self context))
+                           (slot-value object slot-name))))))
     (install-method-entry gf method-class ll specs entry nil
                           (list ':contextual-function ':direct ':slot-definition slot))))
 
 (defun accessor-methods (class)
   "Replace the accessor methods previously generated by DEFCLASS for CLASS."
-  (dolist (m (c-accessors class))
-    (when (m-gf m) (remove-method (m-gf m) m)))
-  (setf (c-accessors class) nil)
-  (let* ((source (object-definition-source class))
+  (let* ((old (c-accessors class))
+         (new nil)
+         (source (object-definition-source class))
          (file (and (consp source) (car source)))
          (position (and (consp source) (cdr source))))
     (dolist (s (c-direct-slots class))
       (dolist (name (s-readers s))
         (let ((m (%accessor class s name nil)))
-          (push m (c-accessors class))
+          (push m new)
+          (pushnew m (c-accessors class))
           (prim:%set-object-source m file position t)))
       (dolist (name (s-writers s))
         (let ((m (%accessor class s name t)))
-          (push m (c-accessors class))
-          (prim:%set-object-source m file position t))))))
+          (push m new)
+          (pushnew m (c-accessors class))
+          (prim:%set-object-source m file position t))))
+    (dolist (m old)
+      (when (and (m-gf m) (not (member m new)))
+        (remove-method (m-gf m) m)))
+    (setf (c-accessors class) new)))

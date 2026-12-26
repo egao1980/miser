@@ -22,24 +22,25 @@
     (dispatch:standard-ensure-generic nil name (list ':lambda-list lambda-list))))
 
 (defun %install-class (description earlyp)
-  (let ((name (ct:condition-class-name description))
-        (slots (ct:condition-class-slots description)))
-    (when earlyp
-      (dolist (slot slots)
-        (dolist (reader (ct:condition-slot-readers slot)) (%replace-early-accessor reader '(object)))
-        (dolist (writer (ct:condition-slot-writers slot)) (%replace-early-accessor writer '(value object)))))
-    (let ((class (cond ((eq name 'condition) (find-class 'condition))
-                       (t (mop:ensure-class
-                           name :metaclass 'classes:condition-class
-                           :direct-superclasses (ct:condition-class-supers description)
-                           :direct-default-initargs (ct:condition-class-default-initargs description)
-                           :direct-slots (mapcar #'%slot-args slots)
-                           :documentation (ct:condition-class-documentation description)))))
-          (source (object-definition-source description)))
-      (setf (ct:condition-class-clos-class description) class)
-      (cond ((consp source) (classes:set-class-source class (car source) (cdr source)))
-            (t (classes:set-class-source class nil nil)))
-      class)))
+  (with-clos-lock
+    (let ((name (ct:condition-class-name description))
+          (slots (ct:condition-class-slots description)))
+      (when earlyp
+        (dolist (slot slots)
+          (dolist (reader (ct:condition-slot-readers slot)) (%replace-early-accessor reader '(object)))
+          (dolist (writer (ct:condition-slot-writers slot)) (%replace-early-accessor writer '(value object)))))
+      (let ((class (cond ((eq name 'condition) (find-class 'condition))
+                         (t (mop:ensure-class
+                             name :metaclass 'classes:condition-class
+                             :direct-superclasses (ct:condition-class-supers description)
+                             :direct-default-initargs (ct:condition-class-default-initargs description)
+                             :direct-slots (mapcar #'%slot-args slots)
+                             :documentation (ct:condition-class-documentation description)))))
+            (source (object-definition-source description)))
+        (setf (ct:condition-class-clos-class description) class)
+        (cond ((consp source) (classes:set-class-source class (car source) (cdr source)))
+              (t (classes:set-class-source class nil nil)))
+        class))))
 
 (defun install ()
   "Connect existing and future DEFINE-CONDITION definitions to the live class graph."

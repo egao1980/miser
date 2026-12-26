@@ -26,22 +26,27 @@ number uses SQRT."))
       (rep:make-ratio (rep:i-ash (numerator x) count) (denominator x))))
 
 (defun integer-power (base exponent)
-  (let ((result (cond ((or (rationalp base) (eql (rep:kind base) 4)) 1)
-                      ((floatp base) (float 1 base))
-                      ((complexp base) (complex (float 1 (realpart base))
-                                               (float 0 (realpart base))))
-                      (t 1))))
-    (when (minusp exponent)
-      ;; Squaring a rounded reciprocal compounds its error. Use POW when
-      ;; conversion to the base's format cannot lose the exponent's parity.
-      (when (and (floatp base) (<= (integer-length exponent) (float-digits base)))
-        (return-from integer-power (prim:%primitive 'float-pow base (float exponent base))))
-      (setq base (/ 1 base) exponent (- exponent)))
+  (when (zerop exponent)
+    (return-from integer-power
+      (cond ((or (rationalp base) (eql (rep:kind base) 4)) 1)
+            ((floatp base) (float 1 base))
+            ((complexp base) (complex (float 1 (realpart base))
+                                     (float 0 (realpart base))))
+            (t 1))))
+  (when (minusp exponent)
+    ;; Squaring a rounded reciprocal compounds its error. Use POW when
+    ;; conversion to the base's format cannot lose the exponent's parity.
+    (when (and (floatp base) (<= (integer-length exponent) (float-digits base)))
+      (return-from integer-power (prim:%primitive 'float-pow base (float exponent base))))
+    (setq base (/ 1 base) exponent (- exponent)))
+  (let ((result nil))
     (loop
-      (when (zerop exponent) (return result))
-      (when (oddp exponent) (setq result (* result base)))
+      (when (oddp exponent)
+        (setq result (cond (result (* result base))
+                           (t base))))
       (setq exponent (rep:i-ash exponent -1))
-      (unless (zerop exponent) (setq base (* base base))))))
+      (when (zerop exponent) (return result))
+      (setq base (* base base)))))
 
 #+miser-no-transcendentals
 (defun expt (base power)

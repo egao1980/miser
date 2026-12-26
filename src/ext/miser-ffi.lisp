@@ -23,10 +23,11 @@
    #:null-pointer-p
    #:pointer-eq
    #:inc-pointer
-   ;; Foreign memory and pinning
+   ;; Foreign memory and vector data
    #:foreign-alloc
    #:foreign-free
    #:foreign-ref
+   #:vector-data-pointer
    #:with-vector-data-pointer
    ;; Shared libraries and symbols
    #:foreign-library
@@ -48,9 +49,9 @@
    #:foreign-callbacks-supported-p)
   (:documentation
    "Miser's low-level foreign function interface: foreign pointers, raw memory
-access, pinning specialized vectors and strings, loading shared libraries and
-resolving symbols, calling C, variadic, and struct-by-value functions, capturing
-per-thread OS error codes, and creating C callbacks.
+and vector data, loading shared libraries and resolving symbols, calling C,
+variadic, and struct-by-value functions, capturing per-thread OS error codes,
+and creating C callbacks.
 
 Supported foreign type designators (resolved at runtime for the running VM):
   Fixed-width: :UINT8 :INT8 :UINT16 :INT16 :UINT32 :INT32 :UINT64 :INT64

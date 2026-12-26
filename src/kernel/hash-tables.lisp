@@ -18,12 +18,14 @@
                 #:make-lock #:lock-owner #:lock-payload #:call-with-lock)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string #:non-simple-string-p)
   (:import-from #:miser-ext
+                #:defglobal
                 #:define-hash-table-test #:hash-table-weakness #:hash-table-synchronized-p
                 #:with-locked-hash-table #:weak-pointer #:make-weak-pointer #:weak-pointer-p
                 #:weak-pointer-value #:weak-vector #:make-weak-vector #:weak-vector-p
                 #:weak-vector-ref #:weak-vector-length
                 #:finalize #:cancel-finalization #:gc #:get-bytes-consed)
   (:export
+   #:refresh-relocation-epoch
    #:run-pending-finalizers
    #:call-saving
    #:call-deferring-finalizers
@@ -242,6 +244,7 @@ that die meanwhile to the next time finalizers run, such as the next GC."
 
 ;;;; Hashing
 
+(declaim (inline %mix))
 (defun %mix (hash value)
   (logand (+ (* hash 31) value) #xFFFFFFF))
 
@@ -349,6 +352,9 @@ elements of ARRAY, and return the hash and true if one depends on an address."
                     (multiple-value-bind (cdr-hash cdr-address)
                         (%equal-hash (cdr object) (- depth 1))
                       (values (%mix car-hash cdr-hash) (or car-address cdr-address)))))))
+        ;; The last clause would hash these too, but most elements of keys that
+        ;; are lists are symbols or fixnums, so test for them first.
+        ((or (symbolp object) (%typep object ':fixnum)) (%eq-hash object))
         ((simple-string-p object) (values (%string-hash object nil) nil))
         ((non-simple-string-p object) (values (%string-hash (ensure-simple-string object) nil) nil))
         ((bit-vector-p object) (%array-hash object depth '%equal-hash))
@@ -490,11 +496,19 @@ whose hash function is the value of HASH-FUNCTION, and return NAME."
           (t (push (cons name (cons (fdefinition name) hash-function)) *hash-table-tests*))))
   name)
 
+(defglobal *relocation-epoch* (%primitive 'relocation-counter)
+  "The VM's relocation counter, cached for hash table checks and refreshed when
+a world starts.")
+
+(defun refresh-relocation-epoch ()
+  "Update *RELOCATION-EPOCH* from the VM's relocation counter."
+  (setq *relocation-epoch* (%primitive 'relocation-counter)))
+
 (declaim (inline %epoch))
 (defun %epoch ()
   "Return the VM's relocation counter, which changes when an image is loaded at
 an address other than the one it was saved for."
-  (%primitive 'relocation-counter))
+  *relocation-epoch*)
 
 (defun %weakness-kind (weakness)
   (case weakness
@@ -660,8 +674,8 @@ depends on addresses and is out of date."
   (let ((vector (%slot table vector)))
     (cond ((and vector
                 (or (and (%slot table weakness)
-                         (/= (%object-ref vector ':weak-vector ':dead-count) 0))
-                    (and (%slot table address-p) (/= (%slot table epoch) (%epoch)))))
+                         (not (eq (%object-ref vector ':weak-vector ':dead-count) 0)))
+                    (and (%slot table address-p) (not (eq (%slot table epoch) (%epoch))))))
            (%rebuild table (%slot table size)))
           (t vector))))
 
@@ -1026,13 +1040,16 @@ that are saved."
   (setq *address-tables* '()
         *address-table-count* 0)
   (let ((all (%object-ref '*finalizers* ':symbol ':value))
+        (epoch *relocation-epoch*)
         (*running-finalizers* t))
     (%object-set '*finalizers* ':symbol ':value
                  (list-remove-if (lambda (entry)
                                    (or (cdr (cdr entry))
                                        (not (nth-value 1 (weak-pointer-value (car entry))))))
                                  all))
+    (setq *relocation-epoch* 0)
     (unwind-protect (funcall function)
+      (setq *relocation-epoch* epoch)
       (%object-set '*finalizers* ':symbol ':value all))))
 
 ;;;; Coordinated global variable initialization

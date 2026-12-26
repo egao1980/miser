@@ -186,6 +186,16 @@ signals."
   (declare (optimize (debug 2)))
   (catch nil (step (%instrumented-throw x))))
 
+(defun %remaining-compiler-functions ()
+  (let ((functions '()))
+    (dolist (package (list-all-packages) functions)
+      (let ((name (package-name package)))
+        (when (and (eql 0 (search "MISER-INTERNAL/COMPILER/" name))
+                   (not (string= name "MISER-INTERNAL/COMPILER/LOAD")))
+          (do-symbols (symbol package)
+            (when (and (eq (symbol-package symbol) package) (fboundp symbol))
+              (push symbol functions))))))))
+
 (defun run-checks ()
   "Run the checks of the stripped program, and exit."
   (check (not (fboundp (gensym))))
@@ -210,6 +220,9 @@ signals."
   (check (equal (miser-sys:program-arguments) '("x" "--y")))
   ;; The program runs with an EXIT restart, which the debugger offers.
   (check (find-restart 'miser-sys:exit))
+  (when (= *level* 2)
+    (check (equal (%remaining-compiler-functions)
+                  '(miser-internal/compiler/compile-file:call-with-compilation-unit))))
   ;; Both expansions still run without the compiler.
   (check (eq (miser-ext:with-compilation-policy ('((debug . 2)))
                (with-compilation-unit () ':unit))

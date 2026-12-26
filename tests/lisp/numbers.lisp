@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/tests/lisp/numbers
   (:use #:cl #:miser-internal/tests/lisp/harness)
   (:local-nicknames (#:rep #:miser-internal/numbers/representation)
+                    (#:ar #:miser-internal/numbers/arithmetic)
                     (#:rng #:miser-internal/numbers/random)
                     (#:prim #:miser-internal/kernel/primitives)
                     (#:ext #:miser-ext))
@@ -58,6 +59,11 @@
     (check (= (ash a -170) 1))
     (check (= (logand a -1) a))
     (check (= (logior a b) (+ (logxor a b) (logand a b)))))
+  ;; An odd number of all-ones 32-bit digits leaves both a row and a
+  ;; column to carry into the product of the paired digits.
+  (dolist (bits '(96 4128))
+    (let* ((power (ash 1 bits)) (x (1- power)))
+      (check (= (* x x) (1+ (- (ash power bits) (ash power 1)))))))
   (check (> (+ most-positive-fixnum 1) most-positive-fixnum))
   (check (< (- most-negative-fixnum 1) most-negative-fixnum))
   (check (= (prim:%quotient most-negative-fixnum -1) (- most-negative-fixnum)))
@@ -72,6 +78,16 @@
         (incf sum (+ (* q 3) r))))
     (check (= sum (- (truncate (* 2048 2047) 2))))
     (check (< (- (ext:get-bytes-consed) before) 16384))))
+
+(deftest large-integer-products
+  ;; Exercise the transform on all-ones digits and on a negative operand
+  ;; whose low word is zero, without a second multiplication as the oracle.
+  (let* ((bits 3400003)
+         (power (ash 1 bits))
+         (x (1- power))
+         (y (ash (- x) 73)))
+    (check (= (* x x) (- (ash x bits) x)))
+    (check (= (* y (1+ power)) (+ (ash y bits) y)))))
 
 (deftest rational-arithmetic-and-comparisons
   (check (= (+ (/ 1 3) (/ 1 6)) (/ 1 2)))
@@ -112,7 +128,58 @@
   (check (eql (min 3 2f0 1/3) 1/3))
   (check (eql (max 7 2f0 3d0) 7))
   (check (eql (min 3d0 2f0 2d0) 2f0))
-  (check (eql (max 3.5f0 2.5d0) 3.5f0)))
+  (check (eql (max 3.5f0 2.5d0) 3.5f0))
+  (check (eql (min 5) 5))
+  (check (eql (max -0d0) -0d0))
+  (check (eql (max 1 2 3 4 5 6 7 8 9) 9))
+  (check (eql (min 9 8 7 6 5 4 3 2 1) 1))
+  ;; Ties return the first tied argument unchanged, including signed zeros.
+  (dolist (pair '((0 0d0) (0d0 0) (-0d0 0d0) (0d0 -0d0) (-0f0 0f0) (0f0 -0f0) (2f0 2d0)))
+    (let ((a (first pair)) (b (second pair)))
+      (check (eql (max a b) a))
+      (check (eql (min a b) a))
+      (check (eql (funcall #'max a b) a))
+      (check (eql (funcall #'min a b) a))))
+  (check (eql (max 9007199254740993 9007199254740992d0) 9007199254740993))
+  (check (eql (min 9007199254740992d0 9007199254740993) 9007199254740992d0))
+  ;; Unordered NaN comparisons keep the current extremum without signaling.
+  (let ((nan (ext:make-double-float #x7ff80000 #x1234))
+        (snan-payload (ext:make-single-float #x7fc01234)))
+    (flet ((same-bits-p (a b)
+             (cond ((and (typep a 'double-float) (typep b 'double-float))
+                    (= (ext:double-float-bits a) (ext:double-float-bits b)))
+                   ((and (typep a 'single-float) (typep b 'single-float))
+                    (= (ext:single-float-bits a) (ext:single-float-bits b)))
+                   (t (eql a b)))))
+      (dotimes (i 1024)
+        (check (same-bits-p (max nan 1d0) nan))
+        (check (same-bits-p (min nan 1d0) nan))
+        (check (eql (max 1d0 nan) 1d0))
+        (check (eql (min 1d0 nan) 1d0))
+        (check (same-bits-p (max snan-payload 1/2) snan-payload))
+        (check (eql (max 1/2 nan) 1/2))
+        (check (eql (max 1d0 nan 2d0) 2d0))
+        (check (same-bits-p (funcall #'max nan 1d0 2d0) nan))
+        (check (eql (funcall #'max 1d0 nan 2d0) 2d0)))))
+  (let ((order '()))
+    (check (handler-case
+               (progn (max (progn (push 1 order) 'bad)
+                           (progn (push 2 order) 0)
+                           (progn (push 3 order) 5))
+                      nil)
+             (type-error (e) (eq (type-error-datum e) 'bad))))
+    (check (equal order '(3 2 1))))
+  (dolist (thunk (list (lambda () (max #c(1 2) 1))
+                       (lambda () (min 1 #c(1 2)))
+                       (lambda () (funcall #'max 'bad))
+                       (lambda () (funcall #'min 1 2 'bad))))
+    (check (handler-case (progn (funcall thunk) nil)
+             (type-error (e) (not (realp (type-error-datum e)))))))
+  (flet ((< (a b) (> a b))
+         (> (a b) (< a b)))
+    (declare (ignorable #'< #'>))
+    (check (= (max 1 5) 5))
+    (check (= (min 1 5) 1))))
 
 (deftest complex-arithmetic
   (let ((a (complex (/ 2 3) (/ -7 5))) (b (complex (/ -3 7) (/ 5 11))))
@@ -157,29 +224,185 @@
     (dotimes (i 1024 result)
       (setq result (* a b)))))
 
-(deftest complex-dispatch-bindings
-  (let ((a #c(1d0 2d0)) (b #c(3d0 5d0)))
-    (check (eql (%repeated-product a b) #c(-7d0 11d0)))
+(defun %call-with-functions (names function thunk)
+  "Call THUNK while each of NAMES is defined as FUNCTION of its old definition."
+  (let ((originals (mapcar 'symbol-function names)))
     (ext:without-package-locks
-      (dolist (name '(miser-internal/numbers/arithmetic:multiply2
-                      miser-internal/numbers/arithmetic::%binary
-                      miser-internal/numbers/arithmetic::%complex-op))
-        (let ((original (symbol-function name)))
-          (unwind-protect
-               (progn
-                 (setf (symbol-function name) (lambda (&rest args)
-                                                (declare (ignore args))
-                                                'replacement))
-                 (check (eq (%repeated-product a b) 'replacement)))
-            (setf (symbol-function name) original)))
-        (check (eql (%repeated-product a b) #c(-7d0 11d0)))))))
+      (unwind-protect
+           (progn
+             (mapc (lambda (name original)
+                     (setf (symbol-function name) (funcall function original)))
+                   names originals)
+             (funcall thunk))
+        (mapc (lambda (name original) (setf (symbol-function name) original))
+              names originals)))))
+
+(deftest float-dispatch-bindings
+  ;; Each product depends on all the functions after it. The last needs the
+  ;; difference of two products of which one is too large to be immediate.
+  (dolist (row '((#c(1d0 2d0) #c(3d0 5d0) #c(-7d0 11d0) ar:multiply2 ar::%binary ar::%complex-op)
+                 (#c(1d0 2d0) 3 #c(3d0 6d0)
+                  ar:multiply2 ar::%binary ar::%complex-op ar::%float-op)
+                 (.5d0 3 1.5d0 ar:multiply2 ar::%binary ar::%float-op)
+                 (.5f0 3d0 1.5d0 ar:multiply2 ar::%binary ar::%float-op)
+                 (#c(1d200 1d0) #c(2d0 0d0) #c(2d200 2d0) ar:multiply2 ar:subtract2)))
+    (destructuring-bind (a b product &rest names) row
+      (dolist (name names)
+        (check (eql (%repeated-product a b) product))
+        (let ((replaced (%call-with-functions (list name)
+                                              (constantly (lambda (&rest args)
+                                                            (declare (ignore args))
+                                                            100d0))
+                                              (lambda () (%repeated-product a b)))))
+          (check (not (eql replaced product)))))
+      (check (eql (%repeated-product a b) product)))))
+
+(defun %arithmetic-outcomes (numbers)
+  "Return the sum, difference, and product of each pair of NUMBERS, or in place
+of a value the type and operands of the condition that it signals."
+  (let ((outcomes '()))
+    (dolist (function (list (lambda (a b) (+ a b)) (lambda (a b) (- a b)) (lambda (a b) (* a b)))
+                      outcomes)
+      (dolist (a numbers)
+        (dolist (b numbers)
+          (push (handler-case (funcall function a b)
+                  (arithmetic-error (e) (list (type-of e) (arithmetic-error-operands e)))
+                  (type-error (e) (list 'type-error (type-error-datum e))))
+                outcomes))))))
+
+(deftest float-arithmetic-in-the-vm
+  ;; The VM recognizes Lisp's own handlers of generic arithmetic, and does the
+  ;; work of most calls with a float itself. Behind closures it cannot, so that
+  ;; Lisp does all of it. The results must have the same formats and bits.
+  (let* ((infinity ext:double-float-positive-infinity)
+         (numbers (list 0 -3 16777217 16777219 9007199791611905 most-negative-fixnum (ash 1 100)
+                        1/3 'bad 0f0 -0f0 .1f0 most-positive-single-float
+                        least-negative-single-float ext:single-float-negative-infinity
+                        0d0 -0d0 -.1d0 1d-100 -1d300 least-positive-double-float infinity
+                        (ext:make-double-float #x7ff80000 #x1234)
+                        #c(-0f0 0f0) #c(4097f0 -4096f0) #c(-0d0 -0d0) #c(1d0 -0d0)
+                        #c(134217729d0 134217728d0) #c(1d200 1d-200) (complex -1d0 infinity)
+                        #c(1 1/2)))
+         (expected (%call-with-functions '(ar:add2 ar:subtract2 ar:multiply2)
+                                         (lambda (original)
+                                           (lambda (a b) (funcall original a b)))
+                                         (lambda () (%arithmetic-outcomes numbers)))))
+    (check (= (length expected) (* 3 (length numbers) (length numbers))))
+    (check (equal (%arithmetic-outcomes numbers) expected))
+    (check (equal (miser-jit:without-jit (%arithmetic-outcomes numbers)) expected))))
+
+(deftest mixed-float-arithmetic
+  (dolist (row '((+ 1 .5f0 1.5f0) (+ .5f0 1d0 1.5d0) (- 1 .25d0 .75d0) (- .5f0 2 -1.5f0)
+                 (* .5d0 -3 -1.5d0) (* 1d-100 1d-100 1d-200) (+ 1/2 .5d0 1d0)
+                 ;; An integer zero is positive.
+                 (+ -0d0 0 0d0) (- -0d0 0 -0d0) (- 0 0d0 0d0) (* -1 0f0 -0f0)
+                 ;; Integers round once, with ties to even.
+                 (* 1f0 16777217 16777216f0) (* 16777219 1f0 16777220f0)
+                 (* 1f0 9007199791611905 9007200328482816f0)
+                 (* 9007199254740993 1d0 9007199254740992d0)
+                 ;; A real float has an imaginary part of its own sign.
+                 (+ #c(1d0 -0d0) -2d0 #c(-1d0 -0d0)) (+ -2 #c(1d0 -0d0) #c(-1d0 0d0))
+                 (- 2d0 #c(1d0 -0d0) #c(1d0 0d0)) (- #c(1d0 -0d0) 2 #c(-1d0 -0d0))
+                 (* #c(1d0 2d0) -0d0 #c(0d0 -0d0)) (* 0 #c(1d0 2d0) #c(0d0 0d0))
+                 (* #c(1f0 2f0) 1.5d0 #c(1.5d0 3d0)) (* 3 #c(1f0 2f0) #c(3f0 6f0))
+                 (- #c(1f0 2f0) #c(.5d0 .5d0) #c(.5d0 1.5d0))))
+    (destructuring-bind (function a b expected) row
+      (check (eql (funcall function a b) expected))
+      (check (eql (reduce function (list a b)) expected))))
+  (check (eql (reduce '+ '(1 1/2 .5f0 2d0 #c(1 1))) #c(5d0 1d0)))
+  (check (eql (funcall '1+ .5d0) 1.5d0))
+  (check (eql (funcall '1- -.5f0) -1.5f0))
+  (check (handler-case (progn (funcall '+ .5d0 'bad) nil)
+           (type-error (e) (and (eq (type-error-datum e) 'bad)
+                                (eq (type-error-expected-type e) 'number)))))
+  (let ((infinity ext:double-float-positive-infinity))
+    (check (handler-case (progn (%repeated-product infinity 0) nil)
+             (floating-point-invalid-operation (e)
+               (equal (arithmetic-error-operands e) (list infinity 0d0)))))
+    (check (handler-case (progn (%repeated-product #c(1d0 0d0) infinity) nil)
+             (floating-point-invalid-operation () t)))
+    (ext:with-float-traps-masked (:invalid)
+      (check (ext:float-nan-p (%repeated-product infinity 0)))
+      (check (ext:float-nan-p (imagpart (%repeated-product #c(1d0 0d0) infinity)))))))
+
+(deftest mixed-float-division
+  (dolist (row '((1d0 4d0 .25d0) (1f0 4f0 .25f0) (1d0 4 .25d0) (1 4d0 .25d0) (1f0 4 .25f0)
+                 (1 4f0 .25f0) (1f0 4d0 .25d0) (1/2 2d0 .25d0) (0 -2d0 -0d0) (-0d0 2 -0d0)
+                 (9007199254740993 1d0 9007199254740992d0) (6 -4 -3/2) (6 3 2)
+                 (#c(2d0 4d0) 2 #c(1d0 2d0))))
+    (destructuring-bind (a b expected) row
+      (check (eql (/ a b) expected))
+      (check (eql (funcall '/ a b) expected))
+      (check (eql (/ a b 1) expected))))
+  (dolist (row '((4d0 .25d0) (.5f0 2f0) (-4 -1/4) (2/3 3/2) (#c(0d0 1d0) #c(0d0 -1d0))))
+    (check (eql (/ (first row)) (second row)))
+    (check (eql (funcall '/ (first row)) (second row))))
+  (dolist (row '((1d0 0 (1d0 0d0)) (1 0d0 (1d0 0d0)) (1f0 0 (1f0 0f0)) (3 0 (3 0))))
+    (check (handler-case (progn (/ (first row) (second row)) nil)
+             (division-by-zero (e) (equal (arithmetic-error-operands e) (third row))))))
+  (dolist (row '((0 (1 0)) (0d0 (1d0 0d0)) (0f0 (1f0 0f0))))
+    (check (handler-case (progn (/ (first row)) nil)
+             (division-by-zero (e) (equal (arithmetic-error-operands e) (second row))))))
+  (check (handler-case (progn (/ 0d0 0) nil) (floating-point-invalid-operation () t)))
+  (dolist (thunk (list (lambda () (/ 'bad)) (lambda () (/ 'bad 2d0)) (lambda () (/ 2d0 'bad))))
+    (check (handler-case (progn (funcall thunk) nil)
+             (type-error (e) (and (eq (type-error-datum e) 'bad)
+                                  (eq (type-error-expected-type e) 'number))))))
+  (let ((order '()))
+    (check (eql (/ (progn (push 1 order) 6) (progn (push 2 order) 4d0)) 1.5d0))
+    (check (equal order '(2 1))))
+  (flet ((/ (a &optional (b 'none)) (list a b))
+         (complex (a &optional (b 'none)) (list a b)))
+    (check (equal (list (/ 1) (/ 1 2) (complex 1) (complex 1 2))
+                  '((1 none) (1 2) (1 none) (1 2))))))
+
+(deftest complex-construction
+  (dolist (row '((1d0 2d0 #c(1d0 2d0)) (1f0 2f0 #c(1f0 2f0)) (1d0 2 #c(1d0 2d0))
+                 (1 2d0 #c(1d0 2d0)) (1f0 2 #c(1f0 2f0)) (1 2f0 #c(1f0 2f0))
+                 (1f0 2d0 #c(1d0 2d0)) (1/2 .25d0 #c(.5d0 .25d0)) (-0d0 0 #c(-0d0 0d0))
+                 (0 -0d0 #c(0d0 -0d0)) (-0f0 -0f0 #c(-0f0 -0f0)) (3 1/2 #c(3 1/2)) (1/2 0 1/2)
+                 (9007199254740993 0d0 #c(9007199254740992d0 0d0))))
+    (destructuring-bind (real imag expected) row
+      (check (eql (complex real imag) expected))
+      (check (eql (funcall 'complex real imag) expected))))
+  ;; An omitted imaginary part is a positive zero, unlike IMAGPART's.
+  (dolist (row '((-0d0 #c(-0d0 0d0)) (-1f0 #c(-1f0 0f0)) (-3 -3) (1/2 1/2)))
+    (check (eql (complex (first row)) (second row)))
+    (check (eql (funcall 'complex (first row)) (second row))))
+  (let ((nan (ext:make-single-float #x7f801234)))
+    (check (eql (imagpart (complex 1f0 nan)) nan))
+    (check (eql (realpart (complex nan)) nan)))
+  (dolist (thunk (list (lambda () (complex 'bad)) (lambda () (complex 'bad 1d0))
+                       (lambda () (complex 1d0 'bad)) (lambda () (funcall 'complex 1 'bad))))
+    (check (handler-case (progn (funcall thunk) nil)
+             (type-error (e) (and (eq (type-error-datum e) 'bad)
+                                  (eq (type-error-expected-type e) 'real))))))
+  (check (handler-case (progn (complex 1d0 #c(1d0 2d0)) nil)
+           (type-error (e) (eql (type-error-datum e) #c(1d0 2d0))))))
 
 (deftest floating-magnitudes
+  (check (eql (abs 0) 0))
+  (check (eql (abs -42) 42))
+  (check (eql (abs most-positive-fixnum) most-positive-fixnum))
+  (let ((limit (- most-negative-fixnum)))
+    (dotimes (i 1024)
+      (check (= (abs most-negative-fixnum) limit))
+      (check (= (locally (declare (notinline abs)) (abs most-negative-fixnum)) limit))))
+  (check (= (abs (- (ash 1 100))) (ash 1 100)))
+  (check (= (abs -3/7) 3/7))
+  (check (= (float-sign (abs -0d0)) 1d0))
+  (check (= (float-sign (abs -0f0)) 1f0))
   (check (eql (abs (complex -0d0 -0d0)) 0d0))
   (check (eql (abs (complex -3f0 4f0)) 5f0))
   (check (%near (abs (complex 3d300 -4d300)) 5d300))
   (check (eql (abs (complex -0d0 least-positive-double-float)) least-positive-double-float))
-  (check (= (ext:single-float-bits (abs (ext:make-single-float (- #x7fedcc)))) #x7f801234)))
+  (check (= (ext:single-float-bits (abs (ext:make-single-float (- #x7fedcc)))) #x7f801234))
+  (check (handler-case (progn (abs 'bad) nil)
+           (type-error (e) (and (eq (type-error-datum e) 'bad)
+                                (eq (type-error-expected-type e) 'number)))))
+  (flet ((< (a b) (> a b)))
+    (declare (ignorable #'<))
+    (check (= (abs -7) 7))))
 
 (deftest rounded-division
   (dolist (row '((floor -4 1) (ceiling -3 -1) (truncate -3 -1) (round -4 1)))
@@ -215,6 +438,25 @@
     (check (equal (multiple-value-list (floor most-negative-fixnum -1))
                   (list (- most-negative-fixnum) 0)))))
 
+(deftest large-integer-division
+  ;; A small leading half and an all-ones low half make the first
+  ;; quotient block overshoot by several units.
+  (let ((a (1- (ash 1 32770)))
+        (b (+ (ash 1 16384) (1- (ash 1 8192)))))
+    (dolist (x (list a (- a)))
+      (dolist (y (list b (- b)))
+        (multiple-value-bind (q r) (truncate x y)
+          (check (= x (+ (* q y) r)))
+          (check (< (abs r) b))
+          (check (or (zerop r) (eq (minusp r) (minusp x))))))))
+  ;; An odd-width divisor and a longer quotient require padding.
+  (let* ((b (+ (ash 1 20000) 13))
+         (q (- (ash 1 40000) 7))
+         (product (* b q)))
+    (check (equal (multiple-value-list (truncate product b)) (list q 0)))
+    (check (equal (multiple-value-list (truncate (- 1 product) b))
+                  (list (- 1 q) (- 1 b))))))
+
 (deftest float-rounding-by-one
   (dolist (row '((floor 2.5d0 2 .5d0) (ceiling 2.5d0 3 -.5d0) (truncate -2.5d0 -2 -.5d0)
                  (round 2.5d0 2 .5d0) (round 3.5 4 -.5) (round -2.5 -2 -.5) (round -.3 0 -.3)
@@ -226,6 +468,37 @@
   (check (eql (fceiling -.5d0) -0d0))
   (check (eql (fround 1.5d0) 2d0))
   (check (eql (ffloor .5) 0.0)))
+
+(deftest float-rounding-boundaries
+  ;; Compare with exact rational division on either side of 1/2, at the
+  ;; last representable half-integer, and at the ends of each format.
+  (dolist (magnitude (list 0f0 least-positive-single-float most-positive-single-float
+                           (ext:make-single-float #x3effffff) .5f0
+                           (ext:make-single-float #x3f000001) 8388607.5f0
+                           0d0 least-positive-double-float most-positive-double-float
+                           (ext:make-double-float #x3fdfffff #xffffffff) .5d0
+                           (ext:make-double-float #x3fe00000 1) 4503599627370495.5d0))
+    (dolist (x (list magnitude (- magnitude)))
+      (multiple-value-bind (q r) (round (rational x))
+        (let ((remainder (if (zerop x) x (float r x))))
+          (check (equal (multiple-value-list (round x)) (list q remainder)))
+          (check (equal (multiple-value-list (fround x))
+                        (list (float-sign x (float q x)) remainder)))))))
+  (check (equal (multiple-value-list (round -1.5f0 1d0)) '(-2 .5d0)))
+  (ext:with-float-traps-masked (:invalid)
+    (dolist (x (list ext:single-float-negative-infinity (ext:make-double-float #x7ff80000 1)))
+      (dolist (operation '(round fround))
+        (check (handler-case (progn (funcall operation x) nil)
+                 (floating-point-invalid-operation () t)))))))
+
+(deftest round-small-doubles
+  (ext:gc)
+  (let ((before (ext:get-bytes-consed)) (x -256d0) (sum 0))
+    (dotimes (i 2049)
+      (incf sum (round x))
+      (incf x .25d0))
+    (check (zerop sum))
+    (check (< (- (ext:get-bytes-consed) before) 16384))))
 
 (deftest float-comparisons
   (check (< (/ 1 10) .1d0 .1f0))
@@ -245,6 +518,49 @@
             least-positive-double-float (/ 1 (ash 1 1000)) 1))
   (check (> (+ (ash 1 1024) 1) most-positive-double-float))
   (check (< -1.5 -1.25 -0.0 least-positive-single-float 1.25)))
+
+(deftest typed-arithmetic
+  (dolist (x '(4097f0 134217729d0))
+    (let* ((type (type-of x))
+           (f (compile nil `(lambda (x offset)
+                              (declare (type ,type x offset))
+                              (- (* x x) offset))))
+           (offset (* (1- x) (1+ x))))
+      ;; Fusing the multiply/subtract into one rounding would give 1.
+      (dotimes (i 1024)
+        (check (eql (float 0 x) (funcall f x offset))))
+      (check (eql (float -2 x) (funcall f (float 2 x) (float 6 x))))
+      (check (handler-case (progn (funcall f 1 offset) nil)
+               (type-error (e) (and (eql 1 (type-error-datum e))
+                                    (eq type (type-error-expected-type e))))))))
+  (flet ((product (x y)
+           (declare (fixnum x y))
+           (+ (* x y) y))
+         (checked-sum (x y)
+           (declare (fixnum x y))
+           (setq x (+ x y))))
+    (check (= (product most-positive-fixnum 2) (ash 1 62)))
+    (check (handler-case (progn (checked-sum most-positive-fixnum 1) nil)
+             (type-error (e) (and (eql (ash 1 61) (type-error-datum e))
+                                  (eq 'fixnum (type-error-expected-type e))))))))
+
+(deftest machine-integer-arithmetic
+  (flet ((sum (a b) (declare (type (unsigned-byte 64) a b)) (+ a b))
+         (product (a b) (declare (type (signed-byte 64) a b)) (* a b))
+         (mask (a b) (declare (type (signed-byte 64) a b)) (logand (logxor a b) b)))
+    (check (= (sum #xffffffffffffffff 1) #x10000000000000000))
+    (check (= (product #x-8000000000000000 -1) #x8000000000000000))
+    (check (= (mask #x7fffffffffffffff -1) #x-8000000000000000))
+    (check (handler-case (progn (sum -1 1) nil)
+             (type-error (e) (and (eql -1 (type-error-datum e))
+                                  (equal '(unsigned-byte 64) (type-error-expected-type e))))))
+    (ext:without-package-locks
+      (let ((original (symbol-function 'rep:i*)))
+        (unwind-protect
+             (progn
+               (setf (symbol-function 'rep:i*) (lambda (a b) (list a b)))
+               (check (equal (product #x-8000000000000000 1) '(#x-8000000000000000 1))))
+          (setf (symbol-function 'rep:i*) original))))))
 
 (deftest single-float-arithmetic
   (check (eql -0f0 (* -1f0 0f0)))
@@ -297,13 +613,21 @@
   (check (= (gcd) 0))
   (check (= (lcm) 1))
   (check (= (gcd -84 126 210) 42))
+  (check (= (gcd 0 most-negative-fixnum) (- most-negative-fixnum)))
+  ;; Consecutive Fibonacci numbers take many Euclidean steps and are coprime.
+  (let ((a 0) (b 1) (factor (ash 37 193)))
+    (dotimes (i 500)
+      (shiftf a b (+ a b)))
+    (check (= (gcd (* a factor) (- (* b factor))) factor))
+    (check (= (gcd (* factor (1+ b)) (* factor b)) factor)))
   (check (= (lcm -6 15 10) 30))
   (check (= (lcm 0 15) 0))
-  (let* ((root (+ (ash 1 130) 17)) (square (* root root)))
-    (check (= (isqrt square) root))
-    (check (= (isqrt (1- square)) (1- root)))
-    (check (= (isqrt (1+ square)) root))
-    (check (= (sqrt square) root)))
+  (dolist (root (list 1 (ash 1 31) (1- (ash 1 64)) (+ (ash 1 130) 17) (ash 1 2048)))
+    (let ((square (* root root)))
+      (check (= (isqrt square) root))
+      (check (= (isqrt (1- square)) (1- root)))
+      (check (= (isqrt (1+ square)) root))
+      (check (= (sqrt square) root))))
   (check (= (sqrt (/ 9 4)) (/ 3 2)))
   (check (= (sqrt -16) (complex 0 4))))
 
@@ -456,6 +780,13 @@
   (check (= (logand) -1))
   (check (= (logeqv) -1))
   (check (= (logxor 1 2 3) 0))
+  (let ((order '()))
+    (check (handler-case
+               (progn (logandc1 (progn (push 'first order) 'bad)
+                                (progn (push 'second order) 1))
+                      nil)
+             (type-error (e) (eq (type-error-datum e) 'bad))))
+    (check (equal order '(second first))))
   (check (= (logcount -8) 3))
   (check (= (integer-length -8) 3))
   (check (logbitp 1000 -1))
@@ -533,6 +864,20 @@
     (check (%near (/ (realpart angle) 1d-200) (/ 1d0 (sqrt 3d0))))
     (check (%near (imagpart angle) (- (acosh 2d0))))))
 
+(deftest inverse-trigonometric-rounding
+  ;; The nearest single floats to pi and its half are above them.
+  (let ((pi-single (coerce pi 'single-float))
+        (half (coerce (/ pi 2) 'single-float)))
+    (check (eql (asin 1f0) half))
+    (check (eql (asin -1f0) (- half)))
+    (check (eql (acos 0f0) half))
+    (check (eql (acos -1f0) pi-single))
+    (check (eql (atan 1f0 0f0) half))
+    (check (eql (atan 0f0 -1f0) pi-single))
+    (check (eql (atan -0f0 -1f0) (- pi-single)))
+    (check (eql (phase -1f0) pi-single))
+    (check (eql (asin 0.5f0) (coerce (asin 0.5d0) 'single-float)))))
+
 (deftest exact-and-floating-powers
   (check (= (expt (/ 8 27) (/ 1 3)) (/ 2 3)))
   (check (= (expt (/ 16 81) (/ 1 2)) (/ 4 9)))
@@ -555,14 +900,52 @@
   (check (eql (rep:kind (expt 2 0d0)) 3))
   (check (%near (expt -1 .7d0) (cis (* .7d0 pi))))
   ;; A NaN power of zero is a NaN, not a division by zero.
-  (let ((nan (ext:make-double-float #x7ff80000 0)))
-    (check (ext:float-nan-p (expt 0d0 nan))))
+  (let ((nan (ext:make-double-float #x7ff80000 0))
+        (inf ext:double-float-positive-infinity))
+    (check (ext:float-nan-p (expt 0d0 nan)))
+    (ext:with-float-traps-masked (:invalid :overflow :divide-by-zero)
+      (flet ((same-number-p (a b)
+               (cond ((and (floatp a) (floatp b))
+                      (and (eq (type-of a) (type-of b))
+                           (= (ext:double-float-bits (float a 0d0))
+                              (ext:double-float-bits (float b 0d0)))))
+                     ((and (complexp a) (complexp b) (floatp (realpart a)) (floatp (realpart b)))
+                      (and (eq (type-of (realpart a)) (type-of (realpart b)))
+                           (= (ext:double-float-bits (float (realpart a) 0d0))
+                              (ext:double-float-bits (float (realpart b) 0d0)))
+                           (= (ext:double-float-bits (float (imagpart a) 0d0))
+                              (ext:double-float-bits (float (imagpart b) 0d0)))))
+                     (t (eql a b)))))
+        (dolist (z (list 0 -7 most-positive-fixnum most-negative-fixnum 3/4
+                         -0f0 0f0 -0d0 0d0 nan inf (- inf)
+                         #c(0 1) #c(0d0 0d0) #c(-0d0 0d0) #c(0d0 -0d0) #c(-0d0 -0d0)
+                         #c(2d0 -0d0) #c(-2d0 0d0) #c(-2d0 -0d0) (complex 1d0 inf)))
+          (check (same-number-p (expt z 2) (locally (declare (notinline expt)) (expt z 2)))))))
+    (check (= (float-sign (imagpart (expt #c(2d0 -0d0) 1))) -1d0))
+    (check (= (float-sign (imagpart (expt #c(2d0 -0d0) 2))) -1d0))
+    (check (= (float-sign (realpart (expt #c(-0d0 2d0) 1))) -1d0)))
+  (let ((count 0))
+    (check (= (expt (progn (incf count) -3) 2) 9))
+    (check (= count 1)))
+  (check (eql (expt 3 2.0) 9.0))
+  (check (handler-case (progn (expt 'bad 2) nil)
+           (type-error (e) (and (eq (type-error-datum e) 'bad)
+                                (eq (type-error-expected-type e) 'number)))))
   ;; The logarithm in base zero is zero.
   (check (eql (log 8 0) 0.0))
   (check (eql (log 8d0 0) 0d0))
   (check (eql (log 0 0.0) 0.0)))
 
 (deftest numeric-signed-zeros
+  (check (eql -0f0 (imagpart -1f0)))
+  (check (eql -0d0 (imagpart -0d0)))
+  (check (eql -0d0 (imagpart -1d300)))
+  (let ((infinity ext:double-float-positive-infinity))
+    (check (handler-case (progn (imagpart infinity) nil)
+             (floating-point-invalid-operation (e)
+               (equal (arithmetic-error-operands e) (list infinity 0d0)))))
+    (ext:with-float-traps-masked (:invalid)
+      (check (ext:float-nan-p (imagpart infinity)))))
   (check (= (float-sign (- 0d0)) -1d0))
   (check (= (float-sign (+ -0d0)) -1d0))
   (check (= (float-sign (* -0d0)) -1d0))

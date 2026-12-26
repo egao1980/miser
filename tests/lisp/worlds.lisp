@@ -101,7 +101,32 @@ exit status."
        (check (equal (pathname-type world) "mir"))
        (check (equal world (truename (%file "hooks.mir"))))
        (check (eql (%run-world world) 0))
-       (delete-file world)))))
+       (delete-file world))))
+  ;; Address-hashed tables rebuild across SAVE-THE-WORLD in both the saved
+  ;; world (including *INIT-HOOKS*) and the continuing process.
+  (let* ((table (make-hash-table :test 'eq))
+         (keys (loop :for i :below 32 :collect (cons i (- i))))
+         (init-ok nil)
+         (hook (lambda ()
+                 (setq init-ok (every (lambda (k) (eql (gethash k table) (cdr k))) keys)))))
+    (dolist (key keys)
+      (setf (gethash key table) (cdr key)))
+    (push hook sys:*init-hooks*)
+    (unwind-protect
+         (let ((world (exe:save-the-world
+                       (%file "address-table")
+                       :toplevel (lambda ()
+                                   (sys:exit :code (cond ((and init-ok
+                                                               (every (lambda (k)
+                                                                        (eql (gethash k table) (cdr k)))
+                                                                      keys))
+                                                          0)
+                                                         (t 1)))))))
+           (check init-ok)
+           (check (every (lambda (k) (eql (gethash k table) (cdr k))) keys))
+           (check (eql (%run-world world) 0))
+           (delete-file world))
+      (setq sys:*init-hooks* (remove hook sys:*init-hooks*)))))
 
 (defun %check-packed-tables (package a b)
   (let ((internal (pkg::%package-internal-symbols package))

@@ -3,7 +3,7 @@
   (:import-from #:miser-internal/kernel/early-macros #:parse-body)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
   (:import-from #:miser-internal/streams/streams #:make-fd-stream #:fd-input-buffered-p)
-  (:import-from #:miser-ext #:finalize #:cancel-finalization #:lock-package)
+  (:import-from #:miser-ext #:finalize #:lock-package)
   (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock)
   (:import-from #:miser-internal/sockets/conditions
                 #:signal-os-socket-error #:signal-socket-stream-error)
@@ -17,8 +17,7 @@
                 #:udp-socket #:udp-socket-p
                 #:socket-open-p #:socket-family
                 #:with-socket-descriptor
-                #:acquire-socket-descriptor
-                #:release-socket-descriptor
+                #:detach-socket-descriptor
                 #:socket-stream #:make-socket-stream #:udp-connected-p
                 #:socket-local-address #:socket-peer-address
                 #:socket-close #:socket-shutdown #:with-socket
@@ -61,17 +60,8 @@ attached stream, shallow structure copies, and garbage-collector finalization.")
 ;;; as already closed without touching their old OS descriptor numbers.
 (defvar *generation* 0)
 
-;;; Handles whose descriptor is held by ACQUIRE-SOCKET-DESCRIPTOR. The list
-;;; keeps such a handle reachable, so its finalizer cannot close a descriptor
-;;; that foreign code still uses after the program dropped the socket. Both the
-;;; list and the PINS count of a handle are guarded by *PINNED-HANDLES-LOCK*.
-(defvar *pinned-handles* '())
-
-(defvar *pinned-handles-lock* (make-lock))
-
 (defun %advance-generation ()
-  (setq *generation* (+ *generation* 1)
-        *pinned-handles* '()))
+  (setq *generation* (+ *generation* 1)))
 
 (pushnew '%advance-generation miser-internal/kernel/system:*system-init-functions*)
 
@@ -89,7 +79,6 @@ attached stream, shallow structure copies, and garbage-collector finalization.")
   generation
   (closed-p nil)
   (refs 0)
-  (pins 0)
   (stream nil)
   (closing-stream nil)
   (lock (make-lock)))
@@ -114,6 +103,17 @@ Caller holds (%HANDLE-LOCK HANDLE) or performs an advisory read."
        (%handle-fd handle)
        t))
 
+(defun %retire-handle (handle)
+  "Take the descriptor from HANDLE, which is closed from then on, and return
+NIL. The finalizer of HANDLE holds only its box, so emptying the box disarms
+it without a search of the finalizer registry; its entry goes when HANDLE
+dies. Caller holds (%HANDLE-LOCK HANDLE), and closes the descriptor or hands
+it on."
+  (setf (%handle-closed-p handle) t
+        (%handle-fd handle) nil
+        (car (%handle-box handle)) nil)
+  nil)
+
 (defun %closed-socket-error (socket operation)
   (error 'socket-error
          :kind ':bad-file-descriptor
@@ -127,6 +127,27 @@ Caller holds (%HANDLE-LOCK HANDLE) or performs an advisory read."
          :socket socket
          :operation operation
          :detail detail))
+
+(defun %idle-socket-problem (handle)
+  "Return NIL if HANDLE is open with no attached stream and no operation in
+progress, so that its descriptor can get a new sole user; else :CLOSED,
+:EXISTS, or :BUSY. Caller holds (%HANDLE-LOCK HANDLE)."
+  (cond ((not (%handle-live-p handle)) ':closed)
+        ((%handle-stream handle) ':exists)
+        ((> (%handle-refs handle) 0) ':busy)))
+
+(defun %idle-socket-error (problem socket operation)
+  "Signal the SOCKET-ERROR for PROBLEM, which %IDLE-SOCKET-PROBLEM returned."
+  (case problem
+    ((:closed) (%closed-socket-error socket operation))
+    ((:exists)
+     (%invalid-argument-error operation
+                              (format nil "~S already has an attached stream." socket)
+                              socket))
+    (t
+     (%invalid-argument-error operation
+                              (format nil "~S has an active raw socket operation in progress." socket)
+                              socket))))
 
 (defun %handle-open-p (handle)
   (with-lock ((%handle-lock handle))
@@ -182,9 +203,7 @@ flushing. Returns T for the winning closer and NIL for all others."
                  (%handle-fd handle))
         (when (eql (%handle-generation handle) *generation*)
           (setq close-fd (%handle-fd handle)))
-        (setf (%handle-fd handle) nil
-              (car (%handle-box handle)) nil)
-        (cancel-finalization handle)))
+        (%retire-handle handle)))
     (when close-fd
       (%primitive 'os-close close-fd)))
   nil)
@@ -220,9 +239,7 @@ Return T if this call transitioned the handle from open to closed, else NIL."
     (with-lock ((%handle-lock handle))
       (cond ((not (eql (%handle-generation handle) *generation*))
              ;; Stale handle from a saved world: never close its old OS fd.
-             (setf (%handle-closed-p handle) t
-                   (%handle-fd handle) nil
-                   (car (%handle-box handle)) nil))
+             (%retire-handle handle))
             ((not (%handle-closed-p handle))
              (setf (%handle-closed-p handle) t
                    closed-now t)
@@ -230,9 +247,7 @@ Return T if this call transitioned the handle from open to closed, else NIL."
                (when fd
                  (cond ((= (%handle-refs handle) 0)
                         (setq close-fd fd)
-                        (setf (%handle-fd handle) nil
-                              (car (%handle-box handle)) nil)
-                        (cancel-finalization handle))
+                        (%retire-handle handle))
                        (t
                         ;; Pin the descriptor across OS-SHUTDOWN so %RELEASE-FD cannot
                         ;; close and recycle it before OS-SHUTDOWN executes.
@@ -357,42 +372,31 @@ error if SOCKET is closed, already has a stream, or has active raw I/O."
          (problem nil)
          (stream
            (with-lock ((%handle-lock handle))
-             (let ((fd (and (%handle-live-p handle) (%handle-fd handle))))
-               (cond ((null fd) (setq problem ':closed) nil)
-                     ((%handle-stream handle) (setq problem ':exists) nil)
-                     ((> (%handle-refs handle) 0) (setq problem ':busy) nil)
-                     (t
-                      (let* ((owner (vector
-                                     (lambda () (%handle-open-p handle))
-                                     (lambda (st) (%acquire-stream-fd handle st socket))
-                                     (lambda () (%release-fd handle))
-                                     (lambda () (%claim-stream-close handle))))
-                             (s (make-fd-stream fd
-                                                :direction ':io
-                                                :element-type element-type
-                                                :external-format external-format
-                                                :buffering buffering
-                                                :duplex t
-                                                :close-fd nil
-                                                :owner owner
-                                                :error-handler (lambda (st code)
-                                                                 (signal-socket-stream-error st socket code))
-                                                :cleanup (lambda (st abort)
-                                                           (declare (ignore st abort))
-                                                           (%close-handle handle)))))
-                        (setf (%handle-stream handle) s)
-                        s)))))))
-    (cond ((eq problem ':closed)
-           (%closed-socket-error socket "make-socket-stream"))
-          ((eq problem ':exists)
-           (%invalid-argument-error "make-socket-stream"
-                                    (format nil "~S already has an attached stream." socket)
-                                    socket))
-          ((eq problem ':busy)
-           (%invalid-argument-error "make-socket-stream"
-                                    (format nil "~S has an active raw socket operation in progress." socket)
-                                    socket))
-          (t stream))))
+             (setq problem (%idle-socket-problem handle))
+             (unless problem
+               (let* ((owner (vector
+                              (lambda () (%handle-open-p handle))
+                              (lambda (st) (%acquire-stream-fd handle st socket))
+                              (lambda () (%release-fd handle))
+                              (lambda () (%claim-stream-close handle))))
+                      (s (make-fd-stream (%handle-fd handle)
+                                         :direction ':io
+                                         :element-type element-type
+                                         :external-format external-format
+                                         :buffering buffering
+                                         :duplex t
+                                         :close-fd nil
+                                         :owner owner
+                                         :error-handler (lambda (st code)
+                                                          (signal-socket-stream-error st socket code))
+                                         :cleanup (lambda (st abort)
+                                                    (declare (ignore st abort))
+                                                    (%close-handle handle)))))
+                 (setf (%handle-stream handle) s)
+                 s)))))
+    (when problem
+      (%idle-socket-error problem socket "make-socket-stream"))
+    stream))
 
 (defun socket-close (socket &key abort)
   "Close SOCKET (and its attached stream, if any). Calling SOCKET-CLOSE on an
@@ -407,9 +411,7 @@ returns T. If ABORT is true, discard buffered stream output before closing."
         (closed-now nil))
     (with-lock ((%handle-lock handle))
       (cond ((not (eql (%handle-generation handle) *generation*))
-             (setf (%handle-closed-p handle) t
-                   (%handle-fd handle) nil
-                   (car (%handle-box handle)) nil))
+             (%retire-handle handle))
             ((%handle-closed-p handle) nil)
             ((and (%handle-stream handle) (not abort))
              ;; Hand off to CL:CLOSE whose FD-CLOSE atomically claims close via
@@ -428,9 +430,7 @@ returns T. If ABORT is true, discard buffered stream output before closing."
                (when fd
                  (cond ((= (%handle-refs handle) 0)
                         (setq close-fd fd)
-                        (setf (%handle-fd handle) nil
-                              (car (%handle-box handle)) nil)
-                        (cancel-finalization handle))
+                        (%retire-handle handle))
                        (t
                         (setf (%handle-refs handle) (+ (%handle-refs handle) 1))
                         (setq wake-fd fd))))))))
@@ -472,75 +472,74 @@ closing it with SOCKET-CLOSE on exit."
          (when ,variable
            (socket-close ,variable :abort ,abort))))))
 
-(defun %native-descriptor (fd socket operation)
-  (let ((result (%primitive 'os-native-handle fd)))
-    (when (< result 0)
-      (signal-os-socket-error result :socket socket :operation operation))
-    result))
-
 (defun %call-with-socket-descriptor (function socket)
   (%check-socket socket)
   (%with-socket-fd (fd socket "with-socket-descriptor")
-    (funcall function (%native-descriptor fd socket "with-socket-descriptor"))))
+    (let ((descriptor (%primitive 'os-socket-descriptor fd)))
+      (when (< descriptor 0)
+        (signal-os-socket-error descriptor :socket socket
+                                           :operation "with-socket-descriptor"))
+      (funcall function descriptor))))
 
 (defmacro with-socket-descriptor ((variable socket) &body body)
-  "Evaluate BODY with VARIABLE bound to the operating system's descriptor for
-SOCKET, an integer: the file descriptor on POSIX, the SOCKET handle on Windows.
-Use it to call the system's socket functions through MISER-FFI. The descriptor
-stays open and is not reused until BODY exits, even if SOCKET is closed or
-becomes garbage meanwhile: SOCKET-CLOSE then shuts the connection down and the
-descriptor is closed on exit. SOCKET still owns the descriptor: do not close
-it, and do not use it after BODY exits. Restore whatever BODY changed, such as
-non-blocking mode, before using SOCKET through MISER-SOCKET again. Signal
-SOCKET-ERROR if SOCKET is closed. For a use that does not fit a lexical scope,
-see ACQUIRE-SOCKET-DESCRIPTOR."
+  "Evaluate BODY with VARIABLE bound to the operating system's descriptor of
+SOCKET, a non-negative integer: the file descriptor on POSIX, the SOCKET on
+Windows. Use it to call the system's socket functions, through MISER-FFI for
+example.
+
+BODY borrows the descriptor: it stays open, and its number is not reused,
+until BODY and every other operation that uses SOCKET have ended. If SOCKET
+is closed meanwhile, the connection is shut down at once, and the descriptor
+is closed when the last of them ends, which need not be when this BODY exits.
+Borrowing gives neither exclusive access nor a live connection: other threads
+can still read from, write to, and close SOCKET, and the peer can go away.
+
+SOCKET keeps the descriptor: do not close it, and do not use it after BODY
+exits. What BODY does with the descriptor bypasses Miser. Calls from other
+threads interleave with BODY's. An attached stream can hold input that BODY
+will not see and output that is not yet sent, and never sees what BODY reads.
+Miser expects a blocking descriptor: if BODY makes it non-blocking, it must
+make it blocking again before SOCKET or its stream is used through Miser, in
+this thread or another.
+
+Signal SOCKET-ERROR if SOCKET is closed. To keep the descriptor, see
+DETACH-SOCKET-DESCRIPTOR."
   `(%call-with-socket-descriptor (lambda (,variable) ,@body) ,socket))
 
-(defun acquire-socket-descriptor (socket)
-  "Return the operating system's descriptor for SOCKET, as
-WITH-SOCKET-DESCRIPTOR binds it, and hold it until a matching
-RELEASE-SOCKET-DESCRIPTOR. Use the pair where the descriptor is registered
-with an event loop in one place and removed in another. While it is held the
-descriptor stays open and is not reused, even if SOCKET is closed or becomes
-garbage: SOCKET-CLOSE shuts the connection down, which wakes a poller, and the
-descriptor is closed by the last release. Each call needs its own release.
-Signal SOCKET-ERROR if SOCKET is closed."
-  (%check-socket socket)
-  (let* ((handle (%socket-handle socket))
-         (fd (%acquire-fd socket "acquire-socket-descriptor"))
-         (held nil))
-    (unwind-protect
-         (let ((descriptor (%native-descriptor fd socket "acquire-socket-descriptor")))
-           (with-lock (*pinned-handles-lock*)
-             (when (= (%handle-pins handle) 0)
-               (push handle *pinned-handles*))
-             (setf (%handle-pins handle) (+ (%handle-pins handle) 1)))
-           (setq held t)
-           descriptor)
-      (unless held
-        (%release-fd handle)))))
+(defun detach-socket-descriptor (socket)
+  "Transfer the ownership of SOCKET's descriptor to the caller and return it,
+as WITH-SOCKET-DESCRIPTOR binds it. SOCKET is a TCP socket, a listener, or a
+UDP socket. It must be open, with no attached stream and no operation in
+progress in any thread; otherwise signal SOCKET-ERROR and leave SOCKET as it
+was.
 
-(defun release-socket-descriptor (socket)
-  "Release one hold that ACQUIRE-SOCKET-DESCRIPTOR took on the descriptor of
-SOCKET and return NIL. Stop all foreign use of the descriptor first. SOCKET
-may already be closed: the last release then closes the descriptor. Signal
-SOCKET-ERROR if SOCKET has no hold to release."
+On return SOCKET, and every copy of it, is closed as far as Miser can tell,
+but nothing was shut down or closed. The caller closes the descriptor, with
+close on POSIX and closesocket on Windows. Miser never does: not when SOCKET
+is closed again, and not when it becomes garbage. Use it to hand a socket to
+foreign code for good, such as an event loop."
   (%check-socket socket)
   (let ((handle (%socket-handle socket))
-        (held nil))
-    (with-lock (*pinned-handles-lock*)
-      (when (> (%handle-pins handle) 0)
-        (setq held t)
-        (setf (%handle-pins handle) (- (%handle-pins handle) 1))
-        (when (= (%handle-pins handle) 0)
-          (setq *pinned-handles* (delete handle *pinned-handles* :test #'eq)))))
-    (unless held
-      (%invalid-argument-error
-       "release-socket-descriptor"
-       (format nil "~S has no acquired descriptor to release." socket)
-       socket))
-    (%release-fd handle)
-    nil))
+        (problem nil)
+        (descriptor nil)
+        (depth (%primitive 'cleanup-depth)))
+    ;; The VM handles no interrupt while the cleanup depth is above 0, so an
+    ;; interrupt unwinds this call either before the transfer, with SOCKET as
+    ;; it was, or once the caller has the descriptor.
+    (%primitive 'set-cleanup-depth (+ depth 1))
+    (with-lock ((%handle-lock handle))
+      (setq problem (%idle-socket-problem handle))
+      (unless problem
+        (setq descriptor (%primitive 'os-detach-socket (%handle-fd handle)))
+        (when (>= descriptor 0)
+          (%retire-handle handle))))
+    (%primitive 'set-cleanup-depth depth)
+    (cond (problem
+           (%idle-socket-error problem socket "detach-socket-descriptor"))
+          ((< descriptor 0)
+           (signal-os-socket-error descriptor :socket socket
+                                              :operation "detach-socket-descriptor"))
+          (t descriptor))))
 
 (defun socket-local-address (socket)
   "Return the local IP address (as a 4- or 16-byte u8-vector) and local port

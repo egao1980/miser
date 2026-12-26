@@ -841,7 +841,7 @@ void image_unload(void)
     unsigned long relocations = im->relocations;
 
 #ifdef MISER_JIT
-    jit_sweep(1);
+    jit_sweep(1, 0);
 #endif
     if (im->base) {
         unmap_objects(im->base, im->span, im->copied);
@@ -871,7 +871,7 @@ void image_unload(void)
 
 static int64_t counter_root(void)
 {
-    value c = vm.roots[MISER_ROOT_RELOCATION_COUNTER];
+    value c = word_load(&vm.roots[MISER_ROOT_RELOCATION_COUNTER]);
 
     return is_fixnum(c) ? fixnum_value(c) : 0;
 }
@@ -1516,7 +1516,7 @@ static size_t write_object(value *p)
         return s.words;
     }
     q = memcpy(sv.copy, p, s.words * WORD_BYTES);
-    q[0] &= ~(HEADER_FLAG(MISER_FLAG_LARGE) | HEADER_FLAG(MISER_FLAG_PINNED));
+    q[0] &= ~HEADER_FLAG(MISER_FLAG_LARGE);
     if (w == MISER_WIDETAG_SYMBOL) {
         /* Bindings are in threads, and indices are given out afresh. */
         q[0] &= ~((value)0xFFFF << TLS_INDEX_SHIFT);

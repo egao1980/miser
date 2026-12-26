@@ -375,6 +375,9 @@ update it. Bind it to `#p""` to follow the process's current directory.
 
 - `truename`, `probe-file`, and `directory` resolve symbolic links.
 - `directory` with `:resolve-symlinks nil` returns the names as found.
+- `ensure-directories-exist` accepts directories created concurrently by
+  another caller. Its second value is true only if it created at least
+  one directory itself. `:verbose t` lists only those directories.
 - `rename-file` replaces an existing destination.
 - `miser-sys:replace-file` atomically installs a regular source file at a target path
   (`:if-exists :supersede` preserves existing mode/owner on POSIX and ACLs/attributes
@@ -447,6 +450,17 @@ Read any piped output before waiting so the child can't block on a full pipe.
 **Special variables.** New threads see global values, not their creator's
 dynamic bindings.
 
+**Condition waits.** By default, `miser-thread:condition-wait` returns
+`nil` on timeout **without the mutex**, even inside `with-mutex`. If you
+need to inspect protected state on timeout, pass `:reacquire-on-timeout t`.
+Only the wait for notification is then timed, so retaking the mutex can
+take you past the deadline.
+
+To keep the wait interruptible but protect what follows, wrap
+`condition-wait` in `allow-with-interrupts` inside `without-interrupts`.
+`miser-concurrency:receive-message` uses this pattern so an interrupt
+can't run between a successful wait and removing the message.
+
 **Global variables.** All threads share a variable defined with
 `miser-ext:defglobal`. You can't bind it locally or dynamically, declare
 it special, redefine it as a constant or symbol macro, or make it unbound.
@@ -480,6 +494,10 @@ a CLOS instance or class slot.
 **Floating point.** Each thread starts with overflow, invalid operation,
 and division by zero traps enabled. Rounding is to nearest, ties to even.
 
+**Packages.** Symbol lookups, `intern`, `read`, and single package
+operations are safe across threads. `defpackage` updates a package in
+stages, so define shared packages before using them from other threads.
+
 **Hash tables.** `make-hash-table` accepts three additional options:
 
 - `:hash-function` supplies a hash function for a custom test.
@@ -505,27 +523,57 @@ port the operating system assigned:
 attached by default. Use `miser-socket:socket-stream` to get the stream.
 
 `miser-socket:with-socket-descriptor` binds the operating system's
-descriptor for a socket during its body: the file descriptor on POSIX,
-the `SOCKET` handle on Windows. Use it to call system socket functions
-through `miser-ffi`:
+descriptor of a socket during its body, as a non-negative integer: the
+file descriptor on POSIX, the `SOCKET` on Windows. Use it to call system
+socket functions, through `miser-ffi` for example:
 
 ```lisp
 (miser-socket:with-socket-descriptor (fd socket)
   (use-descriptor fd))
 ```
 
-The descriptor stays open and is not reused until the body exits, even
-if the socket is closed meanwhile: `socket-close` then shuts the
-connection down and the descriptor is closed on exit. The socket still
-owns the descriptor: do not close it, and restore whatever the body
-changed, such as non-blocking mode, before using the socket through
-`miser-socket` again.
+The body borrows the descriptor. It stays open, and its number is not
+reused, until the body and every other operation that uses the socket
+have ended. If the socket is closed meanwhile, `socket-close` shuts the
+connection down at once, and the descriptor is closed when the last of
+them ends, which need not be when a given body exits. Borrowing
+guarantees the lifetime of the descriptor and nothing more: not
+exclusive access, and not that the connection stays up.
 
-An event loop registers a descriptor in one place and removes it in
-another. For that, `miser-socket:acquire-socket-descriptor` returns
-the descriptor and holds it, with the same guarantee, until a matching
-`miser-socket:release-socket-descriptor`. Stop polling before the
-release.
+The socket keeps the descriptor: do not close it, and do not use it
+after the body exits. What the body does with the descriptor bypasses
+Miser:
+
+- Other threads can still read from, write to, and close the socket, and
+  their calls interleave with the body's.
+- An attached stream can hold input that the body will not see and
+  output that is not yet sent, and it never sees what the body reads.
+- Miser expects a blocking descriptor. A body that makes it non-blocking
+  must make it blocking again before the socket or its stream is used
+  through Miser, in any thread.
+
+To hand a socket to foreign code for good, such as an event loop that
+registers a descriptor in one place and removes it in another, use
+`miser-socket:detach-socket-descriptor`. It transfers the ownership of
+the descriptor to the caller and returns it:
+
+- The socket is a TCP socket, a listener, or a UDP socket. It must be
+  open, with no attached stream (open it with `:element-type nil`) and
+  no operation in progress in any thread. Otherwise the function signals
+  `socket-error` and leaves the socket as it was.
+- Afterwards the socket and its copies are closed as far as Miser can
+  tell, but nothing was shut down or closed.
+- The caller closes the descriptor, with `close` on POSIX and
+  `closesocket` on Windows. Miser never does: not when the socket is
+  closed again, and not when it becomes garbage.
+- An interrupt unwinds the call before the transfer, or after the caller
+  has the descriptor, and not in between.
+
+A descriptor is the operating system's name for the socket in this
+process. On Windows it is not the number that Miser uses for the socket
+internally, which means nothing to system functions. Do not keep a
+descriptor in a saved world: after a restart it names nothing, or some
+other socket.
 
 ### Terminal
 
@@ -585,14 +633,24 @@ directly or building higher-level interfaces such as CFFI.
   `miser-ffi:foreign-symbol-pointer` searches named libraries in reverse
   order of opening. It searches the process's global scope first on POSIX.
   On Windows it tries the process last: the executable, `kernel32.dll`,
-  then the system `ucrtbase.dll` if available. Use the same explicit
+  then the system `ucrtbase.dll` if available. Without an explicit handle,
+  `memcpy`, `memmove`, and `memset` are always available: the VM supplies
+  them if lookup fails, even on static musl builds. Use the same explicit
   library for operations that share C runtime state, such as `fopen` and
   `fclose`.
-- **Memory and pinning.** `miser-ffi:foreign-alloc`, `miser-ffi:foreign-free`,
+- **Foreign memory.** `miser-ffi:foreign-alloc`, `miser-ffi:foreign-free`,
   and `(setf) miser-ffi:foreign-ref` manage raw memory. On Windows (`/MT`),
   `foreign-free` must only be passed pointers returned by `foreign-alloc`.
-  `miser-ffi:with-vector-data-pointer` pins a specialized vector or string
-  and keeps it live across its body.
+- **Vector data.** `miser-ffi:vector-data-pointer` returns a pointer to the
+  storage of a simple one-dimensional array specialized for bits, integers,
+  or floats. Its address is stable across garbage collections, but the
+  pointer does not keep the vector alive. Keep a reference to the vector
+  for as long as foreign code uses the pointer. Never free the pointer.
+
+  For temporary access, `miser-ffi:with-vector-data-pointer` keeps the
+  vector alive and guarantees the pointer only during its body. It also
+  accepts a simple string, exposing its NUL-terminated UTF-8 bytes. Do not
+  modify the string or its bytes during the body: an edit can move the data.
 - **Callbacks, structs by value, and `libffi`.** Dynamic builds link
   `libffi` by default (`:miser-ffi-full` in `*features*`), supporting
   `single-float`, variadic calls, passing and returning C structs by value,
@@ -604,8 +662,11 @@ directly or building higher-level interfaces such as CFFI.
   and cannot unwind across C frames. Builds without `:miser-ffi-full` use
   a fixed signature table without `float`, varargs, structs by value, or
   callbacks. On 32-bit VMs this table cannot pass or return 64-bit
-  integers. Static musl builds cannot load shared libraries (no
-  `:miser-ffi-libraries`).
+  integers. On wasm64, integer arguments and results must be 64 bits,
+  except for the `int` argument in the `void *memset(void *, int, size_t)`
+  signature. Calls with unsupported signatures signal
+  `miser-ffi:unsupported-foreign-type`. Static musl builds cannot load
+  shared libraries (no `:miser-ffi-libraries`).
 - **Saved worlds.** Saving a world zeroes every `miser-ffi:foreign-pointer`
   address in the image and marks saved `miser-ffi:foreign-library` handles
   closed when the world restarts. Reopen libraries from
@@ -620,10 +681,32 @@ Miser compiles to bytecode, including code passed to `eval`.
 
 - **Tail calls** reuse the caller's frame at `debug` 0 and 1, even through
   `funcall` and `apply`. A special binding or `unwind-protect` can prevent
-  a tail call. At `debug` 2 and 3, recursive calls consume stack space.
+  a tail call, as can a run-time check on a declared function result.
+  At `debug` 2 and 3, recursive calls consume stack space.
 - **Safety.** Primitives always check their operands. At safety 1 and above,
   Miser also checks declared types on binding and assignment, and `the`
   outside tail position.
+- **Type conflicts.** The compiler signals `miser-ext:type-conflict-warning`
+  when it can prove that the declared and inferred types are disjoint.
+  Earlier checks and type tests can rule out a path to the assertion.
+  If the compiler cannot tell whether a value test admits that path,
+  it may withhold the warning. This does not change run-time checks.
+- **Type information.** Checked declarations and successful type tests can
+  help the compiler optimize arithmetic and sequence access. For example,
+  in `(when (simple-string-p s) (char s i))` the compiler can use `schar`.
+  Integer arithmetic remains exact even when a result no longer fits the
+  input type.
+- **Function types.** Proclaim `ftype` before compiling the global function.
+  With a fixed list of argument types and positive safety, Miser checks
+  supplied arguments in call order, even if the definition uses `&optional`,
+  `&rest`, or `&key`. An input type does not constrain a default or a
+  later assignment to a parameter; use a local `type` declaration for
+  that. Miser checks the primary result on return, preserving any other
+  values. Callers check a result before relying on its type.
+  When Miser inlines a global function, the caller's `safety` controls
+  the `ftype` checks. The body inherits the caller's optimization policy
+  unless it declares its own. An unchecked proclamation alone is not an
+  optimization guarantee.
 - **Optimization declarations.** `speed` has no effect on code generation.
 - **Proclamations in files.** `compile-file` and `load` restore the
   `optimize` policy when they return, as they restore `*package*`. A

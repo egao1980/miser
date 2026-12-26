@@ -58,10 +58,10 @@ style warning. The cross-compiler makes no compilation units."))
 (defun %emit-operation (operation)
   (push (cons codegen:*source-position* operation) *operations*))
 
-(defun template (name lambda-list body environment)
+(defun template (name lambda-list body environment &optional function)
   "Compile a function with NAME, LAMBDA-LIST, and BODY, in ENVIRONMENT, and return
-its template."
-  (let ((node (convert:convert-lambda name lambda-list body environment)))
+its template. Only a definition of FUNCTION inherits its proclamation."
+  (let ((node (convert:convert-lambda name lambda-list body environment function)))
     (analyze:analyze node)
     (codegen:lambda-template node)))
 
@@ -71,16 +71,17 @@ FORM, evaluated now in the null lexical environment, as a literal."
   (declare (ignore environment))
   (ir:make-constant-node (eval form)))
 
-(defun compile-template (lambda-expression &optional name)
+(defun compile-template (lambda-expression &optional name macro-p)
   "Compile LAMBDA-EXPRESSION, (lambda lambda-list . body), in the null lexical
-environment, as COMPILE does, and return its template, named NAME. Signal a
-TYPE-ERROR if LAMBDA-EXPRESSION is not a lambda expression."
+environment, as COMPILE does, and return its template, named NAME. MACRO-P
+says that this defines a macro expander rather than a function of NAME.
+Signal a TYPE-ERROR if LAMBDA-EXPRESSION is not a lambda expression."
   (unless (and (consp lambda-expression)
                (eq (first lambda-expression) 'lambda)
                (consp (rest lambda-expression)))
     (error 'type-error :datum lambda-expression :expected-type '(cons (eql lambda) cons)))
   (let ((convert:*load-time-value-hook* 'compile-time-value))
-    (template name (second lambda-expression) (cddr lambda-expression) nil)))
+    (template name (second lambda-expression) (cddr lambda-expression) nil (unless macro-p name))))
 
 ;;;; Top-level forms
 
@@ -107,11 +108,11 @@ thunk."
                 (consp (second form))
                 (member (first (second form)) '(lambda prim:named-lambda))))))
 
-(defun %function-template (form environment)
+(defun %function-template (form environment function)
   (let ((lambda (cond ((eq (first form) 'function) (second form))
                       (t form))))
     (cond ((eq (first lambda) 'lambda) (template nil (second lambda) (cddr lambda) environment))
-          (t (template (second lambda) (third lambda) (cdddr lambda) environment)))))
+          (t (template (second lambda) (third lambda) (cdddr lambda) environment function)))))
 
 (defun %constant-value (form)
   (cond ((and (consp form) (eq (first form) 'quote)) (second form))
@@ -130,6 +131,7 @@ inlining, or open-coding."
        (not (env:lookup-function environment (first form)))
        (not (macro-function (first form) environment))
        (not (compiler-macro-function (first form) environment))
+       (not (convert:proclaimed-function-type (first form) environment))
        (not (and (eq (env:inline-status environment (first form)) 'inline)
                  (prim:%global-inline-expansion (first form))))
        (not (codegen:primitive-function-p (first form) (length (rest form))))
@@ -144,18 +146,12 @@ inlining, or open-coding."
   "If FORM, (%defun 'name (named-lambda name lambda-list . body)), defines a
 function proclaimed INLINE in the null lexical environment, record its inline
 expansion, and return the name and the expansion; else return NIL."
-  (when (and (consp form)
-             (eq (first form) 'prim:%defun)
-             (env:null-lexical-environment-p environment))
-    (destructuring-bind (quoted definition) (rest form)
-      (when (and (consp quoted)
-                 (eq (first quoted) 'quote)
-                 (consp definition)
-                 (eq (first definition) 'prim:named-lambda)
-                 (eq (prim:%global-inline (second quoted)) 'inline))
-        (let ((expansion `(lambda ,@(cddr definition))))
-          (prim:%set-inline-expansion (second quoted) expansion)
-          (values (second quoted) expansion))))))
+  (let ((name (convert:defun-name form)))
+    (when (and name (env:null-lexical-environment-p environment)
+               (eq (prim:%global-inline name) 'inline))
+      (let ((expansion `(lambda ,@(cddr (third form)))))
+        (prim:%set-inline-expansion name expansion)
+        (values name expansion)))))
 
 (defun %compile-toplevel (form environment compile-time-too)
   "Compile FORM, a top-level form that is not processed specially, to a tape
@@ -177,7 +173,7 @@ operation, unless it is a constant, which has no effect when loaded."
          (list* ':call (first form)
                 (mapcar (lambda (argument)
                           (cond ((%function-form-p argument)
-                                 (%function-template argument environment))
+                                 (%function-template argument environment (convert:defun-name form)))
                                 (t (%constant-value argument))))
                         (rest form))))
         (t (list ':thunk (template nil '() (list form) environment)))))
@@ -356,7 +352,7 @@ compiling; PRINT prints how long compiling took and the size of the tape."
       (format t "~&; compiling ~A~%" (namestring input-file)))
     (multiple-value-bind (tape warnings-p failure-p)
         (compile-source (lambda () (open input-file :external-format external-format))
-                        (pathname input-file) truename *diagnostic-file* output)
+                        (merge-pathnames input-file) truename *diagnostic-file* output)
       (when print
         (%report-compilation input-file output start))
       (values (truename tape) warnings-p failure-p))))

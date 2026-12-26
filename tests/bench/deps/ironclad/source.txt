@@ -1,2 +1,2 @@
-https://github.com/sharplispers/ironclad.git e84310410471bfbd5de47119617a5e606d4391a7
+https://github.com/sharplispers/ironclad.git d48f111853f1c8fa7361672bd56204c1ca624f65
 bordeaux-threads
