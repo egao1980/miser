@@ -554,6 +554,7 @@ methods, slots, or classes are still found when clearing or materializing docs."
           (t (ensure-class-finalized (wrapper-class wrapper))
              (when (and (wrapper-successor wrapper) (not (member object *updating*)))
                (%update-obsolete object))
+             (await-instance-migration object)
              (raw-wrapper object)))))
 
 (defconstant +migration-wait-units+
