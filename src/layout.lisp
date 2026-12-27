@@ -940,13 +940,14 @@ the result has single components if both are single, otherwise double.")
     (complex-part (complex index)
      "Return component INDEX (0 real, 1 imaginary) of any complex representation
 as a tagged Lisp value, preserving the component's exact float bits.")
-    (os-spawn (program environment directory search input output error)
+    (os-spawn (program environment directory search input output error group)
      "Start a process running PROGRAM, a simple vector of strings whose first names the program,
 which is looked for in PATH if SEARCH is true, or a string, a command for the system's shell, in
 the directory DIRECTORY, or the current one if it is NIL. ENVIRONMENT is a simple vector of
 NAME=VALUE strings, the whole environment of the process, or NIL for the VM's own. Each of
 INPUT, OUTPUT, and ERROR is NIL to share the VM's stream, T for a new pipe, a descriptor, or
-SPAWN-NULL; ERROR may also be SPAWN-OUTPUT. Return #(pid input output error), with the VM's
+SPAWN-NULL; ERROR may also be SPAWN-OUTPUT. If GROUP is true, the process leads a new process
+group. Return #(pid input output error), with the VM's
 descriptor for each pipe and NIL for the rest, or NIL if there is no such program.")
     (os-wait (pid block)
      "Return the exit status of process PID, which OS-SPAWN started, waiting for it to exit if

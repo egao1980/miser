@@ -1850,7 +1850,7 @@ static wchar_t *environment_block(char **env)
 }
 
 long os_spawn(char **argv, char **env, int shell, int search, const char *directory,
-              long streams[3])
+              int group, long streams[3])
 {
     HANDLE self = GetCurrentProcess(), from[3] = {0, 0, 0}, ours[3] = {0, 0, 0};
     HANDLE owned[3] = {0, 0, 0}, given[3] = {0, 0, 0}, list[3];
@@ -1911,7 +1911,8 @@ long os_spawn(char **argv, char **env, int shell, int search, const char *direct
         si.StartupInfo.hStdError = given[2];
         if (CreateProcessW(shell ? cmd : program, line, 0, 0, listed,
                            (listed ? EXTENDED_STARTUPINFO_PRESENT : 0) |
-                               (block ? CREATE_UNICODE_ENVIRONMENT : 0),
+                               (block ? CREATE_UNICODE_ENVIRONMENT : 0) |
+                               (group ? CREATE_NEW_PROCESS_GROUP : 0),
                            block, dir, &si.StartupInfo, &pi)) {
             CloseHandle(pi.hThread);
             AcquireSRWLockExclusive(&tables);

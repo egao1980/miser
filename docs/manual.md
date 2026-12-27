@@ -448,6 +448,12 @@ string to run a shell command. It returns a process object.
 With `:wait nil`, use `miser-sys:process-wait` to wait for the exit code.
 Read any piped output before waiting so the child can't block on a full pipe.
 
+**Process groups.** With `:process-group t` the child leads a new process
+group, whose id is its own, so that one signal can stop it together with
+the processes that it starts. Give such a child its own input: on Unix, a
+background group that reads from the terminal is stopped. On Windows the
+child also ignores Ctrl+C, but gets a Ctrl+Break sent to its group.
+
 ### Threads and shared data
 
 **Special variables.** New threads see global values, not their creator's
@@ -1184,6 +1190,7 @@ and `(lisp-implementation-version)` report the build version:
 | BSD | `:unix`, `:bsd`, and one of `:freebsd`, `:netbsd`, `:openbsd` |
 | FFI | `:miser-ffi-libraries` (dynamic library loading), `:miser-ffi-full` (arbitrary signatures, `float`, varargs, structs by value, callbacks) |
 | JIT | `:miser-jit` (JIT capability present) |
+| Processes | `:miser-process-groups` (`run-program` takes `:process-group`) |
 
 `:64-bit` describes the Lisp word, not the native pointer. It remains
 present on a 32-bit VM.

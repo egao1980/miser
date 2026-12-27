@@ -270,7 +270,7 @@
 +                    :if-error-exists :append
 +                    :directory directory :wait nil
 +                    :element-type element-type :external-format external-format
-+                    (let ((e (member :environment keys))) (and e (list :environment (second e)))))))
++                    (loop :for key :in '(:environment :process-group) :for e = (member key keys) :when e :append (list key (second e))))))
 +      (setf (slot-value process-info 'process) process
 +            (slot-value process-info 'input-stream) (miser-sys:process-input process)
 +            (slot-value process-info 'output-stream) (miser-sys:process-output process)
