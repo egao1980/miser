@@ -183,6 +183,22 @@
     (setf (gethash "Key" table) 1)
     (check (= (gethash "KEY" table) 1))))
 
+;; As when another thread grows the table between two steps of a lookup
+(deftest table-changed-during-lookup
+  (let* ((armed nil)
+         (table nil))
+    (setq table (make-hash-table :test #'=
+                                 :hash-function (lambda (key)
+                                                  (when (shiftf armed nil)
+                                                    (dotimes (i 5000)
+                                                      (setf (gethash (+ i 10) table) i)))
+                                                  key)))
+    (setf (gethash 1 table) 1
+          armed t)
+    (check (typep (nth-value 1 (ignore-errors (gethash 4999 table))) 'simple-error))
+    (check (eql (gethash 4999 table) 4989))
+    (check (= (hash-table-count table) 5001))))
+
 (deftest weak-objects
   (let ((pointer (miser-ext:make-weak-pointer (list 1))))
     (check (miser-ext:weak-pointer-p pointer))
