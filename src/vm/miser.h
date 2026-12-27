@@ -91,6 +91,12 @@ struct native_code {
     uintptr_t tail_entry;       /* with the arguments still to be moved */
     uint32_t frame;             /* bytes */
     uint32_t arity, optional;   /* a direct call passes up to OPTIONAL more */
+    /* For more arguments than that: the entries once each parameter has its
+     * value, or 0, and what the parameters after the positional ones are. */
+    uintptr_t full_entry, full_tail_entry;
+    const value *keys, *keys_end;   /* pairs of keyword and default */
+    uint32_t positional, key_bytes; /* bytes in the frame */
+    uint32_t rest, allow_other_keys;
     value template;             /* weak */
     const unsigned char *pc;
     size_t loop_bytes;          /* different back edges can share pc */
