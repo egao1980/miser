@@ -15,6 +15,8 @@
 #include "miser.h"
 
 #define WARM_BLOCKS 4     /* unused blocks that a trim keeps committed: 128 KB */
+#define MAX_FLOOR (8 * GC_MIN_THRESHOLD)    /* for many threads */
+#define MAX_WARM_BLOCKS 1024    /* and that any collection does: 32 MB */
 #define POISON 0xA5       /* fills free lines when MISER_GC_STRESS or _THRESHOLD is set */
 
 static const struct layout {
@@ -775,17 +777,25 @@ static void sweep(size_t warm, int trim)
     int poison = vm.heap.stress || vm.heap.fixed_threshold;
 
     vm.heap.partial[BLOCK_OBJECTS] = vm.heap.partial[BLOCK_CONSES] = 0;
+    vm.heap.warm_blocks = 0;
     while (*link) {
         struct chunk *c = *link;
         uint64_t all = c->nblocks == 64 ? ~(uint64_t)0 : ((uint64_t)1 << c->nblocks) - 1;
-        uint64_t used = ~c->free;
+        uint64_t committed = ~c->free | c->warm;
+        uint64_t was_warm = c->warm;
         unsigned i, j;
+
+        c->warm = 0;
 
         for (i = 0; i < c->nblocks; i++) {
             struct block *b = chunk_block(c, i);
             unsigned free_lines = 0;
 
             if (c->free >> i & 1) {
+                if ((was_warm >> i & 1) && (page > BLOCK_BYTES || vm.heap.warm_blocks < warm)) {
+                    c->warm |= (uint64_t)1 << i;
+                    vm.heap.warm_blocks++;
+                }
                 continue;
             }
             for (j = FIRST_LINE; j < LINES_PER_BLOCK; j++) {
@@ -811,7 +821,7 @@ static void sweep(size_t warm, int trim)
             os_release(c->base, c->bytes);
             free(c);
         } else {
-            decommit_runs(c->base, BLOCK_BYTES, used & c->free & ~c->warm);
+            decommit_runs(c->base, BLOCK_BYTES, committed & all & c->free & ~c->warm);
             link = &c->next;
         }
     }
@@ -900,6 +910,8 @@ static void set_threshold(void)
     }
     if (floor < GC_MIN_THRESHOLD) {
         floor = GC_MIN_THRESHOLD;
+    } else if (floor > MAX_FLOOR) {
+        floor = MAX_FLOOR;
     }
     if (automatic < floor) {
         automatic = floor;
@@ -929,8 +941,9 @@ static void collect(struct thread *th, int trim)
 {
     struct thread *t;
     int64_t start = os_real_time(), now, cycle, elapsed;
-    size_t allocated = vm.heap.allocated, before = vm.heap.live + vm.heap.allocated, warm;
-    int died;
+    size_t allocated = vm.heap.allocated, before = vm.heap.live + vm.heap.allocated;
+    size_t threshold = vm.heap.threshold, warm;
+    int died, trim_pages;
 
     if (vm.heap.verify) {
         verify_cards();
@@ -971,10 +984,12 @@ static void collect(struct thread *th, int trim)
     /* A steady heap can reuse its holes, and the blocks that it fills before
      * the next collection. Explicit collections, including the idle REPL's,
      * still give unused pages back immediately. */
-    warm = trim ? 0 : vm.heap.threshold / BLOCK_BYTES;
-    sweep(warm > WARM_BLOCKS ? warm : WARM_BLOCKS,
-          trim || gc.live < vm.heap.live - vm.heap.live / 4);
+    trim_pages = trim || gc.live < vm.heap.live - vm.heap.live / 4;
     vm.heap.live = gc.live;
+    set_threshold();
+    warm = trim ? 0 : vm.heap.threshold / BLOCK_BYTES;
+    warm = warm < WARM_BLOCKS ? WARM_BLOCKS : warm > MAX_WARM_BLOCKS ? MAX_WARM_BLOCKS : warm;
+    sweep(warm, trim_pages);
     vm.heap.total_allocated += vm.heap.allocated;
     vm.heap.allocated = 0;
     vm.heap.collections++;
@@ -997,7 +1012,7 @@ static void collect(struct thread *th, int trim)
     elapsed = now - start;
     cycle = now - vm.heap.last_gc;
     vm.heap.gc_time += elapsed;
-    if (allocated < vm.heap.threshold || gc.live <= GC_MIN_THRESHOLD || vm.heap.scale == 0) {
+    if (allocated < threshold || gc.live <= GC_MIN_THRESHOLD || vm.heap.scale == 0) {
         vm.heap.scale = 1;
     } else if (vm.heap.last_gc && elapsed * 12 > cycle && vm.heap.scale < 2) {
         vm.heap.scale++;
