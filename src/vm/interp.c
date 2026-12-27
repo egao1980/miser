@@ -1046,17 +1046,17 @@ static inline int hot_site(struct thread *th, const unsigned char *pc)
     return site->countdown || site->compiled;
 }
 
-/* Without self recursion, only reuse a long body or finish compiling one
- * that a native caller counted down while the cache was full. */
-static inline int hot_callee(struct thread *th, const unsigned char *pc, int recursive, int reuse)
+/* A short body is faster to interpret than to enter, unless a native
+ * caller counted it down while the cache was full. */
+static inline int hot_callee(struct thread *th, const unsigned char *pc, int worthwhile)
 {
     struct jit_site *site;
 
-    if (recursive) {
+    if (worthwhile) {
         return hot_site(th, pc);
     }
     site = jit_site(th, pc, 0);
-    return site->pc == pc && (site->compiled ? reuse : site->countdown == 1);
+    return site->pc == pc && !site->compiled && site->countdown == 1;
 }
 
 /* Only at the completion of operations which can split a native region,
@@ -1067,8 +1067,20 @@ static inline int hot_callee(struct thread *th, const unsigned char *pc, int rec
             goto resume_native;                                           \
         }                                                                 \
     } while (0)
+
+/* The same after a return to fp. Whatever a frame above it was waiting
+ * for can no longer happen. */
+#define RETURN_TO_NATIVE()                                                \
+    do {                                                                  \
+        if (th->jit_resume.fp >= fp) {                                    \
+            jit_leave_frames(th, fp + 1);                                 \
+            RESUME_NATIVE();                                              \
+        }                                                                 \
+    } while (0)
 #else
 #define RESUME_NATIVE() ((void)0)
+#define RETURN_TO_NATIVE() ((void)0)
+#define jit_leave_frames(th, fp) ((void)0)
 #endif
 
 #define TRAP1(number, a0)                                                 \
@@ -1116,6 +1128,7 @@ static inline int hot_callee(struct thread *th, const unsigned char *pc, int rec
         code = template_code(tp);                                         \
         pc = code + fixnum_value((e)[ENTRY_PC]);                          \
         fp = base + fixnum_value((e)[ENTRY_FP]);                          \
+        jit_leave_frames(th, fp);                                         \
         unbind_to(th, th->binds.base + 2 * fixnum_value((e)[ENTRY_BINDINGS])); \
         th->cleanup_depth = (size_t)fixnum_value((e)[ENTRY_DEPTH]);       \
         raise_sp(th, fp + template_frame_size(tp), nil);                  \
@@ -2034,7 +2047,7 @@ static int run(struct thread *th, value fn)
                 th->nread_deadlines = kept;
             }
             raise_sp(th, fp + template_frame_size(tp), nil);
-            RESUME_NATIVE();
+            RETURN_TO_NATIVE();
             FOLLOW(JUMP_IF_NIL, conditional_jump);
             goto known_result;
 
@@ -2071,7 +2084,7 @@ static int run(struct thread *th, value fn)
              * body compiled by a native caller. Keeping a site live across
              * frame setup can make Clang spill pc on every dispatch. */
             if (jit_enabled(th) &&
-                hot_callee(th, code, recursive,
+                hot_callee(th, code, recursive ||
                            tp[MISER_TEMPLATE_BYTECODE_LENGTH] >= make_fixnum(JIT_REUSE_BYTES))) {
                 count = 0;
                 goto hot;
@@ -3103,10 +3116,6 @@ static int run(struct thread *th, value fn)
         continue;
 
     unwind:
-#ifdef MISER_JIT
-        /* A later activation can reuse the abandoned frame and PC. */
-        jit_forget_returns(th);
-#endif
         /* Exit to control stack entry number target with the current
          * values, running the cleanups of unwind-protects on the way.
          * The target's own entry stays; the landing code removes it. */
