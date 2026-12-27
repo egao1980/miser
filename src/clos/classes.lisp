@@ -106,11 +106,32 @@
         (setf (s-location slot) (s-location first)))
       slot)))
 
+(defun %known-locations (wrapper)
+  "Return the (name . location) pairs of the instance slots of WRAPPER and of
+earlier layouts of its class."
+  (let ((known (wrapper-retired wrapper)))
+    (dolist (slot (wrapper-slots wrapper) known)
+      (when (eq (s-allocation slot) ':instance)
+        (push (cons (s-name slot) (s-location slot)) known)))))
+
+(defun %slot-order-chosen-p (class)
+  "True if a program's primary method of MOP:COMPUTE-SLOTS orders CLASS's slots.
+Such a program may rely on consecutive locations in that order."
+  (cdr (remove-if #'m-qualifiers
+                  (compute-applicable-methods #'mop:compute-slots (list class)))))
+
 (defun assign-slot-locations (class slots)
-  "Assign instance indices to the final effective slots, preserving kernel field indices."
+  "Assign instance indices to the final effective slots, preserving kernel field
+indices and those from earlier layouts of CLASS."
   (let ((reserved nil) (next 0))
     (dolist (ancestor (c-cpl class))
       (setf reserved (append (cdr (assoc (c-name ancestor) *fixed-layouts*)) reserved)))
+    ;; A thread can look up a location and then load the slot vector of a newer
+    ;; layout. It must find the same slot there, never another one.
+    (when (and (c-wrapper class) (not *booting*) (not (%slot-order-chosen-p class)))
+      (dolist (known (%known-locations (c-wrapper class)))
+        (unless (or (assoc (car known) reserved) (rassoc (cdr known) reserved))
+          (push known reserved))))
     (dolist (slot slots)
       (when (eq (s-allocation slot) ':instance)
         (let ((fixed (assoc (s-name slot) reserved)))
@@ -166,12 +187,19 @@
                                                (cons (cons class slots) *finalizing-slots*)))
                                          (mop:compute-default-initargs class)))))
                     (old (c-wrapper class))
-                    (new (make-wrapper class slots (%size slots))))
+                    (new (make-wrapper class slots (max (%size slots) (if old (wrapper-size old) 0)))))
                (setf (c-defaults class) defaults
                      (c-prototype class) nil)
                (unless *booting* (setf (c-fast-slots class) (%fast-slots-p class)))
                (when old
-                 (setf (wrapper-successor old) new))
+                 (setf (wrapper-retired new)
+                       (remove-if (lambda (known)
+                                    (find-if (lambda (slot)
+                                               (and (eq (s-name slot) (car known))
+                                                    (eq (s-allocation slot) ':instance)))
+                                             slots))
+                                  (%known-locations old))
+                       (wrapper-successor old) new))
                (setf (c-wrapper class) new)
                (next-slot-epoch)
                (when old (flush-constructor-caches))
