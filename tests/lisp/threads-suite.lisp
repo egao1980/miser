@@ -1107,7 +1107,42 @@
                   (check (member em (miser-mop:specializer-direct-methods t-class))))
                 (check (eq (funcall egf inst nil) c))
                 (check (eq (funcall igf inst) c))))))))
+    (%check-concurrent-construction)
     (%check-concurrent-redefinition-and-locks)))
+
+#-miser-no-clos
+(defun %check-concurrent-construction ()
+  "Make instances of a variable class in four threads while its layout and its
+initialization methods change."
+  (let* ((name (make-symbol "BUILT"))
+         (forms (list `(defclass ,name () ((x :initarg :x) (y :initarg :y) (z :initform (list 1)) ))
+                      `(defclass ,name () ((z :initform 2) (y :initarg :y) w (x :initarg :x)))
+                      `(defmethod initialize-instance :after ((object ,name) &key) (slot-value object 'x))
+                      `(remove-method #'initialize-instance
+                                      (find-method #'initialize-instance '(:after)
+                                                   (list (find-class ',name)) nil))))
+         (changes (mapcar (lambda (form) (compile nil `(lambda () ,form))) forms)))
+    (eval (first forms))
+    (setq *clos-go* nil *clos-stop* nil)
+    (let ((makers (loop :repeat 4
+                        :collect (mt:make-thread
+                                  (lambda (&aux (made 0) (wrong nil))
+                                    (loop :until *clos-go*)
+                                    (loop :until *clos-stop* :do
+                                      (dolist (object (list (make-instance name :x made :y (- made))
+                                                            (make-instance name :y (- made) :x made)
+                                                            (make-instance (find-class name) :x made :y (- made))))
+                                        (unless (and (eql (slot-value object 'x) made)
+                                                     (eql (slot-value object 'y) (- made))
+                                                     (slot-boundp object 'z))
+                                          (push made wrong)))
+                                      (incf made))
+                                    (list wrong (plusp made)))))))
+      (setq *clos-go* t)
+      (unwind-protect (dotimes (i 100) (mapc #'funcall changes))
+        (setq *clos-stop* t))
+      (dolist (maker makers)
+        (check (equal '(nil t) (mt:join-thread maker)))))))
 
 #-miser-no-clos
 (defun %check-concurrent-redefinition-and-locks ()

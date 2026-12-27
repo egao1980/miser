@@ -15,7 +15,7 @@
            #:method-keys #:initialize-method #:install-method-entry #:standard-construction-p
            #:standard-ensure-generic #:initialize-generic #:standard-add #:standard-remove #:standard-find-method
            #:applicable #:applicable-classes #:effective-method-function #:discriminator #:warm-dispatch
-           #:*boot-generics* #:accessor-methods #:precheck-accessor-name)
+           #:*boot-generics* #:accessor-methods #:precheck-accessor-name #:standard-make-instance-p)
   (:documentation "Generic functions, specializers, method maintenance and bounded dispatch caches."))
 
 (in-package #:miser-internal/clos/dispatch)
@@ -393,17 +393,22 @@ of those that lost methods or dispatched on EQL specializers."
          (let ((methods (applicable-classes gf classes)))
            (and methods (null (rest methods)) (member (first methods) (cdddr entry)))))))
 
+(defun standard-make-instance-p (class)
+  "True if MAKE-INSTANCE of CLASS or its name calls only the original kernel methods."
+  (let ((meta (class-of class)))
+    (and (eq meta *standard-class*)
+         (%kernel-call-p #'make-instance (find-class 'symbol))
+         (%kernel-call-p #'make-instance meta))))
+
 (defun standard-construction-p (class)
   "True if constructing CLASS by name calls only the original kernel methods."
-  (let ((meta (class-of class)) (symbol (find-class 'symbol)))
-    (and (eq meta *standard-class*)
+  (let ((meta (class-of class)))
+    (and (standard-make-instance-p class)
          (c-fast-slots meta)
-         (%kernel-call-p #'make-instance symbol)
-         (%kernel-call-p #'make-instance meta)
          (%kernel-call-p #'mop:class-prototype meta)
          (%kernel-call-p #'allocate-instance meta)
          (%kernel-call-p #'initialize-instance class)
-         (%kernel-call-p #'shared-initialize class symbol))))
+         (%kernel-call-p #'shared-initialize class (find-class 'symbol)))))
 
 (defun %begin-invalidation (gf)
   "Stamp GF's cache cell and clear G-CACHE before changing its methods or interface."
