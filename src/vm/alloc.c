@@ -293,6 +293,24 @@ value *alloc_slow(struct thread *th, size_t bytes)
     return p;
 }
 
+/* No collection: the frames of native code are not ready for one. A
+ * stop that another thread has asked for comes first too. */
+int alloc_room(struct thread *th, struct region *r, size_t bytes)
+{
+    if (r->limit - r->ptr >= bytes) {
+        return 1;
+    }
+    if (bytes > LINE_BYTES || vm.heap.stress) {
+        return 0;
+    }
+    world_lock();
+    if (!vm.stopping && vm.heap.allocated < vm.heap.threshold) {
+        next_hole(r, r == &th->conses ? BLOCK_CONSES : BLOCK_OBJECTS);
+    }
+    world_unlock();
+    return r->limit - r->ptr >= bytes;
+}
+
 static value *take_cons(struct thread *th)
 {
     struct region *r = &th->conses;

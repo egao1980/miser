@@ -1559,7 +1559,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         } else if (*pc == MISER_OP_EXIT_POINT) {
             value *point;
 
-            if ((th->small.limit - th->small.ptr) / WORD_BYTES < MISER_EXIT_POINT_FIXED_WORDS) {
+            if (!alloc_room(th, &th->small, MISER_EXIT_POINT_FIXED_WORDS * WORD_BYTES)) {
                 return 0;
             }
             point = alloc_raw(th, MISER_EXIT_POINT_FIXED_WORDS,
@@ -1607,7 +1607,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         info = (uint64_t)fixnum_value(acc);
         words = layout_words(pc[1], info);
         if (!words || words >= MISER_LARGE_OBJECT_BYTES / WORD_BYTES ||
-            words > (th->small.limit - th->small.ptr) / WORD_BYTES) {
+            !alloc_room(th, &th->small, words * WORD_BYTES)) {
             return 0;
         }
         v = alloc_object(th, pc[1], info);
@@ -1655,7 +1655,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         break;
     case MISER_OP_MV_LIST:
         /* With room for the whole list, make_cons cannot collect. */
-        if (th->conses.limit - th->conses.ptr < (size_t)th->mv_count * 2 * WORD_BYTES) {
+        if (!alloc_room(th, &th->conses, (size_t)th->mv_count * 2 * WORD_BYTES)) {
             return 0;
         }
         th->acc = acc;

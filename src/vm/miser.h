@@ -604,9 +604,12 @@ value make_cons(struct thread *th, value car, value cdr);
 value alloc_object(struct thread *th, unsigned widetag, uint64_t info);
 /* Return the double as a flonum or a new boxed double; 0 on failure. */
 value make_double(struct thread *th, double d);
+/* Make room for bytes in the region r of th, if that takes no collection.
+ * Return whether there is room now. */
+int alloc_room(struct thread *th, struct region *r, size_t bytes);
 static inline int room_to_box(struct thread *th)
 {
-    return th->small.limit - th->small.ptr >= MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES;
+    return alloc_room(th, &th->small, MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES);
 }
 
 void heap_reset_regions(struct thread *th);

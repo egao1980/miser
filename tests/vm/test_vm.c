@@ -409,6 +409,49 @@ int test_gc_policy(void)
     return 0;
 }
 
+/* Native code gets room for small objects without a collection, or none. */
+int test_alloc_room(void)
+{
+    struct region *regions[2];
+    unsigned i;
+    size_t collections;
+
+    test_vm_init(&the_thread, 1 << 20);
+    th = &the_thread;
+    regions[0] = &th->conses;
+    regions[1] = &th->small;
+    vm.heap.threshold = (size_t)1 << 30;
+    collections = vm.heap.collections;
+    for (i = 0; i < 2; i++) {
+        struct region *r = regions[i];
+        unsigned n;
+
+        for (n = 0; n < 1000; n++) {
+            CHECK(alloc_room(th, r, 128));
+            CHECK(r->limit - r->ptr >= 128);
+            memset((void *)r->ptr, 0, 128);
+            r->ptr = r->limit;
+        }
+        CHECK(!alloc_room(th, r, 129));
+        /* When a collection is due, room that is there can still be used. */
+        CHECK(alloc_room(th, r, 16));
+        vm.heap.threshold = 0;
+        CHECK(alloc_room(th, r, 16));
+        r->ptr = r->limit;
+        CHECK(!alloc_room(th, r, 16));
+        vm.heap.threshold = (size_t)1 << 30;
+        vm.stopping = 1;
+        CHECK(!alloc_room(th, r, 16));
+        vm.stopping = 0;
+        vm.heap.stress = 1;
+        CHECK(!alloc_room(th, r, 16));
+        vm.heap.stress = 0;
+    }
+    CHECK(vm.heap.collections == collections);
+    end();
+    return 0;
+}
+
 /* Memory goes back to the system when the live data shrinks: empty
  * chunks, and the pages of partly used blocks whose lines are all free,
  * which are committed again when allocation reaches them. */
@@ -3100,7 +3143,8 @@ int test_jit_dispatch(void)
     return 0;
 }
 
-/* Build a list across cons-region refills. Each element depends on a
+/* Build a list across cons-region refills, for which native code does not
+ * stop. Each element depends on a
  * dynamically bound structure and the currently installed template. */
 int test_jit_loads(void)
 {
@@ -3130,7 +3174,7 @@ int test_jit_loads(void)
     I(UNBIND, 1); I(LD_RETURN, 2);
     f = asm_end(&a, 5);
     CHECK(call(f, 2, point, FIX(5000)) == VM_RETURNED);
-    CHECK(th->jit_entries > 1 && th->bsp == th->binds.base);
+    CHECK(th->jit_entries == 1 && th->bsp == th->binds.base);
     collect();
     list = th->acc;
     for (i = 0; i < 5000; i++) {
@@ -4333,9 +4377,8 @@ int test_jit_wide_ops(void)
 
     /* Bind six registers to seven values from a list, then eight to those
      * six, and list the eight, after adding 8 to the first in acc. The region
-     * has room for one such list but is a cons short of a second. After that
-     * refill native code resumes at STA-0. If only a return is left it need
-     * not, but the next call must still be native. */
+     * has room for one such list but is a cons short of a second. The refill
+     * does not leave native code, whether or not only a return is left. */
     seven = vm.nil;
     for (i = 7; i > 0; i--) {
         seven = keep(make_cons(th, FIX(i), seven));
@@ -4366,7 +4409,7 @@ int test_jit_wide_ops(void)
             CHECK_LIST(call(f, 1, seven), FIX(9), FIX(2), FIX(3), FIX(4), FIX(5), FIX(6),
                        vm.nil, vm.nil);
         }
-        CHECK(th->jit_entries == entries + (kind ? 3 : 4));
+        CHECK(th->jit_entries == entries + 3);
         CHECK(call(f, 1, cdr(many)) == VM_RETURNED && nth(1, th->acc) == nth(2, many));
         CHECK(call(f, 1, many) == 100 + MISER_TRAP_TOO_MANY_VALUES);
         reset_preserving_kept();
