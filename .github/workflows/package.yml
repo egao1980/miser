@@ -33,6 +33,20 @@ permissions:
   contents: read
 
 jobs:
+  # macOS legs run on the self-hosted Mac first, and on hosted macOS when it is
+  # away, for another account's pull request, or when the repository variable
+  # SELF_HOSTED_MACOS is false (egao1980/cl-repository, actions/macos-runner).
+  route:
+    name: Route macOS jobs
+    runs-on: ubuntu-latest
+    outputs:
+      map: ${{ steps.mac.outputs.map }}
+    steps:
+      - id: mac
+        uses: egao1980/cl-repository/.github/actions/macos-runner@main
+        with:
+          mode: ${{ vars.SELF_HOSTED_MACOS }}
+
   shared:
     name: World and ASDF
     runs-on: ubuntu-latest
@@ -59,8 +73,8 @@ jobs:
 
   package:
     name: ${{ matrix.platform }}
-    needs: shared
-    runs-on: ${{ matrix.os }}
+    needs: [route, shared]
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.os] || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -82,6 +96,8 @@ jobs:
       GLIBC_IMAGE: ${{ matrix.glibc }}
       # The newest glibc symbol version that the glibc VM may need.
       GLIBC_FLOOR: '2.17'
+      # The oldest macOS the VM runs on, whichever Mac builds it.
+      MACOSX_DEPLOYMENT_TARGET: '26.0'
     steps:
       - uses: actions/checkout@v5
         with:
