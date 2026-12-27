@@ -71,7 +71,8 @@ the CLOS metaobject protocol, threads, and the FFI, see the
   requires `Newline` and `Space`. Miser supports all six semi-standard
   names: `Backspace`, `Tab`, `Linefeed`, `Page`, `Return`, and `Rubout`.
   The reader and `name-char` also accept `Nul`, `Null`, `Bell`, `Bel`, `Bs`,
-  `Lf`, `Vt`, `Ff`, `Cr`, `Escape`, `Esc`, `Sp`, `Delete`, and `Del`, as
+  `Lf`, `Vt`, `Ff`, `Cr`, `Escape`, `Esc`, `Sp`, `Delete`, `Del`, and
+  `No-break_space`, as
   well as hexadecimal character codes prefixed with `U` or `U+`. For example,
   `#\Vt` and `#\U+0B` both denote a vertical tab.
 - **Hash tables.** `make-hash-table` accepts custom tests registered with
