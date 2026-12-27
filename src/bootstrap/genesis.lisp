@@ -75,9 +75,6 @@ the offset of its record there."))
 
 ;;;; The simulated heap
 
-(defparameter *preferred-base* #x1000000000
-  "The address where cold worlds ask to be mapped.")
-
 (defparameter *package-slots*
   '(name nicknames use-list used-by-list local-nicknames shadowing-symbols internal-symbols
     external-symbols documentation source)
@@ -669,7 +666,7 @@ perform the tape OPERATIONS, as a last tape would, and return the image."
 (defun %pad (stream from to)
   (loop :repeat (- to from) :do (write-byte 0 stream)))
 
-(defun write-world (image path &key (base *preferred-base*))
+(defun write-world (image path &key (base (layout-constant ':image-base)))
   "Lay out IMAGE at BASE and write it as a world file to PATH."
   (let* ((alignment (layout-constant ':segment-alignment))
          (card-bytes (layout-constant ':card-bytes))

@@ -872,6 +872,29 @@ static int sha256_prim(struct thread *th, value *args, value *result)
     return PRIM_OK;
 }
 
+/* REBASE-IMAGE: (bytes base). */
+static int rebase_image_prim(struct thread *th, value *args, value *result)
+{
+    char why[256];
+    unsigned char *data;
+    size_t size;
+
+    if (!is_type(args[0], MISER_WIDETAG_U8_VECTOR)) {
+        return prim_type_error(th, args[0], MISER_CLASS_U8_VECTOR);
+    }
+    if (!is_fixnum(args[1]) || fixnum_value(args[1]) < 0) {
+        return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
+    }
+    data = (unsigned char *)(obj(args[0]) + 1);
+    size = header_length(obj(args[0])[0]);
+    if (image_rebase(data, size, (uint64_t)fixnum_value(args[1]), why, sizeof why)) {
+        *result = vm.nil;
+        return PRIM_OK;
+    }
+    *result = make_string(th, why, strlen(why));
+    return *result ? PRIM_OK : prim_heap_error(th, 3 * strlen(why) + 32);
+}
+
 int enter_safe_holding(struct thread *th, value holder)
 {
     if (th->nhandles == THREAD_HANDLES) {
@@ -1495,6 +1518,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return clos_lookup_2(args, result);
     case MISER_PRIM_SHA256:
         return sha256_prim(th, args, result);
+    case MISER_PRIM_REBASE_IMAGE:
+        return rebase_image_prim(th, args, result);
     case MISER_PRIM_EXIT:
         if (!is_fixnum(args[0])) {
             return prim_type_error(th, args[0], MISER_CLASS_FIXNUM);

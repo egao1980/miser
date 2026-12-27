@@ -197,10 +197,6 @@ standard does.
 - `subtypep` compares `(complex t1)` and `(complex t2)` set-theoretically via
   their upgraded part types, as SBCL does, rather than testing the un-upgraded
   part types (`subtypep-complex.8`).
-- When `x` is an empty `(vector nil)`, `(stringp x)` and `(typep x 'string)`
-  disagree, and `(type-of x)` is not a subtype of `string` or `base-string`.
-  Under Miser's policy, both predicates should return `nil` (`stringp.1`,
-  `type-of.1`).
 
 ### Union result types
 

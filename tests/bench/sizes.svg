@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1140" height="1522" viewBox="0 0 1140 1522" font-family="DejaVu Sans, Arial, sans-serif" role="img" aria-labelledby="title desc">
 <title id="title">Common Lisp executable size and launch time</title>
-<desc id="desc">Horizontal bars compare deployable file sizes, sorted smallest to largest within each program. Striped bars mark Miser stripped and SBCL compressed builds. Pale bar ends show shared libraries or the C compiler needed by ECL itself. Gray bars mark failed builds. Labels give median launch time, with the shortest per program in bold and times of at least 100 ms marked with a caution sign. Linux x86-64 (WSL2); Miser b193667136e46d85fb6325982d62e848cc9951f0.</desc>
+<desc id="desc">Horizontal bars compare deployable file sizes, sorted smallest to largest within each program. Striped bars mark Miser stripped and SBCL compressed builds. Pale bar ends show shared libraries or the C compiler needed by ECL itself. Gray bars mark failed builds. Labels give median launch time, with the shortest per program in bold and times of at least 100 ms marked with a caution sign. Linux x86-64 (WSL2); Miser 0e3abdc11ce0389257fc33d0457e5be076e3d17d.</desc>
 <defs>
 <pattern id="miser-striped" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
 <rect x="0.00" y="0.00" width="7.00" height="7" rx="0" fill="#d34e39"/>
@@ -13,7 +13,7 @@
 </defs>
 <rect x="0.00" y="0.00" width="1140.00" height="1522" rx="0" fill="white"/>
 <text x="40.00" y="44.00" text-anchor="start" font-size="30" fill="#14283d" font-weight="700">Standalone binary size and launch time</text>
-<text x="42.00" y="72.00" text-anchor="start" font-size="15" fill="#496074" font-weight="400">Linux x86-64 (WSL2)  ·  Miser b193667  ·  SBCL 2.6.11  ·  CCL 1.14  ·  CLISP 2.49.95+  ·  ECL 24.5.10</text>
+<text x="42.00" y="72.00" text-anchor="start" font-size="15" fill="#496074" font-weight="400">Linux x86-64 (WSL2)  ·  Miser 0e3abdc  ·  SBCL 2.6.11  ·  CCL 1.14  ·  CLISP 2.49.95+  ·  ECL 24.5.10</text>
 <text x="300.00" y="104.00" text-anchor="start" font-size="14" fill="#496074" font-weight="700">Executable size (MB)</text>
 <text x="1090.00" y="104.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">Launch time (ms)</text>
 <path d="M994.00 112.00 L1001.00 124.00 L987.00 124.00 Z" fill="#d97706"/>
@@ -42,8 +42,8 @@
 <text x="40.00" y="163.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">Compiler executable</text>
 <rect x="40.00" y="168.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
 <text x="42.00" y="187.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
-<rect x="300.00" y="175.00" width="26.34" height="15" rx="3" fill="#d34e39"/>
-<text x="288.00" y="187.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">3.82</text>
+<rect x="300.00" y="175.00" width="27.50" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="187.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">3.99</text>
 <text x="1090.00" y="187.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">—</text>
 <text x="42.00" y="210.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">CLISP</text>
 <rect x="300.00" y="198.00" width="46.03" height="15" rx="3" fill="#ca8312"/>
@@ -65,13 +65,13 @@
 <text x="40.00" y="313.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">Hello, world</text>
 <rect x="40.00" y="318.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
 <text x="42.00" y="337.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
-<rect x="300.00" y="325.00" width="9.08" height="15" rx="3" fill="url(#miser-striped)"/>
-<text x="288.00" y="337.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.32</text>
-<text x="1090.00" y="337.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.1</text>
+<rect x="300.00" y="325.00" width="9.18" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="337.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.33</text>
+<text x="1090.00" y="337.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.1</text>
 <text x="42.00" y="360.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
-<rect x="300.00" y="348.00" width="26.43" height="15" rx="3" fill="#d34e39"/>
-<text x="288.00" y="360.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">3.84</text>
-<text x="1090.00" y="360.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.2</text>
+<rect x="300.00" y="348.00" width="27.58" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="360.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">4.00</text>
+<text x="1090.00" y="360.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.1</text>
 <text x="42.00" y="383.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
 <rect x="300.00" y="371.00" width="0.36" height="15" rx="3" fill="#8259ae"/>
 <rect x="300.36" y="371.00" width="28.69" height="15" rx="3" fill="#d8cce6"/>
@@ -97,13 +97,13 @@
 <text x="40.00" y="509.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">grep  ·  CL-PPCRE</text>
 <rect x="40.00" y="514.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
 <text x="42.00" y="533.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
-<rect x="300.00" y="521.00" width="19.62" height="15" rx="3" fill="url(#miser-striped)"/>
-<text x="288.00" y="533.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">2.85</text>
-<text x="1090.00" y="533.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.6</text>
+<rect x="300.00" y="521.00" width="19.09" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="533.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">2.77</text>
+<text x="1090.00" y="533.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.5</text>
 <text x="42.00" y="556.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
-<rect x="300.00" y="544.00" width="41.84" height="15" rx="3" fill="#d34e39"/>
-<text x="288.00" y="556.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">6.07</text>
-<text x="1090.00" y="556.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.6</text>
+<rect x="300.00" y="544.00" width="41.88" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="556.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">6.08</text>
+<text x="1090.00" y="556.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.5</text>
 <text x="42.00" y="579.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
 <rect x="300.00" y="567.00" width="31.54" height="15" rx="3" fill="#8259ae"/>
 <rect x="331.54" y="567.00" width="28.69" height="15" rx="3" fill="#d8cce6"/>
@@ -131,13 +131,13 @@
 <text x="40.00" y="705.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">sha256sum  ·  Ironclad</text>
 <rect x="40.00" y="710.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
 <text x="42.00" y="729.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
-<rect x="300.00" y="717.00" width="14.12" height="15" rx="3" fill="url(#miser-striped)"/>
-<text x="288.00" y="729.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">2.05</text>
+<rect x="300.00" y="717.00" width="14.01" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="729.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">2.03</text>
 <text x="1090.00" y="729.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.4</text>
 <text x="42.00" y="752.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
-<rect x="300.00" y="740.00" width="49.44" height="15" rx="3" fill="#d34e39"/>
-<text x="288.00" y="752.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">7.18</text>
-<text x="1090.00" y="752.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.7</text>
+<rect x="300.00" y="740.00" width="49.32" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="752.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">7.16</text>
+<text x="1090.00" y="752.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.4</text>
 <text x="42.00" y="775.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
 <rect x="300.00" y="763.00" width="49.81" height="15" rx="3" fill="#8259ae"/>
 <rect x="349.81" y="763.00" width="28.69" height="15" rx="3" fill="#d8cce6"/>
@@ -164,13 +164,13 @@
 <text x="40.00" y="901.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">Maxima</text>
 <rect x="40.00" y="906.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
 <text x="42.00" y="925.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
-<rect x="300.00" y="913.00" width="87.80" height="15" rx="3" fill="url(#miser-striped)"/>
-<text x="288.00" y="925.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">12.75</text>
-<text x="1090.00" y="925.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">19.2</text>
+<rect x="300.00" y="913.00" width="85.52" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="925.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">12.41</text>
+<text x="1090.00" y="925.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">16.8</text>
 <text x="42.00" y="948.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
-<rect x="300.00" y="936.00" width="117.65" height="15" rx="3" fill="#d34e39"/>
-<text x="288.00" y="948.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">17.08</text>
-<text x="1090.00" y="948.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">18.7</text>
+<rect x="300.00" y="936.00" width="115.71" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="948.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">16.80</text>
+<text x="1090.00" y="948.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">17.0</text>
 <text x="42.00" y="971.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL · compressed</text>
 <rect x="300.00" y="959.00" width="138.20" height="15" rx="3" fill="url(#sbcl-striped)"/>
 <rect x="438.20" y="959.00" width="5.49" height="15" rx="3" fill="#bfd5ea"/>
@@ -198,18 +198,18 @@
 <text x="40.00" y="1097.00" text-anchor="start" font-size="17" fill="#14283d" font-weight="700">Mallet</text>
 <rect x="40.00" y="1102.00" width="1060.00" height="1" rx="0" fill="#dbe3ea"/>
 <text x="42.00" y="1121.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
-<rect x="300.00" y="1109.00" width="114.17" height="15" rx="3" fill="url(#miser-striped)"/>
-<text x="288.00" y="1121.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">16.57</text>
-<text x="1090.00" y="1121.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.6</text>
+<rect x="300.00" y="1109.00" width="113.27" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="1121.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">16.44</text>
+<text x="1090.00" y="1121.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.4</text>
 <text x="42.00" y="1144.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL · compressed</text>
 <rect x="300.00" y="1132.00" width="118.35" height="15" rx="3" fill="url(#sbcl-striped)"/>
 <rect x="418.35" y="1132.00" width="5.49" height="15" rx="3" fill="#bfd5ea"/>
 <text x="288.00" y="1144.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">17.18+0.80</text>
 <text x="1090.00" y="1144.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">63.5</text>
 <text x="42.00" y="1167.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
-<rect x="300.00" y="1155.00" width="151.52" height="15" rx="3" fill="#d34e39"/>
-<text x="288.00" y="1167.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">22.00</text>
-<text x="1090.00" y="1167.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.8</text>
+<rect x="300.00" y="1155.00" width="149.73" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="1167.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">21.74</text>
+<text x="1090.00" y="1167.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.5</text>
 <text x="42.00" y="1190.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">ECL</text>
 <rect x="300.00" y="1178.00" width="135.79" height="15" rx="3" fill="#8259ae"/>
 <rect x="435.79" y="1178.00" width="28.69" height="15" rx="3" fill="#d8cce6"/>
@@ -236,13 +236,13 @@
 <text x="288.00" y="1317.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">20.36+0.80</text>
 <text x="1090.00" y="1317.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">74.6</text>
 <text x="42.00" y="1340.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser · stripped</text>
-<rect x="300.00" y="1328.00" width="208.40" height="15" rx="3" fill="url(#miser-striped)"/>
-<text x="288.00" y="1340.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">30.25</text>
-<text x="1090.00" y="1340.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.9</text>
+<rect x="300.00" y="1328.00" width="204.33" height="15" rx="3" fill="url(#miser-striped)"/>
+<text x="288.00" y="1340.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">29.66</text>
+<text x="1090.00" y="1340.00" text-anchor="end" font-size="14" fill="#496074" font-weight="700">1.6</text>
 <text x="42.00" y="1363.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">Miser</text>
-<rect x="300.00" y="1351.00" width="256.02" height="15" rx="3" fill="#d34e39"/>
-<text x="288.00" y="1363.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">37.16</text>
-<text x="1090.00" y="1363.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">2.0</text>
+<rect x="300.00" y="1351.00" width="250.22" height="15" rx="3" fill="#d34e39"/>
+<text x="288.00" y="1363.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">36.32</text>
+<text x="1090.00" y="1363.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">1.6</text>
 <text x="42.00" y="1386.00" text-anchor="start" font-size="14" fill="#496074" font-weight="400">SBCL</text>
 <rect x="300.00" y="1374.00" width="540.27" height="15" rx="3" fill="#3077bc"/>
 <text x="288.00" y="1386.00" text-anchor="end" font-size="14" fill="#496074" font-weight="400">78.43</text>

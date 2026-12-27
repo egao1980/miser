@@ -107,6 +107,10 @@
 #define MISER_CARD_BYTES 512
 /* Alignment of the image mapping in the file and in memory. */
 #define MISER_SEGMENT_ALIGNMENT 65536
+/* The preferred base of portable images, 64 GB. */
+#define MISER_IMAGE_BASE UINT64_C(68719476736)
+/* The preferred base of images in Mach-O executables, 1 TB. macOS reserves 64 GB to 448 GB for the GPU and often uses the addresses just above for itself. */
+#define MISER_MACOS_IMAGE_BASE UINT64_C(1099511627776)
 /* The first word of an image file: the bytes "MISERIMG" read as a little-endian word. */
 #define MISER_IMAGE_MAGIC UINT64_C(5137843367598836045)
 /* Words reserved for the image header at the start of the file. */
@@ -1166,7 +1170,9 @@
 #define MISER_PRIM_OS_SOCKET_DESCRIPTOR 179
 /* Forget the socket FD without closing it, as OS-CLOSE forgets a descriptor that it closes, and return the operating system's own descriptor of it, as OS-SOCKET-DESCRIPTOR does: the caller then owns that descriptor. Return a negative error code, having changed nothing, if FD is not an open socket. */
 #define MISER_PRIM_OS_DETACH_SOCKET 180
-#define MISER_PRIM_COUNT 181
+/* Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be rebased. */
+#define MISER_PRIM_REBASE_IMAGE 181
+#define MISER_PRIM_COUNT 182
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1348,6 +1354,7 @@
 #define MISER_PRIM_INTEGER_GCD_ARGS 2
 #define MISER_PRIM_OS_SOCKET_DESCRIPTOR_ARGS 1
 #define MISER_PRIM_OS_DETACH_SOCKET_ARGS 1
+#define MISER_PRIM_REBASE_IMAGE_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1531,7 +1538,8 @@
     X(JIT_DEBUG_INFO, "jit-debug-info", 1) \
     X(INTEGER_GCD, "integer-gcd", 2) \
     X(OS_SOCKET_DESCRIPTOR, "os-socket-descriptor", 1) \
-    X(OS_DETACH_SOCKET, "os-detach-socket", 1)
+    X(OS_DETACH_SOCKET, "os-detach-socket", 1) \
+    X(REBASE_IMAGE, "rebase-image", 2)
 
 /* Image roots. */
 /* The symbol NIL. */

@@ -52,6 +52,16 @@ signals, or NIL if it signals none."
       (check (equal (store-error (lambda () (fill empty 'y))) '(y nil)))
       (check (eq (fill empty 'y :start 1 :end 1) empty)))))
 
+(deftest vectors-of-element-type-nil-are-not-strings
+  (dolist (vector (list (make-array 0 :element-type nil)
+                        (make-array 0 :element-type nil :adjustable t)))
+    (check (not (stringp vector)))
+    (dolist (type '(string base-string simple-string simple-base-string (string 0)))
+      (check (not (typep vector type)))
+      (check (equal (multiple-value-list (subtypep (type-of vector) type)) '(nil t))))
+    (check (not (typep vector 'string)))
+    (check (typep vector '(vector nil)))))
+
 (deftest numeric-vector-limits
   (dolist (case '(((signed-byte 64) -9223372036854775808 -2305843009213693953
                   -2305843009213693952 2305843009213693951 2305843009213693952)

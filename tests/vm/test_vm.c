@@ -5219,6 +5219,34 @@ static int check_malformed(const char *image, size_t n)
                    FIX(-3), 8));
     CHECK(rejected(image, n, n, (size_t)function,
                    header + (UINT64_C(1) << (32 + MISER_HEADER_INFO_SHIFT)), 8));
+    CHECK(rejected(image, n, n, WORD_BYTES * MISER_IMAGE_HEADER_PREFERRED_BASE, 0, 8));
+    return 0;
+}
+
+/* Rebasing an image in memory to another preferred base and back
+ * restores every byte, while unaligned buffers, truncated images, and
+ * invalid bases are rejected without crashing. */
+static int check_rebase(const char *image, size_t n, uint64_t place)
+{
+    unsigned char *buf = malloc(n + 8);
+    uint64_t base = 0;
+    char why[128];
+
+    CHECK(buf);
+    memcpy(buf, image, n);
+    CHECK(!image_rebase(buf + 1, n, MISER_IMAGE_BASE, why, sizeof why));
+    CHECK(!image_rebase(buf, 16, MISER_IMAGE_BASE, why, sizeof why));
+    CHECK(!image_rebase(buf, n, 0, why, sizeof why));
+    CHECK(!image_rebase(buf, n, MISER_IMAGE_BASE + WORD_BYTES, why, sizeof why));
+    CHECK(!image_rebase(buf, n, (uint64_t)0 - MISER_SEGMENT_ALIGNMENT + 1, why, sizeof why));
+    CHECK(!image_rebase(buf, n, (uint64_t)0 - MISER_SEGMENT_ALIGNMENT, why, sizeof why));
+    CHECK(image_rebase(buf, n, MISER_MACOS_IMAGE_BASE, why, sizeof why));
+    memcpy(&base, buf + WORD_BYTES * MISER_IMAGE_HEADER_PREFERRED_BASE, WORD_BYTES);
+    CHECK(base == MISER_MACOS_IMAGE_BASE && memcmp(buf, image, n) != 0);
+    CHECK(image_rebase(buf, n, MISER_MACOS_IMAGE_BASE, why, sizeof why));
+    CHECK(image_rebase(buf, n, place, why, sizeof why));
+    CHECK(memcmp(buf, image, n) == 0);
+    free(buf);
     return 0;
 }
 
@@ -5388,6 +5416,7 @@ static int image_checks(void)
         vm.heap.stress = 0;
         if (relocate) {
             CHECK(check_malformed(saved, n) == 0);
+            CHECK(check_rebase(saved, n, (uint64_t)(uintptr_t)place) == 0);
         }
         CHECK(load(IMAGE_FILE, 0) == 0 && thread_init(&the_thread, 1 << 20) == 0);
         CHECK(vm.image.conses_offset == vm.image.starts_count * MISER_CARD_BYTES);

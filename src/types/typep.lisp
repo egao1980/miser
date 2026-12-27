@@ -148,7 +148,7 @@ Return (values result-p handled-p)."
               ((eq sym 'vector) (and (consp dims) (null (cdr dims))))
               ((or (eq sym 'string) (eq sym 'base-string))
                (and (consp dims) (null (cdr dims))
-                    (or (eq et 'character) (null et))))
+                    (eq et 'character)))
               ((eq sym 'bit-vector)
                (and (consp dims) (null (cdr dims)) (eq et 'bit)))
               (t nil)))

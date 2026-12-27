@@ -26,10 +26,6 @@
 _Static_assert(MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_COUNT <= MISER_IMAGE_HEADER_WORDS,
                "the roots fit in the image header");
 
-/* Where an image is saved when none is loaded: where genesis puts cold
- * worlds. */
-#define DEFAULT_BASE ((uint64_t)1 << 36)
-
 static int fail(const char *path, const char *problem)
 {
     char text[512];
@@ -487,25 +483,18 @@ struct extents {
     uint64_t objects, starts, cold;
 };
 
-/* Read the header of the image at start of the file open on fd into h,
- * of MISER_IMAGE_HEADER_WORDS words, and set the sizes of the sections of
- * im and where they are in the file in *e from it, checking every extent
- * against the file, without overflow, since a mapping that passes the end
- * of the file faults when touched. Return why the image cannot be loaded,
+/* Set the sizes of the sections of im and where they are in a file or
+ * buffer of size bytes in *e from the header h at offset start, checking
+ * every extent without overflow, since a mapping that passes the end of
+ * the file faults when touched. Return why the image cannot be loaded,
  * in why, of size bytes, or 0. */
-static const char *read_header(long fd, uint64_t start, uint64_t *h, struct image *im,
-                               struct extents *e, char *why, size_t bytes)
+static const char *parse_header(const uint64_t *h, uint64_t size, uint64_t start,
+                                struct image *im, struct extents *e, char *why, size_t bytes)
 {
-    int64_t length = fd < 0 ? -1 : os_file_size(fd);
     const uint64_t max_span = PTRDIFF_MAX;
-    uint64_t size, base;
-    const char *problem;
+    uint64_t base;
+    const char *problem = header_problem(h, why, bytes);
 
-    if (length < 0 || !in_file(start, MISER_IMAGE_HEADER_WORDS * WORD_BYTES, (uint64_t)length) ||
-        os_read_file(fd, start, h, MISER_IMAGE_HEADER_WORDS * WORD_BYTES) != 0) {
-        return "cannot read the image";
-    }
-    problem = header_problem(h, why, bytes);
     if (problem) {
         return problem;
     }
@@ -522,7 +511,6 @@ static const char *read_header(long fd, uint64_t start, uint64_t *h, struct imag
     if (!valid_stack_size(h[MISER_IMAGE_HEADER_CONTROL_STACK_SIZE])) {
         return "invalid control stack size";
     }
-    size = (uint64_t)length;
     base = h[MISER_IMAGE_HEADER_PREFERRED_BASE];
     e->objects = start + h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET];
     e->starts = start + h[MISER_IMAGE_HEADER_CARDS_FILE_OFFSET];
@@ -535,12 +523,12 @@ static const char *read_header(long fd, uint64_t start, uint64_t *h, struct imag
     im->cold_bytes = (size_t)h[MISER_IMAGE_HEADER_COLD_BYTES];
     im->control_stack_bytes = (size_t)h[MISER_IMAGE_HEADER_CONTROL_STACK_SIZE] * 1024 * 1024;
     im->span = im->conses_bytes ? im->conses_offset + im->conses_bytes : im->objects_bytes;
-    if (base % MISER_SEGMENT_ALIGNMENT || start % WORD_BYTES ||
+    if (!base || base % MISER_SEGMENT_ALIGNMENT || start % WORD_BYTES ||
         h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET] % MISER_SEGMENT_ALIGNMENT ||
         im->conses_offset % MISER_CARD_BYTES || im->objects_bytes % WORD_BYTES ||
         im->conses_bytes % (2 * WORD_BYTES) || e->starts % 4 || !im->span ||
         (im->conses_bytes && im->conses_offset < im->objects_bytes) ||
-        base + im->span < base ||
+        base + im->span < base || base > UINT64_MAX - MISER_SEGMENT_ALIGNMENT ||
         e->objects < start || e->starts < start || e->cold < start ||
         !in_file(e->objects, im->span, size) ||
         im->starts_count < ((uint64_t)im->objects_bytes + MISER_CARD_BYTES - 1) / MISER_CARD_BYTES ||
@@ -552,6 +540,20 @@ static const char *read_header(long fd, uint64_t start, uint64_t *h, struct imag
         return "malformed image header";
     }
     return 0;
+}
+
+/* Read the header of the image at start of the file open on fd into h,
+ * of MISER_IMAGE_HEADER_WORDS words, and check it with parse_header. */
+static const char *read_header(long fd, uint64_t start, uint64_t *h, struct image *im,
+                               struct extents *e, char *why, size_t bytes)
+{
+    int64_t length = fd < 0 ? -1 : os_file_size(fd);
+
+    if (length < 0 || !in_file(start, MISER_IMAGE_HEADER_WORDS * WORD_BYTES, (uint64_t)length) ||
+        os_read_file(fd, start, h, MISER_IMAGE_HEADER_WORDS * WORD_BYTES) != 0) {
+        return "cannot read the image";
+    }
+    return parse_header(h, (uint64_t)length, start, im, e, why, bytes);
 }
 
 /* Whether v is a symbol in the object section of the image. */
@@ -596,6 +598,55 @@ int image_check(long fd, uint64_t start, char *why, size_t bytes)
         }
         if (starts_map) {
             os_unmap_file(starts_map, starts_map_bytes);
+        }
+    }
+    if (problem && problem != why) {
+        snprintf(why, bytes, "%s", problem);
+    }
+    return problem == 0;
+}
+
+int image_rebase(unsigned char *data, size_t size, uint64_t new_base, char *why, size_t bytes)
+{
+    uint64_t h[MISER_IMAGE_HEADER_WORDS];
+    struct image im = {0};
+    struct extents e = {0};
+    const char *problem = 0;
+
+    if ((uintptr_t)data % WORD_BYTES != 0 || size < sizeof h) {
+        problem = "not a Miser image";
+    } else {
+        memcpy(h, data, sizeof h);
+        problem = parse_header(h, size, 0, &im, &e, why, bytes);
+    }
+    if (!problem && (!new_base || new_base % MISER_SEGMENT_ALIGNMENT ||
+                     new_base + im.span < new_base ||
+                     new_base > UINT64_MAX - MISER_SEGMENT_ALIGNMENT)) {
+        problem = "invalid preferred base";
+    }
+    if (!problem) {
+        uint64_t from = im.preferred_base;
+        uint64_t to_buf;
+
+        im.base = (char *)(data + (size_t)e.objects);
+        im.starts = (const void *)(data + (size_t)e.starts);
+        to_buf = (uint64_t)(uintptr_t)im.base - from;
+        if (!check_objects(&im, from, h)) {
+            problem = "malformed object segment";
+        } else if (!image_symbol(&im, h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_NIL] + to_buf) ||
+                   !image_symbol(&im, h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_T] + to_buf)) {
+            problem = "NIL or T is not a symbol of the image";
+        } else if (new_base != from) {
+            uint64_t delta = new_base - from;
+            size_t i;
+
+            relocate(&im, from, delta);
+            h[MISER_IMAGE_HEADER_PREFERRED_BASE] = new_base;
+            for (i = 0; i < MISER_ROOT_COUNT; i++) {
+                h[MISER_IMAGE_HEADER_ROOTS + i] =
+                    relocated(h[MISER_IMAGE_HEADER_ROOTS + i], from, im.span, delta);
+            }
+            memcpy(data, h, sizeof h);
         }
     }
     if (problem && problem != why) {
@@ -1643,7 +1694,7 @@ long image_save(const char *path, value function, unsigned flags, uint64_t contr
     sv.rebuild_cold = !sv.omit_cold &&
                       (sv.omit_docstrings || sv.omit_sources || sv.omit_lambda_lists);
     sv.control_stack_mb = control_stack_mb;
-    sv.base = vm.image.preferred_base ? vm.image.preferred_base : DEFAULT_BASE;
+    sv.base = vm.image.preferred_base ? vm.image.preferred_base : MISER_IMAGE_BASE;
     memcpy(sv.roots, vm.roots, sizeof sv.roots);
     sv.roots[MISER_ROOT_INITIAL_FUNCTION] = function;
     sv.roots[MISER_ROOT_RELOCATION_COUNTER] = make_fixnum(counter_root() + 2);

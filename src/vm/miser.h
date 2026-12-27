@@ -1159,6 +1159,11 @@ int image_embedded(long fd, uint64_t *start);
  * objects in a mapping of its own; if not, store why not in why, of size
  * bytes. */
 int image_check(long fd, uint64_t start, char *why, size_t bytes);
+/* Relocate the image in the word-aligned buffer data, of size bytes, in
+ * place to preferred base new_base, checking its header and objects; if
+ * it cannot be rebased, store why not in why, of size bytes, and return
+ * 0. */
+int image_rebase(unsigned char *data, size_t size, uint64_t new_base, char *why, size_t bytes);
 /* Load the image at offset start of the file open on fd, taking ownership
  * of fd even on failure. Return 0, or print why not, naming the file path,
  * and return -1. */

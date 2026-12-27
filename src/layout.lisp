@@ -137,6 +137,10 @@ room left for the others its body needs.")
     (large-object-bytes 8192 "Size from which an object gets its own allocation.")
     (card-bytes 512 "Bytes of image covered by one card byte.")
     (segment-alignment 65536 "Alignment of the image mapping in the file and in memory.")
+    (image-base #x1000000000 "The preferred base of portable images, 64 GB.")
+    (macos-image-base #x10000000000
+     "The preferred base of images in Mach-O executables, 1 TB. macOS reserves 64 GB to 448 GB for
+the GPU and often uses the addresses just above for itself.")
 
     ;; Image files.
     (image-magic #.(%little-endian-word "MISERIMG")
@@ -1208,7 +1212,11 @@ itself on POSIX, the SOCKET on Windows; or a negative error code if FD is not an
      "Forget the socket FD without closing it, as OS-CLOSE forgets a descriptor that it closes, and
 return the operating system's own descriptor of it, as OS-SOCKET-DESCRIPTOR does: the caller
 then owns that descriptor. Return a negative error code, having changed nothing, if FD is not an
-open socket."))
+open socket.")
+    (rebase-image (bytes base)
+     "Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative
+fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be
+rebased."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
