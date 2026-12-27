@@ -14,7 +14,7 @@
 
 #include "miser.h"
 
-#define WARM_BLOCKS 4     /* unused blocks kept committed: 128 KB */
+#define WARM_BLOCKS 4     /* unused blocks that a trim keeps committed: 128 KB */
 #define POISON 0xA5       /* fills free lines when MISER_GC_STRESS or _THRESHOLD is set */
 
 static const struct layout {
@@ -706,15 +706,15 @@ static void clear_marks(void)
     }
 }
 
-/* Make block i of c unused. Keep a few committed; the sweep releases
+/* Make block i of c unused. Keep warm of them committed; the sweep releases
  * the others together once it knows whether the chunk itself survives. */
-static void release_block(struct chunk *c, unsigned i, size_t page, int poison)
+static void release_block(struct chunk *c, unsigned i, size_t page, size_t warm, int poison)
 {
     struct block *b = chunk_block(c, i);
     uint64_t bit = (uint64_t)1 << i;
 
     c->free |= bit;
-    if (page > BLOCK_BYTES || (vm.heap.warm_blocks < WARM_BLOCKS && !b->released)) {
+    if (page > BLOCK_BYTES || (vm.heap.warm_blocks < warm && !b->released)) {
         if (poison) {
             memset((char *)b + sizeof *b, POISON, BLOCK_BYTES - sizeof *b);
         }
@@ -767,7 +767,7 @@ static void release_pages(struct block *b, size_t page, int trim, int poison)
     b->released = (unsigned char)(b->released | pages);
 }
 
-static void sweep(int trim)
+static void sweep(size_t warm, int trim)
 {
     struct chunk **link = &vm.heap.chunks;
     struct large **next = &vm.heap.large;
@@ -792,7 +792,7 @@ static void sweep(int trim)
                 free_lines += !b->lines[j];
             }
             if (free_lines == LINES_PER_BLOCK - FIRST_LINE) {
-                release_block(c, i, page, poison);
+                release_block(c, i, page, warm, poison);
                 continue;
             }
             if (free_lines) {
@@ -890,11 +890,19 @@ static void verify_cards(void)
  * where the heap could then fill more than half of the machine's memory. */
 static void set_threshold(void)
 {
-    size_t live = vm.heap.live, room = vm.heap.memory / 2;
+    size_t live = vm.heap.live, room = vm.heap.memory / 2, floor = 0;
     size_t automatic = live / 2 * (vm.heap.scale ? vm.heap.scale : 1), target;
+    struct thread *t;
 
-    if (automatic < GC_MIN_THRESHOLD) {
-        automatic = GC_MIN_THRESHOLD;
+    /* Threads that run at once share the time between two collections. */
+    for (t = vm.threads; t; t = t->next) {
+        floor += t->state == THREAD_RUNNING || t->state == THREAD_STOPPED ? GC_MIN_THRESHOLD : 0;
+    }
+    if (floor < GC_MIN_THRESHOLD) {
+        floor = GC_MIN_THRESHOLD;
+    }
+    if (automatic < floor) {
+        automatic = floor;
     }
     target = vm.heap.percent ? live / 100 * vm.heap.percent : automatic;
     if (target < vm.heap.minimum) {
@@ -921,7 +929,7 @@ static void collect(struct thread *th, int trim)
 {
     struct thread *t;
     int64_t start = os_real_time(), now, cycle, elapsed;
-    size_t allocated = vm.heap.allocated, before = vm.heap.live + vm.heap.allocated;
+    size_t allocated = vm.heap.allocated, before = vm.heap.live + vm.heap.allocated, warm;
     int died;
 
     if (vm.heap.verify) {
@@ -960,9 +968,12 @@ static void collect(struct thread *th, int trim)
         atomic_fetch_or(&th->pending, PENDING_FINALIZERS);
     }
 
-    /* A steady heap can reuse its holes. Explicit collections, including
-     * the idle REPL's, still give unused pages back immediately. */
-    sweep(trim || gc.live < vm.heap.live);
+    /* A steady heap can reuse its holes, and the blocks that it fills before
+     * the next collection. Explicit collections, including the idle REPL's,
+     * still give unused pages back immediately. */
+    warm = trim ? 0 : vm.heap.threshold / BLOCK_BYTES;
+    sweep(warm > WARM_BLOCKS ? warm : WARM_BLOCKS,
+          trim || gc.live < vm.heap.live - vm.heap.live / 4);
     vm.heap.live = gc.live;
     vm.heap.total_allocated += vm.heap.allocated;
     vm.heap.allocated = 0;
