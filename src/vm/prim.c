@@ -1631,6 +1631,15 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_ADDRESS:
         *result = make_fixnum((int64_t)(args[0] >> 3));
         return PRIM_OK;
+    case MISER_PRIM_CHAR_OFFSET:
+        if (!is_type(args[0], MISER_WIDETAG_STRING)) {
+            return prim_type_error(th, args[0], MISER_CLASS_SIMPLE_STRING);
+        }
+        if (!is_fixnum(args[1]) || word_less(args[1], 0)) {
+            return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
+        }
+        *result = make_fixnum((int64_t)string_offset(th, args[0], (size_t)fixnum_value(args[1])));
+        return PRIM_OK;
     case MISER_PRIM_STRING_FROM_BYTES:
         return string_from_bytes(th, args, result);
     case MISER_PRIM_MAKE_WEAK_VECTOR:

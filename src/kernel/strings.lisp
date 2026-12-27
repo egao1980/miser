@@ -31,9 +31,7 @@ character by character."))
 (defun char-offset (string index)
   "Return the byte offset of character INDEX of the simple STRING."
   (cond ((= (%byte-length string) (%header-info string)) index)
-        (t (let ((offset 0))
-             (dotimes (i index offset)
-               (setq offset (+ offset (%sequence-length (%byte-ref string offset)))))))))
+        (t (%primitive 'char-offset string index))))
 
 (defun %sequence-length (byte)
   "Return the length of the UTF-8 sequence that starts with BYTE."
