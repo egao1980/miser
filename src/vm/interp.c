@@ -105,6 +105,9 @@ void vm_init(void)
 
         vm.jit_enabled = !jit || strcmp(jit, "0") != 0;
         free(jit);
+        jit = os_getenv("MISER_JIT_LOG");
+        vm.jit_log = jit && strcmp(jit, "0") != 0;
+        free(jit);
     }
 #endif
     vm.argv = os_arguments(&vm.argc, 0);
@@ -1001,6 +1004,15 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
     return status;
 }
 
+static void end_exit_point(struct thread *th, value point)
+{
+    if (is_type(point, MISER_WIDETAG_EXIT_POINT) &&
+        obj(point)[MISER_EXIT_POINT_STATE] != vm.nil) {
+        store(&obj(point)[MISER_EXIT_POINT_STATE], vm.nil);
+        th->csp = th->ctl.base + fixnum_value(obj(point)[MISER_EXIT_POINT_ENTRY]) * ENTRY_WORDS;
+    }
+}
+
 /* Operands: pc points just past the opcode. */
 #define U16(i) ((unsigned)pc[i] | (unsigned)pc[(i) + 1] << 8)
 #define S8(i) ((int)pc[i] - ((pc[i] & 0x80) << 1))
@@ -1472,6 +1484,62 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         if (is_function(v) && template_of(v) == undefined_template()) {
             return 0;
         }
+        break;
+    case MISER_OP_CATCH:
+    case MISER_OP_PROTECT:
+    case MISER_OP_PROTECT_W:
+    case MISER_OP_EXIT_POINT: {
+        int wide = *pc == MISER_OP_PROTECT_W;
+        size_t r = wide ? U16(1) : pc[1];
+        const unsigned char *next = pc + (wide ? 7 : 6);
+        size_t landing = (size_t)(next + (wide ? S32(3) : S32(2)) - template_code(tp));
+        int kind = KIND_PROTECT;
+
+        if ((size_t)(th->ctl.fast - th->csp) < ENTRY_WORDS) {
+            return 0;
+        }
+        object = make_fixnum((int64_t)r);
+        if (*pc == MISER_OP_CATCH) {
+            kind = KIND_CATCH;
+            object = th->fp[r];
+        } else if (*pc == MISER_OP_EXIT_POINT) {
+            value *point;
+
+            if ((th->small.limit - th->small.ptr) / WORD_BYTES < MISER_EXIT_POINT_FIXED_WORDS) {
+                return 0;
+            }
+            point = alloc_raw(th, MISER_EXIT_POINT_FIXED_WORDS,
+                              make_header(MISER_WIDETAG_EXIT_POINT, 0, 0));
+            point[MISER_EXIT_POINT_ENTRY] =
+                make_fixnum((th->csp - th->ctl.base) / ENTRY_WORDS);
+            point[MISER_EXIT_POINT_STATE] = vm.t;
+            kind = KIND_EXIT_POINT;
+            object = th->fp[r] = tag_pointer(point, MISER_OBJECT_LOWTAG);
+        }
+        push_entry(th, kind, th->fp, atomic_load_explicit(&th->fn, memory_order_relaxed),
+                   landing, object);
+        break;
+    }
+    case MISER_OP_UNCATCH:
+        th->csp -= ENTRY_WORDS;
+        break;
+    case MISER_OP_UNPROTECT:
+        th->csp -= ENTRY_WORDS;
+        th->cleanup_depth = (size_t)fixnum_value(th->csp[ENTRY_DEPTH]) + 1;
+        break;
+    case MISER_OP_CLEANUP_END:
+        object = th->fp[pc[1]];
+        if (is_type(object, MISER_WIDETAG_SIMPLE_VECTOR) ||
+            (th->cleanup_depth == 1 &&
+             (atomic_load(&th->pending) & (PENDING_INTERRUPT | PENDING_FINALIZERS)))) {
+            return 0;
+        }
+        if (th->cleanup_depth > 0) {
+            th->cleanup_depth--;
+        }
+        break;
+    case MISER_OP_EXIT_POINT_END:
+        end_exit_point(th, th->fp[pc[1]]);
         break;
     case MISER_OP_ALLOCATE:
     case MISER_OP_ALLOCATE_VECTOR: {
@@ -2291,15 +2359,12 @@ static int run(struct thread *th, value fn)
             if (status != STACK_OK) {
                 goto stack_problem;
             }
+            RESUME_NATIVE();
             continue;
         }
         case MISER_OP_EXIT_POINT_END:
-            f = fp[pc[0]];
+            end_exit_point(th, fp[pc[0]]);
             pc += 1;
-            if (is_type(f, MISER_WIDETAG_EXIT_POINT) && obj(f)[MISER_EXIT_POINT_STATE] != nil) {
-                store(&obj(f)[MISER_EXIT_POINT_STATE], nil);
-                th->csp = ctl_base + fixnum_value(obj(f)[MISER_EXIT_POINT_ENTRY]) * ENTRY_WORDS;
-            }
             continue;
         case MISER_OP_EXIT_TO:
             f = fp[pc[0]];

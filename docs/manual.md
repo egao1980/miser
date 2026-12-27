@@ -42,6 +42,7 @@ command line, including the program name.
 |---|---|
 | `MISER_PRELOAD` | Source file or tape to load before `-e`, `-l`, and FILE in interactive sessions. |
 | `MISER_GC_VERBOSE` | Print one line per collection on standard error. |
+| `MISER_JIT_LOG` | Print what the JIT compiles or declines on standard error. |
 | `HOME`, `USERPROFILE` | Home directory for `user-homedir-pathname`, in order of preference. |
 | `PATH` | On Unix, locate `miser` when invoked by name. |
 
@@ -770,6 +771,11 @@ executable memory for Lisp code, for example when delivering a macOS
 application without the JIT entitlement. To omit the JIT altogether,
 build Miser with `JIT=0`.
 
+Set `MISER_JIT_LOG=1` to see which functions and loops get native code
+or are declined, and the instructions at which native code always
+returns to the interpreter. An instruction that leaves only in a slow
+case is not listed.
+
 The `:miser-jit` feature indicates that the running VM **includes** the
 JIT, even when it is disabled.
 
@@ -1186,5 +1192,5 @@ resets `y` to zero.
 | Experimental features | Stripping level 4 and `miser-exe:define-executable-feature` |
 | Diagnostics | Formats of backtraces, GC logs, stripping reports and JIT diagnostics |
 | Source locations | Which definitions `miser-ext:definition-source` finds and the positions it reports |
-| Environment | `MISER_GC_` variables except `MISER_GC_VERBOSE` |
+| Environment | `MISER_JIT_LOG`, and `MISER_GC_` variables except `MISER_GC_VERBOSE` |
 | Bare VM | `miser-vm` options except `--version` and `--control-stack-size` |

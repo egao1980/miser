@@ -630,6 +630,81 @@ build/lisp-test-compiler/."))
         (check (null (funcall function nil))))
       (check (%type-error-p function 1)))))
 
+(defun %optional-arguments (a &optional (b 2) (c 'three c-p) d)
+  (declare (notinline %optional-arguments))
+  (list a b c c-p d))
+
+(defun %optional-and-rest (a &optional (b a) &rest more)
+  (list a b more))
+
+(defun %optional-loop (n &optional (step 1) (sum 0))
+  "Call itself in tail position with one, two or three arguments."
+  (declare (notinline %optional-loop))
+  (cond ((<= n 0) (list n step sum))
+        ((= n 7) (%optional-loop (- n step)))
+        ((= n 5) (%optional-loop (- n step) 2))
+        (t (%optional-loop (- n step) step (+ sum n)))))
+
+(deftest optional-arguments-in-native-code
+  (dotimes (i 1500)
+    (check (equal (%optional-arguments i) (list i 2 'three nil nil)))
+    (check (equal (%optional-arguments i nil) (list i nil 'three nil nil)))
+    (check (equal (%optional-arguments i 1 i) (list i 1 i t nil)))
+    (check (equal (%optional-arguments i 1 2 3) (list i 1 2 t 3)))
+    (check (equal (%optional-and-rest i) (list i i nil)))
+    (check (equal (%optional-and-rest i 1) (list i 1 nil)))
+    (check (equal (%optional-and-rest i 1 2 3) (list i 1 '(2 3))))
+    (check (equal (%optional-loop 10) '(0 2 6)))
+    (check (equal (%optional-loop 3 1 i) (list 0 1 (+ i 6)))))
+  (check (eq ':wrong (handler-case (funcall '%optional-arguments)
+                       (program-error () ':wrong))))
+  (check (eq ':wrong (handler-case (funcall '%optional-arguments 1 2 3 4 5)
+                       (program-error () ':wrong)))))
+
+(defun %exits-and-cleanups (i log)
+  "Leave a block, a CATCH and an UNWIND-PROTECT in ways that depend on I, and
+return the values and what the cleanups added to LOG."
+  (let ((value (block outer
+                 (catch 'tag
+                   (unwind-protect
+                        (mapc (lambda (x)
+                                (case x
+                                  (0 (return-from outer (list ':outer i)))
+                                  (1 (throw 'tag (list ':thrown i)))
+                                  (2 (push (block inner
+                                             (mapc (lambda (y) (return-from inner y)) '(:inner)))
+                                           log))))
+                              (list 3 (mod i 4)))
+                     (push (unwind-protect ':cleanup (push ':nested log)) log))))))
+    (list (if (eql (mod i 4) 3) (length value) value) log)))
+
+(deftest exits-and-cleanups-in-native-code
+  (dotimes (i 3000)
+    (check (equal (%exits-and-cleanups i '())
+                  (case (mod i 4)
+                    (0 (list (list ':outer i) '(:cleanup :nested)))
+                    (1 (list (list ':thrown i) '(:cleanup :nested)))
+                    (2 '((3 2) (:cleanup :nested :inner)))
+                    (t '(2 (:cleanup :nested)))))))
+  ;; An exit point is of no use after its block, also when it ends natively.
+  (let ((escape nil))
+    (flet ((leave-one ()
+             (block nil
+               (setq escape (lambda () (return ':late)))
+               ':done)))
+      (dotimes (i 1000)
+        (check (eq (leave-one) ':done))))
+    (check (eq ':invalid (handler-case (funcall escape)
+                           (error () ':invalid)))))
+  ;; Handlers find their restarts and values through native frames.
+  (dotimes (i 1000)
+    (check (equal (list i ':used)
+                  (handler-bind ((simple-error (lambda (condition)
+                                                 (declare (ignore condition))
+                                                 (use-value ':used))))
+                    (list i (restart-case (error "Error ~D." i)
+                              (use-value (value) value))))))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect
