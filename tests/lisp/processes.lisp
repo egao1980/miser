@@ -196,3 +196,36 @@ output, without carriage returns or a final newline."
       (with-open-file (in log)
         (check (equal (string-trim '(#\Return #\Space) (read-line in)) "fresh")))
       (check (delete-file log)))))
+
+(deftest process-groups
+  (check (member ':miser-process-groups *features*))
+  (check (handler-case (progn (sys:run-program '("miser-no-such-program") :process-group t) nil)
+           (sys:program-not-found () t)))
+  (check (handler-case (progn (sys:run-program "exit 0" :directory (%file "missing/") :process-group t)
+                         nil)
+           (file-error () t)))
+  (cond ((%windows-p)
+         (check (equal (multiple-value-list (%output "echo hello" :process-group t)) '(0 "hello"))))
+        (t
+         ;; A shell can tell whether there is a group with its own id.
+         (let ((own "kill -s 0 -- -$$ 2>/dev/null && echo own || echo shared"))
+           (check (equal (multiple-value-list (%output own)) '(0 "shared")))
+           (check (equal (multiple-value-list (%output own :process-group nil)) '(0 "shared")))
+           (check (equal (multiple-value-list (%output own :process-group t)) '(0 "own")))
+           ;; A signal to the group stops the program that the shell started too,
+           ;; and not this process.
+           (let* ((process (sys:run-program (format nil "~A; sleep 60 & echo $!; wait" own)
+                                            :output ':stream :wait nil :process-group t))
+                  (group (string-trim " " (read-line (sys:process-output process))))
+                  (sleeper (parse-integer (read-line (sys:process-output process)))))
+             (check (equal group "own"))
+             (cond ((equal group "own")
+                    (check (eql 0 (%output (format nil "kill -s TERM -- -~D" (sys:process-pid process))))))
+                   (t (sys:process-kill process)))
+             (check (eql (sys:process-wait process) 15))
+             (check (eq (sys:process-status process) ':signaled))
+             ;; Its end is seen once whoever inherits it has waited for it.
+             (check (loop :repeat 100
+                          :thereis (/= 0 (%output (format nil "kill -s 0 ~D 2>/dev/null" sleeper)))
+                          :do (sleep 0.05)))
+             (check (sys:process-close process)))))))
