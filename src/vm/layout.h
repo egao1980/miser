@@ -867,7 +867,7 @@
 #define MISER_PRIM_SET_ROOT 54
 /* Return the word of OBJECT shifted right by 3, a fixnum that identifies a pointer by its address, which is stable until the image is saved or relocated. */
 #define MISER_PRIM_ADDRESS 55
-/* Return a new string whose UTF-8 encoding is bytes START to END of the u8-vector or string OBJECT, which must be valid WTF-8. */
+/* Return a new string whose UTF-8 encoding is bytes START to END of the u8-vector or string OBJECT, which must be valid WTF-8. END can be NIL for the end of a string. */
 #define MISER_PRIM_STRING_FROM_BYTES 56
 /* Return a new weak vector of LENGTH elements, all NIL, of the weakness kind WEAKNESS, one of the WEAKNESS- constants. */
 #define MISER_PRIM_MAKE_WEAK_VECTOR 57
@@ -1079,9 +1079,9 @@
 #define MISER_PRIM_OS_TERM_SIZE 160
 /* Wait up to TIMEOUT microseconds (NIL to wait indefinitely, 0 to poll) for raw terminal input into bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF, NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code. */
 #define MISER_PRIM_OS_TERM_READ 161
-/* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. */
+/* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. An end can be NIL for the end of a string. */
 #define MISER_PRIM_COMPARE_BYTES 162
-/* Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT. */
+/* Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT. END can be NIL for the end of a string. */
 #define MISER_PRIM_FNV1A_BYTES 163
 /* Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL. */
 #define MISER_PRIM_CLOS_LOOKUP_1 164
@@ -1127,7 +1127,11 @@
 #define MISER_PRIM_MIGRATE_STACK 184
 /* Debugger helper for cleanup-sourced fiber interrupt holds. When RESTORE is NIL, increment the current fiber's debugger lift depth (masking a cleanup-sourced hold while leaving WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decrement the lift depth and recompute the effective hold, returning T. */
 #define MISER_PRIM_FIBER_CLEANUP_HOLD 185
-#define MISER_PRIM_COUNT 186
+/* Compare characters A-START to A-END of the simple string A with characters B-START to B-END of the simple string B by their codes. Return 0 if they are the same, -(k + 1) if A is less at character k of the range, or k + 1 if it is greater. An end can be NIL for the end of a string. */
+#define MISER_PRIM_COMPARE_STRINGS 186
+/* Copy the UTF-8 encoding of characters START to END of the simple STRING to the u8-vector TARGET from TARGET-START, and return the index after it; or return minus the number of bytes it takes, if TARGET has no room for them. END can be NIL for the end of STRING. */
+#define MISER_PRIM_ENCODE_STRING 187
+#define MISER_PRIM_COUNT 188
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1316,7 +1320,9 @@
     X(RELEASE_STACK, "release-stack", 1) \
     X(STACK_STATE, "stack-state", 1) \
     X(MIGRATE_STACK, "migrate-stack", 2) \
-    X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1)
+    X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1) \
+    X(COMPARE_STRINGS, "compare-strings", 6) \
+    X(ENCODE_STRING, "encode-string", 5)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

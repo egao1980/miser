@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/streams/fd
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/streams/base #:miser-internal/streams/external-formats)
-  (:import-from #:miser-internal/kernel/strings #:builder-add-bytes #:decode-char)
+  (:import-from #:miser-internal/kernel/strings #:builder-add-bytes #:string-octets)
   (:import-from #:miser-internal/kernel/locks
                 #:make-lock #:lock-owner #:release-lock #:with-deferred-interrupts)
   (:export
@@ -891,7 +891,7 @@ has one, or else signal a STREAM-ENCODING-ERROR."
           (t (setf (%file-column stream) (+ (%file-column stream) 1))))))
 
 (defun %file-write-bytes (stream object start end)
-  "Write bytes START to END of OBJECT, a string or u8-vector, to the file STREAM."
+  "Write bytes START to END of the u8-vector OBJECT to the file STREAM."
   (%begin-output stream)
   (let* ((buffer (%write-buffer stream))
          (fill (%write-fill stream)))
@@ -909,31 +909,53 @@ has one, or else signal a STREAM-ENCODING-ERROR."
            (and (member (%file-codec stream) '(:latin-1 :ascii))
                 (= (%byte-length string) (%header-info string))))))
 
-(defun %advance-column (stream string start end)
-  "Update the column of the file STREAM for writing bytes START to END of
-STRING, and return true if they include a newline."
+(defun %advance-column (stream bytes start end ascii-p)
+  "Update the column of the file STREAM for writing bytes START to END of the
+u8-vector BYTES, which are UTF-8, and ASCII if ASCII-P. Return true if they
+include a newline."
   (let ((newline (do ((i (- end 1) (- i 1)))
                      ((< i start) nil)
-                   (when (= (%byte-ref string i) 10)
+                   (when (= (%byte-ref bytes i) 10)
                      (return i)))))
     (setf (%file-column stream)
-          (cond (newline (character-count string (+ newline 1) end))
-                (t (+ (%file-column stream) (character-count string start end)))))
+          (let ((from (cond (newline (+ newline 1)) (t start))))
+            (+ (cond (newline 0) (t (%file-column stream)))
+               (cond (ascii-p (- end from)) (t (utf-8-count bytes from end))))))
     (and newline t)))
 
+(defun %write-utf-8 (stream string start end)
+  "Write the UTF-8 encoding of characters START to END of the simple STRING to the
+file STREAM, and return true; or return NIL, having written nothing, if they are
+not all ASCII and the encoding of STREAM is not UTF-8."
+  (%begin-output stream)
+  (let* ((bytes (%write-buffer stream))
+         (from (%write-fill stream))
+         (to (%primitive 'encode-string bytes from string start end))
+         (large nil)
+         (ascii-p nil))
+    (when (< to 0)
+      (%flush stream)
+      (setq from 0
+            to (%primitive 'encode-string bytes 0 string start end))
+      (when (< to 0)
+        (setq large t
+              bytes (string-octets string start end)
+              to (%header-info bytes))))
+    (setq ascii-p (= (- to from) (- end start)))
+    (cond ((not (or ascii-p (eq (%file-codec stream) ':utf-8))) nil)
+          (t (cond (large (%write-all stream bytes 0 to))
+                   (t (setf (%write-fill stream) to)))
+             (when (and (%advance-column stream bytes from to ascii-p)
+                        (eq (%file-buffering stream) ':line))
+               (%flush stream))
+             t))))
+
 (defun fd-write-string (stream string start end)
-  "Write the characters of the simple STRING whose UTF-8 encodings are bytes
-START to END to the file STREAM."
-  (cond ((%bytes-p stream string)
-         (%file-write-bytes stream string start end)
-         (when (and (%advance-column stream string start end)
-                    (eq (%file-buffering stream) ':line))
-           (%flush stream)))
-        (t (do ((offset start))
-               ((>= offset end))
-             (multiple-value-bind (character next) (decode-char string offset)
-               (fd-write-char stream character)
-               (setq offset next))))))
+  "Write characters START to END of the simple STRING to the file STREAM."
+  (unless (and (%bytes-p stream string) (%write-utf-8 stream string start end))
+    (do ((i start (+ i 1)))
+        ((>= i end))
+      (fd-write-char stream (schar string i)))))
 
 (defun %encoded-size (stream string replace)
   "Return the number of bytes of the encoding of the simple STRING on the file
@@ -942,26 +964,24 @@ true; or NIL if a character cannot be encoded."
   (let ((codec (%file-codec stream))
         (replacement (and replace (%file-replacement stream)))
         (total 0))
-    (do ((offset 0))
-        ((>= offset (%byte-length string)) total)
-      (multiple-value-bind (character next) (decode-char string offset)
-        (let* ((code (char-code character))
-               (size (cond ((and (= code 10) (eq (%file-newline stream) ':crlf))
-                            (* 2 (code-size codec 10)))
-                           ((code-size codec code))
-                           ((characterp replacement) (code-size codec (char-code replacement)))
-                           (replacement (%encoded-size stream replacement nil))
-                           (t nil))))
-          (unless size
-            (return nil))
-          (setq total (+ total size)
-                offset next))))))
+    (dotimes (i (%header-info string) total)
+      (let* ((code (char-code (schar string i)))
+             (size (cond ((and (= code 10) (eq (%file-newline stream) ':crlf))
+                          (* 2 (code-size codec 10)))
+                         ((code-size codec code))
+                         ((characterp replacement) (code-size codec (char-code replacement)))
+                         (replacement (%encoded-size stream replacement nil))
+                         (t nil))))
+        (unless size
+          (return nil))
+        (setq total (+ total size))))))
 
 (defun fd-string-length (stream string)
   "Return the number of bytes that writing the characters of the simple STRING
 to the file STREAM takes, or NIL if they cannot be encoded."
-  (cond ((%bytes-p stream string) (%byte-length string))
-        (t (%encoded-size stream string t))))
+  (cond ((not (%bytes-p stream string)) (%encoded-size stream string t))
+        ((eq (%file-codec stream) ':utf-8) (%byte-length string))
+        (t (%header-info string))))
 
 (defun fd-write-byte (stream integer)
   "Write INTEGER to the binary or bivalent file STREAM."

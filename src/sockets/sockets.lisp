@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/sockets/sockets
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/early-macros #:parse-body)
-  (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
+  (:import-from #:miser-internal/kernel/strings #:ensure-simple-string #:string-octets)
   (:import-from #:miser-internal/streams/base #:checked-end)
   (:import-from #:miser-internal/streams/streams #:make-fd-stream #:fd-input-buffered-p)
   (:import-from #:miser-ext #:finalize #:lock-package)
@@ -941,10 +941,8 @@ WRITE-BYTES from BUFFER[START..END)."
     (cond ((u8-vector-p buffer)
            (values buffer start end))
           ((stringp buffer)
-           (let ((slice (cond ((and (= start 0) (= end (length buffer)) (simple-string-p buffer))
-                               buffer)
-                              (t (ensure-simple-string (subseq buffer start end))))))
-             (values slice 0 (%byte-length slice))))
+           (let ((octets (string-octets (ensure-simple-string buffer) start end)))
+             (values octets 0 (length octets))))
           (t
            (let* ((count (- end start))
                   (copy (make-array count :element-type '(unsigned-byte 8))))
