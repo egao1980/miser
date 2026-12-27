@@ -223,7 +223,10 @@ uint32_t string_char(struct thread *th, value s, size_t i)
     for (tries = 0; tries < 2; tries++) {
         string_snapshot(s, &view);
         if (view.ascii) {
-            unsigned char c = i < view.length ? view.bytes[i] : 0;
+            unsigned char c = i < view.length
+                                  ? (unsigned char)(word_load(&obj(s)[1 + i / WORD_BYTES]) >>
+                                                    i % WORD_BYTES * 8)
+                                  : 0;
 
             atomic_thread_fence(memory_order_acquire);
             if (!(word_load(obj(s)) & HEADER_FLAG(MISER_FLAG_INDIRECT))) {
