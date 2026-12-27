@@ -1,7 +1,10 @@
 name: CI
 
+# A pull request is tested once: pushes run only on the main branches and tags.
 on:
   push:
+    branches: [main, cl-stack]
+    tags: ['**']
   pull_request:
 
 # A newer push to the same branch makes older runs moot; the ANSI step alone
