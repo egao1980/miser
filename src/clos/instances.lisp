@@ -7,7 +7,7 @@
   (:local-nicknames (#:mop #:miser-mop) (#:dispatch #:miser-internal/clos/dispatch)
                     (#:struct #:miser-internal/clos/structures))
   (:export #:read-slot #:write-slot #:bound-slot-p #:unbind-slot #:cached-slot-value
-           #:make-standard #:shared-init #:check-initargs #:change-standard #:different-init)
+           #:construct #:shared-init #:check-initargs #:change-standard #:different-init)
   (:documentation "Slot access and the standard object initialization and migration protocols."))
 
 (in-package #:miser-internal/clos/instances)
@@ -272,16 +272,21 @@ are valid constant initargs, or :INVALID to fall back to MAKE-INSTANCE."
                 (nreverse inits)
                 initarg-mask)))))
 
-(defun %plan-constructor (name keys)
+(defun %plan-constructor (class keys)
+  "Plan the construction of CLASS, a class or its name, with KEYS. The META of a
+plan without a wrapper, which can't be used, is :STANDARD if MAKE-STANDARD is all
+that MAKE-INSTANCE would call for CLASS."
   (let* ((epoch *constructor-epoch*)
          (slot-epoch *slot-epoch*)
-         (class (find-class name nil))
+         (class (if (symbolp class) (find-class class nil) class))
          (wrapper (and class (c-cpl class) (dispatch:standard-construction-p class)
                        (c-wrapper class))))
     (multiple-value-bind (template locations inits initarg-mask)
         (and wrapper (%constructor-plan class wrapper keys))
       (%constructor epoch slot-epoch (and locations wrapper)
-                    (and locations (wrapper-of class)) template locations inits initarg-mask))))
+                    (cond (locations (wrapper-of class))
+                          ((and class (dispatch:standard-make-instance-p class)) ':standard))
+                    template locations inits initarg-mask))))
 
 (defun start-instance (name keys cache &optional deferred-p)
   "Return a fresh instance, its slots, the positions for KEYS, and any remaining
@@ -350,6 +355,56 @@ plan, or NIL to call MAKE-INSTANCE."
         (cond ((%direct-init-p instance wrapper epoch)
                (setf (svref slots (s-location slot)) value))
               (t (return (%finish-redefined instance slots plan slot value))))))))
+
+(defconstant +max-class-plans+ 8)
+
+(defun %class-plan (class args)
+  "Return the entry of CLASS's wrapper for the keys of ARGS in their order, adding
+one if there is room, or NIL."
+  (let ((wrapper (c-wrapper class)))
+    (when wrapper
+      (let ((plans (published (wrapper-plans wrapper))))
+        (dolist (entry plans)
+          (do ((keys (car entry) (cdr keys))
+               (rest args (cddr rest)))
+              ((null keys) (when (null rest) (return-from %class-plan entry)))
+            (unless (and (consp rest) (consp (cdr rest)) (eq (car keys) (car rest)))
+              (return))))
+        (when (< (length plans) +max-class-plans+)
+          (do ((keys nil (cons (car rest) keys))
+               (rest args (cddr rest)))
+              ((null rest)
+               ;; Two threads can lose an entry here, but not see half of one.
+               (let ((entry (cons (nreverse keys) (list nil))))
+                 (setf (wrapper-plans wrapper) (cons entry plans))
+                 entry))
+            (unless (and (symbolp (car rest)) (consp (cdr rest)))
+              (return nil))))))))
+
+(defun %standard-plan-p (plan)
+  (and plan (eq (constructor-meta plan) ':standard)
+       (eql (constructor-epoch plan) *constructor-epoch*)
+       (eql (constructor-slot-epoch plan) *slot-epoch*)
+       (constructor-bindings-p)))
+
+(defun construct (class args namedp)
+  "Do the work of MAKE-INSTANCE for a standard CLASS, by the plan that its wrapper
+holds for the keys of ARGS if possible. If NAMEDP, MAKE-INSTANCE was called with the
+name of CLASS, so methods for the class itself are still to be called."
+  (let* ((entry (and (eq (class-of class) *standard-class*) (%class-plan class args)))
+         (cache (cdr entry)))
+    (when entry
+      (multiple-value-bind (object slots locations plan) (start-instance class (car entry) cache t)
+        (when object
+          (do ((rest args (cddr rest))
+               (i 0 (1+ i)))
+              ((null rest))
+            (setf (svref slots (svref locations i)) (cadr rest)))
+          (when plan (finish-instance object slots plan))
+          (return-from construct object))))
+    (if (and namedp (not (and entry (%standard-plan-p (published (car cache))))))
+        (apply #'make-instance class args)
+        (make-standard class args))))
 
 (defun shared-init (instance names args)
   "Apply supplied initargs to all slots and evaluate initforms for unbound slots in NAMES."

@@ -377,11 +377,11 @@
   ((structure-class) (declare (ignore args)) (struct:allocate-structure-instance class)))
 (kernel-generic make-instance (class &rest args)
   (:generic-keys &allow-other-keys)
-  ((symbol) (apply #'make-instance (find-class class) args))
+  ((symbol) (instances:construct (find-class class) args t))
   ;; Not required by the standard, but programs rely on it: Coalton makes its
   ;; exceptions this way.
   ((classes:condition-class) (apply #'make-condition (class-name class) args))
-  ((standard-class) (instances:make-standard class args)))
+  ((standard-class) (instances:construct class args nil)))
 (kernel-generic initialize-instance (object &rest args)
   (:generic-keys &allow-other-keys)
   ((standard-object) (apply #'shared-initialize object t args)))
