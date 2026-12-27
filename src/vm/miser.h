@@ -607,6 +607,8 @@ value make_double(struct thread *th, double d);
 /* Make room for bytes in the region r of th, if that takes no collection.
  * Return whether there is room now. */
 int alloc_room(struct thread *th, struct region *r, size_t bytes);
+/* What a thread can still allocate from r before it takes another block. */
+size_t region_unused(const struct region *r);
 static inline int room_to_box(struct thread *th)
 {
     return alloc_room(th, &th->small, MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES);

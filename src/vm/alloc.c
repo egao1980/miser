@@ -178,33 +178,63 @@ static void collect_if_due(struct thread *th)
     }
 }
 
+/* Point r at the next hole in its block. Return 1, or 0 if there is none,
+ * or -1 if the system has no memory. The block belongs to r's thread until
+ * the next collection, so this needs no lock. */
+static int hole_in_block(struct region *r)
+{
+    struct block *b = r->block;
+    unsigned from = r->line;
+    unsigned to;
+
+    if (!b) {
+        return 0;
+    }
+    while (from < LINES_PER_BLOCK && b->lines[from]) {
+        from++;
+    }
+    for (to = from; to < LINES_PER_BLOCK && !b->lines[to]; to++) {
+    }
+    r->line = to;
+    if (from == to) {
+        return 0;
+    }
+    if (b->released && commit_lines(b, from, to) != 0) {
+        r->line = from;
+        return -1;
+    }
+    r->ptr = (uintptr_t)b + from * LINE_BYTES;
+    r->limit = (uintptr_t)b + to * LINE_BYTES;
+    return 1;
+}
+
+static size_t free_bytes(const struct block *b, unsigned line)
+{
+    size_t n = 0;
+
+    for (; line < LINES_PER_BLOCK; line++) {
+        n += !b->lines[line];
+    }
+    return n * LINE_BYTES;
+}
+
+size_t region_unused(const struct region *r)
+{
+    return r->limit - r->ptr + (r->block ? free_bytes(r->block, r->line) : 0);
+}
+
 /* Point r at the next hole in its block, or in another block of kind
- * with free lines, or in a new block. Return 0, or -1 if the system
+ * with free lines, or in a new block. All of a block's free lines count as
+ * allocated when a region takes it. Return 0, or -1 if the system
  * has no memory. */
 static int next_hole(struct region *r, int kind)
 {
     for (;;) {
-        struct block *b = r->block;
+        struct block *b;
+        int found = hole_in_block(r);
 
-        if (b) {
-            unsigned from = r->line;
-            unsigned to;
-
-            while (from < LINES_PER_BLOCK && b->lines[from]) {
-                from++;
-            }
-            for (to = from; to < LINES_PER_BLOCK && !b->lines[to]; to++) {
-            }
-            if (from < to) {
-                if (b->released && commit_lines(b, from, to) != 0) {
-                    return -1;
-                }
-                r->ptr = (uintptr_t)b + from * LINE_BYTES;
-                r->limit = (uintptr_t)b + to * LINE_BYTES;
-                r->line = to;
-                vm.heap.allocated += (to - from) * LINE_BYTES;
-                return 0;
-            }
+        if (found) {
+            return found > 0 ? 0 : -1;
         }
         b = vm.heap.partial[kind];
         if (b) {
@@ -214,6 +244,7 @@ static int next_hole(struct region *r, int kind)
         }
         r->block = b;
         r->line = FIRST_LINE;
+        vm.heap.allocated += free_bytes(b, FIRST_LINE);
     }
 }
 
@@ -282,10 +313,32 @@ static value *take(struct thread *th, size_t bytes)
     return (value *)p;
 }
 
+/* Take bytes from what the thread has to itself, or return 0. */
+static value *take_own(struct region *r, size_t bytes, int search)
+{
+    uintptr_t p;
+
+    if (vm.heap.stress || (r->limit - r->ptr < bytes &&
+                           (!search || hole_in_block(r) <= 0 || r->limit - r->ptr < bytes))) {
+        return 0;
+    }
+    p = r->ptr;
+    r->ptr = p + bytes;
+    return (value *)p;
+}
+
 value *alloc_slow(struct thread *th, size_t bytes)
 {
-    value *p;
+    value *p = 0;
 
+    if (bytes <= LINE_BYTES) {
+        p = take_own(&th->small, bytes, 1);
+    } else if (bytes < MISER_LARGE_OBJECT_BYTES) {
+        p = take_own(&th->medium, bytes, 0);
+    }
+    if (p) {
+        return p;
+    }
     world_lock();
     world_yield(th);
     p = take(th, bytes);
@@ -302,6 +355,9 @@ int alloc_room(struct thread *th, struct region *r, size_t bytes)
     }
     if (bytes > LINE_BYTES || vm.heap.stress) {
         return 0;
+    }
+    if (hole_in_block(r) > 0) {
+        return 1;
     }
     world_lock();
     if (!vm.stopping && vm.heap.allocated < vm.heap.threshold) {
@@ -330,8 +386,11 @@ static value *take_cons(struct thread *th)
 
 value *alloc_cons_slow(struct thread *th)
 {
-    value *p;
+    value *p = take_own(&th->conses, 2 * WORD_BYTES, 1);
 
+    if (p) {
+        return p;
+    }
     world_lock();
     world_yield(th);
     p = take_cons(th);

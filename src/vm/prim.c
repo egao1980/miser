@@ -1258,8 +1258,8 @@ static int make_template(struct thread *th, value *args, value *result)
 static int heap_statistics(struct thread *th, value *result)
 {
     value v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 6);
-    size_t unused = (th->small.limit - th->small.ptr) + (th->medium.limit - th->medium.ptr) +
-                    (th->conses.limit - th->conses.ptr);
+    size_t unused = region_unused(&th->small) + region_unused(&th->medium) +
+                    region_unused(&th->conses);
     size_t allocated;
 
     if (!v) {
