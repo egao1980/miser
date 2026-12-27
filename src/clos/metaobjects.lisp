@@ -546,6 +546,14 @@ methods, slots, or classes are still found when clearing or materializing docs."
                   (and (not (eq meta *standard-class*))
                        (subclassp meta (find-class 'mop:funcallable-standard-class))))))
 
+(defun %interim-wrapper (new)
+  "Return a wrapper with the layout of NEW for an instance whose added slots are
+being initialized. As NEW succeeds it, every cache misses on it, so that other
+threads wait for the migration in CURRENT-WRAPPER and settled instances pay nothing."
+  (let ((interim (make-wrapper (wrapper-class new) (wrapper-slots new) (wrapper-size new))))
+    (setf (wrapper-successor interim) new)
+    interim))
+
 (defun current-wrapper (object)
   "Return the valid dispatch wrapper of OBJECT, updating obsolete instances first."
   (let ((wrapper (wrapper-of object)))
@@ -554,7 +562,10 @@ methods, slots, or classes are still found when clearing or materializing docs."
           (t (ensure-class-finalized (wrapper-class wrapper))
              (when (and (wrapper-successor wrapper) (not (member object *updating*)))
                (%update-obsolete object))
-             (raw-wrapper object)))))
+             (let* ((current (raw-wrapper object)) (new (wrapper-successor current)))
+               ;; An interim wrapper, which alone shares its successor's slots,
+               ;; must not get into the caches.
+               (if (and new (eq (wrapper-slots current) (wrapper-slots new))) new current))))))
 
 (defconstant +migration-wait-units+
   (max 1 (truncate internal-time-units-per-second 10))
@@ -576,13 +587,15 @@ true if it completed."
     (loop
       (let ((other-lock nil)
             (mig-entry nil)
+            (interim nil)
             (step nil))
         (unwind-protect
              (progn
                (with-clos-lock
                  (let ((active (assoc object *migrating-instances*)))
-                   (cond ((and active (not (eql (lock-owner (cdr active)) self)))
-                          (setq other-lock (cdr active)))
+                   (cond (active
+                          (unless (eql (lock-owner (cdr active)) self)
+                            (setq other-lock (cdr active))))
                          (t
                           (let* ((old (raw-wrapper object))
                                  (new (wrapper-successor old)))
@@ -611,10 +624,11 @@ true if it completed."
                                       (unless (eq (svref old-slots from) *unbound*)
                                         (setf plist (list* name (svref old-slots from) plist))))))
                                 (setq mig-entry (cons object lock)
+                                      interim (%interim-wrapper new)
                                       step (list added discarded plist))
                                 (push mig-entry *migrating-instances*)
                                 (setf (raw-slots object) slots
-                                      (raw-wrapper object) new))))))))
+                                      (raw-wrapper object) interim))))))))
                (cond (other-lock
                       (unless (and (null *updating*)
                                    (not (eql (lock-owner *clos-lock*) self))
@@ -629,5 +643,8 @@ true if it completed."
           (when mig-entry
             (with-clos-lock
               (setq *migrating-instances*
-                    (remove mig-entry *migrating-instances* :test #'eq)))
+                    (remove mig-entry *migrating-instances* :test #'eq))
+              ;; Unless the update changed the class, the instance is now settled.
+              (when (eq (raw-wrapper object) interim)
+                (setf (raw-wrapper object) (wrapper-successor interim))))
             (release-lock (cdr mig-entry) self)))))))
