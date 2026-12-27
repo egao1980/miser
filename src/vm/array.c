@@ -141,9 +141,8 @@ static int data_ref(struct thread *th, value v, size_t i, value *result)
 /* An inline ASCII string holds its characters in the words after its
  * header, one to a byte. Threads can read those words without the
  * string's mutex, so a store, which holds it, writes whole words as
- * atomic objects. If the string moves to a buffer, INDIRECT is set
- * before any word is reused: a reader checks it again, after an acquire
- * fence, before it trusts what it read. */
+ * atomic objects, and changes the version of the mutex before and after.
+ * A reader trusts what it read only if the version is still the same. */
 static inline int is_inline_ascii(value s)
 {
     value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
@@ -151,9 +150,21 @@ static inline int is_inline_ascii(value s)
     return (word_load_acquire(obj(s)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII);
 }
 
-static inline int string_moved(value s)
+/* How often a thread reads a string without its mutex before it takes it. */
+#define STRING_READS 4
+
+/* The version of the string s before a thread reads it, which is odd if
+ * another is changing it. */
+static inline value string_version(value s)
 {
-    return (word_load(obj(s)) & HEADER_FLAG(MISER_FLAG_INDIRECT)) != 0;
+    return word_load_acquire(&vm.string_versions[string_lock_index(s)].number);
+}
+
+/* True if s hasn't changed since its version was the one given. */
+static inline int string_unchanged(value s, value version)
+{
+    atomic_thread_fence(memory_order_acquire);
+    return word_load(&vm.string_versions[string_lock_index(s)].number) == version;
 }
 
 /* The n characters, 1 to 8, from index i of an inline ASCII string whose
@@ -330,6 +341,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
         layout = next_string_layout(&view, past - from != n || end - start > 1);
 
         if (past - from == n) {
+            string_write_begin(s);
             if (!view.ascii) {
                 value *slot = (word_load(&p[0]) & HEADER_FLAG(MISER_FLAG_INDIRECT))
                                   ? &obj(word_load(&p[1]))[MISER_STRING_BUFFER_INDEX]
@@ -346,6 +358,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
             } else {
                 ascii_fill(s, start, (size_t)n, fill_char);
             }
+            string_write_end(s);
             os_mutex_unlock(mutex);
             return PRIM_OK;
         }
@@ -354,6 +367,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
             header_info(obj(word_load(&p[1]))[0]) > total) {
             buffer = obj(word_load(&p[1]));
             to = (unsigned char *)(buffer + MISER_STRING_BUFFER_FIXED_WORDS);
+            string_write_begin(s);
             store(&buffer[MISER_STRING_BUFFER_INDEX], make_fixnum(-1));
             atomic_thread_fence(memory_order_seq_cst);
             memmove(to + from + (size_t)n, to + past, view.length - past);
@@ -362,6 +376,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
             store(&buffer[MISER_STRING_BUFFER_BYTE_LENGTH], make_fixnum((int64_t)total));
             store(&buffer[MISER_STRING_BUFFER_INDEX], layout);
             string_remember_layout(th, s, layout, end, from + (size_t)n);
+            string_write_end(s);
             os_mutex_unlock(mutex);
             return PRIM_OK;
         }
@@ -389,6 +404,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
         to[(size_t)total] = 0;
         buffer[MISER_STRING_BUFFER_BYTE_LENGTH] = make_fixnum((int64_t)total);
         buffer[MISER_STRING_BUFFER_INDEX] = layout;
+        string_write_begin(s);
         if (!(word_load(&p[0]) & HEADER_FLAG(MISER_FLAG_INDIRECT))) {
             words = object_words(p);
             word_fetch_or(&p[0], HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT));
@@ -403,6 +419,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
         } else {
             store(&p[1], b);
         }
+        string_write_end(s);
         string_remember_layout(th, s, layout, end, from + (size_t)n);
         os_mutex_unlock(mutex);
         return PRIM_OK;
@@ -418,7 +435,9 @@ static int string_fill(struct thread *th, value s, size_t start, size_t end, uin
 
         os_mutex_lock(mutex);
         if (is_inline_ascii(s)) {
+            string_write_begin(s);
             ascii_fill(s, start, end - start, c);
+            string_write_end(s);
             os_mutex_unlock(mutex);
             return PRIM_OK;
         }
@@ -799,7 +818,9 @@ static int move_elements(value target, size_t to, value source, size_t start, si
         lock_string_pair(target, source);
         ok = is_inline_ascii(target) && is_inline_ascii(source);
         if (ok) {
+            string_write_begin(target);
             ascii_copy(target, to, (unsigned char *)(obj(source) + 1) + start, count);
+            string_write_end(target);
         }
         unlock_string_pair(target, source);
         return ok;
@@ -867,16 +888,17 @@ static value compare_encodings(const unsigned char *a, size_t na, const unsigned
 }
 
 /* Compare characters of inline ASCII strings without their mutexes, as
- * compare_encodings does. Return zero if a string isn't one, or no
- * longer is. */
+ * compare_encodings does. Return zero if a string isn't one, or changes
+ * meanwhile. */
 static int compare_ascii(value a, size_t a_start, size_t na, value b, size_t b_start, size_t nb,
                          value *result)
 {
     const value *pa = obj(a) + 1, *pb = obj(b) + 1;
     size_t common = na < nb ? na : nb, i, k = common;
     int less = na < nb;
+    value va = string_version(a), vb = string_version(b);
 
-    if (!is_inline_ascii(a) || !is_inline_ascii(b)) {
+    if ((va | vb) & 1 || !is_inline_ascii(a) || !is_inline_ascii(b)) {
         return 0;
     }
     i = 0;
@@ -910,8 +932,7 @@ static int compare_ascii(value a, size_t a_start, size_t na, value b, size_t b_s
             break;
         }
     }
-    atomic_thread_fence(memory_order_acquire);
-    if (string_moved(a) || string_moved(b)) {
+    if (!string_unchanged(a, va) || !string_unchanged(b, vb)) {
         return 0;
     }
     *result = make_fixnum(k == common && na == nb ? 0 : less ? -(int64_t)k - 1 : (int64_t)k + 1);
@@ -923,6 +944,7 @@ int compare_strings(struct thread *th, value *args, value *result)
 {
     value a = args[0], b = args[3];
     size_t a_start, a_end, b_start, b_end, na, nb;
+    int i;
     const unsigned char *pa, *pb;
     int status = string_range(th, a, args[1], args[2], &a_start, &a_end);
 
@@ -933,8 +955,10 @@ int compare_strings(struct thread *th, value *args, value *result)
     if (status != PRIM_OK) {
         return status;
     }
-    if (compare_ascii(a, a_start, a_end - a_start, b, b_start, b_end - b_start, result)) {
-        return PRIM_OK;
+    for (i = 0; i < STRING_READS && is_inline_ascii(a) && is_inline_ascii(b); i++) {
+        if (compare_ascii(a, a_start, a_end - a_start, b, b_start, b_end - b_start, result)) {
+            return PRIM_OK;
+        }
     }
     lock_string_pair(a, b);
     pa = string_slice(th, a, a_start, a_end, &na);
@@ -951,7 +975,7 @@ int encode_string(struct thread *th, value *args, value *result)
     const unsigned char *from;
     unsigned char *to;
     size_t at, room, start, end, n, i;
-    int status;
+    int status, tries;
 
     if (!is_type(target, MISER_WIDETAG_U8_VECTOR)) {
         return prim_type_error(th, target, MISER_CLASS_U8_VECTOR);
@@ -967,12 +991,19 @@ int encode_string(struct thread *th, value *args, value *result)
     }
     room -= at;
     to = (unsigned char *)(obj(target) + 1) + at;
-    if (is_inline_ascii(s)) {
+    for (tries = 0; tries < STRING_READS; tries++) {
+        const value *p = obj(s) + 1;
+        value version = string_version(s);
+        uint64_t x;
+
+        if (version & 1) {
+            continue;
+        }
+        if (!is_inline_ascii(s)) {
+            break;
+        }
         n = end - start;
         if (n <= room) {
-            const value *p = obj(s) + 1;
-            uint64_t x;
-
             for (i = 0; i + WORD_BYTES <= n; i += WORD_BYTES) {
                 x = ascii_load(p, start + i, WORD_BYTES);
                 memcpy(to + i, &x, WORD_BYTES);
@@ -982,8 +1013,7 @@ int encode_string(struct thread *th, value *args, value *result)
                 memcpy(to + i, &x, n - i);
             }
         }
-        atomic_thread_fence(memory_order_acquire);
-        if (!string_moved(s)) {
+        if (string_unchanged(s, version)) {
             *result = make_fixnum(n <= room ? (int64_t)(at + n) : -(int64_t)n);
             return PRIM_OK;
         }
