@@ -705,6 +705,24 @@ return the values and what the cleanups added to LOG."
                     (list i (restart-case (error "Error ~D." i)
                               (use-value (value) value))))))))
 
+(defun %scan (step count)
+  "Call STEP until it leaves this function, which has no other way out."
+  (let ((sum 0))
+    (loop
+      (incf sum count)
+      (funcall step sum)
+      (dotimes (i 3)
+        (decf sum)))))
+
+(deftest functions-left-by-an-exit-in-native-code
+  (dotimes (i 2000)
+    (check (eql 13 (block nil
+                     (%scan (lambda (sum) (when (> sum 12) (return sum))) 5))))
+    (check (eql 13 (catch 'found
+                     (%scan (lambda (sum) (when (> sum 12) (throw 'found sum))) 5))))
+    (check (eq ':stopped (handler-case (%scan (lambda (sum) (when (> sum 12) (error "Stop."))) 5)
+                           (error () ':stopped))))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect

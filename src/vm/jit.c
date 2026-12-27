@@ -227,7 +227,7 @@ static int entry_parameters(struct thread *th, value *tp, unsigned index, const 
     if (count > params->positional) {
         size_t extra = count - params->positional;
 
-        if (params->rest && extra * 2 * WORD_BYTES > th->conses.limit - th->conses.ptr) {
+        if (params->rest && !alloc_room(th, &th->conses, extra * 2 * WORD_BYTES)) {
             return 0;
         }
         if (d[4] != vm.nil) {
@@ -2232,6 +2232,44 @@ static int emit_unbind(struct builder *b, unsigned count)
 #endif
 }
 
+static int SLJIT_FUNC cons_room(struct thread *th)
+{
+    return alloc_room(th, &th->conses, 2 * WORD_BYTES);
+}
+
+static int SLJIT_FUNC small_room(struct thread *th, size_t bytes)
+{
+    return alloc_room(th, &th->small, bytes);
+}
+
+/* Take bytes for a cons or a small object, and leave their address in A.
+ * If that needs a collection, leave the whole instruction to the
+ * interpreter, before anything has been written. */
+static void emit_allocate(struct builder *b, int cons, size_t bytes)
+{
+    struct sljit_compiler *c = b->c;
+    sljit_sw ptr = cons ? offsetof(struct thread, conses.ptr) : offsetof(struct thread, small.ptr);
+    sljit_sw limit = cons ? offsetof(struct thread, conses.limit)
+                          : offsetof(struct thread, small.limit);
+    struct sljit_label *again = sljit_emit_label(c);
+    struct sljit_jump *room;
+
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, SLJIT_MEM1(TH), ptr);
+    sljit_emit_op2(c, SLJIT_SUB, B, 0, SLJIT_MEM1(TH), limit, A, 0);
+    room = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, SLJIT_IMM, (sljit_sw)bytes);
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    if (cons) {
+        CALL(c, SLJIT_ARGS1(32, P), cons_room);
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_IMM, (sljit_sw)bytes);
+        CALL(c, SLJIT_ARGS2(32, P, W), small_room);
+    }
+    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+    jump_to(c, again);
+    sljit_set_label(room, sljit_emit_label(c));
+    sljit_emit_op2(c, SLJIT_ADD, SLJIT_MEM1(TH), ptr, A, 0, SLJIT_IMM, (sljit_sw)bytes);
+}
+
 static int emit_make_closure(struct builder *b, const unsigned *p, const value *k)
 {
     struct sljit_compiler *c = b->c;
@@ -2242,10 +2280,7 @@ static int emit_make_closure(struct builder *b, const unsigned *p, const value *
     if (bytes >= MISER_LARGE_OBJECT_BYTES) {
         return 0;
     }
-    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(small.ptr));
-    sljit_emit_op2(c, SLJIT_SUB, B, 0, FIELD(small.limit), A, 0);
-    guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM, (sljit_sw)bytes));
-    sljit_emit_op2(c, SLJIT_ADD, FIELD(small.ptr), A, 0, SLJIT_IMM, (sljit_sw)bytes);
+    emit_allocate(b, 0, bytes);
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLJIT_IMM,
                    to_signed(make_header(MISER_WIDETAG_CLOSURE, 0, count)));
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), MISER_CLOSURE_TEMPLATE * WORD_BYTES,
@@ -2419,12 +2454,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         sljit_emit_op2(c, SLJIT_SHL, ACC, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
         break;
     case MISER_OP_MAKE_CELL:
-        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(small.ptr));
-        sljit_emit_op2(c, SLJIT_SUB, B, 0, FIELD(small.limit), A, 0);
-        guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM,
-                               MISER_VALUE_CELL_FIXED_WORDS * WORD_BYTES));
-        sljit_emit_op2(c, SLJIT_ADD, FIELD(small.ptr), A, 0, SLJIT_IMM,
-                       MISER_VALUE_CELL_FIXED_WORDS * WORD_BYTES);
+        emit_allocate(b, 0, MISER_VALUE_CELL_FIXED_WORDS * WORD_BYTES);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLJIT_IMM,
                        to_signed(make_header(MISER_WIDETAG_VALUE_CELL, 0, 0)));
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), MISER_VALUE_CELL_VALUE * WORD_BYTES, ACC, 0);
@@ -2452,12 +2482,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         emit_slot_store(c, A);
         break;
     case MISER_OP_CONS:
-        /* Only the bump path of make_cons. A refill must see the
-         * original operands, before either word has been written. */
-        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(conses.ptr));
-        sljit_emit_op2(c, SLJIT_SUB, B, 0, FIELD(conses.limit), A, 0);
-        guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM, 2 * WORD_BYTES));
-        sljit_emit_op2(c, SLJIT_ADD, FIELD(conses.ptr), A, 0, SLJIT_IMM, 2 * WORD_BYTES);
+        emit_allocate(b, 1, 2 * WORD_BYTES);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLOT(p[0]));
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), WORD_BYTES, ACC, 0);
         emit_release_fence(c);
@@ -3399,7 +3424,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
                 /* Re-execute the jump, including any store, in the
                  * interpreter to poll at exactly the usual PC. */
                 guard(&b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, FIELD(pending), SLJIT_IMM, 0));
-                complete |= loop && target == 0;
+                complete |= !loop || target == 0;
             }
             if (op == MISER_OP_STORE_JUMP) {
                 set_reg_tag(&b, p[0], b.acc_tag);
