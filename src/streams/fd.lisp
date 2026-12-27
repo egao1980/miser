@@ -16,6 +16,7 @@
    #:fd-external-format
    #:fd-interactive-p
    #:fd-read-char
+   #:fd-read-characters
    #:fd-buffered-line
    #:fd-read-run
    #:fd-read-char-no-hang
@@ -560,6 +561,49 @@ one, and add it to BUILDER."
         (builder-add-bytes builder (%file-buffer stream) start end)
         (setf (%file-start stream) end
               (%file-last stream) 0)))))
+
+(defun %scan-characters (codec crlf buffer start fill count)
+  "Return the index after the encodings of at most COUNT characters in BUFFER
+from START to FILL, up to the first that needs more than decoding, their
+number, and the size of the last."
+  (let ((i start) (n 0) (size 0))
+    (loop
+      (when (or (= i fill) (= n count))
+        (return))
+      (let ((byte (%byte-ref buffer i)))
+        (cond ((< byte #x80)
+               (when (and crlf (= byte 13))
+                 (return))
+               (setq size 1))
+              ((eq codec ':utf-8)
+               (multiple-value-bind (code length) (decode-code codec buffer i fill nil)
+                 (unless (and code (>= code 0))
+                   (return))
+                 (setq size length)))
+              (t (return)))
+        (setq i (+ i size)
+              n (+ n 1))))
+    (values i n size)))
+
+(defun fd-read-characters (stream string start end)
+  "Copy characters from the buffer of the file STREAM into elements START to END
+of the simple STRING, up to the first that needs more than decoding, and return
+the index after the last one copied."
+  (%with-input-lock (stream)
+    (%begin-input stream)
+    (let ((codec (%file-codec stream))
+          (buffer (%file-buffer stream))
+          (first (%file-start stream)))
+      (cond ((or (%file-pending stream) (not (%ascii-codec-p codec))) start)
+            (t (multiple-value-bind (next count size)
+                   (%scan-characters codec (eq (%file-newline stream) ':crlf) buffer first
+                                     (%file-fill stream) (- end start))
+                 (when (> count 0)
+                   (%primitive 'replace-vector string start
+                               (%primitive 'string-from-bytes buffer first next) 0 count)
+                   (setf (%file-start stream) next
+                         (%file-last stream) size))
+                 (+ start count)))))))
 
 (defun fd-read-char (stream)
   "Return the next character of the file STREAM, or NIL at end of file."
