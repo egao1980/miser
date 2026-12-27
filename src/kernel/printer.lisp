@@ -445,10 +445,11 @@ letters inverted if they all have the same case, and else as it is."
                              stream)))))))
 
 (defun %output-symbol (symbol stream)
-  (let ((name (symbol-name symbol))
-        (package (symbol-package symbol)))
+  (let* ((name (symbol-name symbol))
+         (package (symbol-package symbol))
+         (package-name (and package (package-name package))))
     (when *print-escape*
-      (cond ((null package)
+      (cond ((null package-name)
              (when *print-gensym*
                (write-string "#:" stream)))
             ((eq package (load-time-value (find-package "KEYWORD") t))
@@ -456,20 +457,20 @@ letters inverted if they all have the same case, and else as it is."
             ((multiple-value-bind (found status) (find-symbol name *package*)
                (and status (eq found symbol)))
              nil)
-            (t (%output-name (%package-prefix package) stream)
+            (t (%output-name (%package-prefix package package-name) stream)
                (write-string (cond ((eq (nth-value 1 (find-symbol name package)) ':external) ":")
                                    (t "::"))
                              stream))))
     (%output-name name stream)))
 
-(defun %package-prefix (package)
+(defun %package-prefix (package default-name)
   "Return a name by which the reader finds PACKAGE from *PACKAGE*: its name or a
 nickname, unless a local nickname of *PACKAGE* hides it, or else a local
 nickname of *PACKAGE* for it."
-  (or (find-if (lambda (name) (eq (find-package name) package))
-               (cons (package-name package) (package-nicknames package)))
+  (or (find-if (lambda (name) (and name (eq (find-package name) package)))
+               (cons default-name (package-nicknames package)))
       (car (rassoc package (package-local-nicknames *package*)))
-      (package-name package)))
+      default-name))
 
 ;;;; Compound objects
 

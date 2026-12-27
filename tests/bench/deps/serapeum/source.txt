@@ -1,2 +1,2 @@
-https://github.com/ruricolist/serapeum.git c13e29f9ec99f0d71a4dc4c3632ae7816c5176b7
+https://github.com/ruricolist/serapeum.git e0ea9db336c23750bf90d8e755a19ad97865a74f
 alexandria bordeaux-threads global-vars introspect-environment parse-declarations parse-number split-sequence string-case trivia trivial-cltl2 trivial-file-size trivial-garbage trivial-macroexpand-all

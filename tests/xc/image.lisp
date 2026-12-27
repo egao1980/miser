@@ -341,9 +341,17 @@ info record in the cold section."
       (%fail "~A does not start with ENTRY or ENTRY-EXACT" where))
     (dolist (instruction instructions)
       (setf (gethash (first instruction) offsets) t))
-    (dolist (instruction instructions)
-      (%check-instruction instruction where frame-size
-                          (%header-field (svref objects index) ':info) offsets))))
+    (loop :for (instruction . tail) :on instructions
+          :do (%check-instruction instruction where frame-size
+                                  (%header-field (svref objects index) ':info) offsets)
+              (when (eq (second instruction) ':switch)
+                (let ((op (second (first tail)))
+                      (count (fourth instruction)))
+                  (unless (and (plusp count) (member op '(:jump :jump-w))
+                               (nthcdr count tail)
+                               (loop :for entry :in tail :repeat count
+                                     :always (eq (second entry) op)))
+                    (%fail "~A: invalid jump table at ~D" where (first instruction))))))))
 
 (defun %check-cards (world)
   (let ((card-words (floor (genesis:layout-constant ':card-bytes) 8))

@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/clos/structures
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
   (:import-from #:miser-internal/kernel/objects #:allocate-structure)
-  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%set-object-source)
+  (:import-from #:miser-internal/types/classes #:non-structure-layout-p)
+  (:import-from #:miser-internal/kernel/primitives #:%set-object-source)
   (:import-from #:miser-internal/kernel/hash-tables #:object-definition-source)
   (:local-nicknames (#:st #:miser-internal/kernel/defstruct) (#:classes #:miser-internal/clos/classes)
                     (#:mop #:miser-mop))
@@ -18,31 +19,34 @@
 
 (defun %layout-class (layout)
   (or (st:layout-class layout)
-      (setf (st:layout-class layout)
-            (let* ((name (st:layout-name layout))
-                   (current-p (eq layout (st:find-layout name)))
-                   (class (and current-p (gethash name *classes*))))
-              (cond ((not current-p) (%realize-layout layout nil nil))
-                    ((null class) (%realize-layout layout nil t))
-                    ;; Built-in system classes backed by internal DEFSTRUCT layouts
-                    ;; (such as READTABLE, PACKAGE, HASH-TABLE, PATHNAME,
-                    ;; RANDOM-STATE, RESTART, and STREAM) keep their registered
-                    ;; BUILT-IN-CLASS.
-                    ((and (eq (class-of class) (find-class 'built-in-class))
-                          (eq (c-name class) name))
-                     class)
-                    ;; A structure redefined with a new layout has the same
-                    ;; class, made again from that layout, if NAME is its proper name.
-                    ((and (eq (class-of class) (find-class 'structure-class))
-                          (eq (c-name class) name))
-                     (cond ((%realizes-p class layout) class)
-                           (t (%realize-layout layout class t))))
-                    ;; The kernel's structures, such as packages and hash tables, are
-                    ;; instances of the built-in classes of their names.
-                    ((and (eq (class-of class) (find-class 'built-in-class))
-                          (eq (c-name class) name))
-                     class)
-                    (t (%realize-layout layout nil nil)))))))
+      (with-clos-lock
+        (or (st:layout-class layout)
+            (let ((resolved
+                    (let* ((name (st:layout-name layout))
+                           (current-p (eq layout (st:find-layout name)))
+                           (class (and current-p (lookup-class name))))
+                      (cond ((not current-p) (%realize-layout layout nil nil))
+                            ((null class) (%realize-layout layout nil t))
+                            ;; Built-in system classes backed by internal DEFSTRUCT layouts
+                            ;; (such as READTABLE, PACKAGE, HASH-TABLE, PATHNAME,
+                            ;; RANDOM-STATE, RESTART, and STREAM) keep their registered
+                            ;; BUILT-IN-CLASS.
+                            ((and (eq (class-of class) (find-class 'built-in-class))
+                                  (eq (c-name class) name))
+                             class)
+                            ;; A structure redefined with a new layout has the same
+                            ;; class, made again from that layout, if NAME is its proper name.
+                            ((and (eq (class-of class) (find-class 'structure-class))
+                                  (eq (c-name class) name))
+                             (cond ((%realizes-p class layout) class)
+                                   (t (%realize-layout layout class t))))
+                            ;; The kernel's structures, such as packages and hash tables, are
+                            ;; instances of the built-in classes of their names.
+                            ((and (eq (class-of class) (find-class 'built-in-class))
+                                  (eq (c-name class) name))
+                             class)
+                            (t (%realize-layout layout nil nil))))))
+              (setf (st:layout-class layout) resolved))))))
 
 (defun %realizes-p (class layout)
   "True if the structure class CLASS has the parent and the slots of LAYOUT."
@@ -65,12 +69,19 @@
                        (dolist (super (c-supers class))
                          (mop:remove-direct-subclass super class))
                        class)
-                      (t (classes:empty-class name (find-class 'structure-class)))))
+                      ;; The classes of streams are no subclasses of
+                      ;; STRUCTURE-OBJECT, so they are built-in like STREAM.
+                      (t (classes:empty-class
+                          name (find-class (if (non-structure-layout-p layout)
+                                               'built-in-class
+                                               'structure-class))))))
          (parent-layout (st:layout-parent layout))
          (parent (%layout-class parent-layout))
          (inherited (st:layout-length parent-layout))
          (descriptions (st:layout-slots layout))
          (direct nil))
+    (when (eq (class-of class) (find-class 'built-in-class))
+      (setq descriptions '()))
     (dolist (d descriptions)
       (when (>= (st:slot-description-index d) inherited)
         (push (classes:new-slot class (%slot-args d) t) direct)))
@@ -85,7 +96,7 @@
       (cond ((consp source) (%set-object-source class (car source) (cdr source)))
             (t (%set-object-source class nil nil))))
     (when register
-      (setf (gethash name *classes*) class))
+      (set-lookup-class name class))
     class))
 
 (defun structure-class-for (name object)
@@ -94,7 +105,6 @@ Record the class's wrapper in OBJECT's layout, where CLASS-OF finds it next time
   (let* ((layout (if object (st:layout-of object) (st:find-layout name)))
          (class (and layout (%layout-class layout))))
     (when (and class object)
-      (%primitive 'memory-barrier)
       (setf (st:layout-wrapper layout) (c-wrapper class)))
     class))
 
@@ -113,18 +123,19 @@ Record the class's wrapper in OBJECT's layout, where CLASS-OF finds it next time
 (defun %refresh-structure-class (name layout source-file source-position)
   "Update any currently active proper structure class for NAME after DEFSTRUCT
 runs, leaving aliased or detached structure classes untouched."
-  (let ((class (gethash name *classes*))
-        (struct-meta (find-class 'structure-class nil)))
-    (cond ((and class struct-meta
-                (eq (class-of class) struct-meta)
-                (eq (c-name class) name))
-           (unless (eq (st:layout-class layout) class)
-             (%realize-layout layout class t)
-             (setf (st:layout-class layout) class))
-           (%set-object-source class source-file source-position))
-          ((and (st:layout-class layout)
-                (not (eq (st:layout-class layout) class)))
-           (setf (st:layout-class layout) nil
-                 (st:layout-wrapper layout) nil)))))
+  (with-clos-lock
+    (let ((class (lookup-class name))
+          (struct-meta (find-class 'structure-class nil)))
+      (cond ((and class struct-meta
+                  (eq (class-of class) struct-meta)
+                  (eq (c-name class) name))
+             (unless (eq (st:layout-class layout) class)
+               (%realize-layout layout class t)
+               (setf (st:layout-class layout) class))
+             (%set-object-source class source-file source-position))
+            ((and (st:layout-class layout)
+                  (not (eq (st:layout-class layout) class)))
+             (setf (st:layout-class layout) nil
+                   (st:layout-wrapper layout) nil))))))
 
 (setq st:*structure-class-redefined-hook* '%refresh-structure-class)

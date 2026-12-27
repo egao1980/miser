@@ -13,6 +13,7 @@
    #:null-lexical-environment-p
    #:inline-status
    #:policy
+   #:policy-environment
    #:macro-binding
    #:make-macro-binding
    #:macro-binding-p
@@ -133,6 +134,11 @@ Pass NIL for BINDING for the global function, even where a local one shadows it.
                    (assoc quality (prim:%global-policy)))))
     (cond (entry (cdr entry))
           (t 1))))
+
+(defun policy-environment (environment)
+  "Keep the caller's optimization policy, but none of its lexical bindings."
+  (when (and environment (environment-policy environment))
+    (%make-environment :policy (environment-policy environment))))
 
 (defun %debug-quality (environment)
   (policy (and (environment-p environment) environment) 'debug))

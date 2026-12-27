@@ -219,7 +219,8 @@ a list of the dimensions."
   (set-header (%allocate ':array-header (length dimensions))
               data fill-pointer displacement dimensions))
 
-(declaim (inline header-data header-displacement header-dimension))
+(declaim (inline header-data header-fill-pointer (setf header-fill-pointer)
+                 header-displacement header-dimension))
 
 (defun header-data (header)
   "Return the data vector of HEADER, or the array it is displaced to."
@@ -265,6 +266,7 @@ ARRAY's first element. The data vector is NIL if the element type is NIL."
 (defun bit-array-p (object)
   (and (arrayp object) (eql (array-data-code object) +widetag-bit-vector+)))
 
+(declaim (inline vector-length))
 (defun vector-length (vector)
   "Return the number of active elements of VECTOR: its fill pointer or its length."
   (cond ((header-p vector) (or (header-fill-pointer vector) (header-dimension vector 0)))

@@ -145,6 +145,8 @@ def chart(data, versions, system, revision, runs):
             return label
         # CCL prefixes "Version"; SBCL and CLISP may append build details.
         version = versions[host].removeprefix("Version ").split()[0].removesuffix(".debian")
+        if host == "sbcl":
+            version = version.split(".HEAD")[0]
         return f"{label} {version}"
 
     sampling = "One sample per available pair" if runs == 1 else f"Medians of {runs} samples"

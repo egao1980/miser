@@ -78,7 +78,8 @@ src/kernel/packages.lisp defines, access."))
 
 (defun get (symbol indicator &optional default)
   "Return the value of the property INDICATOR of SYMBOL, or DEFAULT."
-  (getf (symbol-plist symbol) indicator default))
+  (check-type symbol symbol)
+  (getf (%object-ref symbol ':symbol ':plist) indicator default))
 
 (defun remprop (symbol indicator)
   "Remove the property INDICATOR of SYMBOL, and return true if it was there."

@@ -8,7 +8,7 @@
   (:documentation
    "Tests of the on-demand MISER-FFI module: REQUIRE loading, package lock and
 public documentation, runtime features, scalar/C/struct/array types, foreign
-pointers and printing, raw memory access, vector pinning, shared libraries,
+pointers and printing, raw memory access, vector data pointers, shared libraries,
 foreign/variadic/struct-by-value calls, per-thread last error capture,
 callbacks, and world-save invalidation."))
 
@@ -140,7 +140,7 @@ callbacks, and world-save invalidation."))
                   (eq (miser-ffi:foreign-value-error-type c) ':pointer))))))
 "))
 
-(deftest ffi-memory-and-pinning
+(deftest ffi-foreign-memory
   (require "miser-ffi")
   (%eval-in-package "
 (let ((mem (miser-ffi:foreign-alloc 32)))
@@ -175,6 +175,30 @@ callbacks, and world-save invalidation."))
                   (storage-condition () t))))
     (miser-ffi:foreign-free mem)))
 (check (null (miser-ffi:foreign-free (miser-ffi:null-pointer))))
+"))
+
+(deftest ffi-vector-data-pointers
+  (require "miser-ffi")
+  (%eval-in-package "
+(let* ((words (make-array 2 :element-type '(unsigned-byte 16)))
+       (ptr (miser-ffi:vector-data-pointer words)))
+  (setf (miser-ffi:foreign-ref ptr ':uint16 2) #xABCD)
+  (ext:gc :full t)
+  (check (miser-ffi:pointer-eq ptr (miser-ffi:vector-data-pointer words)))
+  (check (= (aref words 1) #xABCD)))
+(let* ((bits (make-array 8 :element-type 'bit))
+       (weak (ext:make-weak-pointer bits)))
+  (miser-ffi:with-vector-data-pointer (ptr bits)
+    (setq bits nil)
+    (ext:gc :full t)
+    (let ((live (ext:weak-pointer-value weak)))
+      (check (and live (miser-ffi:pointer-eq ptr (miser-ffi:vector-data-pointer live)))))))
+(dolist (bad (list \"hello\" #(1 2) (make-array 0 :element-type nil)
+                   (make-array 2 :element-type '(unsigned-byte 8) :adjustable t)))
+  (check (handler-case (progn (miser-ffi:vector-data-pointer bad) nil)
+           (type-error (c)
+             (and (eq bad (type-error-datum c))
+                  (not (typep bad (type-error-expected-type c))))))))
 (let ((bytes (make-array 4 :element-type '(unsigned-byte 8) :initial-contents '(10 20 30 40))))
   (miser-ffi:with-vector-data-pointer (ptr bytes)
     (check (= (miser-ffi:foreign-ref ptr ':uint8 0) 10))
@@ -186,6 +210,34 @@ callbacks, and world-save invalidation."))
     (check (= (miser-ffi:foreign-ref ptr ':uint8 0) (char-code #\\h)))
     (check (= (miser-ffi:foreign-ref ptr ':uint8 4) (char-code #\\o)))
     (check (= (miser-ffi:foreign-ref ptr ':uint8 5) 0))))
+"))
+
+(deftest ffi-memory-functions
+  (require "miser-ffi")
+  (%eval-in-package "
+(let ((bytes (make-array 8 :element-type '(unsigned-byte 8)
+                           :initial-contents '(0 1 2 3 4 5 6 7)))
+      (sig-copy (miser-ffi:make-foreign-signature ':pointer '(:pointer :pointer :size-t)))
+      (sig-set (miser-ffi:make-foreign-signature ':pointer '(:pointer :int :size-t))))
+  (miser-ffi:with-vector-data-pointer (p bytes)
+    (let ((q (miser-ffi:inc-pointer p 1)))
+      (miser-ffi:foreign-call (miser-ffi:foreign-symbol-pointer \"memmove\") sig-copy q p 3)
+      (miser-ffi:foreign-call (miser-ffi:foreign-symbol-pointer \"memcpy\") sig-copy
+                              (miser-ffi:inc-pointer p 4) q 3)
+      (miser-ffi:foreign-call (miser-ffi:foreign-symbol-pointer \"memset\") sig-set q 255 3)
+      (when (and (member ':wasm64 *features*) (not (member ':miser-ffi-full *features*)))
+        ;; Neither unsupported signature may reach the callee and overwrite byte zero.
+        (flet ((rejected-p (name result types arg)
+                 (let ((fn (miser-ffi:foreign-symbol-pointer name))
+                       (sig (miser-ffi:make-foreign-signature result types)))
+                   (handler-case (progn (miser-ffi:foreign-call fn sig p arg 1) nil)
+                     (miser-ffi:unsupported-foreign-type (c)
+                       (eq sig (miser-ffi:unsupported-foreign-type-datum c)))))))
+          (check (rejected-p \"memmove\" ':int16 '(:pointer :pointer :size-t) q))
+          (check (rejected-p \"memset\" ':pointer '(:pointer :uint32 :size-t) 65))))))
+  (check (equalp bytes #(0 255 255 255 0 1 2 7))))
+(let ((name (concatenate 'string \"memcpy\" (string (code-char 0)))))
+  (check (null (miser-ffi:foreign-symbol-pointer name))))
 "))
 
 (deftest ffi-libraries-and-calls
@@ -250,6 +302,7 @@ callbacks, and world-save invalidation."))
                              (unwind-protect
                                   (let ((fn-set (miser-ffi:foreign-symbol-pointer \"SetLastError\" :library k32))
                                         (sig-set (miser-ffi:make-foreign-signature ':void '(:uint32))))
+                                    (check (null (miser-ffi:foreign-symbol-pointer \"memcpy\" :library k32)))
                                     (setf (miser-ffi:foreign-last-error) 0)
                                     (miser-ffi:foreign-call fn-set sig-set 12345)
                                     (check (= (miser-ffi:foreign-last-error) 12345)))

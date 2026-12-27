@@ -2,6 +2,7 @@
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/streams/streams #:reset-standard-streams #:flush-standard-streams)
   (:import-from #:miser-internal/streams/fd #:file-stream-p #:file-stream-fd)
+  (:import-from #:miser-internal/kernel/hash-tables #:refresh-relocation-epoch)
   (:import-from #:miser-sys #:parse-native-namestring #:native-namestring)
   (:import-from #:miser-ext #:simple-file-error)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
@@ -439,6 +440,7 @@ capabilities :MISER-FFI-LIBRARIES, :MISER-FFI-FULL and :MISER-JIT of the running
   "Set the state that depends on the platform and the process, as when Miser
 starts, and call the functions of *SYSTEM-INIT-FUNCTIONS* and then those of
 *INIT-HOOKS*."
+  (refresh-relocation-epoch)
   (reset-standard-streams)
   (let* ((caps (svref (%primitive 'ffi-info) 0))
          (features (%platform-features caps)))

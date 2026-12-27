@@ -402,12 +402,13 @@ uint64_t os_fd_generation(long fd)
     return slot ? (uint64_t)atomic_load_explicit(slot, memory_order_acquire) + 1u : 1u;
 }
 
+/* The kind of fd, or -1 if fd is not open. */
 static int probe_fd_kind(long fd)
 {
     struct stat st;
 
     if (fstat((int)fd, &st) != 0) {
-        return OS_FD_OTHER;
+        return -1;
     }
     if (S_ISSOCK(st.st_mode)) {
         return OS_FD_SOCKET;
@@ -429,15 +430,21 @@ int os_fd_kind(long fd)
         if (cached != FD_CACHE_UNKNOWN) {
             return (int)(cached - 1);
         }
-        {
-            int kind = probe_fd_kind(fd);
+    }
+    {
+        int kind = probe_fd_kind(fd);
 
+        /* A descriptor that is not open has no kind to remember: whatever
+         * opens that number next, the VM or foreign code, decides it. */
+        if (kind < 0) {
+            return OS_FD_OTHER;
+        }
+        if (fd < FD_KIND_CACHE_SIZE) {
             atomic_store_explicit(&fd_kind_cache[fd], (unsigned char)(kind + 1),
                                   memory_order_relaxed);
-            return kind;
         }
+        return kind;
     }
-    return probe_fd_kind(fd);
 }
 
 long os_timeout_error(void)
@@ -595,12 +602,35 @@ static long make_null(int fd)
     return code;
 }
 
-long os_native_handle(long fd)
+/* Retire fd, which is about to be closed or handed on: advance its
+ * generation and forget its kind, so that a read in progress stops and a
+ * descriptor that later gets the same number is not taken for this one.
+ * The caller holds fd's read lock. */
+static void retire_fd(long fd)
 {
-    if (fd < 0) {
-        return -EBADF;
+    bump_fd_generation(fd);
+    note_fd_kind(fd, FD_CACHE_UNKNOWN);
+}
+
+long os_socket_descriptor(long fd, uintptr_t *native)
+{
+    if (os_fd_kind(fd) != OS_FD_SOCKET) {
+        return -ENOTSOCK;
     }
-    return fcntl((int)fd, F_GETFD) < 0 ? fail() : fd;
+    *native = (uintptr_t)fd;
+    return 0;
+}
+
+long os_socket_detach(long fd, uintptr_t native)
+{
+    if (fd < 0 || (uintptr_t)fd != native || os_fd_kind(fd) != OS_FD_SOCKET) {
+        return -ENOTSOCK;
+    }
+    pthread_once(&fd_read_locks_once, init_fd_read_locks);
+    pthread_mutex_lock(&fd_read_locks[(unsigned)fd & 63u]);
+    retire_fd(fd);
+    pthread_mutex_unlock(&fd_read_locks[(unsigned)fd & 63u]);
+    return 0;
 }
 
 long os_close(long fd)
@@ -612,8 +642,7 @@ long os_close(long fd)
     }
     pthread_once(&fd_read_locks_once, init_fd_read_locks);
     pthread_mutex_lock(&fd_read_locks[(unsigned)fd & 63u]);
-    bump_fd_generation(fd);
-    note_fd_kind(fd, FD_CACHE_UNKNOWN);
+    retire_fd(fd);
     /* Descriptors 0 to 2 stay open, on the null device, so that a file
      * opened later is not taken for standard input or output. */
     if (fd <= 2) {

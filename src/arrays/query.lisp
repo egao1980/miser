@@ -83,19 +83,15 @@ ARRAY-DISPLACEMENT."))
   (%check-array array)
   (and (header-p array) (header-fill-pointer array) t))
 
-(defun %check-fill-pointer (vector)
-  (unless (and (header-p vector) (header-fill-pointer vector))
-    (error 'type-error :datum vector
-                       :expected-type '(and vector (satisfies array-has-fill-pointer-p)))))
-
 (defun fill-pointer (vector)
   "Return the fill pointer of VECTOR."
-  (%check-fill-pointer vector)
-  (header-fill-pointer vector))
+  (or (and (header-p vector) (header-fill-pointer vector))
+      (error 'type-error :datum vector
+                         :expected-type '(and vector (satisfies array-has-fill-pointer-p)))))
 
 (defun (setf fill-pointer) (new-fill-pointer vector)
   "Set the fill pointer of VECTOR to NEW-FILL-POINTER."
-  (%check-fill-pointer vector)
+  (fill-pointer vector)
   (let ((dimension (header-dimension vector 0)))
     (unless (and (integerp new-fill-pointer) (<= 0 new-fill-pointer dimension))
       (error 'type-error :datum new-fill-pointer :expected-type `(integer 0 ,dimension)))

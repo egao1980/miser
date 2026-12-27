@@ -1,1 +1,1 @@
-https://github.com/trivial-features/trivial-features.git 828246a1c1efdcad94c1ba2f2a210bb9cb4cde3e
+https://github.com/trivial-features/trivial-features.git a0cac2580de8e4a129485ccf08276a996958fdc0

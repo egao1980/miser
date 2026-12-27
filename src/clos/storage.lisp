@@ -1,11 +1,14 @@
 (defpackage #:miser-internal/clos/storage
   (:use #:cl #:miser-internal/kernel/widetags)
+  (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives) (#:st #:miser-internal/kernel/defstruct)
                     (#:mop #:miser-mop))
-  (:export #:instance-kind #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:fixnum-wrapper
+  (:export #:instance-kind #:instance-slots #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:fixnum-wrapper
            #:*built-in-wrappers* #:note-built-in-wrapper #:forget-built-in-wrappers #:allocate-slots
+           #:copy-slot-template #:constant-initfunction-value
            #:storage-class-name #:replace-wrapper #:replace-slots #:callable-function #:copy-callable-function
-           #:*constructor-generics* #:*constructor-epoch* #:constructor-bindings-p)
+           #:*constructor-generics* #:*constructor-epoch* #:next-constructor-epoch
+           #:*constructor-cache-flusher* #:constructor-bindings-p)
   (:documentation "The CLOS boundary with the VM. No dispatch or class lookup here."))
 
 (in-package #:miser-internal/clos/storage)
@@ -23,7 +26,7 @@
     ((:funcallable) t)
     (otherwise (error 'type-error :datum instance :expected-type 'standard-object))))
 
-(defvar *built-in-wrappers* (make-array 256 :initial-element nil)
+(defglobal *built-in-wrappers* (make-array 256 :initial-element nil)
   "The wrappers of the classes of objects without one of their own, by type code,
 with NIL under 0, since its type code is that of symbols.")
 
@@ -49,7 +52,6 @@ instance's own, or one CLOS keeps in a structure's layout or for a type code."
   "Record WRAPPER for the objects whose type code is that of OBJECT, a built-in object."
   (let ((code (prim:%type-code object)))
     (unless (eql code +widetag-array-header+)
-      (prim:%primitive 'memory-barrier)
       (setf (svref *built-in-wrappers* (if object code 0)) wrapper))))
 
 (defun forget-built-in-wrappers ()
@@ -65,9 +67,17 @@ records again as it needs them."
 
 (defun replace-wrapper (instance value)
   "Replace the native wrapper pointer of INSTANCE."
-  (prim:%primitive 'memory-barrier)
   (cond ((%callable-storage-p instance) (prim:%object-set instance ':funcallable-instance ':wrapper value))
         (t (prim:%object-set instance ':standard-instance ':wrapper value))))
+
+;;; Inline only where a caller declares it so: hot slot and metaobject reads.
+(declaim (inline instance-slots))
+(defun instance-slots (instance)
+  "Read the slot vector of INSTANCE, a known standard or funcallable instance."
+  (if (functionp instance)
+      (prim:%object-ref instance ':funcallable-instance ':slots)
+      (prim:%object-ref instance ':standard-instance ':slots)))
+(declaim (notinline instance-slots))
 
 ;;; Inline only where a caller declares it so: cached slot accesses.
 (declaim (inline raw-slots))
@@ -84,10 +94,21 @@ records again as it needs them."
   (cond ((%callable-storage-p instance) (prim:%object-set instance ':funcallable-instance ':slots value))
         (t (prim:%object-set instance ':standard-instance ':slots value))))
 
-(declaim (inline allocate-slots raw-instance))
+(declaim (inline allocate-slots copy-slot-template raw-instance))
 (defun allocate-slots (size unbound)
   "Allocate a simple vector of SIZE slots, each holding UNBOUND."
   (prim:%primitive 'fill-vector (prim:%allocate-vector ':simple-vector size) unbound 0 size))
+
+(defun copy-slot-template (template)
+  "Allocate a slot vector from TEMPLATE, a length for all-NIL slots or a simple vector."
+  (cond ((prim:%typep template ':fixnum) (prim:%allocate-vector ':simple-vector template))
+        (t (let* ((size (prim:%header-info template))
+                  (slots (prim:%allocate-vector ':simple-vector size)))
+             (cond ((< size 16)
+                    (dotimes (i size slots)
+                      (let ((value (svref template i)))
+                        (when value (setf (svref slots i) value)))))
+                   (t (prim:%primitive 'replace-vector slots 0 template 0 size)))))))
 
 (defun raw-instance (wrapper slots callable)
   "Allocate a native instance with WRAPPER and SLOTS, optionally funcallable."
@@ -102,18 +123,76 @@ records again as it needs them."
            (prim:%object-set object ':standard-instance ':slots slots)
            object))))
 
-(declaim (notinline allocate-slots raw-instance))
+(declaim (notinline allocate-slots copy-slot-template raw-instance))
+
+(defun constant-initfunction-value (function)
+  "If FUNCTION is a compiled zero-argument function that returns a constant
+without side effects, return that value and T; otherwise return NIL and NIL."
+  (let* ((code (prim:%type-code function))
+         (closurep (= code +widetag-closure+))
+         (template (cond ((= code +widetag-template+) function)
+                         (closurep (prim:%object-ref function ':closure ':template))
+                         (t (return-from constant-initfunction-value (values nil nil)))))
+         (length (prim:%byte-length template)))
+    (when (and (>= length 4)
+               (= (prim:%byte-ref template (1- length))
+                  #.(miser-internal/compiler/target:opcode-encoding ':return))
+               (let ((entry (prim:%byte-ref template 0))
+                     (arg (prim:%byte-ref template 1)))
+                 (or (and (= entry #.(miser-internal/compiler/target:opcode-encoding ':entry-exact))
+                          (zerop arg))
+                     (and (= entry #.(miser-internal/compiler/target:opcode-encoding ':entry))
+                          (< arg (prim:%header-info template))
+                          (zerop (svref (prim:%object-ref-x template (+ 6 arg)) 0))))))
+      (case (prim:%byte-ref template 2)
+        ((#.(miser-internal/compiler/target:opcode-encoding ':lda-nil))
+         (when (= length 4) (return-from constant-initfunction-value (values nil t))))
+        ((#.(miser-internal/compiler/target:opcode-encoding ':lda-t))
+         (when (= length 4) (return-from constant-initfunction-value (values t t))))
+        ((#.(miser-internal/compiler/target:opcode-encoding ':lda-fixnum))
+         (when (= length 5)
+           (let ((byte (prim:%byte-ref template 3)))
+             (return-from constant-initfunction-value
+               (values (if (< byte 128) byte (- byte 256)) t)))))
+        ((#.(miser-internal/compiler/target:opcode-encoding ':lda-const))
+         (when (= length 5)
+           (let ((index (prim:%byte-ref template 3)))
+             (when (< index (prim:%header-info template))
+               (return-from constant-initfunction-value
+                 (values (prim:%object-ref-x template (+ 6 index)) t))))))
+        ((#.(miser-internal/compiler/target:opcode-encoding ':lda-closed))
+         (when (and closurep (= length 5))
+           (let ((index (prim:%byte-ref template 3)))
+             (when (< index (prim:%header-info function))
+               (return-from constant-initfunction-value
+                 (values (prim:%object-ref-x function (+ 2 index)) t)))))))))
+  (values nil nil))
 
 (defun %require-callable-instance (instance)
   (unless (eq (instance-kind instance) ':funcallable)
     (error 'type-error :datum instance :expected-type 'mop:funcallable-standard-object))
   instance)
 
-(defvar *constructor-generics* nil
+(defglobal *constructor-generics* nil
   "The calls a constructor can bypass, as (generic-function discriminator name . kernel-methods).")
-(defvar *constructor-epoch* 0
+(defglobal *constructor-epoch* 0
   "Changes when a class name, a class precedence list, or a constructor's
 dispatch changes. MAKE-INSTANCE and TYPEP both cache class bindings.")
+(defun next-constructor-epoch ()
+  "Atomically advance and return *CONSTRUCTOR-EPOCH*."
+  (loop
+    (let* ((old *constructor-epoch*)
+           (new (1+ old)))
+      (when (eql (prim:%primitive 'cas-symbol-value '*constructor-epoch* old new) old)
+        (return new)))))
+
+(defun next-constructor-epoch ()
+  "Atomically advance and return *CONSTRUCTOR-EPOCH*."
+  (loop
+    (let* ((old *constructor-epoch*)
+           (new (1+ old)))
+      (when (eql (prim:%primitive 'cas-symbol-value '*constructor-epoch* old new) old)
+        (return new)))))
 
 (defun constructor-bindings-p ()
   "False if a function has been replaced or wrapped, for example by TRACE."
@@ -125,13 +204,17 @@ dispatch changes. MAKE-INSTANCE and TYPEP both cache class bindings.")
   "Return the function that calls of INSTANCE invoke."
   (prim:%object-ref (%require-callable-instance instance) ':funcallable-instance ':function))
 
+(defvar *constructor-cache-flusher* nil)
+
 (defun mop:set-funcallable-instance-function (instance function)
   "Make calls to the funcallable INSTANCE invoke FUNCTION, preserving identity."
   (%require-callable-instance instance)
   (unless (functionp function)
     (error 'type-error :datum function :expected-type 'function))
   (prog1 (prim:%object-set instance ':funcallable-instance ':function function)
-    (when (assoc instance *constructor-generics*) (incf *constructor-epoch*))))
+    (when (assoc instance *constructor-generics*)
+      (next-constructor-epoch)
+      (when *constructor-cache-flusher* (funcall *constructor-cache-flusher*)))))
 
 (defun copy-callable-function (from to)
   "Copy the native call target from one funcallable instance to another."

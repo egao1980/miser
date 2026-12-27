@@ -13,7 +13,8 @@
    #:char-offset
    #:decode-char
    #:ensure-simple-string
-   #:non-simple-string-p)
+   #:non-simple-string-p
+   #:simple-string=)
   (:documentation
    "Strings (chapter 16 of the standard) other than the sequence and array
 functions. A string holds UTF-8; these functions work on its bytes where they
@@ -257,12 +258,17 @@ index in STRING-1 of the first difference, or of the end of the shorter."
                                j next-j
                                index (+ index 1))))))))))))
 
+(declaim (inline simple-string=))
+(defun simple-string= (string-1 string-2)
+  "True if the simple strings STRING-1 and STRING-2 have the same characters."
+  (let ((n (%byte-length string-1)))
+    (and (= n (%byte-length string-2))
+         (= (%primitive 'compare-bytes string-1 0 n string-2 0 n) 0))))
+
 (defun %equal-bytes-p (string-1 string-2 start-1 end-1 start-2 end-2)
   (cond ((and (simple-string-p string-1) (simple-string-p string-2)
               (eql start-1 0) (null end-1) (eql start-2 0) (null end-2))
-         (let ((n (%byte-length string-1)))
-           (and (= n (%byte-length string-2))
-                (= (%primitive 'compare-bytes string-1 0 n string-2 0 n) 0))))
+         (simple-string= string-1 string-2))
         (t (let ((string-1 (ensure-simple-string string-1))
                  (string-2 (ensure-simple-string string-2)))
              (multiple-value-bind (i end-1) (%bounds string-1 start-1 end-1)

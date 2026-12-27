@@ -56,6 +56,8 @@ is a cons of nonnegative size and position; empty fields never allocate masks.")
   "Return the complement of the bitwise union."
   (lognot (logior a b)))
 
+(declaim (inline logandc1 logandc2 logorc1 logorc2))
+
 (defun logandc1 (a b)
   "Return the intersection of complemented A and B."
   (logand (lognot a) b))

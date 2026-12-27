@@ -5,7 +5,8 @@
  * returning 0 on success, and tests.def lists them. With the argument
  * "bench", it runs the benchmark in test_vm.c instead, with "child",
  * the child process of test_os.c, and with "mapped", it checks that a
- * saved executable's image loads without copying.
+ * saved executable's image maps without copying or, on 64-bit native
+ * platforms, relocating.
  */
 
 #include <stdio.h>
@@ -90,6 +91,9 @@ int main(int argc, char **argv)
         CHECK(fd >= 0 && image_embedded(fd, &start));
         CHECK(image_load(fd, argv[2], start) == 0);
         CHECK(!vm.image.copied);
+#ifndef __EMSCRIPTEN__
+        CHECK(sizeof(void *) < 8 || vm.image.relocations == 0);
+#endif
         vm_free();
         return 0;
     }

@@ -18,6 +18,7 @@
    #:type-expander
    #:type-expand-1
    #:type-expand
+   #:known-vector-widetag
    #:cached-typep
    #:expand-typep)
   (:documentation
@@ -313,6 +314,16 @@ exclusive one moved by STEP, includes, or * if it is *, or else NIL."
   "Return a test of whether the value of the variable VAR is an integer from LOW
 to HIGH, each an integer or *. It compares fixnums inline and bignums with the
 INTEGER-COMPARE primitive, which generic comparison reaches only through a trap."
+  (when (and (eql low #x-8000000000000000) (eql high #x7fffffffffffffff))
+    (return-from %integer-test `(%typep ,var ':s64)))
+  (when (eql low 0)
+    (let ((class (case high
+                   ((#xff) ':u8)
+                   ((#xffff) ':u16)
+                   ((#xffffffff) ':u32)
+                   ((#xffffffffffffffff) ':u64))))
+      (when class
+        (return-from %integer-test `(%typep ,var ',class)))))
   (flet ((fixnum-bound-p (bound)
            (and (integerp bound) (<= most-negative-fixnum bound most-positive-fixnum))))
     (cond ((and (eq low '*) (eq high '*)) `(%typep ,var ':integer))
@@ -396,11 +407,14 @@ expansions, or NIL."
         (return nil))
       (setq type expansion))))
 
+(defun known-vector-widetag (element-type)
+  "The widetag for a known vector element type, without running any type expanders."
+  (cdr (assoc element-type *vector-widetags* :test 'equal)))
+
 (defun %vector-widetag (element-type env)
   "Return the widetag of the simple vectors of element type ELEMENT-TYPE, if
 *VECTOR-WIDETAGS* tells it, or NIL."
-  (%expand-until (lambda (type) (cdr (assoc type *vector-widetags* :test 'equal)))
-                 element-type env))
+  (%expand-until 'known-vector-widetag element-type env))
 
 (defun %type-test (var type env)
   "Return a form that tests whether the value of the variable VAR is of TYPE,

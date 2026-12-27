@@ -232,6 +232,18 @@ and the templates in it."
            "The two tests should branch directly to the same alternative: ~S" code))
   (check (member ':eql (%opcodes (%compile "(lambda (x) (if (eql x 1d0) (f) (g)))")))
          "An EQL test against a double float cannot use identity")
+  (check (not (member ':eql (%opcodes (%compile "(lambda (x) (case x ((a b #\\c 7) 1)))"))))
+         "A CASE on symbols, characters and fixnums can compare words")
+  (check (member ':eql (%opcodes (%compile "(lambda (x) (eql 12345678901234567890 x))")))
+         "Two equal bignums need not be identical")
+  (let ((ops (%opcodes (%compile "(lambda (x y)
+                                    (if (symbolp x) (eql x y) (eql y x)))"))))
+    (check (and (member ':eq ops) (member ':eql ops))
+           "Only the symbol arm can compare arbitrary operands by identity: ~S" ops))
+  (check (member ':eql (%opcodes (%compile "(lambda (x y)
+                                              (declare (type (signed-byte 64) x))
+                                              (eql x y))")))
+         "Equal signed words may be distinct bignums")
   (check (not (member ':not (%opcodes (%compile "(lambda (x y) (when (and x (not y)) (f)))"))))
          "A negated conjunct needs only a branch")
   (let ((template (%compile "(lambda () (if (and nil (f)) (g) 1))")))
@@ -247,6 +259,29 @@ and the templates in it."
   (let ((template (%compile "(lambda (x) (let ((y x)) (list x y)))")))
     (check (= 1 (assemble:template-frame-size template))
            "An immutable alias needs no register: ~S" (%instructions template))))
+
+(deftest case-dispatch
+  (dolist (form '("(lambda (x) (case x ((a b c d e f g h) (hit)) (otherwise (miss))))"
+                  "(lambda (x) (ecase x ((#\\a #\\b #\\c) 0) ((#\\d #\\e #\\f) 1)))"
+                  "(lambda (x) (case x (-2 1) (-1 2) (0 3) (1 4) (2 5) (4 6)))"))
+    (check (member ':switch (%opcodes (%compile form))) "No table for ~A" form))
+  (%tail "(lambda (x) (case x ((0 1) 0) (2 3) (3 4) (4 5) (5 (f x)) (6 7)))")
+  (let ((ops (%opcodes (%compile "(lambda (k x)
+                                   (declare (double-float x))
+                                   (case k ((0 1 2) (* x x)) ((3 4 5) (- x x))
+                                           (otherwise (+ x x))))"))))
+    (check (and (subsetp '(:switch :mul-f64 :sub-f64) ops)
+                (intersection '(:add-f64 :ld-add-f64) ops))
+           "Type flow missed a table arm or the fallthrough: ~S" ops))
+  ;; A single distant destination widens the entire table, not just
+  ;; its own jump. The other arms must remain reachable at a fixed stride.
+  (let* ((fn (%compile (format nil "(lambda (x)
+                                     (case x (1 ~{~A ~}) (2 2) (3 3) (4 4) (5 5) (6 6)))"
+                               (make-list 40 :initial-element "(f)"))))
+         (table (member ':switch (%instructions fn) :key 'second)))
+    (check (and table (every (lambda (op) (eq (second op) ':jump-w))
+                             (subseq (rest table) 0 6)))
+           "Nonuniform or missing switch jumps: ~S" table)))
 
 (deftest discarded-lists
   (let ((code (%opcodes (%compile "(lambda ()
@@ -287,6 +322,132 @@ and the templates in it."
   (check (member ':lda-function
                  (%opcodes (%compile "(lambda () (declare (notinline +)) (let ((x 9)) (+ x 2)))")))
          "NOTINLINE did not preserve the call to +"))
+
+(deftest numeric-instructions
+  (flet ((ops (form) (%opcodes (%compile form))))
+    (let ((ops (ops "(lambda (a b) (declare (double-float a b)) (* (+ a b) b))")))
+      (check (and (= 2 (count ':check-class ops))
+                  (equal (last ops 3) '(:ld-add-f64 :mul-right-f64 :return)))
+             "The checked sum should flow straight to the left operand of MUL: ~S" ops))
+    (let ((ops (ops "(lambda (n) (let ((x 1d0))
+                                   (dotimes (i n x) (setq x (* (+ x 0.25d0) 0.5d0)))))")))
+      (check (eq ':mul-right-f64 (second (member ':add-f64 ops)))
+             "A literal factor forced a spill of the loop-carried expression: ~S" ops))
+    (let ((ops (ops "(lambda (v n) (declare (type (simple-array single-float (*)) v))
+                       (let ((s 0f0)) (dotimes (i n s) (incf s (aref v i)))))")))
+      (check (eq ':add-f32 (second (member ':ld-aref1-f32 ops)))
+             "The element type and the accumulator should agree around the loop: ~S" ops))
+    (let* ((code (%instructions (%compile "(lambda (v n)
+                     (declare (type (simple-array double-float (*)) v))
+                     (let ((s 0d0)) (dotimes (i n s) (setq s (+ s (aref v i))))))")))
+           (body (member ':ld-aref1-f64 code :key 'second)))
+      (check (and (eq ':add-f64 (second (second body)))
+                  (eq ':stld (second (third body)))
+                  (eql (third (second body)) (third (third body))))
+             "The reduction should read and update one accumulator slot: ~S" code))
+    (let ((ops (ops "(lambda (a b) (declare (fixnum a b)) (+ (* a b) b))")))
+      (check (and (member ':mul-fx ops) (member ':add ops))
+             "A fixnum product can be a bignum: ~S" ops))
+    (let ((ops (ops "(lambda (a b) (declare (type (signed-byte 64) a b))
+                       (* (+ (logxor a b) b) b))")))
+      (check (and (member ':logxor-word ops) (member ':add-word ops) (member ':mul ops))
+             "Only the logical operation preserves the signed word range: ~S" ops))
+    (let* ((code (%instructions (%compile "(lambda (a b i)
+                     (declare (type (simple-array (unsigned-byte 64) (*)) a b))
+                     (setf (aref a i) (logxor (aref a i) (aref b i))) a)")))
+           (pair (member ':stld-arg code :key 'second)))
+      (check (and (eq ':aref1 (second (second pair)))
+                  (equal (rest (third pair))
+                         (list ':logxor-word (third (first pair)) (target:type-class ':u64)))
+                  (eq ':set-aref1 (second (fourth pair))))
+             "The left word should be a single-use argument: ~S" code))
+    (check (member ':mul-fx (ops "(lambda (v) (declare (type (simple-array (unsigned-byte 16) (*)) v))
+                                    (* 2 (aref v 0)))"))
+           "A 16-bit element fits a fixnum")
+    (check (member ':mul-fx (ops "(lambda (p a b)
+                                    (declare (type (simple-array (unsigned-byte 8) (*)) a)
+                                             (type (simple-array (signed-byte 16) (*)) b))
+                                    (* 2 (aref (if p a b) 0)))"))
+           "The element fits a fixnum on both paths despite different storage formats")
+    (let ((ops (ops "(lambda (v i)
+                       (if (typep v '(simple-array double-float (*)))
+                           (* 3d0 (aref v i))
+                           (aref v i)))")))
+      (check (and (intersection '(:aref1-f64 :ld-aref1-f64) ops)
+                  (member ':mul-f64 ops) (intersection '(:aref1 :ld-aref1) ops))
+             "Only a successful array type test implies a double element: ~S" ops))
+    (check (member ':mul-fx (ops "(lambda (v)
+                                   (when (and (typep v '(simple-array (unsigned-byte 16) (*)))
+                                              (plusp (length v)))
+                                     (* 2 (aref v 0))))"))
+           "The element type was lost across the second conjunct")
+    (check (member ':mul (ops "(lambda (v) (declare (type (simple-array fixnum (*)) v))
+                                 (* 2 (aref v 0)))"))
+           "The upgraded storage for FIXNUM can hold integers beyond the fixnum range")
+    (check (member ':mul-f64 (ops "(lambda (p) (* (if p 1d0 2d0) 3d0))"))
+           "A join lost the common type of the branches")
+    (let ((ops (ops "(lambda (p q x)
+                       (let ((a 1d0) (b 2d0) (c 3d0))
+                         (when p (setq b x c 4d0))
+                         (when q (setq a x))
+                         (list (* a 2d0) (* b 2d0) (* c 2d0))))")))
+      (check (and (= 2 (count ':mul ops)) (= 1 (count ':mul-f64 ops)))
+             "Only C has a common type after both joins: ~S" ops))
+    (dolist (source '("(lambda (a b) (* (+ a b) b))"
+                      "(lambda (a b) (declare (optimize (safety 0)) (double-float a b)) (* a b))"
+                      "(lambda (p) (* (if p 1d0 2f0) 3d0))"
+                      "(lambda (n) (let ((x 1d0))
+                         (dotimes (i n) (print (* x 2d0)) (setq x i))))"
+                      "(lambda (y) (let ((x 1d0)) (catch 'k (setq x y) (throw 'k nil)) (* x 2d0)))"
+                      "(lambda (y) (let ((x 1d0))
+                         (unwind-protect (progn (setq x y) (throw 'k nil)) (* x 2d0))))"
+                      "(lambda (y) (let ((x 1d0))
+                         (block out (setq x y) (f (lambda () (return-from out)))) (* x 2d0)))"
+                      "(lambda (y) (let ((x 1d0)) (f (lambda () (setq x y))) (* x 2d0)))"))
+      (check (member ':mul (ops source)) "Unproved operands specialized in ~A" source))))
+
+(deftest character-and-vector-instructions
+  (flet ((ops (form) (%opcodes (%compile form))))
+    (let ((code (ops "(lambda (v i)
+                        (if (simple-string-p v) (char v i) (aref v i)))")))
+      (check (and (member ':schar code) (intersection '(:aref1 :ld-aref1) code))
+             "Only the successful predicate edge knows a simple string: ~S" code))
+    (check (member ':svref (ops "(lambda (v) (if (not (simple-vector-p v)) nil (aref v 0)))"))
+           "A negated test should refine its successful path")
+    (check (member ':mul-f64 (ops "(lambda (x)
+                                    (when (and (typep x 'double-float) (numberp x))
+                                      (* x 3d0)))"))
+           "A successful TYPEP should specialize arithmetic without a declaration")
+    (check (not (member ':vector-length
+                        (ops "(lambda (v x) (when (simple-vector-p v) (setq v x) (length v)))")))
+           "Replacing a tested vector must kill the fact")
+    (let ((ops (ops "(lambda (s i) (declare (simple-string s)) (char= (char s i) #\\:))")))
+      (check (and (member ':schar ops) (member ':eq ops) (not (member ':char-code ops)))
+             "Known characters should compare as words: ~S" ops))
+    (let ((ops (ops "(lambda (c n) (declare (character c)) (char/= (code-char n) c))")))
+      (check (equal (last ops 3) '(:eq :not :return)) "CHAR/= should negate EQ: ~S" ops))
+    (check (= 2 (count ':char-code (ops "(lambda (a b) (declare (character a)) (char= a b))")))
+           "One known operand does not justify omitting character checks")
+    (check (equal (last (ops "(lambda (s i) (declare (type (simple-array character (*)) s))
+                               (char-int (aref s i)))") 3)
+                  '(:schar :char-code :return))
+           "Character array reads should feed CHAR-INT directly")
+    (check (member ':svref (ops "(lambda (v i) (declare (simple-vector v)) (aref v i))"))
+           "Only an actual SIMPLE-VECTOR admits SVREF")
+    (check (member ':mul-fx (ops "(lambda (v i) (declare (simple-bit-vector v)) (* 3 (aref v i)))"))
+           "Bit-vector elements fit fixnums")
+    (dolist (form '("(lambda () (length #*101))"
+                    "(lambda (p) (let ((s (if p \"a\" \"ab\"))) (length s)))"
+                    "(lambda (v) (declare (type (simple-array double-float (*)) v)) (length v))"))
+      (check (member ':vector-length (ops form)) "No direct length in ~A" form))
+    (dolist (form '("(lambda (v) (declare (vector v)) (length v))"
+                    "(lambda (s) (declare (string s)) (char s 0))"
+                    "(lambda (v) (declare (optimize (safety 0)) (simple-vector v)) (aref v 0))"
+                    "(lambda (s) (declare (simple-string s) (notinline length char char-int))
+                       (list (length s) (char-int (char s 0))))"
+                    "(lambda (s n) (let ((v \"a\")) (dotimes (i n) (print (length v)) (setq v s))))"))
+      (check (not (intersection '(:schar :svref :vector-length :char-code) (ops form)))
+             "Unproved or NOTINLINE access in ~A" form))))
 
 (deftest generated-code
   (dolist (op '(:logand :logior :logxor))
@@ -372,8 +533,10 @@ and the templates in it."
         (structure (read-target "point")))
     (unwind-protect
          (progn
-           (setf (get accessor 'miser-internal/kernel/defstruct:structure-function) (list structure 1 t)
-                 (get predicate 'miser-internal/kernel/defstruct:structure-function) (list structure))
+           (setf (get accessor 'miser-internal/kernel/defstruct:structure-function)
+                 (cons structure 3)
+                 (get predicate 'miser-internal/kernel/defstruct:structure-function)
+                 structure)
            (check (equal (%opcodes (%compile "(lambda (p v)
                                                 (list (point-x p) (setf (point-x p) v)
                                                       (point-p p)))"))
@@ -387,6 +550,20 @@ and the templates in it."
                   "A NOTINLINE structure accessor is open-coded"))
       (remprop accessor 'miser-internal/kernel/defstruct:structure-function)
       (remprop predicate 'miser-internal/kernel/defstruct:structure-function)))
+  (let ((redefined (read-target "xc-redefined-slot")))
+    (unwind-protect
+         (progn
+           (setf (get redefined 'miser-internal/kernel/defstruct:structure-function)
+                 (cons (read-target "point") 1))
+           (miser-internal/kernel/primitives:%defun redefined #'identity)
+           (check (not (member ':struct-ref (%opcodes (%compile "(lambda (p) (xc-redefined-slot p))"))))
+                  "%DEFUN did not forget a structure accessor"))
+      (remprop redefined 'miser-internal/kernel/defstruct:structure-function)
+      (fmakunbound redefined)))
+  (check (equal (%opcodes (%compile "(lambda (x) (list (packagep x) (hash-table-p x) (pathnamep x)))"))
+                '(:entry-exact :lda :struct-typep :stld :struct-typep :stld
+                  :struct-typep :sta :lda-nil :cons :cons :cons :return))
+         "Standard structure predicates are not open-coded")
   (check (equal (%opcodes (%compile "(lambda (a b) (char< a b))"))
                 '(:entry-exact :lda :char-code :stld :char-code :greater :return))
          "CHAR< of two characters is not open-coded")
@@ -539,6 +716,217 @@ it call."
       (%compile string))
     warnings))
 
+(deftest type-conflict-warnings
+  (flet ((conflicts (source)
+           (let ((warnings '()))
+             (handler-bind ((miser-ext:type-conflict-warning
+                              (lambda (w) (push w warnings) (muffle-warning w))))
+               (%compile source))
+             warnings)))
+    (let ((warnings (conflicts "(lambda () (let ((x 1)) (declare (double-float x)) x))")))
+      (check (and (= 1 (length warnings))
+                  (eq (miser-ext:type-conflict-warning-variable (first warnings)) (%target-symbol "X"))
+                  (eq (miser-ext:type-conflict-warning-derived-type (first warnings)) (read-target "fixnum")))
+             "A substituted constant should still diagnose its binding"))
+    (let ((warnings (conflicts "(lambda (x) (declare (double-float x)) (the fixnum (+ x x)))")))
+      (check (and (= 1 (length warnings))
+                  (eq (miser-ext:type-conflict-warning-context (first warnings)) ':the))
+             "The unchecked tail THE should still diagnose a conflict"))
+    (check (= 1 (length (conflicts "(lambda (n)
+                                    (dotimes (i n) (print (the (integer 0 9) 1d0))))")))
+           "A compound assertion in a loop should warn once")
+    (dolist (form '("(lambda (x) (if (typep x 'fixnum) (the string x) nil))"
+                    "(lambda (x) (when (typep x 'double-float)
+                       (when (typep (+ x x) 'double-float) (the fixnum x))))"
+                    "(lambda (x) (declare (float x)) (when (numberp x) (the string x)))"
+                    "(lambda (x) (declare (string x)) (when (typep x 'string) (the fixnum x)))"
+                    "(lambda (x) (declare (integer x))
+                       (typecase x ((unsigned-byte 8) 1) (bignum 2) (t (the string x))))"
+                    "(lambda (x) (declare (type (signed-byte 64) x))
+                       (unless (typep x '(unsigned-byte 64)) (the string x)))"
+                    "(lambda (v) (declare (type (simple-array (unsigned-byte 8) (*)) v))
+                       (the fixnum v))"
+                    "(lambda (x) (declare (integer x))
+                       (when (eq (miser-internal/kernel/primitives:%type-code x)
+                                 miser-internal/kernel/widetags:+type-code-fixnum+)
+                         (the string x)))"
+                    "(lambda (x) (declare (list x))
+                       (let ((was-cons (consp x)))
+                         (setq x nil)
+                         (when was-cons (the fixnum x))))"
+                    "(lambda (x) (declare (list x))
+                       (multiple-value-bind (a was-cons) (values 1 (consp x))
+                         (declare (ignore a)) (setq x nil)
+                         (when was-cons (the fixnum x))))"
+                    "(lambda (x) (let ((was-nil (null (the list x))))
+                       (setq x 42)
+                       (when was-nil (the string x))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (when (integerp (if (guard x) 1 2)) (the string x)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (let ((y ':a)) (when (guard x) (setq y (integerp x))) (when y (the string x))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (when (= (kind-id x) 1) (print x))
+                       (the string x))"
+                    "(lambda (x) (declare (fixnum x))
+                       (when (oddp x) (print x))
+                       (the string x))"
+                    "(lambda (x) (declare (type (cons fixnum t) x)) (print x) (the string 42))"
+                    "(lambda (x) (declare (fixnum x))
+                       (case (kind-id x) ((0 1 2 3 4 6) (print x)))
+                       (the string x))"))
+      (check (= 1 (length (conflicts form))) "Missed a reachable conflict in ~A" form))
+    (dolist (form '("(lambda (n x) (let ((s 1d0))
+                       (dotimes (i n) (print (the fixnum s)) (setq s x))))"
+                    "(lambda () (let ((x 42)) (if (vectorp x) (the simple-vector x) (+ x 1))))"
+                    "(lambda (x) (declare (fixnum x)) (if (integerp x) x (the string x)))"
+                    "(lambda (x) (declare (fixnum x)) (when (floatp x) (the double-float x)))"
+                    "(lambda (x) (declare (fixnum x)) (when (or (guard x) (null x)) (the string x)))"
+                    "(lambda (x) (declare (fixnum x)) (when (typep x '(member a b)) (the string x)))"
+                    "(lambda () (let ((x 42)) (when (< x 0) (the string x))))"
+                    "(lambda () (let ((x 42)) (when (= (length \"abc\") x) (the string x))))"
+                    "(lambda () (let ((x 42)) (case x ((0 1 2 3 4 5) (the string x)))))"
+                    "(lambda () (when (oddp 42)
+                       (unwind-protect (print 3) (the string 42))))"
+                    "(lambda (x) (unless (integerp (sxhash x)) (the string 42)))"
+                    "(lambda (x) (let ((y x))
+                       (unless (integerp y) (when (integerp x) (the string x)))
+                       (setq x nil)))"
+                    "(lambda (x) (when (< x 0) (when (>= x 0) (the string 42))))"
+                    "(lambda (p x) (let ((ok (integerp x)))
+                       (block out
+                         (if p (unless (eql x 42) (return-from out))
+                               (unless (integerp x) (return-from out)))
+                         (unless ok (the string 42)))))"
+                    "(lambda (x) (declare (notinline integer-length logcount))
+                       (let ((ok (integerp x)))
+                         (if (oddp 42) (integer-length x) (logcount x))
+                         (unless ok (the string 42))))"
+                    "(lambda (x) (declare (list x))
+                       (let ((ok (consp x))) (when ok (setq x nil) (unless ok (the string x)))))"
+                    "(lambda (x) (declare (list x))
+                       (let ((a (consp x)) (b nil))
+                         (setq b a x nil)
+                         (unless a (when b (the string 42)))))"
+                    "(lambda (p) (block out
+                       (tagbody (if p (unless (oddp 42) (go done))
+                                      (unless (oddp 42) (return-from out 7)))
+                                (the string 42) done) 0))"
+                    "(lambda (p) (let ((v (if p 0 'zero))) (when (stringp v) (the string 42))))"
+                    "(lambda (v i) (declare (type (simple-array (unsigned-byte 8) (*)) v))
+                       (unless (typep (aref v i) '(unsigned-byte 8)) (the string v)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (unless (typep (ldb (byte 8 0) x) '(unsigned-byte 8)) (the string x)))"
+                    "(lambda (x) (the (integer 0 9) x)
+                       (unless (typep x '(unsigned-byte 8)) (the string 42)))"
+                    "(lambda () (multiple-value-bind (a ok) (values 1 (oddp 42))
+                       (declare (ignore a)) (when ok (the string 42))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (unless (zerop (sxhash x)) (error \"stop\")) (the string x))"
+                    "(lambda (x) (declare (string x)) (unless (typep x 'string) (the fixnum x)))"
+                    "(lambda (x) (declare (float x)) (typecase x (float 1) (t (the string x))))"
+                    "(lambda (x) (declare (list x))
+                       (typecase x (null 0) (cons 1) (t (the fixnum x))))"
+                    "(lambda (x) (declare (list x))
+                       (cond ((endp x) 0) ((consp x) 1) (t (the fixnum x))))"
+                    "(lambda (x) (declare (integer x))
+                       (typecase x (fixnum 1) (bignum 2) (t (the string x))))"
+                    "(lambda (x) (declare (integer x))
+                       (let ((y (the (signed-byte 64) x)))
+                         (typecase y ((signed-byte 64) 1) (t (the string y)))))"
+                    "(lambda (v) (declare (type (simple-array (unsigned-byte 8) (*)) v))
+                       (unless (typep v '(simple-array (unsigned-byte 8) (*))) (the fixnum v)))"
+                    "(lambda (x) (declare (integer x))
+                       (let ((ok (typep x 'fixnum)))
+                         (the null ok)
+                         (when (typep x 'fixnum) (the string x))))"
+                    "(lambda (x) (declare (type (unsigned-byte 64) x))
+                       (let ((y (the (signed-byte 64) x)))
+                         (unless (and (typep y '(signed-byte 64)) (typep y '(unsigned-byte 64)))
+                           (the string y))))"
+                    "(lambda (x) (declare (type (unsigned-byte 8) x))
+                       (unless (typep x '(unsigned-byte 16)) (the string x)))"
+                    "(lambda (x) (declare (number x))
+                       (typecase x (real 1) (complex 2) (t (the string x))))"
+                    "(lambda (x) (declare (string x))
+                       (case x ((0 1 2 3 4 5) (the fixnum x)) (otherwise x)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (case (kind-id x) ((0 1 2 3 4 6) 1) (otherwise (the string x))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (block done
+                         (case (kind-id x) (0 (return-from done 1)) ((1 2 3 4 5) nil))
+                         (the string x)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (when (or (guard x) (typep x '(satisfies another-guard))) (the string x)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (let ((ok (and (guard x) (plusp (kind-id x))))) (when ok (the string x))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (when (= (if (guard x) 1 2) 1) (the string x)))"
+                    "(lambda (x) (declare (fixnum x))
+                       (let ((s (if (guard x) \"a\" \"bb\")))
+                         (unless (integerp (length s)) (the string x))
+                         (when (char= (aref s 0) #\\a) (the string x))))"
+                    "(lambda (x) (declare (fixnum x))
+                       (multiple-value-bind (v ok) (probe x)
+                         (when (and ok (car v)) (the string x))))"
+                    "(lambda () (let* ((x 42) (ok (< x 0)))
+                       (when (guard x) (setq ok t))
+                       (when ok (the string x))))"
+                    "(lambda () (let ((x 42))
+                       (block done
+                         (let ((ok (and (not (guard x)) (> x 0))))
+                           (when ok (return-from done 1)))
+                         (the string x))))"
+                    "(lambda () (let ((x 42)) (typecase x
+                                  (simple-string (the simple-string x))
+                                  (fixnum (setq x (1+ x))))))"
+                    "(lambda (p) (list (the fixnum (if p 1 2d0))))"
+                    "(lambda (x) (declare (type (signed-byte 64) x)) (list (the (unsigned-byte 64) x)))"
+                    "(lambda (x) (declare (integer x)) (the fixnum x))"
+                    "(lambda () (block done (the double-float (return-from done 1))))"))
+      (check (null (conflicts form)) "Unproved type conflict in ~A" form))))
+
+(deftest proclaimed-function-types
+  (let* ((name (%target-symbol "%PROCLAIMED-FLOAT"))
+         (old (miser-internal/kernel/primitives:%global-ftype name)))
+    (unwind-protect
+         (progn
+           (miser-internal/kernel/primitives:%set-global-ftype
+            name (read-target "(function (double-float) double-float)"))
+           (let ((ops (%opcodes (compile-file:compile-template
+                                 (read-target "(lambda (x) (+ x 1d0))") name))))
+             (check (equal (last ops 3) '(:add-f64 :check-class :return))
+                    "A checked scalar should return directly from the accumulator: ~S" ops))
+           (let ((ops (%opcodes (compile-file:compile-template
+                                 (read-target "(lambda (x) (declare (optimize (safety 3))) x)")
+                                 name))))
+             (check (equal ops '(:entry-exact :lda :check-class :return))
+                    "Returning a checked argument should not check it again: ~S" ops))
+           (let ((ops (%opcodes (compile-file:compile-template
+                                 (read-target "(lambda (x) (setq x (f (+ x 1d0))) (+ x 1d0))")
+                                 name))))
+             (check (and (member ':add-f64 ops) (member ':add ops))
+                    "The checked argument fact must not survive an unknown assignment: ~S" ops))
+           (let ((ops (%opcodes (%compile "(lambda (x) (+ (%proclaimed-float x) 1d0))"))))
+             (check (and (eq ':check-class (second (member ':call-global ops)))
+                         (member ':add-f64 ops))
+                    "A proclaimed result must be checked before specialization: ~S" ops))
+           (dolist (form '("(lambda (x) (declare (optimize (safety 0)))
+                              (+ (%proclaimed-float x) 1d0))"
+                           "(lambda (x) (flet ((%proclaimed-float (y) y))
+                                          (+ (%proclaimed-float x) 1d0)))"))
+             (let ((ops (%opcodes (%compile form))))
+               (check (and (member ':add ops) (not (member ':check-class ops)))
+                      "Unchecked or shadowed proclamation supplied a fact: ~S" ops)))
+           (let ((warnings '()))
+             (handler-bind ((ir:ftype-arity-warning
+                              (lambda (w) (push (ir:ftype-arity-warning-context w) warnings)
+                                (muffle-warning w))))
+               (%compile "(lambda () (%proclaimed-float))")
+               (compile-file:compile-template (read-target "(lambda (a b) (+ a b))") name))
+             (check (equal warnings '(:definition :call)) "Missed FTYPE arity conflicts: ~S" warnings)))
+      (miser-internal/kernel/primitives:%set-global-ftype name old))))
+
 (deftest declarations
   (flet ((count-op (op string) (count op (%opcodes (%compile string)))))
     (check (= 1 (count-op ':check-class "(lambda (x) (declare (fixnum x)) (g (the fixnum x)))"))
@@ -647,6 +1035,23 @@ it call."
                     "(lambda (l) (flet ((car (x) (g x))) (mapcar (lambda (x) (car x)) l)))"))
     (check (%calls (%compile source) "MAPCAR") "~A does not call MAPCAR" source)))
 
+(deftest open-coded-searches
+  (flet ((searches (source)
+           (intersection '("MEMBER" "ASSOC" "GETF")
+                         (mapcar 'symbol-name (%called (%compile source)))
+                         :test 'string=)))
+    (dolist (source '("(lambda (x l) (member x l))"
+                      "(lambda (x l) (member x l :test 'eq))"
+                      "(lambda (x l) (funcall #'assoc x l :test #'eql))"
+                      "(lambda (x l) (getf l x (g)))"))
+      (check (null (searches source)) "~A calls a function to search" source))
+    ;; Other options and a local CAR, which the loop would call, leave the call.
+    (dolist (source '("(lambda (x l) (member x l :test 'equal))"
+                      "(lambda (x l) (member x l :test 'eq :key 'f))"
+                      "(lambda (x l) (assoc x l :test-not 'eq))"
+                      "(lambda (x l) (flet ((car (x) (g x))) (getf (car l) x)))"))
+      (check (searches source) "~A does not call a function to search" source))))
+
 (deftest setf-function-names
   (let ((template (%compile "(lambda (x) (funcall #'(setf foo) 1 x) #'(setf foo))")))
     (check (equal (mapcar 'ir:function-cell-name
@@ -745,14 +1150,15 @@ creates stands for itself as (:create template)."
          (empty (%tape-octets name '()))
          (end (1- (length empty))))
     ;; Insert one operation before :END, with nothing on the stack.
-    (dolist (op (list '(:vector 1)
+    (dolist (op (list '(:cons) '(:symbol 0) '(:thunk) '(:call 0)
+                      '(:vector 1)
                       (list ':vector array-dimension-limit) ; must fail before allocation
                       '(:template 0 0 0 0)                 ; missing name
                       '(:template 0 1 0 0)))               ; missing constant
       (with-open-file (out path :direction ':output :element-type '(unsigned-byte 8)
                                 :if-exists ':supersede)
         (write-sequence empty out :end end)
-        (write-byte (position (first op) load:*tape-operations*) out)
+        (write-byte (load:tape-opcode (first op)) out)
         (write-sequence (tape::%call-with-output
                          (lambda () (mapc 'tape::%uint (rest op))) 16)
                         out)
@@ -906,13 +1312,13 @@ operations of its tape."
 (inline-square 7)"))
          (user (fourth (find (%target-symbol "INLINE-USER") operations :key 'third))))
     (miser-internal/kernel/primitives:%set-global-inline (%target-symbol "INLINE-SQUARE") nil)
-    (check (and (member ':mul (%opcodes user))
+    (check (and (member ':mul-fx (%opcodes user))
                 (not (member (%target-symbol "INLINE-SQUARE") (%called user))))
            "the call was not inlined")
     (check (not (member 'declare (%called user)))
            "the declarations of the inlined function were compiled as calls")
     (let ((call (car (last operations))))
-      (check (and (eq ':thunk (first call)) (member ':mul (%opcodes (second call))))
+      (check (and (eq ':thunk (first call)) (member ':mul-fx (%opcodes (second call))))
              "a top-level call with constant arguments bypassed inlining"))
     (check (find 'miser-internal/kernel/primitives:%set-inline-expansion operations :key 'second)
            "the inline expansion is not recorded when the tape is loaded"))

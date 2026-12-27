@@ -1,2 +1,2 @@
-https://github.com/melisgl/named-readtables.git d1978a418fa851471b9948eb486404c849d40b5d
+https://github.com/melisgl/named-readtables.git f33f09a4a49e40bc5f5944bdd1dd8d5a4cf4cdf3
 mgl-pax

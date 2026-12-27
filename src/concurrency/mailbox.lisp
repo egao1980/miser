@@ -77,7 +77,7 @@ the elements of INITIAL-CONTENTS in sequence order."
     (%mailbox-count mailbox)))
 
 (defun send-message (mailbox message)
-  "Append MESSAGE to MAILBOX in FIFO order, waking any waiting receivers, and
+  "Append MESSAGE to MAILBOX, notify one waiting receiver if any, and
 return MESSAGE."
   (%check-mailbox mailbox)
   (let ((cell (list message)))
@@ -101,17 +101,19 @@ return MESSAGE."
     (car cell)))
 
 (defun receive-message-no-hang (mailbox)
-  "Remove and return the oldest message from MAILBOX without blocking, as
-(VALUES MESSAGE T); or (VALUES NIL NIL) if MAILBOX is empty."
+  "Remove the oldest message from MAILBOX and return (VALUES MESSAGE T).
+Return (VALUES NIL NIL) if MAILBOX is empty. This can wait for the mailbox
+lock but never waits for a message."
   (%check-mailbox mailbox)
   (mt:with-mutex ((%mailbox-lock mailbox))
     (cond ((%mailbox-head mailbox) (values (%pop-mailbox-locked mailbox) t))
           (t (values nil nil)))))
 
 (defun receive-message (mailbox &key timeout)
-  "Remove and return the oldest message from MAILBOX, waiting up to TIMEOUT
-seconds (NIL waits indefinitely), as (VALUES MESSAGE T); or (VALUES NIL NIL)
-if TIMEOUT elapses before a message arrives."
+  "Remove the oldest message from MAILBOX and return (VALUES MESSAGE T).
+Return (VALUES NIL NIL) on timeout. TIMEOUT is in seconds and includes
+time spent waiting for the mailbox lock. Use NIL to wait indefinitely
+or zero to try once without waiting."
   (%check-mailbox mailbox)
   (let ((deadline (%deadline timeout))
         (lock (%mailbox-lock mailbox))
@@ -137,11 +139,11 @@ if TIMEOUT elapses before a message arrives."
                (when (%mailbox-head mailbox)
                  (return (values (%pop-mailbox-locked mailbox) t)))
                (cond ((null deadline)
-                      (mt:with-local-interrupts (mt:condition-wait queue lock)))
+                      (mt:allow-with-interrupts (mt:condition-wait queue lock)))
                      (t (let ((left (- deadline (get-internal-real-time))))
                           (when (<= left 0)
                             (return (values nil nil)))
-                          (unless (mt:with-local-interrupts
+                          (unless (mt:allow-with-interrupts
                                     (mt:condition-wait queue lock
                                                        :timeout (/ left internal-time-units-per-second)))
                             ;; Timed out without reacquiring LOCK.

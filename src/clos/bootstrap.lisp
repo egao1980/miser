@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/clos/bootstrap
   (:use #:cl #:miser-internal/clos/metaobjects #:miser-internal/clos/storage)
+  (:import-from #:miser-internal/kernel/defstruct #:find-layout)
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
   (:import-from #:miser-internal/kernel/early-macros #:source-location-arguments)
   (:import-from #:miser-internal/kernel/primitives #:%cold-string #:%set-documentation #:%set-object-source)
@@ -15,9 +16,20 @@
 
 (defun mop:ensure-class (name &rest args)
   "Define or redefine the class named NAME using canonical AMOP initargs."
-  (let ((existing (find-class name nil)))
-    (apply #'mop:ensure-class-using-class (and existing (eq name (class-name existing)) existing)
-           name (classes:canonical-class-args args))))
+  (let* ((canonical (classes:canonical-class-args args))
+         (found (find-class name nil))
+         (existing (and found (eq name (class-name found)) found))
+         (*ensuring-absent-name* (and (null found) name)))
+    (apply #'mop:ensure-class-using-class existing name canonical)))
+
+(defun %existing-generic-or-error (name)
+  (let ((existing (and (if *booting* (function-defined-p name) (fboundp name))
+                       (fdefinition name))))
+    (when (and existing (not (instance-of-p existing 'generic-function)))
+      (error 'simple-program-error
+             :format-control "The existing definition of ~S is not a generic function."
+             :format-arguments (list name)))
+    existing))
 
 (defun ensure-generic-function (name &rest args)
   "Return the generic function named NAME, creating or reinitializing it as needed."
@@ -26,11 +38,8 @@
     (setf args (copy-list args))
     (loop :for tail :on args :by #'cddr
           :when (eq (car tail) ':declare) :do (setf (car tail) ':declarations)))
-  (let ((existing (and (if *booting* (function-defined-p name) (fboundp name))
-                       (fdefinition name))))
-    (when (and existing (not (instance-of-p existing 'generic-function)))
-      (error 'simple-program-error :format-control "The existing definition of ~S is not a generic function."
-             :format-arguments (list name)))
+  (let* ((existing (%existing-generic-or-error name))
+         (*ensuring-absent-name* (and (null existing) name)))
     (cond (*booting* (dispatch:standard-ensure-generic existing name args))
           (t (apply #'mop:ensure-generic-function-using-class existing name args)))))
 
@@ -100,11 +109,13 @@
  (mop:eql-specializer-object mop:eql-specializer e-object))
 
 (kernel-generic (setf class-name) (name class)
-  ((t class) (setf (c-name class) name)))
+  ((t class) (with-clos-lock (prog1 (setf (c-name class) name) (next-constructor-epoch)))))
 (kernel-generic (setf mop:generic-function-name) (name gf)
-  ((t generic-function) (setf (g-name gf) name)))
+  ((t generic-function) (with-clos-lock (setf (g-name gf) name))))
 (defun %require-finalized (class)
-  (unless (c-cpl class) (error "Class ~S is not finalized." (c-name class)))
+  (unless (and (c-cpl class) (c-wrapper class))
+    (let ((ok (with-clos-lock (not (null (c-cpl class))))))
+      (unless ok (error "Class ~S is not finalized." (c-name class)))))
   class)
 
 (kernel-generic mop:class-default-initargs (class)
@@ -112,35 +123,57 @@
 (kernel-generic mop:class-precedence-list (class)
   ((class) (c-cpl (%require-finalized class))))
 (kernel-generic mop:class-slots (class)
-  ((class) (wrapper-slots (c-wrapper (%require-finalized class)))))
+  ((class)
+   (let ((pending (assoc class *finalizing-slots*)))
+     (cond (pending (cdr pending))
+           (t (wrapper-slots (c-wrapper (%require-finalized class))))))))
 (kernel-generic mop:class-finalized-p (class)
   ((class) (not (null (c-cpl class)))))
 
 (defun %builtin-prototype (class)
   ;; A numeric or sequence method must be able to use its ordinary
   ;; operations on the exemplar, not a standard instance with a forged class.
-  (case (c-name class)
-    ((t symbol) t) ((null list sequence) nil) ((cons) (list nil))
-    ((number integer real rational) 0) ((ratio) 1/2) ((complex) (complex 0 1))
-    ((float single-float) 0.0f0) ((double-float) 0.0d0) ((character) #\Space)
-    ((function compiled-function) #'identity) ((vector array) #()) ((string) "")
-    ((bit-vector) (make-array 0 :element-type 'bit))
-    ((hash-table) (make-hash-table)) ((package) (find-package '#:common-lisp))
-    ((pathname) (make-pathname)) ((random-state) (make-random-state))
-    ((readtable) (copy-readtable nil)) ((stream) (make-string-input-stream ""))
-    ((miser-ext:weak-pointer) (miser-ext:make-weak-pointer nil))
-    ((miser-ext:weak-vector) (miser-ext:make-weak-vector 0))
-    (otherwise (error "No built-in prototype registered for ~S." (c-name class)))))
+  (let ((name (c-name class)))
+    (case name
+      ((t symbol) t) ((null list sequence) nil) ((cons) (list nil))
+      ((number integer real rational) 0) ((ratio) 1/2) ((complex) (complex 0 1))
+      ((float single-float) 0.0f0) ((double-float) 0.0d0) ((character) #\Space)
+      ((function compiled-function) #'identity) ((vector array) #()) ((string) "")
+      ((bit-vector) (make-array 0 :element-type 'bit))
+      ((hash-table) (make-hash-table)) ((package) (find-package '#:common-lisp))
+      ((pathname) (make-pathname)) ((logical-pathname) (make-pathname :host "SYS"))
+      ((random-state) (make-random-state)) ((readtable) (copy-readtable nil))
+      ((stream string-stream) (make-string-input-stream ""))
+      ((synonym-stream) (make-synonym-stream '*terminal-io*))
+      ((broadcast-stream) (make-broadcast-stream))
+      ((concatenated-stream) (make-concatenated-stream))
+      ((two-way-stream)
+       (make-two-way-stream (make-string-input-stream "") (make-broadcast-stream)))
+      ((echo-stream)
+       (make-echo-stream (make-string-input-stream "") (make-broadcast-stream)))
+      ;; A closed, unbacked structure avoids leaking an OS descriptor.
+      ((file-stream restart) (struct:allocate-structure-instance class))
+      ((miser-ext:weak-pointer) (miser-ext:make-weak-pointer nil))
+      ((miser-ext:weak-vector) (miser-ext:make-weak-vector 0))
+      (otherwise
+       (cond ((and (symbolp name) (find-layout name))
+              (struct:allocate-structure-instance class))
+             (t (error "No built-in prototype registered for ~S." name)))))))
+
+(defun %ensure-prototype (class maker)
+  (or (c-prototype class)
+      (with-clos-lock
+        (or (c-prototype class)
+            (setf (c-prototype class) (funcall maker class))))))
+
+(defun %allocate-condition-prototype (class)
+  (ct:allocate-condition (ct:find-condition-class class t)))
 
 (kernel-generic mop:class-prototype (class)
-  ((class) (%require-finalized class)
-           (or (c-prototype class) (setf (c-prototype class) (allocate-raw class))))
-  ((built-in-class) (or (c-prototype class) (setf (c-prototype class) (%builtin-prototype class))))
-  ((structure-class)
-   (or (c-prototype class) (setf (c-prototype class) (struct:allocate-structure-instance class))))
-  ((classes:condition-class)
-   (or (c-prototype class)
-       (setf (c-prototype class) (ct:allocate-condition (ct:find-condition-class class t))))))
+  ((class) (%require-finalized class) (%ensure-prototype class #'allocate-raw))
+  ((built-in-class) (%ensure-prototype class #'%builtin-prototype))
+  ((structure-class) (%ensure-prototype class #'struct:allocate-structure-instance))
+  ((classes:condition-class) (%ensure-prototype class #'%allocate-condition-prototype)))
 (kernel-generic mop:compute-class-precedence-list (class)
   ((class) (classes:standard-cpl class)))
 (kernel-generic mop:compute-slots (class)
@@ -164,9 +197,9 @@
      (or (eq a b) (eq superclass (find-class t))
          (and (eq a standard) (eq b callable)) (and (eq a callable) (eq b standard))))))
 (kernel-generic mop:add-direct-subclass (class subclass)
-  ((class class) (pushnew subclass (c-subs class)) nil))
+  ((class class) (with-clos-lock (pushnew subclass (c-subs class))) nil))
 (kernel-generic mop:remove-direct-subclass (class subclass)
-  ((class class) (setf (c-subs class) (remove subclass (c-subs class))) nil))
+  ((class class) (with-clos-lock (setf (c-subs class) (remove subclass (c-subs class)))) nil))
 (kernel-generic mop:direct-slot-definition-class (class &rest args)
   ((class) (declare (ignore class args)) (find-class 'mop:standard-direct-slot-definition)))
 (kernel-generic mop:effective-slot-definition-class (class &rest args)
@@ -206,30 +239,34 @@
 (kernel-generic function-keywords (method)
   ((method) (dispatch:method-keys (m-lambda-list method))))
 (kernel-generic mop:add-direct-method (specializer method)
-  ((mop:specializer method) (pushnew method (direct-methods specializer)) nil))
+  ((mop:specializer method) (with-clos-lock (pushnew method (direct-methods specializer))) nil))
 (kernel-generic mop:remove-direct-method (specializer method)
   ((mop:specializer method)
-   (setf (direct-methods specializer) (remove method (direct-methods specializer))) nil))
+   (with-clos-lock (setf (direct-methods specializer) (remove method (direct-methods specializer)))) nil))
 (kernel-generic mop:specializer-direct-generic-functions (specializer)
   ((mop:specializer) (remove-duplicates (mapcar 'm-gf (direct-methods specializer)))))
 
 (defvar *dependents* nil)
 (kernel-generic mop:add-dependent (object dependent)
   ((mop:metaobject t)
-   (let ((entry (assoc object *dependents*)))
-     (cond (entry (pushnew dependent (cdr entry)))
-           (t (push (list object dependent) *dependents*))))
+   (with-clos-lock
+     (let ((entry (assoc object *dependents*)))
+       (cond (entry (pushnew dependent (cdr entry)))
+             (t (push (list object dependent) *dependents*)))))
    nil))
 (kernel-generic mop:remove-dependent (object dependent)
   ((mop:metaobject t)
-   (let ((entry (assoc object *dependents*)))
-     (when entry
-       (setf (cdr entry) (remove dependent (cdr entry)))
-       (unless (cdr entry) (setf *dependents* (remove entry *dependents*)))))
+   (with-clos-lock
+     (let ((entry (assoc object *dependents*)))
+       (when entry
+         (setf (cdr entry) (remove dependent (cdr entry)))
+         (unless (cdr entry) (setf *dependents* (remove entry *dependents*))))))
    nil))
 (kernel-generic mop:map-dependents (object function)
   ((mop:metaobject t)
-   (dolist (d (cdr (assoc object *dependents*))) (funcall function d)) nil))
+   (dolist (d (with-clos-lock (copy-list (cdr (assoc object *dependents*)))))
+     (funcall function d))
+   nil))
 (kernel-generic mop:update-dependent (object dependent &rest initargs))
 
 (defun invalid-method-error (method control &rest arguments)
@@ -451,6 +488,7 @@
 (dolist (gf dispatch:*boot-generics*) (dispatch:warm-dispatch gf))
 (setf dispatch:*boot-generics* nil
       classes:*accessor-installer* #'dispatch:accessor-methods
+      classes:*accessor-prechecker* #'dispatch:precheck-accessor-name
       *structure-lookup* #'struct:structure-class-for
       *booting* nil)
 (defmethod mop:compute-discriminating-function :around ((gf (eql #'mop:make-method-lambda)))
@@ -458,9 +496,10 @@
 (defmethod mop:compute-slots :around ((class class))
   (classes:assign-slot-locations class (call-next-method)))
 (defmethod reinitialize-instance :around ((class class) &rest args)
-  (multiple-value-prog1 (call-next-method)
-    (classes:obsolete-class class)
-    (notify-dependents class args)))
+  (with-clos-lock
+    (multiple-value-prog1 (call-next-method)
+      (classes:obsolete-class class)
+      (notify-dependents class args))))
 (conditions:install)
 (types:install)
 

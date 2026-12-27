@@ -23,11 +23,13 @@ format, so that the platform's tools can still sign, verify, and strip it:
                    grows or shrinks, __LINKEDIT and what points into it
                    move, and the program is signed ad hoc, as Apple's linker
                    does, so that it runs on arm64 and codesign can sign it
-                   again.
+                   again. Its image is rebased to MACOS-IMAGE-BASE (1 TB),
+                   above macOS's GPU reservation.
   Anything else    The image follows the VM, and the trailer ends the file.
 
 The image starts at a multiple of SEGMENT-ALIGNMENT in the file, so that the
-VM maps it, and a trailer of PROGRAM-TRAILER-WORDS words follows it. Only the
+VM maps it, is rebased to the format's preferred base, and a trailer of
+PROGRAM-TRAILER-WORDS words follows it. Only the
 VM's part of the executable is copied, never an image in it. The program is
 written under another name, made executable, and renamed, so a running
 program is never written into."))
@@ -35,6 +37,8 @@ program is never written into."))
 (in-package #:miser-internal/ext/executables)
 
 (defconstant +segment-alignment+ #.(miser-internal/layout:constant-value 'miser-internal/layout::segment-alignment))
+(defconstant +image-base+ #.(miser-internal/layout:constant-value 'miser-internal/layout::image-base))
+(defconstant +macos-image-base+ #.(miser-internal/layout:constant-value 'miser-internal/layout::macos-image-base))
 (defconstant +program-magic+ #.(miser-internal/layout:constant-value 'miser-internal/layout::program-magic))
 (defconstant +trailer-bytes+
   #.(* 8 (miser-internal/layout:constant-value 'miser-internal/layout::program-trailer-words)))
@@ -520,17 +524,28 @@ VM was signed."
            (%fail "is a universal binary; use one for a single architecture."))
           (t ':plain))))
 
+(defun %preferred-base (format)
+  "Return the preferred image base for an executable of FORMAT."
+  (case format
+    ((:macho) +macos-image-base+)
+    (otherwise +image-base+)))
+
 (defun write-program (name image runtime &key strip-symbols)
   "Write the program whose native namestring is NAME, made of the VM in the
 executable whose native namestring is RUNTIME, without any image that it
-holds, and the image of the world file whose native namestring is IMAGE, in
-the container of RUNTIME's format. If STRIP-SYMBOLS is true, an ELF program
-leaves out the VM's symbol table, as strip does. The program gets every
-command-line argument. Signal an error if the program cannot be written."
+holds, and the image of the world file whose native namestring is IMAGE,
+rebased for RUNTIME's format and placed in its container. If STRIP-SYMBOLS is
+true, an ELF program leaves out the VM's symbol table, as strip does. The
+program gets every command-line argument. Signal an error if the program
+cannot be written."
   (let* ((*runtime* runtime)
          (vm (%read-file runtime))
-         (world (%read-file image)))
-    (%write-file name (ecase (%format vm)
+         (format (%format vm))
+         (world (%read-file image))
+         (problem (%primitive 'rebase-image world (%preferred-base format))))
+    (when problem
+      (error "The world ~A cannot be written into a program: ~A" image problem))
+    (%write-file name (ecase format
                         (:pe (%pe-program vm world))
                         (:elf (%elf-program vm world strip-symbols))
                         (:macho (%macho-program vm world name))

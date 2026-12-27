@@ -1,23 +1,13 @@
 (defpackage #:miser-internal/compiler/regalloc
   (:use #:cl)
+  (:import-from #:miser-internal/compiler/instructions
+                #:area-slots #:area-gap #:area-base #:area-use
+                #:control-transfer #:branch-targets #:terminator-p
+                #:do-operands #:register-roles #:defining-index)
   (:local-nicknames (#:target #:miser-internal/compiler/target))
-  (:export
-   #:area
-   #:make-area
-   #:area-p
-   #:area-slots
-   #:area-gap
-   #:area-base
-   #:allocate-registers)
+  (:export #:allocate-registers)
   (:documentation
    "Register allocation.
-
-Code generation emits instructions, lists (opcode operand...), whose register
-operands are virtual registers, numbered from 0, of which the first are the
-parameters. A run of consecutive registers that an instruction needs, such as
-a call's arguments, is an AREA in place of the instruction's (register count)
-operands, and a pseudo-instruction (:area-start area) marks where the code
-that fills it begins. (:label n) marks a jump target.
 
 ALLOCATE-REGISTERS computes the live range of every virtual register and
 assigns frame registers by a linear scan over the code. In a function with
@@ -30,43 +20,6 @@ below the area, above every range that reaches the call. A tail call keeps
 the current header and needs no gap, since no register outlasts it."))
 
 (in-package #:miser-internal/compiler/regalloc)
-
-(defstruct (area (:constructor make-area (slots gap)))
-  "A run of consecutive registers: the virtual registers SLOTS, placed at BASE.
-If GAP is not zero, the instruction that uses it writes the GAP registers
-below it and those above it."
-  slots gap (base nil) (use nil))
-
-(defun %defining-index (op)
-  "Return the position among the operands of an instruction with the opcode OP
-of the register operand that it writes, or NIL."
-  (case op
-    ((:sta :exit-point :protect) 0)
-    ((:move) 1)
-    (otherwise nil)))
-
-(defun %roles (instruction position)
-  "Return lists of the virtual registers that INSTRUCTION uses and of those it
-defines. Record where each area is used for frame allocation."
-  (let ((op (first instruction))
-        (uses '())
-        (defs '()))
-    (unless (or (eq op ':label) (eq op ':area-start))
-      (let ((kinds (target:opcode-operands op))
-            (defining (%defining-index op))
-            (index 0))
-        (dolist (operand (rest instruction))
-          (cond ((area-p operand)
-                 (setf (area-use operand) position)
-                 (cond ((eq op ':mv-bind) (setq defs (append (area-slots operand) defs)))
-                       (t (setq uses (append (area-slots operand) uses))))
-                 (setq kinds (cddr kinds)))
-                ((let ((kind (pop kinds)))
-                   (or (eq kind ':reg) (eq kind ':reg16)))
-                 (cond ((eql index defining) (push operand defs))
-                       (t (push operand uses)))))
-          (incf index))))
-    (values uses defs)))
 
 (defun %mask (registers numbers)
   "Return the mask of the bits of REGISTERS: by the NUMBERS of the registers, a
@@ -94,17 +47,15 @@ themselves if NUMBERS is NIL."
 
 (defun %successors (instruction position labels count)
   "Return the positions that control can reach after INSTRUCTION."
-  (let ((next (and (< (1+ position) count) (list (1+ position))))
-        (op (first instruction)))
-    (case op
-      ((:jump :jump-w) (list (svref labels (second instruction))))
-      ((:jump-if-nil :jump-if-not-nil :jump-if-nil-w :jump-if-not-nil-w)
-       (cons (svref labels (second instruction)) next))
-      ((:jump-if-eq :jump-if-not-eq :jump-if-unbound :jump-if-eq-w :jump-if-not-eq-w :jump-if-unbound-w
-        :catch :protect :exit-point)
-       (cons (svref labels (third instruction)) next))
-      ((:return :return-mv :throw :exit-to) '())
-      (otherwise next))))
+  (let* ((transfer (control-transfer (first instruction)))
+         (target (branch-targets instruction transfer))
+         (next (and (not (terminator-p transfer))
+                    (< (1+ position) count) (list (1+ position)))))
+    (cond ((eq transfer ':switch)
+           (dolist (label target next)
+             (push (svref labels label) next)))
+          (target (cons (svref labels target) next))
+          (t next))))
 
 (defun %local-intervals (code uses defs starts ends)
   "Record each register's first definition and last occurrence. Return a
@@ -213,7 +164,8 @@ is live or written."
         (dolist (successor next)
           (when (<= successor i)
             (setq backward-p t)))
-        (multiple-value-bind (used defined) (%roles instruction i)
+        (multiple-value-bind (used defined area) (register-roles instruction)
+          (when area (setf (area-use area) i))
           (setf (svref uses i) used
                 (svref defs i) defined
                 (svref successors i) next))))
@@ -329,30 +281,18 @@ Return the vector of assignments."
         (push (cons (svref ends vreg) (svref registers vreg)) active)))
     registers))
 
-(defun %instruction-area (instruction)
-  "Return the area among the operands of INSTRUCTION, or NIL."
-  (dolist (operand (rest instruction) nil)
-    (when (area-p operand)
-      (return operand))))
-
 (defun %map-registers (instruction function)
   "Return INSTRUCTION with each register operand outside its areas replaced by
 the result of calling FUNCTION on it."
-  (let ((op (first instruction)))
-    (cond ((or (eq op ':label) (eq op ':area-start)) instruction)
-          (t (let ((kinds (target:opcode-operands op))
-                   (operands '()))
-               (dolist (operand (rest instruction) (cons op (nreverse operands)))
-                 (push (cond ((area-p operand) (setq kinds (cddr kinds)) operand)
-                             ((let ((kind (pop kinds)))
-                                (or (eq kind ':reg) (eq kind ':reg16)))
-                              (funcall function operand))
-                             (t operand))
-                       operands)))))))
-
-(defun %rewrite (instruction registers)
-  "Return INSTRUCTION with its register operands replaced by frame registers."
-  (%map-registers instruction (lambda (vreg) (svref registers vreg))))
+  (let ((result instruction))
+    (unless (or (eq (first instruction) ':label) (eq (first instruction) ':area-start))
+      (do-operands (operand kind instruction index)
+        (when (or (eq kind ':reg) (eq kind ':reg16))
+          (let ((register (funcall function operand)))
+            (unless (eql register operand)
+              (when (eq result instruction) (setq result (copy-list instruction)))
+              (setf (nth index (rest result)) register))))))
+    result))
 
 ;;;; Distant registers
 
@@ -367,10 +307,8 @@ carry the operand. A wide branch widens only its displacement."
          (wide (target:wide-form op)))
     (and (not (eq op ':label))
          (not (and wide (member ':reg16 (target:opcode-operands wide))))
-         (let ((kinds (target:opcode-operands op)))
-           (dolist (operand (rest instruction) nil)
-             (cond ((area-p operand) (setq kinds (cddr kinds)))
-                   ((and (eq (pop kinds) ':reg) (>= operand +narrow-limit+)) (return t))))))))
+         (do-operands (operand kind instruction)
+           (when (and (eq kind ':reg) (>= operand +narrow-limit+)) (return t))))))
 
 (defun %route (instruction scratch)
   "Return instructions that do what INSTRUCTION, with frame registers, does, with
@@ -378,23 +316,17 @@ each of its register operands beyond the narrow registers carried by one of
 the SCRATCH registers: moved there before INSTRUCTION if it reads it, and
 from there after INSTRUCTION if it writes it."
   (let* ((op (first instruction))
-         (kinds (target:opcode-operands op))
-         (defining (%defining-index op))
+         (defining (defining-index op))
          (before '())
          (after '())
-         (operands '())
-         (index 0))
-    (dolist (operand (rest instruction))
-      (cond ((area-p operand)
-             (setq kinds (cddr kinds))
-             (push operand operands))
-            ((and (eq (pop kinds) ':reg) (>= operand +narrow-limit+))
+         (operands '()))
+    (do-operands (operand kind instruction index)
+      (cond ((and (eq kind ':reg) (>= operand +narrow-limit+))
              (let ((register (pop scratch)))
                (cond ((eql index defining) (push (list ':move register operand) after))
                      (t (push (list ':move operand register) before)))
                (push register operands)))
-            (t (push operand operands)))
-      (setq index (+ index 1)))
+            (t (push operand operands))))
     (append (nreverse before) (list (cons op (nreverse operands))) (nreverse after))))
 
 (defun %frame-size (registers parameter-count)
@@ -409,11 +341,12 @@ least PARAMETER-COUNT."
 (defun %scratch-needed-p (code registers)
   "True if, with the assignments REGISTERS, an instruction of CODE needs a scratch
 register to carry an operand."
-  (dotimes (position (length code) nil)
-    (let ((instruction (svref code position)))
-      (when (and (not (eq (first instruction) ':area-start))
-                 (%routed-p (%rewrite instruction registers)))
-        (return t)))))
+  (let ((frame-register (lambda (vreg) (svref registers vreg))))
+    (dotimes (position (length code) nil)
+      (let ((instruction (svref code position)))
+        (when (and (not (eq (first instruction) ':area-start))
+                   (%routed-p (%map-registers instruction frame-register)))
+          (return t))))))
 
 (defun %assign-with-scratch (code vreg-count parameter-count starts ends fixed-start)
   "Assign frame registers to CODE again with two more virtual registers, for
@@ -512,17 +445,16 @@ instructions with frame registers and without :area-start, and the frame size."
   (multiple-value-bind (instructions registers scratch)
       (%assign-registers instructions vreg-count parameter-count)
     (let ((frame-size (%frame-size registers parameter-count))
+          (frame-register (lambda (vreg) (svref registers vreg)))
           (result '()))
       (dolist (instruction instructions)
-        (let ((area (%instruction-area instruction)))
-          (when area
-            (let ((top (+ (area-base area) (length (area-slots area)))))
-              (when (> top frame-size)
-                (setq frame-size top)))))
-        (unless (eq (first instruction) ':area-start)
-          (let ((rewritten (%rewrite instruction registers)))
-            (cond ((and scratch (%routed-p rewritten))
-                   (dolist (each (%route rewritten scratch))
-                     (push each result)))
-                  (t (push rewritten result))))))
+        (cond ((eq (first instruction) ':area-start)
+               ;; A zero-argument call has no slots to count in %FRAME-SIZE,
+               ;; but the frame must still reach its base.
+               (setq frame-size (max frame-size (area-base (second instruction)))))
+              (t (let ((rewritten (%map-registers instruction frame-register)))
+                   (cond ((and scratch (%routed-p rewritten))
+                          (dolist (each (%route rewritten scratch))
+                            (push each result)))
+                         (t (push rewritten result)))))))
       (values (nreverse result) frame-size))))

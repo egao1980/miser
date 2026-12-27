@@ -45,22 +45,18 @@ static int integer_element(value x, unsigned w, size_t n, uint64_t *bits)
 {
     int sign = (w - MISER_WIDETAG_U8_VECTOR) & 1;
 
+    if (n == 8) {
+        return integer_word(x, sign, bits);
+    }
     if (is_fixnum(x)) {
         int64_t v = fixnum_value(x);
-        int64_t limit = n < 8 ? (int64_t)1 << (8 * n - sign) : INT64_MAX;
+        int64_t limit = (int64_t)1 << (8 * n - sign);
 
         if (v >= limit || v < (sign ? -limit : 0)) {
             return 0;
         }
         *bits = (uint64_t)v;
         return 1;
-    }
-    if (n == 8 && is_type(x, MISER_WIDETAG_BIGNUM)) {
-        value *p = obj(x);
-        uint64_t digits = header_info(p[0]);
-
-        *bits = p[1];
-        return digits == 1 ? sign || !(p[1] & SIGN_BIT) : digits == 2 && !sign && !p[2];
     }
     return 0;
 }
@@ -146,84 +142,182 @@ static int data_ref(struct thread *th, value v, size_t i, value *result)
     }
 }
 
-/* Make room in the string s for n bytes of encoding in place of the
- * encoding of characters start to end, moving the bytes after them, and
- * set *room to where the n bytes go. If the offsets of characters change,
- * the string gets a new layout word, so that no thread uses a position it
- * remembered in it, and if the length of the encoding changes, the bytes
- * move to a new string buffer unless the string has one with room
- * enough. */
-static int string_room(struct thread *th, value s, size_t start, size_t end, uint64_t n,
-                       unsigned char **room)
+static void lock_string_pair(value a, value b)
 {
-    value *p = obj(s), *buffer = 0, layout;
-    size_t length, chars = header_length(p[0]);
-    unsigned char *bytes = (unsigned char *)string_bytes(s, &length), *to;
-    size_t from = start == chars ? length : string_offset(th, s, start);
-    size_t past = end == chars ? length : string_offset(th, s, end);
-    uint64_t total = length - (past - from) + n;
+    unsigned ia = string_lock_index(a), ib = string_lock_index(b);
 
-    if (past - from == n) {
-        if (end - start > 1 && !(p[0] & HEADER_FLAG(MISER_FLAG_ASCII))) {
-            store(p[0] & HEADER_FLAG(MISER_FLAG_INDIRECT)
-                      ? &obj(p[1])[MISER_STRING_BUFFER_INDEX] : &p[2],
-                  string_new_layout(s));
-            string_remember(th, s, end, past);
+    if (ia <= ib) {
+        os_mutex_lock(vm.string_locks[ia]);
+        if (ia != ib) {
+            os_mutex_lock(vm.string_locks[ib]);
         }
-        *room = bytes + from;
-        return PRIM_OK;
-    }
-    /* The next layout number, found before the bytes move. */
-    layout = p[0] & HEADER_FLAG(MISER_FLAG_ASCII) ? make_fixnum(1) : string_new_layout(s);
-    if (p[0] & HEADER_FLAG(MISER_FLAG_INDIRECT) && header_info(obj(p[1])[0]) > total) {
-        buffer = obj(p[1]);
-        to = (unsigned char *)(buffer + MISER_STRING_BUFFER_FIXED_WORDS);
-        memmove(to + from + n, bytes + past, length - past);
     } else {
-        uint64_t capacity = total + total / 2 + 8;
-        value b = alloc_object(th, MISER_WIDETAG_STRING_BUFFER, capacity);
+        os_mutex_lock(vm.string_locks[ib]);
+        os_mutex_lock(vm.string_locks[ia]);
+    }
+}
 
-        if (!b) {
-            return prim_heap_error(th, layout_bytes(MISER_WIDETAG_STRING_BUFFER, capacity));
+static void unlock_string_pair(value a, value b)
+{
+    unsigned ia = string_lock_index(a), ib = string_lock_index(b);
+
+    os_mutex_unlock(vm.string_locks[ia]);
+    if (ia != ib) {
+        os_mutex_unlock(vm.string_locks[ib]);
+    }
+}
+
+static value next_string_layout(const struct string_view *view, int moved)
+{
+    int64_t raw = is_fixnum(view->layout) && fixnum_value(view->layout) >= 0
+                      ? fixnum_value(view->layout)
+                      : 0;
+
+    if (view->ascii || moved) {
+        return make_fixnum(((raw >> STRING_WRITE_BITS) + 1) << STRING_WRITE_BITS);
+    }
+    return make_fixnum((raw & ~STRING_WRITE_MASK) | ((raw + 1) & STRING_WRITE_MASK));
+}
+
+static void write_splice(unsigned char *dst, size_t count, const unsigned char *insert,
+                         uint32_t fill_char, size_t bytes)
+{
+    size_t i;
+
+    if (insert) {
+        if (bytes) {
+            memcpy(dst, insert, bytes);
         }
+        return;
+    }
+    for (i = 0; i < count; i++) {
+        dst = utf8_encode(fill_char, dst);
+    }
+}
+
+/* Replace characters [start, end) of s with n UTF-8 bytes from insert
+ * (or end - start copies of fill_char when insert is NULL). In-place
+ * layout edits mark INDEX as -1 while bytes and BYTE_LENGTH change so
+ * readers never cache a partial offset. Inline-to-indirect transitions
+ * set ASCII | INDIRECT while p[1] and p[2] are written, then clear ASCII. */
+static int string_splice(struct thread *th, value s, size_t start, size_t end,
+                         const unsigned char *insert, uint32_t fill_char, uint64_t n)
+{
+    void *mutex = string_mutex(s);
+    value b = 0;
+
+    for (;;) {
+        struct string_view view;
+        value *p, *buffer, layout;
+        size_t chars, from, past, words;
+        uint64_t total, capacity;
+        unsigned char *to;
+
+        os_mutex_lock(mutex);
+        p = obj(s);
+        string_snapshot(s, &view);
+        chars = header_length(word_load(&p[0]));
+        from = start == chars ? view.length : string_view_offset(th, s, &view, start);
+        past = end == chars ? view.length : string_view_offset(th, s, &view, end);
+        total = view.length - (past - from) + n;
+        layout = next_string_layout(&view, past - from != n || end - start > 1);
+
+        if (past - from == n) {
+            if (!view.ascii) {
+                value *slot = (word_load(&p[0]) & HEADER_FLAG(MISER_FLAG_INDIRECT))
+                                  ? &obj(word_load(&p[1]))[MISER_STRING_BUFFER_INDEX]
+                                  : &p[2];
+
+                store(slot, make_fixnum(-1));
+                atomic_thread_fence(memory_order_seq_cst);
+                write_splice((unsigned char *)view.bytes + from, end - start, insert, fill_char,
+                             (size_t)n);
+                store(slot, layout);
+                string_remember_layout(th, s, layout, end, past);
+            } else {
+                write_splice((unsigned char *)view.bytes + from, end - start, insert, fill_char,
+                             (size_t)n);
+            }
+            os_mutex_unlock(mutex);
+            return PRIM_OK;
+        }
+
+        if ((word_load(&p[0]) & HEADER_FLAG(MISER_FLAG_INDIRECT)) &&
+            header_info(obj(word_load(&p[1]))[0]) > total) {
+            buffer = obj(word_load(&p[1]));
+            to = (unsigned char *)(buffer + MISER_STRING_BUFFER_FIXED_WORDS);
+            store(&buffer[MISER_STRING_BUFFER_INDEX], make_fixnum(-1));
+            atomic_thread_fence(memory_order_seq_cst);
+            memmove(to + from + (size_t)n, to + past, view.length - past);
+            write_splice(to + from, end - start, insert, fill_char, (size_t)n);
+            to[(size_t)total] = 0;
+            store(&buffer[MISER_STRING_BUFFER_BYTE_LENGTH], make_fixnum((int64_t)total));
+            store(&buffer[MISER_STRING_BUFFER_INDEX], layout);
+            string_remember_layout(th, s, layout, end, from + (size_t)n);
+            os_mutex_unlock(mutex);
+            return PRIM_OK;
+        }
+
+        if (!b || header_info(obj(b)[0]) <= total) {
+            capacity = total + total / 2 + 8;
+            os_mutex_unlock(mutex);
+            if (th->nhandles == THREAD_HANDLES) {
+                return MISER_TRAP_CONTROL_STACK_EXHAUSTED;
+            }
+            handle_push(th, s);
+            b = alloc_object(th, MISER_WIDETAG_STRING_BUFFER, capacity);
+            handle_pop(th, 1);
+            if (!b) {
+                return prim_heap_error(th, layout_bytes(MISER_WIDETAG_STRING_BUFFER, capacity));
+            }
+            continue;
+        }
+
         buffer = obj(b);
         to = (unsigned char *)(buffer + MISER_STRING_BUFFER_FIXED_WORDS);
-        memcpy(to, bytes, from);
-        memcpy(to + from + n, bytes + past, length - past);
-        if (!(p[0] & HEADER_FLAG(MISER_FLAG_INDIRECT))) {
-            /* The rest of the string's old space becomes an unused
-             * u8-vector, so that the objects stay parseable. */
-            size_t words = object_words(p);
-
-            word_fetch_or(&p[0], HEADER_FLAG(MISER_FLAG_INDIRECT));
+        memcpy(to, view.bytes, from);
+        write_splice(to + from, end - start, insert, fill_char, (size_t)n);
+        memcpy(to + from + (size_t)n, view.bytes + past, view.length - past);
+        to[(size_t)total] = 0;
+        buffer[MISER_STRING_BUFFER_BYTE_LENGTH] = make_fixnum((int64_t)total);
+        buffer[MISER_STRING_BUFFER_INDEX] = layout;
+        if (!(word_load(&p[0]) & HEADER_FLAG(MISER_FLAG_INDIRECT))) {
+            words = object_words(p);
+            word_fetch_or(&p[0], HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT));
+            store(&p[1], b);
             if (words > 2) {
-                p[2] = make_header(MISER_WIDETAG_U8_VECTOR, 0, (words - 3) * WORD_BYTES);
+                /* The rest of the string's old space becomes an unused
+                 * u8-vector, so that the objects stay parseable. */
+                word_store(&p[2], make_header(MISER_WIDETAG_U8_VECTOR, 0,
+                                              (words - 3) * WORD_BYTES));
             }
+            word_fetch_and(&p[0], ~HEADER_FLAG(MISER_FLAG_ASCII));
+        } else {
+            store(&p[1], b);
         }
-        store(&p[1], b);
+        string_remember_layout(th, s, layout, end, from + (size_t)n);
+        os_mutex_unlock(mutex);
+        return PRIM_OK;
     }
-    word_fetch_and(&p[0], ~HEADER_FLAG(MISER_FLAG_ASCII));
-    store(&buffer[MISER_STRING_BUFFER_BYTE_LENGTH], make_fixnum((int64_t)total));
-    store(&buffer[MISER_STRING_BUFFER_INDEX], layout);
-    to[total] = 0;
-    string_remember(th, s, end, from + (size_t)n);
-    *room = to + from;
-    return PRIM_OK;
 }
 
 /* Store the character with code c in characters start to end of the
  * string s. */
 static int string_fill(struct thread *th, value s, size_t start, size_t end, uint32_t c)
 {
-    uint64_t n = utf8_size(c);
-    size_t i;
-    unsigned char *room;
-    int status = string_room(th, s, start, end, (end - start) * n, &room);
+    if (c < 0x80) {
+        void *mutex = string_mutex(s);
+        value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
 
-    for (i = start; status == PRIM_OK && i < end; i++) {
-        room = utf8_encode(c, room);
+        os_mutex_lock(mutex);
+        if ((word_load(obj(s)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII)) {
+            memset((unsigned char *)(obj(s) + 1) + start, (int)c, end - start);
+            os_mutex_unlock(mutex);
+            return PRIM_OK;
+        }
+        os_mutex_unlock(mutex);
     }
-    return status;
+    return string_splice(th, s, start, end, 0, c, (uint64_t)(end - start) * utf8_size(c));
 }
 
 /* Store the elements source-start to source-end of the data vector
@@ -231,28 +325,31 @@ static int string_fill(struct thread *th, value s, size_t start, size_t end, uin
 static int string_replace(struct thread *th, value target, size_t target_start, value source,
                           size_t source_start, size_t source_end)
 {
-    size_t count = source_end - source_start, n = 0, length, i;
-    unsigned char *room, *copy = 0;
-    const unsigned char *bytes;
+    size_t count = source_end - source_start, n = 0, i;
+    unsigned char *copy = 0, *end_ptr;
     int status;
 
     if (is_type(source, MISER_WIDETAG_STRING)) {
-        bytes = string_bytes(source, &length);
-        i = string_offset(th, source, source_start);
-        n = (source_end == header_info(obj(source)[0]) ? length
-                                                       : string_offset(th, source, source_end)) - i;
-        bytes += i;
-        if (source == target) {
-            if (!(copy = malloc(n + 1))) {
-                return prim_heap_error(th, n);
-            }
-            memcpy(copy, bytes, n);
-            bytes = copy;
+        void *src_mutex = string_mutex(source);
+        struct string_view view;
+        size_t end_off;
+
+        os_mutex_lock(src_mutex);
+        string_snapshot(source, &view);
+        i = string_view_offset(th, source, &view, source_start);
+        end_off = source_end == header_length(word_load(obj(source)))
+                      ? view.length
+                      : string_view_offset(th, source, &view, source_end);
+        n = end_off > i ? end_off - i : 0;
+        copy = malloc(n + 1);
+        if (copy && n) {
+            memcpy(copy, view.bytes + i, n);
         }
-        status = string_room(th, target, target_start, target_start + count, n, &room);
-        if (status == PRIM_OK) {
-            memcpy(room, bytes, n);
+        os_mutex_unlock(src_mutex);
+        if (!copy) {
+            return prim_heap_error(th, n);
         }
+        status = string_splice(th, target, target_start, target_start + count, copy, 0, n);
         free(copy);
         return status;
     }
@@ -262,18 +359,22 @@ static int string_replace(struct thread *th, value target, size_t target_start, 
         status = data_ref(th, source, source_start, &x);
         return status == PRIM_OK ? element_error(th, x, target) : status;
     }
+    if (count > (SIZE_MAX - 1) / 4 || !(copy = malloc(count * 4 + 1))) {
+        return prim_heap_error(th, (uint64_t)count * 4);
+    }
+    end_ptr = copy;
     for (i = source_start; i < source_end; i++) {
-        value x = obj(source)[1 + i];
+        value x = word_load(&obj(source)[1 + i]);
 
         if (!is_character(x)) {
+            free(copy);
             return element_error(th, x, target);
         }
-        n += utf8_size(character_code(x));
+        end_ptr = utf8_encode(character_code(x), end_ptr);
     }
-    status = string_room(th, target, target_start, target_start + count, n, &room);
-    for (i = source_start; status == PRIM_OK && i < source_end; i++) {
-        room = utf8_encode(character_code(obj(source)[1 + i]), room);
-    }
+    n = (size_t)(end_ptr - copy);
+    status = string_splice(th, target, target_start, target_start + count, copy, 0, n);
+    free(copy);
     return status;
 }
 
@@ -330,7 +431,7 @@ static int find_element(struct thread *th, value v, value index, value *data, si
             return prim_type_error(th, v, MISER_CLASS_VECTOR);
         }
         for (axis = 0; axis < header_info(p[0]); axis++) {
-            size *= (uint64_t)fixnum_value(word_load(&p[MISER_ARRAY_HEADER_FIXED_WORDS + axis]));
+            size *= (uint64_t)fixnum_value(word_load_acquire(&p[MISER_ARRAY_HEADER_FIXED_WORDS + axis]));
         }
         if (k >= size) {
             return prim_index_error(th, v, index, size > offset ? size - offset : 0);
@@ -482,12 +583,17 @@ static int move_elements(value target, size_t to, value source, size_t start, si
         n = element_bytes(w);
     } else if (w == MISER_WIDETAG_STRING) {
         value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
+        int ok;
 
-        if ((word_load(obj(target)) & mask) != HEADER_FLAG(MISER_FLAG_ASCII) ||
-            (word_load(obj(source)) & mask) != HEADER_FLAG(MISER_FLAG_ASCII)) {
-            return 0;
+        lock_string_pair(target, source);
+        ok = (word_load(obj(target)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII) &&
+             (word_load(obj(source)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII);
+        if (ok) {
+            memmove((unsigned char *)(obj(target) + 1) + to,
+                    (unsigned char *)(obj(source) + 1) + start, count);
         }
-        n = 1;
+        unlock_string_pair(target, source);
+        return ok;
     } else {
         return 0;
     }
@@ -514,7 +620,7 @@ int jit_replace_vector(struct thread *th, const value *args)
 int replace_vector(struct thread *th, value *args, value *result)
 {
     value target = args[0], source = args[2], x = vm.nil;
-    size_t target_start, start, end, count, i, at, length;
+    size_t target_start, start, end, count, i, at;
     int status;
 
     *result = target;
@@ -538,14 +644,51 @@ int replace_vector(struct thread *th, value *args, value *result)
         return string_replace(th, target, target_start, source, start, end);
     }
     if (is_type(source, MISER_WIDETAG_STRING)) {
-        const unsigned char *bytes = string_bytes(source, &length);
+        void *src_mutex = string_mutex(source);
+        struct string_view view;
+        unsigned char *copy;
+        size_t end_off, slice;
 
-        at = string_offset(th, source, start);
-        for (i = 0; status == PRIM_OK && i < count; i++) {
-            x = make_character(utf8_decode(bytes + at));
-            at += utf8_length(bytes[at]);
+        os_mutex_lock(src_mutex);
+        string_snapshot(source, &view);
+        if (view.ascii) {
+            copy = malloc(count + 1);
+            if (copy) {
+                memcpy(copy, view.bytes + start, count);
+            }
+            os_mutex_unlock(src_mutex);
+            if (!copy) {
+                return prim_heap_error(th, count);
+            }
+            for (i = 0; status == PRIM_OK && i < count; i++) {
+                status = data_set(th, target, target_start + i, make_character(copy[i]));
+            }
+            free(copy);
+            return status;
+        }
+        at = string_view_offset(th, source, &view, start);
+        end_off = end == header_length(word_load(obj(source)))
+                      ? view.length
+                      : string_view_offset(th, source, &view, end);
+        slice = end_off > at ? end_off - at : 0;
+        copy = malloc(slice + 1);
+        if (copy && slice) {
+            memcpy(copy, view.bytes + at, slice);
+        }
+        os_mutex_unlock(src_mutex);
+        if (!copy) {
+            return prim_heap_error(th, slice);
+        }
+        for (i = 0, at = 0; status == PRIM_OK && i < count; i++) {
+            size_t avail = slice > at ? slice - at : 0;
+            size_t step;
+
+            x = make_character(utf8_decode_bounded(copy + at, avail));
+            step = avail ? utf8_length(copy[at]) : 0;
+            at += step <= avail ? step : avail;
             status = data_set(th, target, target_start + i, x);
         }
+        free(copy);
         return status;
     }
     for (i = 0; status == PRIM_OK && i < count; i++) {

@@ -46,15 +46,81 @@
   (check (equal (set-difference '(1 2 3) '(2)) '(1 3)))
   (check (subsetp '(1 2) '(2 1 3))))
 
+(defmacro check-search (expected (function &rest arguments))
+  "Check that FUNCTION, both open-coded by the compiler and called, returns the
+object EXPECTED or signals a TYPE-ERROR about it."
+  `(flet ((outcome (search)
+            (handler-case (funcall search)
+              (type-error (condition) (type-error-datum condition)))))
+     (check (eq ,expected (outcome (lambda () (,function ,@arguments)))))
+     (check (eq ,expected (outcome (lambda ()
+                                     (declare (notinline ,function))
+                                     (,function ,@arguments)))))))
+
 (deftest changing-search-callbacks
   (let* ((item (list 'needle))
          (tail (list item))
          (items (nconc (make-list 1024 :initial-element '(other)) tail)))
-    (check (eq tail (member item items :test #'eq)))
-    (check (null (member (copy-list item) items :test #'eq)))
+    (check-search tail (member item items :test #'eq))
+    (check-search nil (member (copy-list item) items :test #'eq))
     (check (eq tail (member (copy-list item) items :test #'equal)))
     (check (eq tail (member 'needle items :key #'car :test #'eq)))
-    (check (eq tail (member '(other) items :test-not #'equal)))))
+    (check (eq tail (member '(other) items :test-not #'equal))))
+  (let ((tail (cons (ash 1 80) 'dotted)))
+    (check-search tail (member (ash 1 80) tail :test #'eql))
+    (check-search 'dotted (member 'absent tail :test 'eq))
+    (check-search 'dotted (member 'absent tail))))
+
+(deftest association-lists
+  (let* ((big (ash 1 80))
+         (alist (list nil '(a . 1) nil '(nil . 2) (cons (ash 1 80) 3) '(end)))
+         (a (second alist))
+         (null (fourth alist))
+         (number (fifth alist))
+         (end (sixth alist)))
+    ;; Entries that are NIL are skipped, even in a search for NIL.
+    (check-search null (assoc nil alist))
+    (check-search null (assoc nil alist :test #'eq))
+    (check-search end (rassoc nil alist))
+    (check-search number (assoc big alist))
+    (check-search number (assoc big alist :test 'eql))
+    (check-search nil (assoc big alist :test 'eq))
+    (check-search number (rassoc 3 alist :test #'eq))
+    (let ((keys '()))
+      (flet ((half-p (item key)
+               (push key keys)
+               (and key (eql item (* 2 key)))))
+        (check (eq number (assoc (* 2 big) (rest (rest alist)) :test #'half-p)))
+        (check (equal keys (list big nil)))))
+    (check (eq null (assoc 'a alist :test-not 'eql)))
+    (check (eq a (assoc "a" alist :key 'string :test 'string-equal))))
+  (dolist (alist '(((a . 1) atom (x . 2)) ((a . 1) nil . atom)))
+    (check-search 'atom (assoc 'x alist))
+    (check-search 'atom (assoc 'x alist :test 'eq))
+    (check-search 'atom (rassoc 2 alist))))
+
+(deftest property-lists
+  ;; 1 is a value on this list, but no indicator.
+  (let ((plist (list 'a 1 'b nil 'a 3))
+        (symbol (make-symbol "S")))
+    (setf (symbol-plist symbol) plist)
+    (loop :for (indicator value) :in '((a 1) (b nil) (1 none) (c none))
+          :do (check-search value (getf plist indicator 'none))
+              (check-search value (get symbol indicator 'none)))
+    (check-search nil (getf plist 'c)))
+  (check-search 'none (get nil 'a 'none))
+  (check-search 5 (get 5 'a))
+  (dolist (plist '(dotted (a . dotted) (b 1 . dotted)))
+    (check-search 'dotted (getf plist 'a))))
+
+(deftest open-coded-search-arguments
+  ;; They are evaluated once each and in order, the default of GETF always.
+  (let ((order '()))
+    (flet ((note (x) (push x order) x))
+      (check (eql 1 (getf (note '(a 1)) (note 'a) (note 'default))))
+      (check (null (member (note 'b) (note '(c)))))
+      (check (equal '(d) (assoc (note 'd) (note '((d))) :test 'eq)))
+      (check (equal (reverse order) '((a 1) a default b (c) d ((d))))))))
 
 (deftest mapping
   (check (equal (mapcar '1+ '(1 2 3)) '(2 3 4)))
@@ -148,6 +214,7 @@
     (appendf list (list 2))
     (check (equal list '(1 end 2))))
   (let ((x 1))
-    (check (handler-case (progn (setf (the fixnum x) "no") nil) (type-error () t)))
+    (let ((store (lambda (value) (setf (the fixnum x) value))))
+      (check (handler-case (progn (funcall store "no") nil) (type-error () t))))
     (check (eql x 1))
     (check (eql (incf (the fixnum x)) 2))))

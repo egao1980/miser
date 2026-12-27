@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/clos/combination
   (:use #:cl #:miser-internal/clos/metaobjects)
+  (:import-from #:miser-ext #:defglobal)
   (:import-from #:miser-internal/kernel/primitives #:%set-definition-source)
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
   (:import-from #:miser-internal/clos/syntax #:next-method-call #:define-short
@@ -12,10 +13,10 @@
 
 (in-package #:miser-internal/clos/combination)
 
-(defvar *combinations* nil
+(defglobal *combinations* nil
   "The method combinations other than the standard one, as (name builder
 documentation) lists, which a short-form one ends with its operator.")
-(defvar *standard* nil)
+(defglobal *standard* nil)
 
 (defun invoke-method (method args next context)
   "Tail-call METHOD with ARGS, its NEXT methods and the original applicability CONTEXT."
@@ -77,12 +78,13 @@ documentation) lists, which a short-form one ends with its operator.")
 
 (defun define-long (name builder &optional documentation source-file source-position)
   "Register BUILDER, a function of generic function, options and ordered methods."
-  (let ((entry (assoc name *combinations*)))
-    (cond (entry (setf (cdr entry) (list builder documentation)))
-          (t (push (list name builder documentation) *combinations*))))
-  (%set-definition-source name ':method-combination source-file source-position)
-  (flush-dispatch-caches)
-  name)
+  (with-clos-lock
+    (let ((entry (assoc name *combinations*)))
+      (cond (entry (setf (cdr entry) (list builder documentation)))
+            (t (push (list name builder documentation) *combinations*))))
+    (%set-definition-source name ':method-combination source-file source-position)
+    (flush-dispatch-caches)
+    name))
 
 (defun method-combination-defined-p (name)
   "True if NAME names a defined method combination."
@@ -90,11 +92,12 @@ documentation) lists, which a short-form one ends with its operator.")
 
 (defun define-short (name operator identity &optional documentation source-file source-position)
   "Register a short method combination with OPERATOR and IDENTITY-WITH-ONE-ARGUMENT."
-  (define-long name (lambda (gf options methods)
-                      (%short-form name operator identity gf options methods))
-               documentation source-file source-position)
-  (setf (cdddr (assoc name *combinations*)) (list operator))
-  name)
+  (with-clos-lock
+    (define-long name (lambda (gf options methods)
+                        (%short-form name operator identity gf options methods))
+                 documentation source-file source-position)
+    (setf (cdddr (assoc name *combinations*)) (list operator))
+    name))
 
 (defun lowers-without-compiler-p (mc)
   "True if the effective methods of the method combination MC never need the
@@ -121,8 +124,9 @@ forms that only the compiler can lower."
   (cond ((eq name 'standard)
          (when options (error "The standard method combination takes no options."))
          (or *standard* (setf *standard* (%combination name nil))))
-        ((assoc name *combinations*) (%combination name options))
-        (t (error "Unknown method combination ~S." name))))
+        (t (unless (with-clos-lock (assoc name *combinations*))
+             (error "Unknown method combination ~S." name))
+           (%combination name options))))
 
 (defun clear-combination-documentation ()
   "Clear docstrings recorded on method combinations."

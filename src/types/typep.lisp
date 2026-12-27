@@ -148,7 +148,7 @@ Return (values result-p handled-p)."
               ((eq sym 'vector) (and (consp dims) (null (cdr dims))))
               ((or (eq sym 'string) (eq sym 'base-string))
                (and (consp dims) (null (cdr dims))
-                    (or (eq et 'character) (null et))))
+                    (eq et 'character)))
               ((eq sym 'bit-vector)
                (and (consp dims) (null (cdr dims)) (eq et 'bit)))
               (t nil)))
@@ -314,13 +314,18 @@ in ENVIRONMENT."
 
 ;;;; TYPE-OF
 
+(defparameter *positive-bignum-type* (list 'integer (1+ most-positive-fixnum))
+  "Cached TYPE-OF specifier for positive bignums.")
+
 (defun target-type-of (object)
   "Return a type specifier for a type of which OBJECT is an element."
   (cond ((%typep object ':fixnum)
          (cond ((or (eql object 0) (eql object 1)) 'bit)
                ((> object 1) (list 'integer 2 most-positive-fixnum))
                (t 'fixnum)))
-        ((integerp object) 'bignum)
+        ((integerp object)
+         (cond ((> object 0) *positive-bignum-type*)
+               (t 'bignum)))
         ((typep object 'ratio) 'ratio)
         ((typep object 'single-float) 'single-float)
         ((typep object 'double-float) 'double-float)

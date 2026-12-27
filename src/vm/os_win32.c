@@ -336,10 +336,12 @@ void os_error_message(long code, char *buf, size_t size)
 /* Descriptors. 0, 1, and 2 are the standard handles, and the others
  * index this table of the files, pipes, and sockets that the VM made.
  * socket is 0 for non-sockets, 1 for stream sockets, and 2 for datagram
- * sockets. */
+ * sockets. used tells a slot that holds a descriptor from a free one: the
+ * handle cannot, since 0 is a valid SOCKET. */
 
 static struct file {
     HANDLE handle;
+    int used;
     int socket;
     int delete_on_close;
     int shutdown_read;
@@ -359,7 +361,8 @@ static HANDLE std_handle(long fd)
                         : fd == 1 ? STD_OUTPUT_HANDLE : STD_ERROR_HANDLE);
 }
 
-/* The handle of fd, or 0 if fd is not open, having set the last error. */
+/* The handle of fd, or 0 if fd is not open, having set the last error.
+ * socket_of looks up a socket, whose SOCKET can be 0. */
 static HANDLE handle_of(long fd)
 {
     HANDLE h = 0;
@@ -368,7 +371,7 @@ static HANDLE handle_of(long fd)
         h = std_handle(fd);
     } else if (fd > 2) {
         AcquireSRWLockShared(&tables);
-        h = fd < nfiles ? files[fd].handle : 0;
+        h = fd < nfiles && files[fd].used ? files[fd].handle : 0;
         ReleaseSRWLockShared(&tables);
     }
     if (!h || h == INVALID_HANDLE_VALUE) {
@@ -385,7 +388,7 @@ static SOCKET socket_of(long fd)
 
     if (fd > 2) {
         AcquireSRWLockShared(&tables);
-        if (fd < nfiles && files[fd].handle && files[fd].socket) {
+        if (fd < nfiles && files[fd].used && files[fd].socket) {
             s = (SOCKET)files[fd].handle;
         }
         ReleaseSRWLockShared(&tables);
@@ -399,7 +402,7 @@ static int socket_shutdown_read(long fd)
 
     if (fd > 2) {
         AcquireSRWLockShared(&tables);
-        if (fd < nfiles && files[fd].handle && files[fd].socket && files[fd].shutdown_read) {
+        if (fd < nfiles && files[fd].used && files[fd].socket && files[fd].shutdown_read) {
             shut = 1;
         }
         ReleaseSRWLockShared(&tables);
@@ -413,7 +416,7 @@ static int is_datagram_socket(long fd)
 
     if (fd > 2) {
         AcquireSRWLockShared(&tables);
-        if (fd < nfiles && files[fd].handle && files[fd].socket == 2) {
+        if (fd < nfiles && files[fd].used && files[fd].socket == 2) {
             datagram = 1;
         }
         ReleaseSRWLockShared(&tables);
@@ -429,7 +432,7 @@ static long new_descriptor(HANDLE h, int socket, int delete_on_close)
     int ok;
 
     AcquireSRWLockExclusive(&tables);
-    for (fd = 3; fd < nfiles && files[fd].handle; fd++) {
+    for (fd = 3; fd < nfiles && files[fd].used; fd++) {
     }
     if (fd >= nfiles) {
         long n = nfiles ? 2 * nfiles : 16;
@@ -444,6 +447,7 @@ static long new_descriptor(HANDLE h, int socket, int delete_on_close)
     ok = fd < nfiles;
     if (ok) {
         files[fd].handle = h;
+        files[fd].used = 1;
         files[fd].socket = socket;
         files[fd].delete_on_close = delete_on_close;
         files[fd].shutdown_read = 0;
@@ -586,13 +590,34 @@ long os_open_temporary_file(void)
     return code;
 }
 
-long os_native_handle(long fd)
+/* Retire descriptor fd, which is above 2: free its slot and advance its
+ * generation, holding its read stripe so that no concurrent nonblocking read
+ * works on a closed, detached, or reused handle. With socket_only, retire
+ * only a socket whose SOCKET is *h. Return whether the slot was retired,
+ * with its handle in *h and its kind in *socket: the caller closes the
+ * handle or hands it on. */
+static int retire_descriptor(long fd, int socket_only, HANDLE *h, int *socket)
 {
-    /* Handles and sockets fit in 32 bits, so in a long (Windows'
-     * 64-bit interop guidelines). */
-    HANDLE h = handle_of(fd);
+    SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
+    int retired = 0;
 
-    return h ? (long)(intptr_t)h : fail();
+    AcquireSRWLockExclusive(lock);
+    AcquireSRWLockExclusive(&tables);
+    if (fd < nfiles && files[fd].used &&
+        (!socket_only || (files[fd].socket && files[fd].handle == *h))) {
+        *h = files[fd].handle;
+        *socket = files[fd].socket;
+        files[fd].used = 0;
+        files[fd].handle = 0;
+        files[fd].shutdown_read = 0;
+        if (++files[fd].gen == 0) {
+            files[fd].gen = 1;
+        }
+        retired = 1;
+    }
+    ReleaseSRWLockExclusive(&tables);
+    ReleaseSRWLockExclusive(lock);
+    return retired;
 }
 
 long os_close(long fd)
@@ -601,24 +626,7 @@ long os_close(long fd)
     int socket = 0;
 
     if (fd > 2) {
-        SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
-
-        /* Hold the descriptor's read stripe while clearing the slot so no
-         * concurrent nonblocking read can operate on a closed or reused handle. */
-        AcquireSRWLockExclusive(lock);
-        AcquireSRWLockExclusive(&tables);
-        if (fd < nfiles) {
-            h = files[fd].handle;
-            socket = files[fd].socket;
-            files[fd].handle = 0;
-            files[fd].shutdown_read = 0;
-            if (++files[fd].gen == 0) {
-                files[fd].gen = 1;
-            }
-        }
-        ReleaseSRWLockExclusive(&tables);
-        ReleaseSRWLockExclusive(lock);
-        if (!h) {
+        if (!retire_descriptor(fd, 0, &h, &socket)) {
             SetLastError(ERROR_INVALID_HANDLE);
             return fail();
         }
@@ -711,13 +719,13 @@ static long write_console(HANDLE h, long fd, const char *s, size_t bytes)
 
 long os_write(long fd, const void *buf, size_t bytes)
 {
-    HANDLE h = handle_of(fd);
     SOCKET s = socket_of(fd);
+    HANDLE h = s == INVALID_SOCKET ? handle_of(fd) : 0;
     const char *at = buf;
     size_t done = 0;
     DWORD mode;
 
-    if (!h) {
+    if (s == INVALID_SOCKET && !h) {
         return fail();
     }
     /* A long, which returns the count, has 32 bits on Windows. */
@@ -814,13 +822,13 @@ static long read_console(HANDLE h, void *buf, size_t bytes)
 
 long os_read(long fd, void *buf, size_t bytes)
 {
-    HANDLE h = handle_of(fd);
     SOCKET s = socket_of(fd);
+    HANDLE h = s == INVALID_SOCKET ? handle_of(fd) : 0;
     DWORD mode;
     DWORD n;
     long count;
 
-    if (!h) {
+    if (s == INVALID_SOCKET && !h) {
         return fail();
     }
     if (s != INVALID_SOCKET) {
@@ -937,7 +945,7 @@ int os_mapping_needs_fd(long fd)
 
     /* Don't trigger delete-on-close while the image can still page in. */
     AcquireSRWLockShared(&tables);
-    keep = fd > 2 && fd < nfiles && files[fd].handle && files[fd].delete_on_close;
+    keep = fd > 2 && fd < nfiles && files[fd].used && files[fd].delete_on_close;
     ReleaseSRWLockShared(&tables);
     return keep;
 }
@@ -2580,6 +2588,25 @@ long os_get_socket_option(long fd, int option, int64_t *value)
     }
 }
 
+long os_socket_descriptor(long fd, uintptr_t *native)
+{
+    SOCKET s = socket_of(fd);
+
+    if (s == INVALID_SOCKET) {
+        return NOT_SOCKET;
+    }
+    *native = (uintptr_t)s;
+    return 0;
+}
+
+long os_socket_detach(long fd, uintptr_t native)
+{
+    HANDLE h = (HANDLE)native;
+    int socket = 0;
+
+    return fd > 2 && retire_descriptor(fd, 1, &h, &socket) ? 0 : NOT_SOCKET;
+}
+
 long os_shutdown(long fd, int how)
 {
     SOCKET s = socket_of(fd);
@@ -2591,7 +2618,8 @@ long os_shutdown(long fd, int how)
     code = shutdown(s, how == 0 ? SD_RECEIVE : how == 1 ? SD_SEND : SD_BOTH) == 0 ? 0 : net_fail();
     if (code == 0 && (how == 0 || how == 2)) {
         AcquireSRWLockExclusive(&tables);
-        if (fd > 2 && fd < nfiles && files[fd].handle == (HANDLE)s && files[fd].socket) {
+        if (fd > 2 && fd < nfiles && files[fd].used && files[fd].handle == (HANDLE)s &&
+            files[fd].socket) {
             files[fd].shutdown_read = 1;
         }
         ReleaseSRWLockExclusive(&tables);
@@ -2632,7 +2660,7 @@ uint64_t os_fd_generation(long fd)
         }
     } else if (fd > 2) {
         AcquireSRWLockShared(&tables);
-        if (fd < nfiles && files[fd].handle) {
+        if (fd < nfiles && files[fd].used) {
             gen = files[fd].gen;
         }
         ReleaseSRWLockShared(&tables);
@@ -2672,7 +2700,7 @@ long os_socket_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, 
      * while leaving FIONBIO untouched so duplex sends stay blocking. */
     AcquireSRWLockExclusive(lock);
     AcquireSRWLockShared(&tables);
-    if (fd < nfiles && files[fd].handle && files[fd].socket && files[fd].gen == gen) {
+    if (fd < nfiles && files[fd].used && files[fd].socket && files[fd].gen == gen) {
         s = (SOCKET)files[fd].handle;
     }
     ReleaseSRWLockShared(&tables);
@@ -2730,7 +2758,7 @@ long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, in
         }
     } else {
         AcquireSRWLockShared(&tables);
-        if (fd < nfiles && files[fd].handle && !files[fd].socket && files[fd].gen == gen) {
+        if (fd < nfiles && files[fd].used && !files[fd].socket && files[fd].gen == gen) {
             h = files[fd].handle;
         }
         ReleaseSRWLockShared(&tables);

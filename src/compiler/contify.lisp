@@ -140,13 +140,11 @@ it and the start of LAMBDA."
          (%add-candidates node))
        (dolist (value (let-node-values node))
          (walk value))
+       (map-entry-checks #'walk (let-node-vars node))
        (let ((plain (%plain-p (let-node-vars node))))
          (walk (let-node-body node) (and tail-p plain) (and clean-p plain))))
       (lambda-node
-       (dolist (entry (lambda-node-optional node))
-         (%walk (second entry) node nil nil))
-       (dolist (entry (lambda-node-keys node))
-         (%walk (third entry) node nil nil))
+       (map-lambda-initializers (lambda (form) (%walk form node nil nil)) node)
        (let ((plain (%plain-p (lambda-parameters node))))
          (%walk (lambda-node-body node) node plain plain)))
       (call-node
@@ -189,7 +187,7 @@ it and the start of LAMBDA."
        (walk (progv-node-values node))
        (walk (progv-node-body node) nil nil))
       (the-node
-       (walk (the-node-form node) tail-p)
+       (walk (the-node-form node) (and tail-p (not (eq (the-node-contract node) ':result))))
        (when (node-p (the-node-check node))
          (walk (the-node-check node))))
       (t (map-children (lambda (child) (walk child)) node)))))

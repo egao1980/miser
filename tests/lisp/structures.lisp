@@ -93,6 +93,48 @@
     (setf (shared-x derived) 4)
     (check (equal (list (shared-x derived) (only-y derived)) '(4 3)))))
 
+(deftest structure-typecase
+  (flet ((classify (x)
+           (etypecase x
+             ((or record base) 'base)
+             (derived 'derived)
+             (printed-child 'child)
+             (printed 'parent)
+             (point 'point)
+             (point3 'point3)
+             (integer 'integer))))
+    ;; A parent may come before or after a child, or be the only match.
+    (check (eq (classify (make-derived)) 'base))
+    (check (eq (classify (make-printed-child)) 'child))
+    (check (eq (classify (make-point5 3)) 'point))
+    (check (eq (classify 42) 'integer))
+    (let ((x (make-boa)))
+      (check (handler-case (progn (classify x) nil)
+               (type-error (e) (eq x (type-error-datum e))))))))
+
+(deftest structure-dispatch-with-checked-predicate
+  ;; A block-free inline expansion looks like the LET around a TYPEP
+  ;; test, but its parameter binding can also check a proclaimed type.
+  (let ((name (gensym "CHECKED-P")))
+    (proclaim `(ftype (function (fixnum) t) ,name))
+    (proclaim `(inline ,name))
+    (eval `(miser-internal/kernel/primitives:%defun ',name
+             (miser-internal/kernel/primitives:named-lambda ,name (x)
+               (miser-internal/kernel/primitives:%struct-typep x 'point))))
+    (let* ((body `(let ((key y))
+                    (cond ((,name key) 1)
+                          ((typep key '(or record base derived printed printed-child)) 2))))
+           (fn (compile nil `(lambda (y) ,body)))
+           (object (make-derived)))
+      (check (handler-case (progn (funcall fn object) nil)
+               (type-error (e) (and (eq object (type-error-datum e))
+                                    (eq 'fixnum (type-error-expected-type e))))))
+      (let ((*error-output* (make-broadcast-stream)))
+        (check (nth-value 2 (compile nil `(lambda (y)
+                                            (declare (string y))
+                                            (locally (declare (optimize (safety 0)))
+                                              ,body)))))))))
+
 (deftest typed-structures
   (let ((pair (make-pair :left 1 :right 2)))
     (check (equal pair '(pair 1 2)))
@@ -342,3 +384,108 @@ restarts offered."
       (check (eq *loaded-graph* (svref (car (point-x point)) 0)))
       (check (eql 42 (point-y point))))
     (check (eql 17 (owner-observed *loaded-point*)))))
+
+(defstruct loader path)
+
+(defmethod make-load-form ((loader loader) &optional environment)
+  (declare (ignore environment))
+  `(progn
+     (load ,(loader-path loader))
+     *loaded-point*))
+
+(deftest tape-loads-within-tapes
+  ;; The outer tape loads the inner one when only the start of a list is on the
+  ;; loader's stack. The rest makes the stack and the table of objects grow.
+  (let* ((elements (loop :for i :below 1000 :collect (list i)))
+         (inner "build/inner.tape")
+         (outer "build/outer.tape")
+         (*loaded-graph* nil)
+         (*loaded-point* nil)
+         (miser-internal/compiler/tape:*load-form-compiler* 'miser-internal/compiler/compile-file::%load-form-template))
+    (miser-internal/compiler/tape:write-tape
+     inner (list (list ':call 'set '*loaded-point* elements)))
+    (miser-internal/compiler/tape:write-tape
+     outer (list (list ':call 'set '*loaded-graph*
+                       (list* 'start (make-loader :path inner) (append elements elements)))))
+    (load outer)
+    (check (equal *loaded-point* elements))
+    (check (equal *loaded-graph* (list* 'start elements (append elements elements))))
+    (check (eq (third *loaded-graph*) (nth 1002 *loaded-graph*)))))
+
+(deftest loaded-and-redefined-structure-functions
+  (let ((*package* (find-package '#:miser-internal/tests/lisp/structures))
+        (source "build/loaded-struct-def.lisp")
+        (tape "build/loaded-struct-def.tape"))
+    (unwind-protect
+         (progn
+           (with-open-file (out source :direction ':output :if-exists ':supersede)
+             (write-line "(in-package #:miser-internal/tests/lisp/structures)" out)
+             (write-line "(defstruct tape-box (x 0) (y 1 :read-only t))" out))
+           (compile-file source :verbose nil :print nil)
+           (dolist (sym '(tape-box-p tape-box-x tape-box-y))
+             (remprop sym 'defstruct:structure-function))
+           (load tape)
+           (let ((use-loaded (compile nil '(lambda (b v)
+                                             (when (tape-box-p b)
+                                               (setf (tape-box-x b) v)
+                                               (+ (tape-box-x b) (tape-box-y b))))))
+                 (use-kernel (compile nil '(lambda (p s)
+                                             (list (pathnamep p) (hash-table-p p)
+                                                   (synonym-stream-symbol s)))))
+                 (box (funcall 'make-tape-box :x 2 :y 3))
+                 (syn (make-synonym-stream '*standard-output*)))
+             (check (= (funcall use-loaded box 10) 13))
+             (check (equal (funcall use-kernel (pathname "x") syn) '(t nil *standard-output*)))
+             #-miser-no-development-tools
+             (progn
+               (check (null (miser-ext:function-callees use-loaded)))
+               (check (null (miser-ext:function-callees use-kernel))))))
+      (when (probe-file source) (delete-file source))
+      (when (probe-file tape) (delete-file tape))))
+  ;; EVAL-defined structures open-code until redefined or unbound.
+  (let ((*package* (find-package '#:miser-internal/tests/lisp/structures)))
+    (eval '(defstruct eval-box (a 1) (b 2) (c 3)))
+    (let ((b (funcall 'make-eval-box :a 4 :b 5 :c 6))
+          (initial (compile nil '(lambda (x) (when (eval-box-p x) (eval-box-a x))))))
+      (check (= (funcall initial b) 4))
+      #-miser-no-development-tools
+      (check (null (miser-ext:function-callees initial)))
+      (eval '(defun eval-box-a (x) (declare (ignore x)) 99))
+      (check (= (funcall (compile nil '(lambda (x) (eval-box-a x))) b) 99))
+      (let ((stored nil))
+        (setf (fdefinition '(setf eval-box-b))
+              (lambda (v x) (declare (ignore x)) (setq stored v)))
+        (check (= (funcall (compile nil '(lambda (x v) (setf (eval-box-b x) v))) b 77) 77))
+        (check (= stored 77))
+        (check (= (funcall 'eval-box-b b) 5)))
+      (setf (symbol-function 'eval-box-c) (lambda (x) (declare (ignore x)) ':custom))
+      (check (eq (funcall (compile nil '(lambda (x) (eval-box-c x))) b) ':custom))
+      (fmakunbound 'eval-box-p)
+      (let ((pred-caller (handler-bind ((style-warning #'muffle-warning))
+                           (compile nil '(lambda (x) (eval-box-p x))))))
+        (check (handler-case (progn (funcall pred-caller b) nil)
+                 (undefined-function (e) (eq (cell-error-name e) 'eval-box-p)))))
+      (eval '(defmacro eval-box-c (x) `(list ':macro ,x)))
+      (check (equal (funcall (compile nil '(lambda (x) (eval-box-c x))) 8) '(:macro 8))))
+    ;; Incompatible redefinition clears STRUCTURE-FUNCTION from removed slots,
+    ;; and redefining as a :TYPE structure clears open-coding on its functions.
+    (%redefine '(defstruct (shrunk (:predicate is-shrunk-1)) a b) nil)
+    (%redefine '(defstruct (shrunk (:predicate is-shrunk-2)) x y z) 'continue)
+    (let ((fresh (funcall 'make-shrunk :x 10 :y 20 :z 30))
+          (stale-slot (compile nil '(lambda (o) (shrunk-b o))))
+          (stale-pred (compile nil '(lambda (o) (is-shrunk-1 o)))))
+      (check (eq ':caught (handler-case (funcall stale-slot fresh) (type-error () ':caught))))
+      (check (not (funcall stale-pred fresh))))
+    (eval '(defstruct morphed (v 1)))
+    (eval '(defstruct (morphed (:type list) :named) (v 1)))
+    (let ((item (funcall 'make-morphed :v 5))
+          (fn (compile nil '(lambda (m)
+                              (when (morphed-p m)
+                                (setf (morphed-v m) (+ (morphed-v m) 3)))))))
+      (check (= (funcall fn item) 8))
+      (check (equal item '(morphed 8))))
+    ;; Stripping compile-time properties removes STRUCTURE-FUNCTION while keeping #S.
+    (miser-internal/kernel/environment:remove-compile-time-properties 'shrunk-x)
+    (miser-internal/kernel/environment:remove-compile-time-properties 'shrunk)
+    (check (null (get 'shrunk-x 'defstruct:structure-function)))
+    (check (eq (defstruct:structure-constructor 'shrunk) 'make-shrunk))))

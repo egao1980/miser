@@ -211,7 +211,7 @@ unit, unless one is in progress, in which NAME counts as defined."
                              (prim:*source-position* nil)
                              (*source-positions* nil)
                              (*source-stream* nil))
-                         (%function (compile-file:compile-template definition name))))
+                         (%function (compile-file:compile-template definition name macrop))))
                       (macrop (macro-function name))
                       (t (fdefinition name))))))))
     (cond ((null name) nil)

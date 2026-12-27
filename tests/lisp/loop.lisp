@@ -64,6 +64,19 @@
              'done))
   (check (null (loop :with name :of-type string :return name))))
 
+(deftest loop-it
+  (let ((it 'variable))
+    (check (equal (loop :for x :in '(nil 1) :when x :collect it :and :collect it)
+                  '(1 variable)))
+    (check (equal (loop :for x :in '(nil 1) :when x :collect it :and :collect it
+                                            :else :collect it :and :collect it)
+                  '(variable variable 1 variable)))
+    (check (equal (loop :for x :in '(nil 1) :unless x :collect it :and :collect it
+                                            :else :collect it)
+                  '(nil variable variable)))
+    (check (equal (loop :for x :in '(1) :when x :when (list x) :collect it :end :and :collect it)
+                  '((1) variable)))))
+
 (deftest loop-termination
   (check (loop :for x :in '(2 4 6) :always (evenp x)))
   (check (loop :for x :in '(1 3 5) :never (evenp x)))

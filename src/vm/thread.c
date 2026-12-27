@@ -27,9 +27,20 @@ static atomic_int lot_ready;
 
 int threads_init(void)
 {
+    int i;
+
     vm.world = os_mutex_new();
     vm.world_changed = os_cond_new();
-    return vm.world && vm.world_changed ? 0 : -1;
+    if (!vm.world || !vm.world_changed) {
+        return -1;
+    }
+    for (i = 0; i < STRING_LOCKS; i++) {
+        vm.string_locks[i] = os_mutex_new();
+        if (!vm.string_locks[i]) {
+            return -1;
+        }
+    }
+    return 0;
 }
 
 void threads_free(void)
@@ -40,6 +51,10 @@ void threads_free(void)
         os_mutex_free(lot[i].mutex);
         os_cond_free(lot[i].cond);
         lot[i].mutex = lot[i].cond = 0;
+    }
+    for (i = 0; i < STRING_LOCKS; i++) {
+        os_mutex_free(vm.string_locks[i]);
+        vm.string_locks[i] = 0;
     }
     atomic_store(&lot_ready, 0);
     os_mutex_free(vm.world);
@@ -366,14 +381,14 @@ static void *bucket_cond(const value *word)
     return lot[(uintptr_t)word / WORD_BYTES % BUCKETS].cond;
 }
 
-/* PARK: (object index expected timeout). The word is read with the
- * bucket locked, and UNPARK locks it to wake, so that a change made
- * before UNPARK is never missed. The wait is in slices so that an
- * interrupt, even Ctrl-C, ends it, unless a cleanup runs, which no
- * interrupt can stop. */
+/* PARK: (object index expected timeout). Wait in slices so that even
+ * Ctrl-C can interrupt a wait outside a cleanup. A slice can time out
+ * just as UNPARK broadcasts, so check the word under the bucket lock
+ * before every wait, not just the first. */
 static int park(struct thread *th, value *args, value *result, int precise)
 {
     value *word, timeout = args[3];
+    void *mutex, *cond;
     int64_t left;
     long timed_out;
     int status = find_word(th, args[0], args[1], 0, &word);
@@ -388,24 +403,26 @@ static int park(struct thread *th, value *args, value *result, int precise)
     if (!make_lot()) {
         return prim_heap_error(th, BUCKETS * WORD_BYTES);
     }
-    os_mutex_lock(bucket_mutex(word));
-    if (word_load(word) != args[2]) {
-        os_mutex_unlock(bucket_mutex(word));
-        *result = vm.t;
-        return PRIM_OK;
-    }
-    enter_safe(th);
+    mutex = bucket_mutex(word);
+    cond = bucket_cond(word);
     for (;;) {
         int64_t slice = left < 0 || left > PARK_SLICE ? PARK_SLICE : left;
 
-        timed_out = precise && left > 0
-                        ? os_cond_wait_precise(bucket_cond(word), bucket_mutex(word), slice)
-                        : os_cond_wait(bucket_cond(word), bucket_mutex(word), slice);
-        if (timed_out < 0) {
+        os_mutex_lock(mutex);
+        if (word_load(word) != args[2]) {
+            os_mutex_unlock(mutex);
+            timed_out = 0;
             break;
         }
-        if (!timed_out ||
-            (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT))) {
+        enter_safe(th);
+        timed_out = precise && left > 0 ? os_cond_wait_precise(cond, mutex, slice)
+                                       : os_cond_wait(cond, mutex, slice);
+        os_mutex_unlock(mutex);
+        leave_safe(th);
+        if (timed_out <= 0) {
+            break;
+        }
+        if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
             timed_out = 0;
             break;
         }
@@ -413,8 +430,6 @@ static int park(struct thread *th, value *args, value *result, int precise)
             break;
         }
     }
-    os_mutex_unlock(bucket_mutex(word));
-    leave_safe(th);
     *result = timed_out < 0 ? make_fixnum(timed_out) : timed_out ? vm.nil : vm.t;
     return PRIM_OK;
 }

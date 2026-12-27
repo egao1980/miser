@@ -14,7 +14,7 @@
    #:+tape-version+
    #:+tape-abi-fingerprint+
    #:*tape-miser-version*
-   #:*tape-operations*
+   #:tape-opcode
    #:+debug-info-version+
    #:read-tape
    #:miser-object
@@ -80,6 +80,19 @@ running executable, if there is one, found when the world starts."))
     :unbound-marker :cell :patch :thunk :call :function-cell :create :init :array :pathname
     :cold-string :structure :slots :hash-table :entries)
   "Tape operations; an operation's code is its position.")
+
+(defun tape-opcode (name)
+  (or (position name *tape-operations*)
+      (error "Unknown tape operation: ~S" name)))
+
+(eval-when (:compile-toplevel :execute)
+  (defmacro %operation-case (code &rest clauses)
+    "Use the same codes as the writer, without looking up a name for each byte."
+    `(case ,code
+       ,@(mapcar (lambda (clause)
+                   (cond ((eq (first clause) 'otherwise) clause)
+                         (t (cons (mapcar 'tape-opcode (first clause)) (rest clause)))))
+                 clauses))))
 
 (defconstant +debug-info-version+ 1
   "The version of debug info records.")
@@ -248,25 +261,17 @@ slot, the value of a cell, or the name or a constant of a template."
         ((arrayp container) (setf (row-major-aref container position) value))
         (t (funcall make ':patch container position value))))
 
-(defun %make-pathname (components)
-  "Return the pathname whose host, device, directory, name, type, and version are
-COMPONENTS. In the cross-compiler, which writes only physical pathnames, the
-host is that of the host Lisp's default pathname."
+(defun %make-pathname (host device directory name type version)
+  "Return the pathname with the given components. In the cross-compiler, which
+writes only physical pathnames, its host is that of the host Lisp's default
+pathname instead of HOST."
   #+miser-xc-host
-  (destructuring-bind (host device directory name type version) components
-    (declare (ignore host))
-    (make-pathname :device device :directory directory :name name :type type :version version))
+  (declare (ignore host))
+  #+miser-xc-host
+  (make-pathname :device device :directory directory :name name :type type :version version)
   #-miser-xc-host
-  (apply 'miser-internal/pathnames/pathnames:make-pathname-from-components components))
-
-(defun %make-array-constant (element-type dimensions elements)
-  "Return a new simple array of ELEMENT-TYPE and DIMENSIONS whose elements, in
-row-major order, are ELEMENTS."
-  (let ((array (make-array dimensions :element-type element-type))
-        (index 0))
-    (dolist (element elements array)
-      (setf (row-major-aref array index) element)
-      (incf index))))
+  (miser-internal/pathnames/pathnames:make-pathname-from-components
+   host device directory name type version))
 
 (defun %make-hash-table-constant (test size weakness synchronized rehash-size rehash-threshold)
   "Return a new empty hash table with TEST and SIZE, and with WEAKNESS,
@@ -330,23 +335,37 @@ INVALID-TAPE if it is not one."
                                  path version abi *tape-miser-version* +tape-abi-fingerprint+)))
               end)))))))
 
-(defun read-tape (path perform &optional (make 'miser-object))
-  "Read the tape at PATH, building its objects, and call the function PERFORM on
-each of its operations in order: (:thunk function), (:call name argument...),
-(:create function), whose value PERFORM returns as the object that the
-function creates, and (:init function). MAKE makes the templates, structures,
-value cells, function cells, unbound markers, and cold strings, as described
-above: by default, Miser's own, which the cross-compiler cannot make.
+(defun %grown (vector)
+  "Return a simple vector twice as long as VECTOR that starts with its elements."
+  (replace (make-array (* 2 (length vector))) vector))
+
+(defun %stack-list (stack start end tail)
+  "Return a list of the elements of STACK from START to END, followed by TAIL."
+  (do ((index end (1- index))
+       (list tail (cons (svref stack (1- index)) list)))
+      ((= index start) list)))
+
+(defun read-tape (path &optional perform (make 'miser-object))
+  "Read the tape at PATH, building its objects, and perform its operations in
+order. If PERFORM is true, call that function on each operation instead:
+(:thunk function), (:call name argument...), (:create function), whose value
+PERFORM returns as the object that the function creates, and (:init function).
+MAKE makes the templates, structures, value cells, function cells, unbound
+markers, and cold strings, as described above: by default, Miser's own, which
+the cross-compiler cannot make.
 
 The file may hold several tapes one after another, as CONCATENATE-TAPES
 writes them. Each starts with *PACKAGE*, *READTABLE*, and the proclaimed
 optimize qualities as the first did, so that reading them is reading each
 tape's file in turn."
+  ;; The objects on a tape tend to live long, and the collector does not move
+  ;; them, so garbage made between them leaves holes that are hard to reuse.
+  ;; Hence the stack is a vector, whose elements the operations use in place.
   (let* ((bytes (%file-octets path))
-         (operations (coerce *tape-operations* 'simple-vector))
-         (operation-count (length operations))
          (position 0)
-         (stack '())
+         (stack (make-array 64))
+         (limit (length stack))
+         (top 0)
          (table (make-array 64))
          (saved 0)
          (package *package*)
@@ -377,114 +396,153 @@ tape's file in turn."
                       (end (+ position length)))
                  (prog1 (utf-8-decode bytes position end)
                    (setf position end))))
-             (save (object)
-               (when (= saved (length table))
-                 (setf table (replace (make-array (* 2 saved)) table)))
-               (setf (svref table saved) object)
-               (incf saved))
-             (pop-n (count)
-               ;; Only the objects are shared, never the stack spine.
-               (let ((items '()))
-                 (dotimes (i count items)
-                   (let ((top stack))
-                     (setq stack (cdr top))
-                     (setf (cdr top) items)
-                     (setq items top)))))
              (underflow ()
-               ;; POP-N likewise requires a cons for every item.
                (error 'type-error :datum nil :expected-type 'cons))
+             (take (count)
+               ;; Pop COUNT objects, which ITEM returns until the next push.
+               (when (> count top)
+                 (underflow))
+               (decf top count))
+             (item (index)
+               (svref stack (+ top index)))
              (pop-item ()
-               (unless stack (underflow))
-               (pop stack))
-             (pop-vector (count)
-               ;; Each item required at least one byte. Reject impossible
-               ;; counts before allocating storage for them.
-               (when (> count position) (underflow))
-               (let ((vector #+miser-xc-host (make-array count)
-                             #-miser-xc-host (prim:%allocate-vector ':simple-vector count)))
-                 (do ((i (1- count) (1- i)))
-                     ((minusp i) vector)
-                   (setf (svref vector i) (pop-item))))))
-      ;; Keep POSITION and STACK in registers rather than in captured cells.
-      (declare (inline uint octets text pop-n pop-item pop-vector))
+               (take 1)
+               (item 0))
+             (run (kind function)
+               (cond (perform (funcall perform (list kind function)))
+                     (t (funcall function)))))
+      ;; Keep POSITION, STACK, and TOP in registers rather than in captured cells.
+      (declare (inline uint octets text take item pop-item))
       (loop
         (setf position (%tape-header-end bytes position path))
         (loop
-          (let* ((code (%octet bytes position))
-                 (operation (and (< code operation-count) (svref operations code))))
+          (let ((code (%octet bytes position)))
             (incf position)
-            (case operation
-              ((:ref) (push (svref table (uint)) stack))
-              ((:nil) (push nil stack))
-              ((:save) (save (first stack)))
-              ((:structure) (push (funcall make ':structure (pop stack) (uint)) stack))
-              ((:slots)
-               (let* ((instance (svref table (uint)))
-                      (items (pop-n (uint))))
-                 (cond #-miser-xc-host
-                       ((and (eq make 'miser-object) (prim:%typep instance ':structure))
-                        (dolist (value items)
-                          (miser-internal/kernel/defstruct:structure-set instance (uint) value)))
-                       (t (dolist (value items)
-                            (funcall make ':patch instance (uint) value))))))
-              ((:list) (push (pop-n (uint)) stack))
-              ((:t) (push t stack))
-              ((:integer) (multiple-value-bind (value next) (%read-sint bytes position)
-                            (setf position next)
-                            (push value stack)))
-              ((:ratio) (let ((items (pop-n 2))) (push (/ (first items) (second items)) stack)))
-              ((:single-float) (push (bits-single-float (uint)) stack))
-              ((:double-float) (push (bits-double-float (uint)) stack))
-              ((:complex) (let ((items (pop-n 2))) (push (complex (first items) (second items)) stack)))
-              ((:character) (push (code-char (uint)) stack))
-              ((:string) (push (text) stack))
-              ((:package) (let ((name (text)))
-                            (push (or (find-package name)
-                                      (error 'miser-ext:simple-package-error
-                                             :package name
-                                             :format-control "No package ~A."
-                                             :format-arguments (list name)))
-                                  stack)))
-              ((:symbol) (push (values (intern (text) (pop stack))) stack))
-              ((:uninterned) (push (make-symbol (text)) stack))
-              ((:cons) (let ((items (pop-n 2))) (push (cons (first items) (second items)) stack)))
-              ((:list*) (push (apply 'list* (pop-n (1+ (uint)))) stack))
-              ((:vector) (push (pop-vector (uint)) stack))
-              ((:template)
-               (let* ((frame-size (uint))
-                      (constants (pop-vector (uint)))
-                      (name (pop-item))
-                      (bytecode (octets))
-                      (debug-info (octets)))
-                 (push (funcall make ':template name frame-size constants
-                                bytecode (and (plusp (length debug-info)) debug-info))
-                       stack)))
-              ((:unbound-marker) (push (funcall make ':unbound-marker) stack))
-              ((:cell) (push (funcall make ':cell (pop stack)) stack))
-              ((:function-cell) (push (funcall make ':function-cell (pop stack)) stack))
-              ((:patch) (let* ((container (svref table (uint)))
+            (block operation
+              ;; Push the value of the clause, unless it leaves the block.
+              (let ((value
+                      (%operation-case code
+                        ((:ref) (svref table (uint)))
+                        ((:nil) nil)
+                        ((:save)
+                         (when (= saved (length table))
+                           (setf table (%grown table)))
+                         (setf (svref table saved) (svref stack (1- top)))
+                         (incf saved)
+                         (return-from operation))
+                        ((:structure) (funcall make ':structure (pop-item) (uint)))
+                        ((:slots)
+                         (let ((instance (svref table (uint)))
+                               (count (uint)))
+                           (take count)
+                           (cond #-miser-xc-host
+                                 ((and (eq make 'miser-object) (prim:%typep instance ':structure))
+                                  (dotimes (index count)
+                                    (miser-internal/kernel/defstruct:structure-set
+                                     instance (uint) (item index))))
+                                 (t (dotimes (index count)
+                                      (funcall make ':patch instance (uint) (item index))))))
+                         (return-from operation))
+                        ((:list)
+                         (let ((count (uint)))
+                           (take count)
+                           (%stack-list stack top (+ top count) '())))
+                        ((:t) t)
+                        ((:integer)
+                         (multiple-value-bind (value next) (%read-sint bytes position)
+                           (setf position next)
+                           value))
+                        ((:ratio) (take 2) (/ (item 0) (item 1)))
+                        ((:single-float) (bits-single-float (uint)))
+                        ((:double-float) (bits-double-float (uint)))
+                        ((:complex) (take 2) (complex (item 0) (item 1)))
+                        ((:character) (code-char (uint)))
+                        ((:string) (text))
+                        ((:package)
+                         (let ((name (text)))
+                           (or (find-package name)
+                               (error 'miser-ext:simple-package-error
+                                      :package name
+                                      :format-control "No package ~A."
+                                      :format-arguments (list name)))))
+                        ((:symbol) (intern (text) (pop-item)))
+                        ((:uninterned) (make-symbol (text)))
+                        ((:cons) (take 2) (cons (item 0) (item 1)))
+                        ((:list*)
+                         (let ((count (uint)))
+                           (take (1+ count))
+                           (%stack-list stack top (+ top count) (item count))))
+                        ((:vector)
+                         (let ((count (uint)))
+                           (take count)
+                           (subseq stack top (+ top count))))
+                        ((:template)
+                         (let ((frame-size (uint))
+                               (count (uint)))
+                           ;; The name is below the constants.
+                           (take (1+ count))
+                           (let* ((constants (subseq stack (1+ top) (+ top 1 count)))
+                                  (bytecode (octets))
+                                  (debug-info (octets)))
+                             (funcall make ':template (item 0) frame-size constants bytecode
+                                      (and (plusp (length debug-info)) debug-info)))))
+                        ((:unbound-marker) (funcall make ':unbound-marker))
+                        ((:cell) (funcall make ':cell (pop-item)))
+                        ((:function-cell) (funcall make ':function-cell (pop-item)))
+                        ((:patch)
+                         (let ((container (svref table (uint)))
                                (slot (uint)))
-                          (%patch container slot (svref table (uint)) make)))
-              ((:thunk) (funcall perform (list ':thunk (pop stack))))
-              ((:call) (funcall perform (list* ':call (pop-n (1+ (uint))))))
-              ((:create) (push (funcall perform (list ':create (pop stack))) stack))
-              ((:init) (funcall perform (list ':init (pop stack))))
-              ((:array) (let ((items (pop-n (+ 2 (uint)))))
-                          (push (%make-array-constant (first items) (second items) (cddr items))
-                                stack)))
-              ((:pathname) (push (%make-pathname (pop-n 6)) stack))
-              ((:cold-string) (push (funcall make ':cold-string (text)) stack))
-              ((:hash-table) (push (apply '%make-hash-table-constant (pop-n 6)) stack))
-              ((:entries) (let ((hash-table (svref table (uint))))
-                            (do ((items (pop-n (* 2 (uint))) (cddr items)))
-                                ((null items))
-                              (setf (gethash (first items) hash-table) (second items)))))
-              ((:end) (return))
-              (otherwise (error "Bad tape operation at ~D in ~A." (1- position) path)))))
+                           (%patch container slot (svref table (uint)) make))
+                         (return-from operation))
+                        ((:thunk)
+                         (run ':thunk (pop-item))
+                         (return-from operation))
+                        ((:call)
+                         (let ((count (uint)))
+                           (take (1+ count))
+                           (let ((name (item 0))
+                                 (arguments (%stack-list stack (1+ top) (+ top 1 count) '())))
+                             (cond (perform (funcall perform (list* ':call name arguments)))
+                                   (t (apply name arguments)))))
+                         (return-from operation))
+                        ((:create) (run ':create (pop-item)))
+                        ((:init)
+                         (run ':init (pop-item))
+                         (return-from operation))
+                        ((:array)
+                         (let ((count (uint)))
+                           (take (+ 2 count))
+                           (let ((array (make-array (item 1) :element-type (item 0))))
+                             (dotimes (index count array)
+                               (setf (row-major-aref array index) (item (+ 2 index)))))))
+                        ((:pathname)
+                         (take 6)
+                         (%make-pathname (item 0) (item 1) (item 2) (item 3) (item 4) (item 5)))
+                        ((:cold-string) (funcall make ':cold-string (text)))
+                        ((:hash-table)
+                         (take 6)
+                         (%make-hash-table-constant (item 0) (item 1) (item 2)
+                                                    (item 3) (item 4) (item 5)))
+                        ((:entries)
+                         (let ((hash-table (svref table (uint)))
+                               (count (* 2 (uint))))
+                           (take count)
+                           (do ((index 0 (+ index 2)))
+                               ((= index count))
+                             (setf (gethash (item index) hash-table) (item (1+ index)))))
+                         (return-from operation))
+                        ((:end) (return))
+                        (otherwise
+                         (error "Bad tape operation at ~D in ~A." (1- position) path)))))
+                (when (= top limit)
+                  (setf stack (%grown stack)
+                        limit (length stack)))
+                (setf (svref stack top) value)
+                (incf top)))))
         (when (= position (length bytes))
           (return))
         (setf saved 0
-              stack '()
+              top 0
               *package* package
               *readtable* readtable
               prim:*policy* policy)))
@@ -1281,7 +1339,7 @@ which a file stream over a descriptor need not have. Source files record
 definition source locations according to MISER-EXT:*SOURCE-TRACKING-POLICY* and
 MISER-EXT:*SOURCE-TRACKING-TRANSLATIONS*. An optimize proclamation that loading
 makes applies to the rest of the file or stream, and ends when LOAD returns.
-VERBOSE prints the name of a file before loading it. PRINT prints the value of
+VERBOSE prints the name of a file, or a stream, before loading it. PRINT prints the value of
 each source form, and after loading a file, how long it took."
   (let ((*package* *package*)
         (*readtable* *readtable*)
@@ -1291,6 +1349,9 @@ each source form, and after loading a file, how long it took."
                                  (miser-internal/streams/streams:file-stream-pathname filespec)))
                   (*load-pathname* (and pathname (merge-pathnames pathname)))
                   (*load-truename* (and pathname (truename filespec))))
+             (when verbose
+               (format t "~&; loading ~A~%" (cond (*load-pathname* (namestring *load-pathname*))
+                                                  (t filespec))))
              (%load-source filespec print
                            (and pathname
                                 (record-source-file pathname *load-truename* *load-pathname*)))
@@ -1320,7 +1381,7 @@ each source form, and after loading a file, how long it took."
                           (when verbose
                             (format t "~&; loading ~A~%" (namestring path)))
                           (cond ((or (tape-file-p path) (%tape-type-p path))
-                                 (read-tape path 'perform-operation))
+                                 (read-tape path))
                                 (t (with-open-file (stream path :external-format external-format)
                                      (%load-source stream print
                                                    (record-source-file unmerged *load-truename* path)))))

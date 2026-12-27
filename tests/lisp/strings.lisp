@@ -70,6 +70,22 @@
   (check (equal (multiple-value-list (parse-integer "12ab" :junk-allowed t)) '(12 2)))
   (check (= (parse-integer "ff" :radix 16) 255)))
 
+(deftest equal-strings
+  ;; Strings are EQUAL if their characters are, whatever their representation.
+  ;; Four of these take three bytes each.
+  (let ((strings '("" "ab" "?" "abc" "abd" "a?" "?a")))
+    (dolist (a strings)
+      (dolist (b strings)
+        (let ((copy (copy-seq b))
+              (view (make-array (length b) :element-type 'character
+                                           :displaced-to (concatenate 'string "?" b)
+                                           :displaced-index-offset 1)))
+          (check (eq (equal a copy) (eq a b)))
+          (check (eq (equal a view) (eq a b)))
+          (check (eq (equal view a) (eq a b)))))))
+  (check (not (equal "A" #(#\A))))
+  (check (not (equal "A" 'a))))
+
 (deftest string-streams
   (check (string= (with-output-to-string (stream)
                     (write-string "a" stream)

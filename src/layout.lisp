@@ -106,7 +106,6 @@ this file."
     (header-info-shift 16 "Shift of the 48-bit info field of a header.")
     (header-info-bits 48 "Width of the info field of a header.")
     (flag-large 0 "Header flag: the object is a large object with its own allocation.")
-    (flag-pinned 1 "Header flag: the object must not move.")
     (flag-ascii 2 "Header flag of a string: every character is below 128.")
     (flag-indirect 3 "Header flag of a string: its first data word points to a string buffer.")
     (flag-global 7 "Header flag of a symbol: the symbol is a global variable (DEFGLOBAL) and cannot be dynamically bound.")
@@ -138,6 +137,10 @@ room left for the others its body needs.")
     (large-object-bytes 8192 "Size from which an object gets its own allocation.")
     (card-bytes 512 "Bytes of image covered by one card byte.")
     (segment-alignment 65536 "Alignment of the image mapping in the file and in memory.")
+    (image-base #x1000000000 "The preferred base of portable images, 64 GB.")
+    (macos-image-base #x10000000000
+     "The preferred base of images in Mach-O executables, 1 TB. macOS reserves 64 GB to 448 GB for
+the GPU and often uses the addresses just above for itself.")
 
     ;; Image files.
     (image-magic #.(%little-endian-word "MISERIMG")
@@ -383,7 +386,12 @@ Kinds: :tagged words are traced by the collector, :raw words and
     (array "An array: a simple vector, string, specialized vector, or array header.")
     (vector "A vector: a simple vector, string, specialized vector, or array header of rank 1.")
     (headered "An object with a header: neither a cons nor an immediate.")
-    (number "A number: fixnum, bignum, ratio, float, or complex."))
+    (number "A number: fixnum, bignum, ratio, float, or complex.")
+    (u8 "An (unsigned-byte 8).")
+    (u16 "An (unsigned-byte 16).")
+    (u32 "An (unsigned-byte 32).")
+    (u64 "An (unsigned-byte 64), a fixnum or bignum.")
+    (s64 "A (signed-byte 64), a fixnum or bignum."))
   "Type classes for the TYPEP-CLASS and CHECK-CLASS instructions, as (name doc).
 A class's number is its position.")
 
@@ -656,7 +664,58 @@ layout allows that slot; else trap STRUCTURE-TYPE-ERROR.")
     (jump-if-eq-w (reg jump32) "Wide JUMP-IF-EQ.")
     (jump-if-not-eq-w (reg jump32) "Wide JUMP-IF-NOT-EQ.")
     (jump-if-unbound-w (reg jump32) "Wide JUMP-IF-UNBOUND.")
-    (store-jump-w (reg jump32) "Wide STORE-JUMP."))
+    (store-jump-w (reg jump32) "Wide STORE-JUMP.")
+
+    ;; A row of equal-width jumps lets the VM index the table directly
+    ;; without making SWITCH a variable-length instruction.
+    (switch (const16 count16)
+     "Select one of the following count jumps, all JUMP or all JUMP-W, by acc.
+On a miss continue past them. The constant is the lowest fixnum or character,
+or #(structurep slots key...) for symbols or structure names in clause
+order. SLOTS holds a power of two one-based key indices (zero if empty),
+then one zero-based jump index per key. Elements are bytes up to 255 keys,
+then u16. Probe linearly by name hash; take the earliest matching arm.")
+
+    ;; Typed operations have the semantics of their ordinary counterparts,
+    ;; including their traps and their tagged inputs and results. The type
+    ;; selects a fast path, not a promise about a handler's return value.
+    (add-fx (reg) "ADD of fixnums, promoting on overflow.")
+    (sub-fx (reg) "SUB of fixnums, promoting on overflow.")
+    (mul-fx (reg) "MUL of fixnums, promoting on overflow.")
+    (ld-add-fx (reg reg) "LDA then ADD-FX.")
+
+    ;; Keep each precision's six arithmetic instructions consecutive.
+    ;; RIGHT puts the register on the right, preserving the operand order
+    ;; when the preceding expression has left the left operand in acc.
+    (add-f64 (reg) "ADD of double-floats.")
+    (sub-f64 (reg) "SUB of double-floats.")
+    (mul-f64 (reg) "MUL of double-floats.")
+    (add-right-f64 (reg) "Double-float addition: acc := acc + register.")
+    (sub-right-f64 (reg) "Double-float subtraction: acc := acc - register.")
+    (mul-right-f64 (reg) "Double-float multiplication: acc := acc * register.")
+    (ld-add-f64 (reg reg) "LDA then ADD-F64.")
+    (aref1-f64 (reg) "AREF1 of a double-float vector.")
+    (ld-aref1-f64 (reg reg) "LDA then AREF1-F64.")
+
+    (add-f32 (reg) "ADD of single-floats.")
+    (sub-f32 (reg) "SUB of single-floats.")
+    (mul-f32 (reg) "MUL of single-floats.")
+    (add-right-f32 (reg) "Single-float addition: acc := acc + register.")
+    (sub-right-f32 (reg) "Single-float subtraction: acc := acc - register.")
+    (mul-right-f32 (reg) "Single-float multiplication: acc := acc * register.")
+    (ld-add-f32 (reg reg) "LDA then ADD-F32.")
+    (aref1-f32 (reg) "AREF1 of a single-float vector.")
+    (ld-aref1-f32 (reg reg) "LDA then AREF1-F32.")
+
+    ;; One instruction per operation; CLASS selects S64 or U64. The
+    ;; arithmetic is exact, not arithmetic modulo the size of a word.
+    (add-word (reg class) "ADD of machine integers, promoting on overflow.")
+    (sub-word (reg class) "SUB of machine integers, promoting on overflow.")
+    (mul-word (reg class) "MUL of machine integers, promoting on overflow.")
+    (logand-word (reg class) "LOGAND of machine integers.")
+    (logior-word (reg class) "LOGIOR of machine integers.")
+    (logxor-word (reg class) "LOGXOR of machine integers.")
+    (stld-arg (reg reg) "STLD into a temporary used only as the left operand after the next AREF1."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps
@@ -996,7 +1055,8 @@ u8-vector, to the u8-vector TARGET from TARGET-START, as memmove does, and retur
      "Open the shared library named by the string PATH, or the program itself if PATH is NIL,
 and return a foreign pointer to it, or a string that says why it cannot be opened.")
     (foreign-library-symbol (library name)
-     "Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL.")
+     "Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL.
+If LIBRARY is NIL, search only the VM's built-in symbols.")
     (foreign-library-close (library) "Close LIBRARY, and return T, or NIL if it cannot be closed.")
     (make-foreign-pointer (address) "Return a new foreign pointer to the integer ADDRESS.")
     (foreign-pointer-address (pointer) "Return the address of the foreign POINTER, an integer.")
@@ -1009,8 +1069,8 @@ VALUE.")
      "Return a foreign pointer to BYTES bytes of new foreign memory, or NIL if there is none.")
     (foreign-free (pointer) "Free the foreign memory that FOREIGN-ALLOC gave, and return NIL.")
     (vector-data-pointer (vector)
-     "Pin VECTOR, a specialized vector or a string, and return a foreign pointer to its first
-element, or to the string's UTF-8 bytes, which end with a zero byte.")
+     "Return a foreign pointer to the data of a simple specialized vector or the
+NUL-terminated UTF-8 bytes of a simple string. The pointer does not keep VECTOR alive.")
     (foreign-call (function signature arguments)
      "Call the foreign FUNCTION with the simple vector of ARGUMENTS, as SIGNATURE, a u8-vector of
 the FOREIGN-TYPE- result type and argument types, says, and return its result, NIL for VOID.")
@@ -1143,9 +1203,20 @@ The system removes the file when its last handle and mapping are gone.")
     (jit-debug-info (function)
      "For NIL return #(blocks bytes compilations evictions thread-entries); for a function,
 return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp.")
-    (os-native-handle (fd)
-                      "Return the operating system's own handle for descriptor FD: the file descriptor itself on
-POSIX, the HANDLE or SOCKET as an integer on Windows; or a negative error code."))
+    (integer-gcd (a b)
+     "Return the nonnegative greatest common divisor of two integers, zero if both are zero.")
+    (os-socket-descriptor (fd)
+     "Return the operating system's own descriptor of the socket FD, a non-negative integer: FD
+itself on POSIX, the SOCKET on Windows; or a negative error code if FD is not an open socket.")
+    (os-detach-socket (fd)
+     "Forget the socket FD without closing it, as OS-CLOSE forgets a descriptor that it closes, and
+return the operating system's own descriptor of it, as OS-SOCKET-DESCRIPTOR does: the caller
+then owns that descriptor. Return a negative error code, having changed nothing, if FD is not an
+open socket.")
+    (rebase-image (bytes base)
+     "Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative
+fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be
+rebased."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

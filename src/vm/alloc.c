@@ -322,13 +322,9 @@ value *alloc_cons_slow(struct thread *th)
 
 value make_cons(struct thread *th, value a, value d)
 {
-    uintptr_t p = th->conses.ptr;
-    value *c;
+    value *c = try_alloc_cons(th);
 
-    if (th->conses.limit - p >= 2 * WORD_BYTES) {
-        th->conses.ptr = p + 2 * WORD_BYTES;
-        c = (value *)p;
-    } else {
+    if (!c) {
         handle_push(th, a);
         handle_push(th, d);
         c = alloc_cons_slow(th);
@@ -337,9 +333,7 @@ value make_cons(struct thread *th, value a, value d)
             return 0;
         }
     }
-    c[0] = a;
-    c[1] = d;
-    return tag_pointer(c, MISER_CONS_LOWTAG);
+    return init_cons(c, a, d);
 }
 
 value alloc_object(struct thread *th, unsigned widetag, uint64_t info)

@@ -481,8 +481,11 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
       (error "Expected a compound form in LOOP before ~S." *tokens*))
     (nreverse forms)))
 
-(defun %selectable-chain ()
-  (let ((forms (list (%selectable))))
+(defun %selectable-chain (it)
+  "Parse clauses joined by AND. The word IT refers to the value of the test in
+the first of them alone (CLHS 6.1.6)."
+  (let ((forms (list (let ((*it* it)) (%selectable))))
+        (*it* nil))
     (loop
       (unless (%accept "AND")
         (return))
@@ -491,12 +494,12 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
 
 (defun %conditional (unless-p)
   (let* ((test (%take))
-         (*it* (gensym "IT"))
-         (yes (%selectable-chain))
-         (no (cond ((%accept "ELSE") (%selectable-chain)) (t '()))))
+         (it (gensym "IT"))
+         (yes (%selectable-chain it))
+         (no (cond ((%accept "ELSE") (%selectable-chain nil)) (t '()))))
     (%accept "END")
-    `(let ((,*it* ,test))
-       (cond (,(if unless-p `(not ,*it*) *it*) ,@yes)
+    `(let ((,it ,test))
+       (cond (,(if unless-p `(not ,it) it) ,@yes)
              (t ,@no)))))
 
 (defun %canonical (word)

@@ -1,13 +1,16 @@
 (defpackage #:miser-internal/numbers/representation
   (:use #:cl)
   (:import-from #:miser-ext #:defglobal)
+  (:import-from #:miser-internal/kernel/objects #:mark-specialization)
+  (:import-from #:miser-internal/kernel/primitives #:%complex1 #:%complex2)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:tags #:miser-internal/kernel/widetags))
   (:export
    #:kind #:complex-kind-p #:complex-float-kind-p #:float-kind-p #:double-kind-p #:float-format
    #:check-number #:check-real #:check-integer #:check-float
    #:i+ #:i- #:i* #:i-negate #:i-compare #:i-divide #:i-ash
-   #:i-abs #:i-gcd #:make-ratio #:%make-reduced-ratio #:to-float #:coerce-float #:float-category #:float-negative-p)
+   #:i-abs #:i-gcd #:make-ratio #:%make-reduced-ratio #:to-float #:coerce-float
+   #:float-category #:float-negative-p #:%complex1 #:%complex2)
   (:documentation
    "Numeric representation, canonical construction, and the integer C boundary.
 Kinds are integer 0, ratio 1, single 2, double 3, and rational/single/double
@@ -97,6 +100,10 @@ when both have rational components."
   "Multiply integers without invoking generic arithmetic."
   (prim:%primitive 'integer-multiply a b))
 
+(mark-specialization #'i+ '#(:add #.(miser-internal/layout:opcode 'miser-internal/layout::add)))
+(mark-specialization #'i- '#(:subtract #.(miser-internal/layout:opcode 'miser-internal/layout::sub)))
+(mark-specialization #'i* '#(:multiply #.(miser-internal/layout:opcode 'miser-internal/layout::mul)))
+
 (defun i-negate (a)
   "Negate an integer without invoking generic arithmetic."
   (prim:%primitive 'integer-negate a))
@@ -105,15 +112,10 @@ when both have rational components."
   "Compare integers, returning -1, 0, or 1."
   (prim:%primitive 'integer-compare a b))
 
-(defun i-divide (a b)
-  "Return the integer quotient and remainder of A divided by B."
-  ;; Avoid a temporary pair in GCD and ratio reduction. Leave zero and
-  ;; the possible overflow of MOST-NEGATIVE-FIXNUM / -1 to the primitive.
-  (cond ((and (prim:%typep a ':fixnum) (prim:%typep b ':fixnum)
-              (not (eql b 0)) (not (eql b -1)))
-         (values (prim:%quotient a b) (rem a b)))
-        (t (let ((pair (prim:%primitive 'integer-truncate a b)))
-             (values (car pair) (cdr pair))))))
+(declaim (inline %short-divide))
+(defun %short-divide (a b)
+  (let ((pair (prim:%primitive 'integer-truncate a b)))
+    (values (car pair) (cdr pair))))
 
 (defun i-ash (a count)
   "Shift an integer without invoking generic arithmetic."
@@ -127,15 +129,65 @@ when both have rational components."
   "Return the absolute value of an integer."
   (if (eql (i-compare a 0) -1) (i-negate a) a))
 
+(defconstant +division-leaf-bits+ 8192
+  "Maximum divisor length in bits at a leaf of a recursive division.")
+
+(defun %divide-2n (a b n)
+  "Divide nonnegative A of at most 2N bits by positive B of exactly N bits."
+  (cond ((<= n +division-leaf-bits+) (%short-divide a b))
+        (t
+         (let* ((k (ash n -1))
+                (mask (i- (i-ash 1 k) 1))
+                (high (i-ash b (- k)))
+                (low (prim:%primitive 'integer-logand b mask)))
+           ;; Divide PREFIX by HIGH to estimate the quotient of
+           ;; (PREFIX * 2^K + DIGIT) by B. Restoring the low parts can
+           ;; only lower the estimate: the new remainder is less than B
+           ;; and greater than -4B, since Q < 2^(N-K+1) and LOW < 2^K.
+           (flet ((quotient-block (prefix digit)
+                    (multiple-value-bind (q r) (%divide-2n prefix high (- n k))
+                      (setq r (i- (i+ (i-ash r k) digit) (i* q low)))
+                      (loop
+                        (unless (eql (i-compare r 0) -1)
+                          (return (values q r)))
+                        (setq q (i- q 1) r (i+ r b))))))
+             (multiple-value-bind (upper remainder)
+                 (quotient-block (i-ash a (* -2 k))
+                                 (prim:%primitive 'integer-logand (i-ash a (- k)) mask))
+               (multiple-value-bind (lower rest)
+                   (quotient-block remainder (prim:%primitive 'integer-logand a mask))
+                 (values (i+ (i-ash upper k) lower) rest))))))))
+
+(defun i-divide (a b)
+  "Return the integer quotient and remainder of A divided by B."
+  ;; Avoid a temporary pair for fixnums. Leave zero and the possible
+  ;; overflow of MOST-NEGATIVE-FIXNUM / -1 to the primitive.
+  (when (and (prim:%typep a ':fixnum) (prim:%typep b ':fixnum)
+             (not (eql b 0)) (not (eql b -1)))
+    (return-from i-divide (values (prim:%quotient a b) (rem a b))))
+  ;; Split only when both halves are at least a leaf wide. Leave short
+  ;; quotients and very uneven divisions to Algorithm D.
+  (unless (and (eql (prim:%type-code b) tags:+widetag-bignum+)
+               (eql (prim:%type-code a) tags:+widetag-bignum+)
+               (let ((n (integer-length b)))
+                 (and (>= n (* 2 +division-leaf-bits+))
+                      (<= (+ n (ash n -1)) (integer-length a) (* 3 n)))))
+    (return-from i-divide (%short-divide a b)))
+  (let* ((negative-a (eql (i-compare a 0) -1))
+         (negative-b (eql (i-compare b 0) -1))
+         (x (if negative-a (i-negate a) a))
+         (y (if negative-b (i-negate b) b))
+         (n (integer-length y))
+         ;; Scale both arguments equally until the dividend fits in 2N bits.
+         (pad (max 0 (- (integer-length x) (* 2 n)))))
+    (multiple-value-bind (q r) (%divide-2n (i-ash x pad) (i-ash y pad) (+ n pad))
+      (setq r (i-ash r (- pad)))
+      (values (if (eq negative-a negative-b) q (i-negate q))
+              (if negative-a (i-negate r) r)))))
+
 (defun i-gcd (a b)
   "Return the nonnegative greatest common divisor of two integers."
-  (setq a (i-abs a) b (i-abs b))
-  (loop
-    (when (eql b 0)
-      (return a))
-    (multiple-value-bind (q r) (i-divide a b)
-      (declare (ignore q))
-      (setq a b b r))))
+  (prim:%primitive 'integer-gcd a b))
 
 (defun make-ratio (numerator denominator)
   "Construct a reduced rational with a positive denominator, demoting integers."
@@ -279,17 +331,36 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
     ((double-float long-float) (to-float x 3))
     (otherwise (error "Not a float result type: ~S." result-type))))
 
+(defun %complex2 (real imag)
+  "COMPLEX of two arguments."
+  (cond ((or (and (prim:%typep real ':double-float) (prim:%typep imag ':double-float))
+             (and (prim:%typep real ':single-float) (prim:%typep imag ':single-float)))
+         (prim:%primitive 'float-complex real imag))
+        ((and (prim:%typep real ':double-float) (prim:%typep imag ':fixnum))
+         (prim:%primitive 'float-complex real (prim:%primitive 'integer-to-double imag)))
+        ((and (prim:%typep real ':fixnum) (prim:%typep imag ':double-float))
+         (prim:%primitive 'float-complex (prim:%primitive 'integer-to-double real) imag))
+        (t
+         (check-real real)
+         (check-real imag)
+         (let ((format (float-format (kind real) (kind imag))))
+           (cond (format
+                  (prim:%primitive 'float-complex (to-float real format) (to-float imag format)))
+                 ((eql imag 0) real)
+                 (t (let ((z (prim:%allocate ':complex-rational 0)))
+                      (prim:%object-set z ':complex-rational ':real real)
+                      (prim:%object-set z ':complex-rational ':imag imag)
+                      z)))))))
+
+(defun %complex1 (real)
+  "COMPLEX of one argument. The missing part is a positive zero."
+  (cond ((prim:%typep real ':double-float) (prim:%primitive 'float-complex real 0d0))
+        ((prim:%typep real ':single-float) (prim:%primitive 'float-complex real 0f0))
+        (t (%complex2 real 0))))
+
 (defun complex (real &optional (imag 0))
   "Construct a canonical complex, coercing float parts to a common format."
-  (check-real real)
-  (check-real imag)
-  (let ((format (float-format (kind real) (kind imag))))
-    (cond (format (prim:%primitive 'float-complex (to-float real format) (to-float imag format)))
-          ((eql imag 0) real)
-          (t (let ((z (prim:%allocate ':complex-rational 0)))
-               (prim:%object-set z ':complex-rational ':real real)
-               (prim:%object-set z ':complex-rational ':imag imag)
-               z)))))
+  (%complex2 real imag))
 
 (defun realpart (x)
   "Return the real component of X."
@@ -298,10 +369,12 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
 
 (defun imagpart (x)
   "Return the imaginary component, or a zero of a real X's type."
-  (check-number x)
-  (cond ((complexp x) (prim:%primitive 'complex-part x 1))
-        ((floatp x) (prim:%primitive 'float-multiply x (to-float 0 (kind x))))
-        (t 0)))
+  ;; Use a zero of the known format. The multiplication preserves the
+  ;; sign of zero and the usual treatment of infinities and NaNs.
+  (cond ((prim:%typep x ':double-float) (prim:%primitive 'float-multiply x 0d0))
+        ((prim:%typep x ':single-float) (prim:%primitive 'float-multiply x 0f0))
+        (t (check-number x)
+           (if (complexp x) (prim:%primitive 'complex-part x 1) 0))))
 
 (defun float-sign (x &optional (y (float 1 x)))
   "Return Y's magnitude with X's sign bit, preserving signed zeros."

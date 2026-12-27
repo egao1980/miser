@@ -19,10 +19,10 @@ index 80d9f8e..ea00fa6 100644
                                 &body body)
 diff --git a/src/impl-miser.lisp b/src/impl-miser.lisp
 new file mode 100644
-index 0000000..8e2e27b
+index 0000000..bb49f50
 --- /dev/null
 +++ b/src/impl-miser.lisp
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,71 @@
 +;;;; -*- Mode: Lisp; indent-tabs-mode: nil -*-
 +;;;
 +;;; --- Miser implementation
@@ -31,66 +31,35 @@ index 0000000..8e2e27b
 +(in-package :static-vectors)
 +
 +(defvar *static-vectors* (make-hash-table :test 'eq :synchronized t)
-+  "Pinned static vectors kept alive until FREE-STATIC-VECTOR releases them.")
++  "Retain vectors until FREE-STATIC-VECTOR because foreign pointers do not
++keep them alive.")
 +
++(declaim (inline fill-foreign-memory))
 +(defun fill-foreign-memory (pointer length value)
 +  "Fill LENGTH octets in foreign memory area POINTER with VALUE."
 +  (check-type length (integer 0 *))
-+  (let* ((byte (logand value #xFF))
-+         (word (* byte #x0101010101010101))
-+         (words (ash length -3))
-+         (offset 0))
-+    (dotimes (i words)
-+      (setf (miser-ffi:foreign-ref pointer ':uint64 offset) word)
-+      (incf offset 8))
-+    (loop :while (< offset length)
-+          :do (setf (miser-ffi:foreign-ref pointer ':uint8 offset) byte)
-+              (incf offset)))
++  (let ((byte (logand value #xFF)))
++    (when (plusp length)
++      (foreign-funcall "memset" :pointer pointer :int byte :size length :pointer)))
 +  pointer)
 +
++(declaim (inline replace-foreign-memory))
 +(defun replace-foreign-memory (dst-ptr src-ptr length)
 +  "Copy LENGTH octets from foreign memory area SRC-PTR to DST-PTR."
 +  (check-type length (integer 0 *))
-+  (let ((dst-addr (miser-ffi:foreign-pointer-address dst-ptr))
-+        (src-addr (miser-ffi:foreign-pointer-address src-ptr)))
-+    (cond ((or (zerop length) (= dst-addr src-addr))
-+           dst-ptr)
-+          ((and (> dst-addr src-addr) (< dst-addr (+ src-addr length)))
-+           ;; Overlapping backward copy.
-+           (let ((offset length))
-+             (loop :while (>= offset 8)
-+                   :do (decf offset 8)
-+                       (setf (miser-ffi:foreign-ref dst-ptr ':uint64 offset)
-+                             (miser-ffi:foreign-ref src-ptr ':uint64 offset)))
-+             (loop :while (> offset 0)
-+                   :do (decf offset)
-+                       (setf (miser-ffi:foreign-ref dst-ptr ':uint8 offset)
-+                             (miser-ffi:foreign-ref src-ptr ':uint8 offset)))))
-+          (t
-+           ;; Non-overlapping or forward copy.
-+           (let ((words (ash length -3))
-+                 (offset 0))
-+             (dotimes (i words)
-+               (setf (miser-ffi:foreign-ref dst-ptr ':uint64 offset)
-+                     (miser-ffi:foreign-ref src-ptr ':uint64 offset))
-+               (incf offset 8))
-+             (loop :while (< offset length)
-+                   :do (setf (miser-ffi:foreign-ref dst-ptr ':uint8 offset)
-+                             (miser-ffi:foreign-ref src-ptr ':uint8 offset))
-+                       (incf offset))))))
++  (unless (or (zerop length) (pointer-eq dst-ptr src-ptr))
++    (foreign-funcall "memmove" :pointer dst-ptr :pointer src-ptr :size length :pointer))
 +  dst-ptr)
 +
 +(defun %allocate-static-vector (length element-type)
 +  (let ((upgraded (upgraded-array-element-type element-type)))
 +    (when (member upgraded '(nil t))
 +      (error "~S is not a specializable array element type." element-type))
-+    ;; Editing a UTF-8 string can move its bytes even when the string is pinned.
++    ;; Editing a UTF-8 string can move its bytes.
 +    (when (eq upgraded 'character)
 +      (error "Miser cannot allocate static character vectors."))
 +    (let ((vector (make-array length :element-type upgraded)))
-+      (miser-ffi:with-vector-data-pointer (ptr vector)
-+        (declare (ignore ptr))
-+        (setf (gethash vector *static-vectors*) t))
++      (setf (gethash vector *static-vectors*) t)
 +      vector)))
 +
 +(declaim (inline static-vector-pointer))
@@ -98,9 +67,8 @@ index 0000000..8e2e27b
 +  "Return a foreign pointer to the beginning of VECTOR + OFFSET octets.
 +VECTOR must be a vector created by MAKE-STATIC-VECTOR."
 +  (check-type offset unsigned-byte)
-+  (miser-ffi:with-vector-data-pointer (ptr vector)
-+    (cond ((zerop offset) ptr)
-+          (t (miser-ffi:inc-pointer ptr offset)))))
++  (let ((ptr (miser-ffi:vector-data-pointer vector)))
++    (if (zerop offset) ptr (inc-pointer ptr offset))))
 +
 +(declaim (inline free-static-vector))
 +(defun free-static-vector (vector)

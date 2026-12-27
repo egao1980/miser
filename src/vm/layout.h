@@ -63,8 +63,6 @@
 #define MISER_HEADER_INFO_BITS 48
 /* Header flag: the object is a large object with its own allocation. */
 #define MISER_FLAG_LARGE 0
-/* Header flag: the object must not move. */
-#define MISER_FLAG_PINNED 1
 /* Header flag of a string: every character is below 128. */
 #define MISER_FLAG_ASCII 2
 /* Header flag of a string: its first data word points to a string buffer. */
@@ -109,6 +107,10 @@
 #define MISER_CARD_BYTES 512
 /* Alignment of the image mapping in the file and in memory. */
 #define MISER_SEGMENT_ALIGNMENT 65536
+/* The preferred base of portable images, 64 GB. */
+#define MISER_IMAGE_BASE UINT64_C(68719476736)
+/* The preferred base of images in Mach-O executables, 1 TB. macOS reserves 64 GB to 448 GB for the GPU and often uses the addresses just above for itself. */
+#define MISER_MACOS_IMAGE_BASE UINT64_C(1099511627776)
 /* The first word of an image file: the bytes "MISERIMG" read as a little-endian word. */
 #define MISER_IMAGE_MAGIC UINT64_C(5137843367598836045)
 /* Words reserved for the image header at the start of the file. */
@@ -651,7 +653,17 @@
 #define MISER_CLASS_HEADERED 19
 /* A number: fixnum, bignum, ratio, float, or complex. */
 #define MISER_CLASS_NUMBER 20
-#define MISER_CLASS_COUNT 21
+/* An (unsigned-byte 8). */
+#define MISER_CLASS_U8 21
+/* An (unsigned-byte 16). */
+#define MISER_CLASS_U16 22
+/* An (unsigned-byte 32). */
+#define MISER_CLASS_U32 23
+/* An (unsigned-byte 64), a fixnum or bignum. */
+#define MISER_CLASS_U64 24
+/* A (signed-byte 64), a fixnum or bignum. */
+#define MISER_CLASS_S64 25
+#define MISER_CLASS_COUNT 26
 
 /* Traps. */
 /* An operand is not of the expected type class. */
@@ -1046,7 +1058,7 @@
 #define MISER_PRIM_REPLACE_BYTES 123
 /* Open the shared library named by the string PATH, or the program itself if PATH is NIL, and return a foreign pointer to it, or a string that says why it cannot be opened. */
 #define MISER_PRIM_FOREIGN_LIBRARY_OPEN 124
-/* Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL. */
+/* Return a foreign pointer to the symbol of LIBRARY named by the string NAME, or NIL. If LIBRARY is NIL, search only the VM's built-in symbols. */
 #define MISER_PRIM_FOREIGN_LIBRARY_SYMBOL 125
 /* Close LIBRARY, and return T, or NIL if it cannot be closed. */
 #define MISER_PRIM_FOREIGN_LIBRARY_CLOSE 126
@@ -1062,7 +1074,7 @@
 #define MISER_PRIM_FOREIGN_ALLOC 131
 /* Free the foreign memory that FOREIGN-ALLOC gave, and return NIL. */
 #define MISER_PRIM_FOREIGN_FREE 132
-/* Pin VECTOR, a specialized vector or a string, and return a foreign pointer to its first element, or to the string's UTF-8 bytes, which end with a zero byte. */
+/* Return a foreign pointer to the data of a simple specialized vector or the NUL-terminated UTF-8 bytes of a simple string. The pointer does not keep VECTOR alive. */
 #define MISER_PRIM_VECTOR_DATA_POINTER 133
 /* Call the foreign FUNCTION with the simple vector of ARGUMENTS, as SIGNATURE, a u8-vector of the FOREIGN-TYPE- result type and argument types, says, and return its result, NIL for VOID. */
 #define MISER_PRIM_FOREIGN_CALL 134
@@ -1152,9 +1164,15 @@
 #define MISER_PRIM_JIT_COMPILED_P 176
 /* For NIL return #(blocks bytes compilations evictions thread-entries); for a function, return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp. */
 #define MISER_PRIM_JIT_DEBUG_INFO 177
-/* Return the operating system's own handle for descriptor FD: the file descriptor itself on POSIX, the HANDLE or SOCKET as an integer on Windows; or a negative error code. */
-#define MISER_PRIM_OS_NATIVE_HANDLE 178
-#define MISER_PRIM_COUNT 179
+/* Return the nonnegative greatest common divisor of two integers, zero if both are zero. */
+#define MISER_PRIM_INTEGER_GCD 178
+/* Return the operating system's own descriptor of the socket FD, a non-negative integer: FD itself on POSIX, the SOCKET on Windows; or a negative error code if FD is not an open socket. */
+#define MISER_PRIM_OS_SOCKET_DESCRIPTOR 179
+/* Forget the socket FD without closing it, as OS-CLOSE forgets a descriptor that it closes, and return the operating system's own descriptor of it, as OS-SOCKET-DESCRIPTOR does: the caller then owns that descriptor. Return a negative error code, having changed nothing, if FD is not an open socket. */
+#define MISER_PRIM_OS_DETACH_SOCKET 180
+/* Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be rebased. */
+#define MISER_PRIM_REBASE_IMAGE 181
+#define MISER_PRIM_COUNT 182
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1333,7 +1351,10 @@
 #define MISER_PRIM_JIT_CLEAR_CACHE_ARGS 0
 #define MISER_PRIM_JIT_COMPILED_P_ARGS 1
 #define MISER_PRIM_JIT_DEBUG_INFO_ARGS 1
-#define MISER_PRIM_OS_NATIVE_HANDLE_ARGS 1
+#define MISER_PRIM_INTEGER_GCD_ARGS 2
+#define MISER_PRIM_OS_SOCKET_DESCRIPTOR_ARGS 1
+#define MISER_PRIM_OS_DETACH_SOCKET_ARGS 1
+#define MISER_PRIM_REBASE_IMAGE_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1515,7 +1536,10 @@
     X(JIT_CLEAR_CACHE, "jit-clear-cache", 0) \
     X(JIT_COMPILED_P, "jit-compiled-p", 1) \
     X(JIT_DEBUG_INFO, "jit-debug-info", 1) \
-    X(OS_NATIVE_HANDLE, "os-native-handle", 1)
+    X(INTEGER_GCD, "integer-gcd", 2) \
+    X(OS_SOCKET_DESCRIPTOR, "os-socket-descriptor", 1) \
+    X(OS_DETACH_SOCKET, "os-detach-socket", 1) \
+    X(REBASE_IMAGE, "rebase-image", 2)
 
 /* Image roots. */
 /* The symbol NIL. */
