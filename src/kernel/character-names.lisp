@@ -18,7 +18,8 @@ hexadecimal, name any character."))
 (defparameter *names*
   '((0 "Nul" "Null") (7 "Bell" "Bel") (8 "Backspace" "Bs") (9 "Tab")
     (10 "Newline" "Linefeed" "Lf") (11 "Vt") (12 "Page" "Ff") (13 "Return" "Cr")
-    (27 "Escape" "Esc") (32 "Space" "Sp") (127 "Rubout" "Delete" "Del") (160 "No-break_space"))
+    (27 "Escape" "Esc") (32 "Space" "Sp") (127 "Rubout" "Delete" "Del")
+    (160 "No-break_space"))
   "The codes of the named characters, each with its names.")
 
 (defun code-name (code)
