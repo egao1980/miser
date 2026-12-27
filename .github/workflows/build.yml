@@ -5,8 +5,11 @@ name: Build
 # named as miser-linux-x64-glibc-dev-1a2b3c4.zip; the zips are this run's
 # artifacts.
 
+# A pull request is tested once: pushes run only on the main branches and tags.
 on:
   push:
+    branches: [main, cl-stack]
+    tags: ['**']
   pull_request:
 
 concurrency:

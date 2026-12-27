@@ -1,7 +1,10 @@
 name: CI
 
+# A pull request is tested once: pushes run only on the main branches and tags.
 on:
   push:
+    branches: [main, cl-stack]
+    tags: ['**']
   pull_request:
 
 # A newer push to the same branch makes older runs moot; the ANSI step alone
@@ -11,6 +14,20 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # macOS legs run on the self-hosted Mac first, and on hosted macOS when it is
+  # away, for another account's pull request, or when the repository variable
+  # SELF_HOSTED_MACOS is false (egao1980/cl-repository, actions/macos-runner).
+  route:
+    name: Route macOS jobs
+    runs-on: ubuntu-latest
+    outputs:
+      map: ${{ steps.mac.outputs.map }}
+    steps:
+      - id: mac
+        uses: egao1980/cl-repository/.github/actions/macos-runner@main
+        with:
+          mode: ${{ vars.SELF_HOSTED_MACOS }}
+
   # Build the release world once for all platforms and pointer widths.
   world:
     name: Release world
@@ -29,8 +46,8 @@ jobs:
 
   posix:
     name: ${{ matrix.os }} ${{ matrix.cc }}${{ matrix.i386 && ' i386' || '' }}${{ matrix.static && ' static' || '' }}${{ matrix.no_ffi && ' no-ffi' || '' }}${{ matrix.no_jit && ' no-jit' || '' }}
-    needs: world
-    runs-on: ${{ matrix.os }}
+    needs: [route, world]
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.os] || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -241,8 +258,8 @@ jobs:
   # Check that each VM can run the same portable application world.
   cross-save:
     name: Package a portable world on ${{ matrix.os }}
-    needs: [posix, windows]
-    runs-on: ${{ matrix.os }}
+    needs: [route, posix, windows]
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.os] || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -264,8 +281,8 @@ jobs:
 
   cross-run:
     name: Run saved executables on ${{ matrix.os }}
-    needs: cross-save
-    runs-on: ${{ matrix.os }}
+    needs: [route, cross-save]
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.os] || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
