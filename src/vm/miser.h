@@ -422,6 +422,12 @@ struct vm {
 #define STRING_LOCK_BITS 6
 #define STRING_LOCKS (1 << STRING_LOCK_BITS)
     void *string_locks[STRING_LOCKS]; /* striped locks for string mutations */
+    /* A version for each lock, odd while a thread that holds it changes a
+     * string, each in a cache line of its own. */
+    struct {
+        value number;
+        char pad[128 - sizeof(value)];
+    } string_versions[STRING_LOCKS];
     int stopping;                 /* a thread is stopping the world */
     unsigned running;             /* threads in THREAD_RUNNING */
     int last_thread_id;
@@ -1093,6 +1099,22 @@ static inline unsigned string_lock_index(value s)
 static inline void *string_mutex(value s)
 {
     return vm.string_locks[string_lock_index(s)];
+}
+
+/* A store in a string goes between these, with its mutex held. */
+static inline void string_write_begin(value s)
+{
+    value *version = &vm.string_versions[string_lock_index(s)].number;
+
+    atomic_store_explicit((_Atomic value *)version, word_load(version) + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+}
+
+static inline void string_write_end(value s)
+{
+    value *version = &vm.string_versions[string_lock_index(s)].number;
+
+    word_store(version, word_load(version) + 1);
 }
 
 /* Bits 0..29 of a string's layout fixnum count same-width writes; bits 30..60
