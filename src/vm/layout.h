@@ -1174,7 +1174,9 @@
 #define MISER_PRIM_REBASE_IMAGE 181
 /* Return the byte offset of character INDEX of the simple STRING, or its length in bytes if it has no more than INDEX characters. The offset found last is remembered. */
 #define MISER_PRIM_CHAR_OFFSET 182
-#define MISER_PRIM_COUNT 183
+/* Return the least number of bytes to allocate between collections if WHICH is 0, or that number as a percentage of the live bytes, 0 if automatic, if WHICH is 1. Unless VALUE is NIL, set it to the fixnum VALUE first. */
+#define MISER_PRIM_GC_SETTING 183
+#define MISER_PRIM_COUNT 184
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1358,6 +1360,7 @@
 #define MISER_PRIM_OS_DETACH_SOCKET_ARGS 1
 #define MISER_PRIM_REBASE_IMAGE_ARGS 2
 #define MISER_PRIM_CHAR_OFFSET_ARGS 2
+#define MISER_PRIM_GC_SETTING_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1543,7 +1546,8 @@
     X(OS_SOCKET_DESCRIPTOR, "os-socket-descriptor", 1) \
     X(OS_DETACH_SOCKET, "os-detach-socket", 1) \
     X(REBASE_IMAGE, "rebase-image", 2) \
-    X(CHAR_OFFSET, "char-offset", 2)
+    X(CHAR_OFFSET, "char-offset", 2) \
+    X(GC_SETTING, "gc-setting", 2)
 
 /* Image roots. */
 /* The symbol NIL. */

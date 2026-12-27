@@ -1219,7 +1219,11 @@ fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why
 rebased.")
     (char-offset (string index)
      "Return the byte offset of character INDEX of the simple STRING, or its length in bytes if it
-has no more than INDEX characters. The offset found last is remembered."))
+has no more than INDEX characters. The offset found last is remembered.")
+    (gc-setting (which value)
+     "Return the least number of bytes to allocate between collections if WHICH is 0, or that
+number as a percentage of the live bytes, 0 if automatic, if WHICH is 1. Unless VALUE is NIL,
+set it to the fixnum VALUE first."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

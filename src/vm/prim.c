@@ -1278,6 +1278,29 @@ static int heap_statistics(struct thread *th, value *result)
     return PRIM_OK;
 }
 
+/* GC-SETTING: (which value). */
+static int gc_setting(struct thread *th, value *args, value *result)
+{
+    int factor = args[0] == make_fixnum(1);
+    uint64_t setting;
+
+    if (args[1] != vm.nil && (!is_fixnum(args[1]) || fixnum_value(args[1]) < 0)) {
+        return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
+    }
+    world_lock();
+    if (args[1] != vm.nil) {
+        uint64_t v = (uint64_t)fixnum_value(args[1]);
+
+        gc_set_policy(factor ? vm.heap.minimum : v > SIZE_MAX ? SIZE_MAX : (size_t)v,
+                      !factor ? vm.heap.percent : v > GC_MAX_PERCENT ? GC_MAX_PERCENT : (unsigned)v);
+    }
+    setting = factor ? vm.heap.percent : vm.heap.minimum;
+    world_unlock();
+    *result = make_fixnum((int64_t)(setting > MISER_MOST_POSITIVE_FIXNUM
+                                    ? MISER_MOST_POSITIVE_FIXNUM : setting));
+    return PRIM_OK;
+}
+
 /* SAVE-IMAGE (path function), and WRITE-IMAGE (path function flags
  * control-stack-size). */
 static int save_image(struct thread *th, unsigned prim, value *args, value *result)
@@ -1530,6 +1553,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         gc_collect_all(th, args[0] != vm.nil);
         *result = vm.nil;
         return PRIM_OK;
+    case MISER_PRIM_GC_SETTING:
+        return gc_setting(th, args, result);
     case MISER_PRIM_WEAKEN_FROM_ROOTS:
         *result = gc_weaken_from_roots(th, args[0]) == 0 ? vm.t : vm.nil;
         return PRIM_OK;

@@ -1104,6 +1104,18 @@ int64_t os_run_time(void)
     return clock_microseconds(CLOCK_PROCESS_CPUTIME_ID);
 }
 
+size_t os_memory(void)
+{
+#ifdef _SC_PHYS_PAGES
+    long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
+
+    if (pages > 0 && size > 0) {
+        return (size_t)pages > SIZE_MAX / (size_t)size ? SIZE_MAX : (size_t)pages * (size_t)size;
+    }
+#endif
+    return (size_t)1 << 30;
+}
+
 long os_time_zone(int64_t time, int64_t *seconds_west, int *dst)
 {
     time_t t = (time_t)time;

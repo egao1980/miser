@@ -357,6 +357,58 @@ int test_gc_stress(void)
     return 0;
 }
 
+/* When to collect next, by the settings and the size of the heap. */
+int test_gc_policy(void)
+{
+    static const struct {
+        const char *minimum, *factor;
+        size_t bytes;
+        unsigned percent;
+    } settings[] = {
+        {NULL, NULL, 1 << 20, 0},       {"", "", 1 << 20, 0},
+        {"5000000", "2", 5000000, 200}, {"64M", "0.25", 64 << 20, 25},
+        {"2048k", "1.5", 2 << 20, 150}, {"1G", "10", 1 << 30, 1000},
+        {"100", "0.2", 1 << 20, 0},     {"M", "10.01", 1 << 20, 0},
+        {"64X", "two", 1 << 20, 0},     {"64MB", "-1", 1 << 20, 0},
+        {"-1", "2x", 1 << 20, 0},
+    };
+    const size_t mb = 1 << 20;
+    unsigned i;
+
+    for (i = 0; i < sizeof settings / sizeof *settings; i++) {
+        CHECK(os_setenv("MISER_GC_MINIMUM", settings[i].minimum) == 0);
+        CHECK(os_setenv("MISER_GC_FACTOR", settings[i].factor) == 0);
+        vm_init();
+        CHECK(vm.heap.minimum == settings[i].bytes && vm.heap.percent == settings[i].percent);
+        CHECK(vm.heap.memory >= 256 * mb);
+        vm_free();
+    }
+    CHECK(os_setenv("MISER_GC_MINIMUM", NULL) == 0);
+    CHECK(os_setenv("MISER_GC_FACTOR", NULL) == 0);
+    vm_init();
+    vm.heap.memory = 1000 * mb;
+    vm.heap.live = 100 * mb;
+    gc_set_policy(0, 0);
+    CHECK(vm.heap.threshold == 50 * mb);
+    vm.heap.scale = 2;
+    gc_set_policy(0, 0);
+    CHECK(vm.heap.threshold == 100 * mb);
+    gc_set_policy(128 * mb, 0);
+    CHECK(vm.heap.threshold == 128 * mb);
+    gc_set_policy(0, 200);
+    CHECK(vm.heap.threshold == 200 * mb);
+    gc_set_policy(0, 25);
+    CHECK(vm.heap.threshold == 25 * mb);
+    /* No more than half of the memory, but never less than without settings. */
+    gc_set_policy(0, 1000);
+    CHECK(vm.heap.threshold == 400 * mb);
+    vm.heap.live = 600 * mb;
+    gc_set_policy(700 * mb, 300);
+    CHECK(vm.heap.threshold == 600 * mb);
+    vm_free();
+    return 0;
+}
+
 /* Memory goes back to the system when the live data shrinks: empty
  * chunks, and the pages of partly used blocks whose lines are all free,
  * which are committed again when allocation reaches them. */

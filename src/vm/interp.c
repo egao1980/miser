@@ -82,10 +82,61 @@ static const char *const widetag_names[] = {
 #undef X
 };
 
+/* A number of bytes, or of KB, MB or GB with a K, M or G after it. */
+static size_t minimum_setting(const char *text)
+{
+    static const char suffixes[] = "kKmMgG";
+    const char *p = text;
+    uint64_t bytes = 0;
+
+    if (!text || !*text) {
+        return 0;
+    }
+    for (; *p >= '0' && *p <= '9' && bytes < UINT64_C(1) << 30; p++) {
+        bytes = 10 * bytes + (uint64_t)(*p - '0');
+    }
+    if (p != text && *p && strchr(suffixes, *p)) {
+        bytes <<= 10 * ((strchr(suffixes, *p) - suffixes) / 2 + 1);
+        p++;
+    }
+    if (p == text || *p) {
+        fprintf(stderr, "miser: ignoring MISER_GC_MINIMUM=%s: not a size such as 64M\n", text);
+        return 0;
+    }
+    return bytes > SIZE_MAX ? SIZE_MAX : (size_t)bytes;
+}
+
+/* A multiple of the live bytes, in percent. */
+static unsigned factor_setting(const char *text)
+{
+    const char *p = text;
+    unsigned percent = 0, unit = 100;
+
+    if (!text || !*text) {
+        return 0;
+    }
+    for (; *p >= '0' && *p <= '9' && percent <= GC_MAX_PERCENT; p++) {
+        percent = 10 * percent + 100 * (unsigned)(*p - '0');
+    }
+    if (p != text && *p == '.') {
+        for (p++; *p >= '0' && *p <= '9'; p++) {
+            unit /= 10;
+            percent += unit * (unsigned)(*p - '0');
+        }
+    }
+    if (*p || percent < GC_MIN_PERCENT || percent > GC_MAX_PERCENT) {
+        fprintf(stderr, "miser: ignoring MISER_GC_FACTOR=%s: not a number from 0.25 to 10\n", text);
+        return 0;
+    }
+    return percent;
+}
+
 void vm_init(void)
 {
     char *stress = os_getenv("MISER_GC_STRESS");
     char *threshold = os_getenv("MISER_GC_THRESHOLD");
+    char *minimum = os_getenv("MISER_GC_MINIMUM");
+    char *factor = os_getenv("MISER_GC_FACTOR");
     char *verify = os_getenv("MISER_GC_VERIFY");
     char *verbose = os_getenv("MISER_GC_VERBOSE");
 
@@ -119,6 +170,9 @@ void vm_init(void)
     if (threshold && strtoul(threshold, 0, 10) > 0) {
         vm.heap.threshold = vm.heap.fixed_threshold = (size_t)strtoul(threshold, 0, 10);
     }
+    gc_set_policy(minimum_setting(minimum), factor_setting(factor));
+    free(minimum);
+    free(factor);
     free(stress);
     free(threshold);
     free(verify);

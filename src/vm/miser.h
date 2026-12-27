@@ -278,6 +278,9 @@ struct heap {
     int64_t gc_time;              /* microseconds spent collecting */
     int64_t last_gc;              /* when the last collection finished */
     unsigned scale;               /* threshold in half-lives, 1 or 2 */
+    size_t minimum;               /* what to allocate at least before collecting */
+    unsigned percent;             /* and in percent of the live bytes, or 0 for scale */
+    size_t memory;                /* bytes in the machine */
     int verbose;                  /* print a line about each collection */
     int stress;                   /* collect at every allocation */
     /* Debugging: collect whenever this many bytes are allocated, if not
@@ -539,6 +542,10 @@ static inline void raise_sp(struct thread *th, value *top, value nil)
 /* Lower bound on the automatic collection threshold, in bytes. */
 #define GC_MIN_THRESHOLD ((size_t)1024 * 1024)
 
+/* Bounds on heap.percent. */
+#define GC_MIN_PERCENT 25
+#define GC_MAX_PERCENT 1000
+
 /* alloc.c */
 void heap_init(void);
 void heap_free(void);
@@ -629,6 +636,7 @@ size_t layout_words(unsigned widetag, uint64_t info);
  * is not valid. */
 uint64_t layout_bytes(unsigned widetag, uint64_t info);
 void gc_collect(struct thread *th);
+void gc_set_policy(size_t minimum, unsigned percent);
 /* The bytes of the heap that are committed: the blocks in use, less the
  * pages that a trim gave back, the unused blocks kept committed, and the
  * large objects. */
