@@ -180,12 +180,13 @@ enum { OS_STREAM_INHERIT = -1, OS_STREAM_PIPE = -2, OS_STREAM_NULL = -3, OS_STRE
  * or, if shell is nonzero, the system's shell running the command
  * argv[0]. Its environment is env, an array of NAME=VALUE strings
  * ending with 0, or this process's if env is 0. It runs in directory,
- * or the current directory if that is 0. Return its id, having set each
+ * or the current directory if that is 0. If group is nonzero, it leads
+ * a new process group. Return its id, having set each
  * streams[i] that was OS_STREAM_PIPE to the descriptor of the VM's end
  * of the pipe, and the others to -1. Only the process's three streams
  * are passed on to it. */
 long os_spawn(char **argv, char **env, int shell, int search, const char *directory,
-              long streams[3]);
+              int group, long streams[3]);
 /* Return 1 and set *status if process pid, which os_spawn started, has
  * exited, waiting for it if block is nonzero, or 0 if it has not or
  * Ctrl-C came first. The status is the exit code, or 256 plus the

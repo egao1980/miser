@@ -214,7 +214,7 @@ static int check_strings(struct thread *th, value v, size_t n)
     return PRIM_OK;
 }
 
-/* OS-SPAWN: (program environment directory search input output error).
+/* OS-SPAWN: (program environment directory search input output error group).
  * The result vector is made first, so that a process is never started
  * and lost for want of memory. */
 static int spawn(struct thread *th, value *args, value *result)
@@ -286,7 +286,7 @@ static int spawn(struct thread *th, value *args, value *result)
     env = environment == vm.nil ? 0 : c_strings(environment, count);
     directory = args[2] == vm.nil ? 0 : c_string(args[2]);
     pid = argv && (environment == vm.nil || env) && (args[2] == vm.nil || directory)
-              ? os_spawn(argv, env, shell, args[3] != vm.nil, directory, streams)
+              ? os_spawn(argv, env, shell, args[3] != vm.nil, directory, args[7] != vm.nil, streams)
               : os_invalid();
     if (argv) {
         os_free_strings(argv, shell ? 1 : n);

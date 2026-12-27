@@ -1312,7 +1312,7 @@ static long find_program(const char *program, char **path)
  * with argv and env, or if the system does not know how to run it, the
  * shell with script; or write the error number to report. */
 static _Noreturn void run_child(int from[3], const char *file, char **argv, char **script,
-                                char **env, const char *directory, int report)
+                                char **env, const char *directory, int group, int report)
 {
     sigset_t none;
     int i, e;
@@ -1333,7 +1333,7 @@ static _Noreturn void run_child(int from[3], const char *file, char **argv, char
     signal(SIGPIPE, SIG_DFL);
     sigemptyset(&none);
     sigprocmask(SIG_SETMASK, &none, 0);
-    if (!directory || chdir(directory) == 0) {
+    if ((!group || setpgid(0, 0) == 0) && (!directory || chdir(directory) == 0)) {
         execve(file, argv, env);
         if (errno == ENOEXEC && script) {
             execve("/bin/sh", script, env);
@@ -1346,7 +1346,7 @@ static _Noreturn void run_child(int from[3], const char *file, char **argv, char
 }
 
 long os_spawn(char **argv, char **env, int shell, int search, const char *directory,
-              long streams[3])
+              int group, long streams[3])
 {
     char *sh[] = {"/bin/sh", "-c", 0, 0}, *file = 0, **script = 0;
     int from[3] = {-1, -1, -1}, ours[3] = {-1, -1, -1}, owned[3] = {0, 0, 0};
@@ -1431,7 +1431,7 @@ long os_spawn(char **argv, char **env, int shell, int search, const char *direct
         pid = fork();
         if (pid == 0) {
             run_child(from, file, shell ? sh : argv, script, env ? env : environ, directory,
-                      report[1]);
+                      group, report[1]);
         }
         error = pid < 0 ? errno : 0;
     }

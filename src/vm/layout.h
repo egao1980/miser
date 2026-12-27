@@ -930,7 +930,7 @@
 #define MISER_PRIM_FLOAT_COMPLEX 83
 /* Return component INDEX (0 real, 1 imaginary) of any complex representation as a tagged Lisp value, preserving the component's exact float bits. */
 #define MISER_PRIM_COMPLEX_PART 84
-/* Start a process running PROGRAM, a simple vector of strings whose first names the program, which is looked for in PATH if SEARCH is true, or a string, a command for the system's shell, in the directory DIRECTORY, or the current one if it is NIL. ENVIRONMENT is a simple vector of NAME=VALUE strings, the whole environment of the process, or NIL for the VM's own. Each of INPUT, OUTPUT, and ERROR is NIL to share the VM's stream, T for a new pipe, a descriptor, or SPAWN-NULL; ERROR may also be SPAWN-OUTPUT. Return #(pid input output error), with the VM's descriptor for each pipe and NIL for the rest, or NIL if there is no such program. */
+/* Start a process running PROGRAM, a simple vector of strings whose first names the program, which is looked for in PATH if SEARCH is true, or a string, a command for the system's shell, in the directory DIRECTORY, or the current one if it is NIL. ENVIRONMENT is a simple vector of NAME=VALUE strings, the whole environment of the process, or NIL for the VM's own. Each of INPUT, OUTPUT, and ERROR is NIL to share the VM's stream, T for a new pipe, a descriptor, or SPAWN-NULL; ERROR may also be SPAWN-OUTPUT. If GROUP is true, the process leads a new process group. Return #(pid input output error), with the VM's descriptor for each pipe and NIL for the rest, or NIL if there is no such program. */
 #define MISER_PRIM_OS_SPAWN 85
 /* Return the exit status of process PID, which OS-SPAWN started, waiting for it to exit if BLOCK is true: its exit code, or 256 plus the signal that ended it. Return NIL if it has not exited, or if an interrupt came first. */
 #define MISER_PRIM_OS_WAIT 86
@@ -1225,7 +1225,7 @@
     X(REPLACE_VECTOR, "replace-vector", 5) \
     X(FLOAT_COMPLEX, "float-complex", 2) \
     X(COMPLEX_PART, "complex-part", 2) \
-    X(OS_SPAWN, "os-spawn", 7) \
+    X(OS_SPAWN, "os-spawn", 8) \
     X(OS_WAIT, "os-wait", 2) \
     X(OS_KILL, "os-kill", 2) \
     X(OS_SOCKET, "os-socket", 2) \

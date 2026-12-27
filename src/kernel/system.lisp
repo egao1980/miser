@@ -414,8 +414,9 @@ symbol to the keyword package of a saved world."
 (defun %platform-features (caps)
   "Return the features of the operating system, architecture, and VM: the
 architecture, such as :X86-64, the system, such as :LINUX, the families
-:UNIX, :BSD, and :WIN32 and :WINDOWS that the system belongs to, and the
-capabilities :MISER-FFI-LIBRARIES, :MISER-FFI-FULL and :MISER-JIT of the running VM."
+:UNIX, :BSD, and :WIN32 and :WINDOWS that the system belongs to,
+:MISER-PROCESS-GROUPS, and the capabilities :MISER-FFI-LIBRARIES,
+:MISER-FFI-FULL and :MISER-JIT of the running VM."
   (let* ((system (%platform-keyword 0 '(:windows :linux :darwin :freebsd :netbsd :openbsd :emscripten)))
          (architecture (%platform-keyword 1 '(:x86-64 :arm64 :x86 :arm :wasm32 :wasm64)))
          (ffi (append (and (not (= (logand caps +ffi-cap-dynamic-loading+) 0))
@@ -427,6 +428,7 @@ capabilities :MISER-FFI-LIBRARIES, :MISER-FFI-FULL and :MISER-JIT of the running
                     ((:windows) (list ':win32 system))
                     ((:darwin :freebsd :netbsd :openbsd) (list ':unix ':bsd system))
                     (otherwise (list ':unix system))))
+            (list ':miser-process-groups)
             ffi
             (and (%primitive 'jit-available-p) (list ':miser-jit)))))
 

@@ -167,6 +167,13 @@
   (uiop:wait-process process)
   (uiop:close-streams process))
 
+(unless (uiop:os-windows-p)
+  (flet ((group (&rest options)
+           (apply 'uiop:run-program "kill -s 0 -- -$$ 2>/dev/null && echo own || echo shared"
+                  :output '(:string :stripped t) options)))
+    (check "run-program :process-group"
+           (and (equal (group) "shared") (equal (group :process-group t) "own")))))
+
 ;;;; Backtraces, REQUIRE, quitting, and dumping images
 
 (check "print-backtrace"

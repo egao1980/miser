@@ -266,7 +266,7 @@ so that the system looks for it, else its native namestring, merged with
                               ((:input input-spec) nil) ((:output output-spec) nil)
                               ((:error error-spec) nil) (if-input-does-not-exist ':error)
                               (if-output-exists ':supersede) (if-error-exists ':supersede)
-                              (wait t) (element-type 'character) (external-format ':default))
+                              (wait t) process-group (element-type 'character) (external-format ':default))
   "Run a program in a new process, and return the process.
 
 COMMAND is a list of the program and its arguments, which are strings, or a
@@ -279,7 +279,9 @@ program, and a FILE-ERROR if it cannot be run.
 
 The process runs in DIRECTORY, if it is given, and otherwise in the current
 directory. Its environment is the list of NAME=VALUE strings ENVIRONMENT, if it
-is given, and otherwise the Lisp process's.
+is given, and otherwise the Lisp process's. If PROCESS-GROUP is true, it leads a
+new process group, whose id is its own, so that a signal can reach it and the
+processes that it starts at once.
 
 INPUT, OUTPUT, and ERROR say where the process's standard input, output, and
 error output go: NIL, the null device; T, the Lisp process's own; :STREAM, a new
@@ -325,7 +327,8 @@ says; WAIT must be false if a stream is :STREAM."
              (setq arguments (nreverse arguments)
                    uses (nreverse uses)
                    result (%primitive 'os-spawn program environment directory search
-                                      (first arguments) (second arguments) (third arguments)))
+                                      (first arguments) (second arguments) (third arguments)
+                                      process-group))
              (cond ((null result) (error 'program-not-found :pathname name))
                    ((integerp result)
                     (error 'simple-file-error :pathname name
