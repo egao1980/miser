@@ -678,6 +678,18 @@
 
   (%check-thread-frames)
 
+  ;; fresh random states of several threads
+  (let ((threads (loop :repeat 4
+                       :collect (mt:make-thread
+                                 (lambda ()
+                                   (loop :repeat 2000
+                                         :collect (random (ash 1 64) (make-random-state t)))))))
+        (seen (make-hash-table)))
+    (dolist (thread threads)
+      (dolist (number (mt:join-thread thread))
+        (setf (gethash number seen) t)))
+    (check (= (hash-table-count seen) 8000)))
+
   ;; synchronized-hash-tables
   (let* ((table (make-hash-table :synchronized t))
          (threads (loop :for k :below 4
