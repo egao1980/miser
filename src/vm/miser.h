@@ -90,7 +90,7 @@ struct native_code {
     uintptr_t entry;            /* with the arguments in place, or 0 */
     uintptr_t tail_entry;       /* with the arguments still to be moved */
     uint32_t frame;             /* bytes */
-    uint32_t arity;
+    uint32_t arity, optional;   /* a direct call passes up to OPTIONAL more */
     value template;             /* weak */
     const unsigned char *pc;
     size_t loop_bytes;          /* different back edges can share pc */
@@ -118,7 +118,7 @@ struct call_site {
 #define NON_DIRECT_CALLEE ((value)MISER_OBJECT_LOWTAG)
 
 #define JIT_CALLEES 256
-#define JIT_SETS 128
+#define JIT_SETS 512
 #define JIT_MIN_BYTES ((size_t)768 * 1024)
 #define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
 #define JIT_MAX_BLOCKS 1024
@@ -339,6 +339,7 @@ struct vm {
     void *callback_list;          /* the callbacks, which ffi.c frees */
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
+    int jit_log;
     struct native_code **jit;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;
     /* The code for calls and returns, shared by all blocks. */
