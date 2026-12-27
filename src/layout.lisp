@@ -1216,7 +1216,10 @@ open socket.")
     (rebase-image (bytes base)
      "Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative
 fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be
-rebased."))
+rebased.")
+    (char-offset (string index)
+     "Return the byte offset of character INDEX of the simple STRING, or its length in bytes if it
+has no more than INDEX characters. The offset found last is remembered."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

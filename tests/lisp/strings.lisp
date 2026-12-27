@@ -88,6 +88,34 @@
   (check (not (equal "A" #(#\A))))
   (check (not (equal "A" 'a))))
 
+(deftest bounds-in-strings-of-mixed-characters
+  ;; Characters of one to four octets, with bounds that move in both
+  ;; directions, in two strings by turns, one of which changes.
+  (let ((codes '(97 233 8364 128512 98))
+        (one (make-string 300))
+        (two (make-string 300)))
+    (dotimes (i 300)
+      (let ((character (code-char (nth (mod (* i i) 5) codes))))
+        (setf (char one i) character
+              (char two (- 299 i)) character)))
+    (dolist (bounds '((0 300) (299 300) (0 0) (300 300) (150 151) (10 290) (149 150) (0 1)
+                      (200 260) (7 7)))
+      (let ((start (first bounds))
+            (end (second bounds)))
+        (dolist (string (list one two one))
+          (let ((part (make-string (- end start))))
+            (dotimes (i (- end start))
+              (setf (char part i) (char string (+ start i))))
+            (check (string= part string :start2 start :end2 end))
+            (check (string-equal string part :start1 start :end1 end))
+            (check (string= part (subseq string start end)))
+            (check (string= part (with-output-to-string (out)
+                                   (write-string string out :start start :end end))))
+            (check (string= part (with-input-from-string (in string :start start :end end)
+                                   (or (read-line in nil) ""))))))
+        (setf (char one (floor start 2)) (code-char (nth (mod start 5) codes)))))
+    (check (eql 299 (string/= one (concatenate 'string (subseq one 0 299) "?"))))))
+
 (deftest string-streams
   (check (string= (with-output-to-string (stream)
                     (write-string "a" stream)
