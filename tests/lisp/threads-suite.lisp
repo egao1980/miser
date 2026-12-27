@@ -225,6 +225,71 @@
         (setf (symbol-value '*publish-stop*) t))
       (check (eq (mt:join-thread reader) t)))))
 
+;; The byte length of a string can change more than once while CONCATENATE runs.
+(defun %check-string-functions-while-strings-change ()
+  "Call string functions on strings of 28 characters while this thread changes
+the byte lengths of their encodings. No function may signal an error or see
+another number of characters."
+  (let ((cell (vector (make-string 28 :initial-element #\a)))
+        (failures '()))
+    (flet ((current () (svref cell 0)))
+      (loop
+        :for (name function)
+          :in (list
+               (list 'concatenate
+                     (lambda () (= (length (concatenate 'string (current) "x" (current))) 57)))
+               (list 'write-string
+                     (lambda ()
+                       (= (length (with-output-to-string (s) (write-string (current) s))) 28)))
+               (list 'write-string-range
+                     (lambda ()
+                       (= (length (with-output-to-string (s)
+                                    (write-string (current) s :start 1 :end 27)))
+                          26)))
+               (list 'format (lambda () (= (length (format nil "~a" (current))) 28)))
+               (list 'prin1 (lambda () (= (length (prin1-to-string (current))) 30)))
+               (list 'string-upcase (lambda () (= (length (string-upcase (current))) 28)))
+               (list 'string= (lambda () (string= (current) (current)) t))
+               (list 'string=-range
+                     (lambda () (string= (current) (current) :start1 26 :start2 26) t))
+               (list 'string< (lambda () (<= 0 (or (string< (current) (current)) 0) 28)))
+               (list 'string/=-range
+                     (lambda ()
+                       (<= 26 (or (string/= (current) (current) :start1 26 :start2 26) 26) 28)))
+               (list 'sxhash (lambda () (integerp (sxhash (current)))))
+               (list 'make-symbol (lambda () (symbolp (make-symbol (current)))))
+               (list 'equalp-hash
+                     (lambda ()
+                       (let ((table (make-hash-table :test 'equalp)))
+                         (setf (gethash (current) table) t))))
+               (list 'read-line
+                     (lambda ()
+                       (= (length (read-line (make-string-input-stream (current)))) 28)))
+               (list 'string-to-octets
+                     (lambda () (<= 28 (length (miser-ext:string-to-octets (current))) 30)))
+               (list 'utf-8-encode
+                     (lambda ()
+                       (<= 28 (length (miser-internal/compiler/tape:utf-8-encode (current))) 30))))
+        :do (setf (symbol-value '*publish-stop*) nil)
+            (let* ((function function)
+                   (reader (mt:make-thread
+                            (lambda ()
+                              (handler-case (loop :until *publish-stop* :always (funcall function))
+                                (error () nil))))))
+              (unwind-protect
+                   (dotimes (round 20000)
+                     (let ((s (make-string 28 :initial-element #\a)))
+                       (setf (svref cell 0) s
+                             (schar s 25) (code-char 233)
+                             (schar s 26) (code-char 233)
+                             (schar s 25) #\a)))
+                (setf (symbol-value '*publish-stop*) t))
+              (unless (eq (mt:join-thread reader) t)
+                (push name failures)))))
+    (unless (null failures)
+      (format t "~&While strings changed, these failed: ~s~%" failures))
+    (check (null failures))))
+
 (defun %snapshot (buffer depth)
   (miser-internal/kernel/primitives:%primitive 'thread-frames buffer depth))
 
@@ -1006,6 +1071,7 @@
     (check (eql (atomic-box-count box) 4000)))
 
   (%check-object-publication)
+  (%check-string-functions-while-strings-change)
 
   #-miser-no-clos
   (%check-concurrent-clos))

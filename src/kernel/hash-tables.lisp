@@ -382,17 +382,11 @@ elements of ARRAY, and return the hash and true if one depends on an address."
               address (or address element-address))))))
 
 (defun %string-hash (string fold)
-  (let ((hash 0)
-        (offset 0)
-        (end (%byte-length string)))
-    (cond (fold
-           (loop
-             (when (>= offset end)
-               (return hash))
-             (multiple-value-bind (character next) (miser-internal/kernel/strings:decode-char string offset)
-               (setq hash (%mix hash (char-code (char-upcase character)))
-                     offset next))))
-          (t (logand (name-hash string) #xFFFFFFF)))))
+  (cond (fold
+         (let ((hash 0))
+           (dotimes (i (%header-info string) hash)
+             (setq hash (%mix hash (char-code (char-upcase (schar string i))))))))
+        (t (logand (name-hash string) #xFFFFFFF))))
 
 (defun %equal-hash (object depth)
   "Return the hash of OBJECT for EQUAL, and true if it depends on an address."
@@ -882,7 +876,7 @@ the empty slot for it."
           (when (or (eq other key)
                     (and (simple-string-p other)
                          (= (%byte-length other) n)
-                         (= (%primitive 'compare-bytes key 0 n other 0 n) 0))
+                         (= (%primitive 'compare-bytes key 0 nil other 0 nil) 0))
                     (and (non-simple-string-p other)
                          (equal key other)))
             (return word))))
@@ -906,7 +900,7 @@ the empty slot for it."
                    (return (cond (word (values (%object-ref-x vector (+ word 1)) t))
                                  (t (values default nil))))))))))
         ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
-         (let ((hash (logand (%primitive 'fnv1a-bytes key 0 (%byte-length key)) #xFFFFFFF)))
+         (let ((hash (logand (%primitive 'fnv1a-bytes key 0 nil) #xFFFFFFF)))
            (loop
              (let ((vector (%prepare table)))
                (unless vector
@@ -950,7 +944,7 @@ the empty slot for it."
                          ((%try-insert table gen key value hash address slot)
                           (return value)))))))))
         ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
-         (let ((hash (logand (%primitive 'fnv1a-bytes key 0 (%byte-length key)) #xFFFFFFF)))
+         (let ((hash (logand (%primitive 'fnv1a-bytes key 0 nil) #xFFFFFFF)))
            (loop
              (let* ((vector (%prepare table))
                     (gen (%slot table generation)))

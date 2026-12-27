@@ -1260,6 +1260,8 @@ int vector_set(struct thread *th, value v, value index, value x);
 /* The primitives FILL-VECTOR and REPLACE-VECTOR. */
 int fill_vector(struct thread *th, value *args, value *result);
 int replace_vector(struct thread *th, value *args, value *result);
+int compare_strings(struct thread *th, value *args, value *result);
+int encode_string(struct thread *th, value *args, value *result);
 int bit_boole(struct thread *th, value *args, value *result);
 /* A new string of the n bytes of text from the system, such as a file
  * name: valid UTF-8 is kept, and each other byte b becomes the lone
