@@ -302,20 +302,31 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
 }
 
 /* Store the character with code c in characters start to end of the
- * string s. */
-static int string_fill(struct thread *th, value s, size_t start, size_t end, uint32_t c)
+ * string s if that takes no more than writing them: c and s are ASCII,
+ * and s holds its own bytes. Return whether it did. */
+static int fill_ascii(value s, size_t start, size_t end, uint32_t c)
 {
-    if (c < 0x80) {
-        void *mutex = string_mutex(s);
-        value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
+    void *mutex = string_mutex(s);
+    value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
+    int stored = 0;
 
+    if (c < 0x80) {
         os_mutex_lock(mutex);
         if ((word_load(obj(s)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII)) {
             memset((unsigned char *)(obj(s) + 1) + start, (int)c, end - start);
-            os_mutex_unlock(mutex);
-            return PRIM_OK;
+            stored = 1;
         }
         os_mutex_unlock(mutex);
+    }
+    return stored;
+}
+
+/* Store the character with code c in characters start to end of the
+ * string s. */
+static int string_fill(struct thread *th, value s, size_t start, size_t end, uint32_t c)
+{
+    if (fill_ascii(s, start, end, c)) {
+        return PRIM_OK;
     }
     return string_splice(th, s, start, end, 0, c, (uint64_t)(end - start) * utf8_size(c));
 }
@@ -511,8 +522,13 @@ int jit_vector_set(value v, value index, value x, struct thread *th)
     if (store_element(v, index, x, 0)) {
         return 1;
     }
-    return find_element(th, v, index, &data, &i) == PRIM_OK && data != vm.nil &&
-           !is_type(data, MISER_WIDETAG_STRING) && data_set(th, data, i, x) == PRIM_OK;
+    if (find_element(th, v, index, &data, &i) != PRIM_OK || data == vm.nil) {
+        return 0;
+    }
+    if (is_type(data, MISER_WIDETAG_STRING)) {
+        return is_character(x) && fill_ascii(data, i, i + 1, character_code(x));
+    }
+    return data_set(th, data, i, x) == PRIM_OK;
 }
 #endif
 

@@ -570,6 +570,66 @@ build/lisp-test-compiler/."))
            (check (not (miser-jit:compiled-p sum))))
       (if enabled (miser-jit:enable-jit) (miser-jit:disable-jit)))))
 
+(defun %leave-native (string index)
+  "Store a character that native code leaves to the interpreter. Return 1 and INDEX."
+  (setf (char string index) (code-char (+ 955 index)))
+  (values 1 index))
+
+(defun %leave-twice (string n)
+  (multiple-value-bind (a b) (%leave-native string 1)
+    (let ((c (%leave-native string 2)))
+      (+ n a b c))))
+
+(defun %leave-below (string n)
+  "Return N + 3, from under N frames that each wait for the next."
+  (if (= n 0)
+      (%leave-twice string 0)
+      (let ((below (%leave-below string (- n 1))))
+        (when (= 0 (logand n 15))
+          (%leave-native string 0))
+        (+ below 1))))
+
+(defun %leave-and-throw (string n)
+  (if (= n 0)
+      (throw 'left (%leave-twice string 0))
+      (unwind-protect (+ 1 (%leave-and-throw string (- n 1)))
+        (when (= n 2)
+          (%leave-twice string n)))))
+
+(defun %leave-by-block (string list)
+  "Return the first number above 2 in LIST, by a nonlocal exit."
+  (block nil
+    (mapc (lambda (x)
+            (%leave-native string 0)
+            (when (> x 2)
+              (return x)))
+          list)
+    0))
+
+(defun %leave-everywhere (string n)
+  (let ((sum 0))
+    (dotimes (i n sum)
+      (incf sum (%leave-twice string i))
+      (incf sum (catch 'left (%leave-and-throw string 5)))
+      (incf sum (%leave-by-block string '(1 2 3 4)))
+      (incf sum (%leave-below string (mod i 9))))))
+
+(deftest leaving-and-entering-native-code
+  ;; Every caller goes on with its own variables after its callees leave
+  ;; native code, return, or exit through it, and past the bound on callers
+  ;; that can go on natively.
+  (let ((string (make-string 3 :initial-element #\a)))
+    (dolist (n '(1 10 1000))
+      (check (= (%leave-everywhere string n)
+                (loop for i below n sum (+ i 3 3 3 3 (mod i 9))))))
+    (dotimes (i 50)
+      (check (= (%leave-below string 300) 303)))
+    (check (equal string (map 'string #'code-char '(955 956 957))))
+    (dolist (function (list (lambda (x) (car x)) (lambda (x) (cdr x))))
+      (dotimes (i 1000)
+        (check (null (funcall function nil))))
+      (check (%type-error-p function 1)))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect
