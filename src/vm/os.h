@@ -150,6 +150,8 @@ int64_t os_unix_time(void);
 int64_t os_unix_time_microseconds(void);
 int64_t os_real_time(void);
 int64_t os_run_time(void);
+/* The bytes of memory in the machine, or 1 GB if that is unknown. */
+size_t os_memory(void);
 /* Find how many seconds local time was behind UTC at the time, in
  * seconds since 1970, counting daylight saving time, and whether
  * daylight saving time was in effect. */

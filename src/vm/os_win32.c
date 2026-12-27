@@ -1662,6 +1662,17 @@ int64_t os_run_time(void)
                       ((uint64_t)user.dwHighDateTime << 32 | user.dwLowDateTime)) / 10);
 }
 
+size_t os_memory(void)
+{
+    MEMORYSTATUSEX status;
+
+    status.dwLength = sizeof status;
+    if (GlobalMemoryStatusEx(&status) && status.ullTotalPhys > 0) {
+        return status.ullTotalPhys > SIZE_MAX ? SIZE_MAX : (size_t)status.ullTotalPhys;
+    }
+    return (size_t)1 << 30;
+}
+
 void os_sleep(int64_t microseconds)
 {
     int64_t ms = (microseconds + 999) / 1000;

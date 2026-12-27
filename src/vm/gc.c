@@ -886,12 +886,42 @@ static void verify_cards(void)
     }
 }
 
+/* Settings that ask for more than the automatic threshold are ignored
+ * where the heap could then fill more than half of the machine's memory. */
+static void set_threshold(void)
+{
+    size_t live = vm.heap.live, room = vm.heap.memory / 2;
+    size_t automatic = live / 2 * (vm.heap.scale ? vm.heap.scale : 1), target;
+
+    if (automatic < GC_MIN_THRESHOLD) {
+        automatic = GC_MIN_THRESHOLD;
+    }
+    target = vm.heap.percent ? live / 100 * vm.heap.percent : automatic;
+    if (target < vm.heap.minimum) {
+        target = vm.heap.minimum;
+    }
+    if (target > automatic) {
+        room = room > live ? room - live : 0;
+        if (target > room) {
+            target = room > automatic ? room : automatic;
+        }
+    }
+    vm.heap.threshold = vm.heap.fixed_threshold ? vm.heap.fixed_threshold : target;
+}
+
+/* The caller holds the world lock, or there is no other thread yet. */
+void gc_set_policy(size_t minimum, unsigned percent)
+{
+    vm.heap.minimum = minimum > GC_MIN_THRESHOLD ? minimum : GC_MIN_THRESHOLD;
+    vm.heap.percent = percent;
+    set_threshold();
+}
+
 static void collect(struct thread *th, int trim)
 {
     struct thread *t;
     int64_t start = os_real_time(), now, cycle, elapsed;
     size_t allocated = vm.heap.allocated, before = vm.heap.live + vm.heap.allocated;
-    size_t target;
     int died;
 
     if (vm.heap.verify) {
@@ -964,9 +994,7 @@ static void collect(struct thread *th, int trim)
         vm.heap.scale--;
     }
     vm.heap.last_gc = now;
-    target = gc.live / 2 * vm.heap.scale;
-    vm.heap.threshold = vm.heap.fixed_threshold ? vm.heap.fixed_threshold
-                        : target > GC_MIN_THRESHOLD ? target : GC_MIN_THRESHOLD;
+    set_threshold();
     if (vm.heap.verbose) {
         fprintf(stderr, "; GC %lu: %.3f ms, %zu KB allocated, %zu KB freed, %zu KB live, heap %zu KB\n",
                 vm.heap.collections, (double)elapsed / 1000.0, allocated / 1024,

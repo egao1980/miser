@@ -5,6 +5,37 @@
 
 (in-package #:miser-internal/tests/lisp/hash-tables)
 
+(deftest gc-settings
+  (let ((minimum (miser-ext:gc-minimum)) (factor (miser-ext:gc-factor)))
+    (flet ((collections ()
+             ;; Each piece of garbage is far below the smallest threshold.
+             (let ((pointer (miser-ext:make-weak-pointer (list 1))) (n 0))
+               (loop :while (miser-ext:weak-pointer-value pointer)
+                     :do (make-array 1000) (incf n))
+               n)))
+      (unwind-protect
+           (progn
+             (setf (miser-ext:gc-factor) nil (miser-ext:gc-minimum) 0)
+             (check (= (miser-ext:gc-minimum) (* 1024 1024)))
+             (check (null (miser-ext:gc-factor)))
+             (check (eql 20000000 (setf (miser-ext:gc-minimum) 20000000)))
+             (check (eql 20000000 (miser-ext:gc-minimum)))
+             (miser-ext:gc)
+             ;; 1000 elements are 8 KB, or 4 KB on a 32-bit VM.
+             (check (> (collections) 1000))
+             (check (eql 3/2 (setf (miser-ext:gc-factor) 3/2)))
+             (check (eql 3/2 (miser-ext:gc-factor)))
+             (setf (miser-ext:gc-factor) 2.5)
+             (check (eql 5/2 (miser-ext:gc-factor)))
+             (dolist (wrong '(0 1/5 11 -1 :two "2"))
+               (check (eq ':refused (handler-case (setf (miser-ext:gc-factor) wrong)
+                                      (type-error () ':refused)))))
+             (dolist (wrong '(-1 1.5 nil 100000000000000000000000))
+               (check (eq ':refused (handler-case (setf (miser-ext:gc-minimum) wrong)
+                                      (type-error () ':refused)))))
+             (check (eql 5/2 (miser-ext:gc-factor))))
+        (setf (miser-ext:gc-minimum) minimum (miser-ext:gc-factor) factor)))))
+
 (deftest tests-and-growth
   (dolist (test '(eq eql equal equalp))
     (let ((table (make-hash-table :test test)))

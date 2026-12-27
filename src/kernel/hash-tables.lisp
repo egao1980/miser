@@ -23,7 +23,7 @@
                 #:with-locked-hash-table #:weak-pointer #:make-weak-pointer #:weak-pointer-p
                 #:weak-pointer-value #:weak-vector #:make-weak-vector #:weak-vector-p
                 #:weak-vector-ref #:weak-vector-length
-                #:finalize #:cancel-finalization #:gc #:get-bytes-consed)
+                #:finalize #:cancel-finalization #:gc #:gc-minimum #:gc-factor #:get-bytes-consed)
   (:export
    #:refresh-relocation-epoch
    #:run-pending-finalizers
@@ -227,6 +227,32 @@ objects that died. Return NIL."
   (%gc full)
   (run-pending-finalizers)
   nil)
+
+(defun gc-minimum ()
+  "Return the number of bytes that the program allocates at least before the next
+collection. SETF of it to a larger number makes collections rarer and the program
+larger. Miser never uses less than 1 MB, and ignores the setting where the heap
+would fill more than half of the machine's memory."
+  (%primitive 'gc-setting 0 nil))
+
+(defun (setf gc-minimum) (bytes)
+  (unless (typep bytes '(and fixnum unsigned-byte))
+    (error 'type-error :datum bytes :expected-type '(and fixnum unsigned-byte)))
+  (%primitive 'gc-setting 0 bytes)
+  bytes)
+
+(defun gc-factor ()
+  "Return the number of bytes to allocate before the next collection as a multiple
+of the bytes that the last one found live, or NIL if Miser chooses it, from 1/2 to
+1. SETF of it accepts NIL or a real number from 1/4 to 10, rounded to 1/100."
+  (let ((percent (%primitive 'gc-setting 1 nil)))
+    (and (plusp percent) (/ percent 100))))
+
+(defun (setf gc-factor) (factor)
+  (unless (or (null factor) (and (realp factor) (<= 1/4 factor 10)))
+    (error 'type-error :datum factor :expected-type '(or null (real 1/4 10))))
+  (%primitive 'gc-setting 1 (if factor (values (round (* 100 factor))) 0))
+  factor)
 
 (defun get-bytes-consed ()
   "Return the number of bytes that the program has allocated since it started,
