@@ -5,7 +5,7 @@
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-name #:layout-slots #:layout-print-function
                 #:layout-print-object #:slot-description-name #:slot-description-index)
-  (:import-from #:miser-internal/kernel/strings #:decode-char #:ensure-simple-string #:non-simple-string-p)
+  (:import-from #:miser-internal/kernel/strings #:ensure-simple-string #:non-simple-string-p)
   (:import-from #:miser-ext #:package-local-nicknames)
   (:import-from #:miser-internal/format/digits #:float-digit-list #:unsigned-digits)
   (:export
@@ -315,15 +315,11 @@ notation; with the exponent marker of its format unless that format is
 (defun %output-string (string stream)
   (cond (*print-escape*
          (write-char #\" stream)
-         (let ((offset 0))
-           (loop
-             (when (>= offset (%byte-length string))
-               (return))
-             (multiple-value-bind (character next) (decode-char string offset)
-               (when (or (char= character #\") (char= character #\\))
-                 (write-char #\\ stream))
-               (write-char character stream)
-               (setq offset next))))
+         (dotimes (i (%header-info string))
+           (let ((character (schar string i)))
+             (when (or (char= character #\") (char= character #\\))
+               (write-char #\\ stream))
+             (write-char character stream)))
          (write-char #\" stream))
         (t (write-string string stream))))
 

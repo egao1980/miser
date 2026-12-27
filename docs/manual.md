@@ -465,6 +465,12 @@ can't run between a successful wait and removing the message.
 `miser-ext:defglobal`. You can't bind it locally or dynamically, declare
 it special, redefine it as a constant or symbol macro, or make it unbound.
 
+**Strings.** Threads can read and change the same string without
+damaging it or causing errors. This doesn't make an operation on several
+characters atomic: while another thread changes a string, `string=` or
+`concatenate` may see some of its changes and not others. If you need a
+consistent value, use a lock.
+
 **Atomic updates.** These three macros return the value the place held
 before the operation:
 

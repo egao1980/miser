@@ -86,6 +86,36 @@
   (check (not (equal "A" #(#\A))))
   (check (not (equal "A" 'a))))
 
+(deftest string-primitives
+  (flet ((compare (a a-start a-end b b-start b-end)
+           (miser-internal/kernel/primitives:%primitive 'compare-strings
+                                                        a a-start a-end b b-start b-end))
+         (encode (target target-start string start end)
+           (miser-internal/kernel/primitives:%primitive 'encode-string
+                                                        target target-start string start end)))
+    (let ((e (string (code-char #xE9)))
+          (e-grave (string (code-char #xE8)))
+          (han (string (code-char #x4E2D)))
+          (bytes (make-array 6 :element-type '(unsigned-byte 8) :initial-element 0)))
+      (check (= (compare "abc" 0 nil "abc" 0 3) 0))
+      (check (= (compare "abc" 0 nil "abd" 0 nil) -3))
+      (check (= (compare "xab" 1 nil "ab" 0 1) 2))
+      (check (= (compare "" 0 nil "a" 0 nil) -1))
+      ;; These differ in the second byte of the second character.
+      (check (= (compare (concatenate 'string han e "a") 0 nil
+                         (concatenate 'string han e-grave "a") 0 nil)
+                2))
+      (check (= (compare (concatenate 'string e han) 1 nil han 0 nil) 0))
+      (check (= (compare (concatenate 'string e han) 0 1 (concatenate 'string e han) 0 nil) -2))
+      (check (= (encode bytes 1 (concatenate 'string "a" han "b") 1 nil) 5))
+      (check (equalp bytes #(0 #xE4 #xB8 #xAD 98 0)))
+      (check (= (encode bytes 4 han 0 nil) -3))
+      (check (= (encode bytes 4 "abc" 0 nil) -3))
+      (check (= (encode bytes 6 "abc" 3 nil) 6))
+      (check (= (encode bytes 0 "abcdef" 0 6) 6))
+      (check (handler-case (progn (compare "abc" 0 4 "abc" 0 nil) nil) (type-error () t)))
+      (check (handler-case (progn (encode bytes 0 "abc" 2 1) nil) (type-error () t))))))
+
 (deftest string-streams
   (check (string= (with-output-to-string (stream)
                     (write-string "a" stream)

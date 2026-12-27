@@ -703,6 +703,117 @@ static int move_elements(value target, size_t to, value source, size_t start, si
     return 1;
 }
 
+/* Check that start and end, which is NIL for its end, are a range of
+ * characters of the simple string s. */
+static int string_range(struct thread *th, value s, value start, value end, size_t *from,
+                        size_t *to)
+{
+    if (!is_type(s, MISER_WIDETAG_STRING)) {
+        return prim_type_error(th, s, MISER_CLASS_SIMPLE_STRING);
+    }
+    if (end == vm.nil) {
+        end = make_fixnum((int64_t)header_length(obj(s)[0]));
+    }
+    return check_range(th, s, start, end, from, to);
+}
+
+/* The bytes of characters start to end of the string s, and their number.
+ * The caller holds the mutex of s. */
+static const unsigned char *string_slice(struct thread *th, value s, size_t start, size_t end,
+                                         size_t *bytes)
+{
+    struct string_view view;
+    size_t from, to;
+
+    string_snapshot(s, &view);
+    from = string_view_offset(th, s, &view, start);
+    to = end == header_length(word_load(obj(s))) ? view.length
+                                                 : string_view_offset(th, s, &view, end);
+    *bytes = to > from ? to - from : 0;
+    return view.bytes + from;
+}
+
+/* The result of COMPARE-STRINGS for the encodings a and b, which UTF-8
+ * orders as it does their characters. */
+static value compare_encodings(const unsigned char *a, size_t na, const unsigned char *b,
+                               size_t nb)
+{
+    size_t common = na < nb ? na : nb, i = 0, j;
+    int64_t k = 0;
+
+    if (na == nb && memcmp(a, b, na) == 0) {
+        return make_fixnum(0);
+    }
+    while (i < common && a[i] == b[i]) {
+        i++;
+    }
+    /* Characters start at the bytes that do not continue one. If the
+     * strings differ in a character, its first byte may be before i. */
+    for (j = 0; j < i; j++) {
+        k += (a[j] & 0xC0) != 0x80;
+    }
+    if (i < common && (a[i] & 0xC0) == 0x80) {
+        k--;
+    }
+    return make_fixnum(i < common ? (a[i] < b[i] ? -k - 1 : k + 1) : na < nb ? -k - 1 : k + 1);
+}
+
+/* COMPARE-STRINGS: (a a-start a-end b b-start b-end). */
+int compare_strings(struct thread *th, value *args, value *result)
+{
+    value a = args[0], b = args[3];
+    size_t a_start, a_end, b_start, b_end, na, nb;
+    const unsigned char *pa, *pb;
+    int status = string_range(th, a, args[1], args[2], &a_start, &a_end);
+
+    if (status != PRIM_OK) {
+        return status;
+    }
+    status = string_range(th, b, args[4], args[5], &b_start, &b_end);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    lock_string_pair(a, b);
+    pa = string_slice(th, a, a_start, a_end, &na);
+    pb = string_slice(th, b, b_start, b_end, &nb);
+    *result = compare_encodings(pa, na, pb, nb);
+    unlock_string_pair(a, b);
+    return PRIM_OK;
+}
+
+/* ENCODE-STRING: (target target-start string start end). */
+int encode_string(struct thread *th, value *args, value *result)
+{
+    value target = args[0], s = args[2];
+    const unsigned char *from;
+    unsigned char *to;
+    size_t at, room, start, end, n;
+    int status;
+
+    if (!is_type(target, MISER_WIDETAG_U8_VECTOR)) {
+        return prim_type_error(th, target, MISER_CLASS_U8_VECTOR);
+    }
+    status = check_range(th, target, args[1], make_fixnum((int64_t)header_length(obj(target)[0])),
+                         &at, &room);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    status = string_range(th, s, args[3], args[4], &start, &end);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    room -= at;
+    to = (unsigned char *)(obj(target) + 1) + at;
+    os_mutex_lock(string_mutex(s));
+    from = string_slice(th, s, start, end, &n);
+    if (n <= room) {
+        memcpy(to, from, n);
+    }
+    os_mutex_unlock(string_mutex(s));
+    *result = make_fixnum(n <= room ? (int64_t)(at + n) : -(int64_t)n);
+    return PRIM_OK;
+}
+
 #ifdef MISER_JIT
 int jit_replace_vector(struct thread *th, const value *args)
 {
