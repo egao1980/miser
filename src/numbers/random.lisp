@@ -21,8 +21,6 @@ Bounded integers use rejection rather than a biased modulus."))
 
 (declaim (special *random-state*))
 
-(defvar *seed-counter* 0)
-
 (defun %rotate (word count)
   (logand #xffffffff (logior (ash word count) (ash word (- count 32)))))
 
@@ -38,18 +36,20 @@ Bounded integers use rejection rather than a biased modulus."))
     result))
 
 (defun %ensure-seeded (state)
-  "Seed STATE on first use, so saving an unused default state saves no clock reading."
+  "Seed STATE from the operating system on first use, so that saving an unused
+default state saves no seed."
   (unless (%state-a state)
-    (setq *seed-counter* (logand #xffffffff (1+ *seed-counter*)))
-    (let ((seed (+ (prim:%primitive 'os-universal-time)
-                   (prim:%primitive 'os-real-time)
-                   (* 1664525 *seed-counter*)))
-          (words '()))
-      (dotimes (i 4)
-        (setq seed (logand #xffffffff (+ (* 1664525 seed) 1013904223)))
-        (push seed words))
-      (setf (%state-a state) (first words) (%state-b state) (second words)
-            (%state-c state) (third words) (%state-d state) (fourth words))))
+    (let ((bytes (miser-sys:os-random-bytes 16)))
+      (flet ((word (index)
+               (let ((word 0))
+                 (dotimes (i 4 word)
+                   (setq word (logior (ash word 8) (aref bytes (+ index i))))))))
+        ;; The generator needs a word that is not zero. A is last: it marks
+        ;; the state as seeded for other threads.
+        (setf (%state-b state) (logior (word 4) 1)
+              (%state-c state) (word 8)
+              (%state-d state) (word 12)
+              (%state-a state) (word 0)))))
   state)
 
 (defun make-random-state (&optional (state *random-state*))
@@ -60,7 +60,7 @@ Bounded integers use rejection rather than a biased modulus."))
         (t (error 'type-error :datum state :expected-type '(or random-state (member nil t))))))
 
 (defvar *random-state* (%make-state :a nil)
-  "The default random state, time-seeded on its first draw or copy.")
+  "The default random state, seeded on its first draw or copy.")
 
 (defun %random-bits (count state)
   (let ((result 0))
