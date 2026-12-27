@@ -585,6 +585,8 @@ static int replacement_range(struct thread *th, const value *args, size_t *to, s
                        to, &limit);
 }
 
+enum { SHORT_COPY = 128 };
+
 /* Only matching numeric formats and inline ASCII strings can be moved
  * as raw bytes. Tagged elements need a write barrier. */
 static int move_elements(value target, size_t to, value source, size_t start, size_t count)
@@ -599,8 +601,32 @@ static int move_elements(value target, size_t to, value source, size_t start, si
         n = element_bytes(w);
     } else if (w == MISER_WIDETAG_STRING) {
         value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
+        unsigned char copy[SHORT_COPY];
         int ok;
 
+        if (count <= sizeof copy) {
+            void *mutex;
+
+            /* Many threads may copy from one string. A writer sets INDIRECT
+             * before it writes anything but characters into a string, so if
+             * that is still clear, what was read before is characters. */
+            if ((word_load_acquire(obj(source)) & mask) != HEADER_FLAG(MISER_FLAG_ASCII)) {
+                return 0;
+            }
+            memcpy(copy, (unsigned char *)(obj(source) + 1) + start, count);
+            atomic_thread_fence(memory_order_acquire);
+            if ((word_load(obj(source)) & mask) != HEADER_FLAG(MISER_FLAG_ASCII)) {
+                return 0;
+            }
+            mutex = string_mutex(target);
+            os_mutex_lock(mutex);
+            ok = (word_load(obj(target)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII);
+            if (ok) {
+                memcpy((unsigned char *)(obj(target) + 1) + to, copy, count);
+            }
+            os_mutex_unlock(mutex);
+            return ok;
+        }
         lock_string_pair(target, source);
         ok = (word_load(obj(target)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII) &&
              (word_load(obj(source)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII);
