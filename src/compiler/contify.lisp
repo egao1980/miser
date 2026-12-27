@@ -7,8 +7,10 @@ function, entered by jumps, which analysis makes before it decides which
 variables are captured.
 
 A local function that FLET or LABELS binds is a candidate if its lambda list
-has only required parameters, none of them special, and every reference to
-it is a call with as many arguments. The candidates that call one another
+has only required parameters and perhaps &REST, none of them special, and
+every reference to it is a call that passes the required ones. As all calls
+are known, a &REST parameter becomes a required one, and each call makes the
+list. The candidates that call one another
 form groups, the strongly connected components of the call graph, which are
 considered callers first. A group whose functions one FLET or LABELS binds
 is compiled as code in their parent if every call from one of its functions
@@ -87,11 +89,14 @@ whether NODE binds local functions."
 ;;;; Calls
 
 (defun %eligible-p (node)
-  "True if NODE is a lambda-node whose lambda list has only required parameters,
-none of them special."
+  "True if NODE is a lambda-node whose lambda list has only required parameters
+and &REST, none of them special. At high debug qualities calls keep &REST."
   (and (lambda-node-p node)
        (null (lambda-node-optional node))
-       (null (lambda-node-rest node))
+       (or (null (lambda-node-rest node))
+           (and (null (lambda-node-rest-inputs node))
+                (not (var-special-p (lambda-node-rest node)))
+                (< (lambda-node-debug node) 2)))
        (not (lambda-node-key-p node))
        (notany 'var-special-p (lambda-node-required node))))
 
@@ -108,9 +113,12 @@ or LABELS, binds."
 
 (defun %note-call (candidate node lambda tail-p)
   "Record NODE, a call of CANDIDATE in LAMBDA, a tail call if TAIL-P."
-  (cond ((= (length (call-node-args node)) (length (lambda-node-required (candidate-lambda candidate))))
-         (push (list node lambda tail-p) (candidate-calls candidate)))
-        (t (setf (candidate-escapes-p candidate) t))))
+  (let* ((function (candidate-lambda candidate))
+         (given (length (call-node-args node)))
+         (required (length (lambda-node-required function))))
+    (cond ((if (lambda-node-rest function) (>= given required) (= given required))
+           (push (list node lambda tail-p) (candidate-calls candidate)))
+          (t (setf (candidate-escapes-p candidate) t)))))
 
 (defun %plain-p (vars)
   "True if none of VARS is special, so that binding them adds no dynamic state."
@@ -196,6 +204,25 @@ it and the start of LAMBDA."
 
 (defun %viable-p (candidate)
   (not (candidate-escapes-p candidate)))
+
+(defun %fix-rest (candidate)
+  "Make the &REST parameter of CANDIDATE a required one, for which its calls pass
+a list of the further arguments. NIL needs no list."
+  (let* ((lambda (candidate-lambda candidate))
+         (rest (lambda-node-rest lambda))
+         (count (length (lambda-node-required lambda))))
+    (when rest
+      (dolist (entry (candidate-calls candidate))
+        (let* ((call (first entry))
+               (args (call-node-args call))
+               (more (nthcdr count args)))
+          (setf (call-node-args call)
+                (append (subseq args 0 count)
+                        (list (if more
+                                  (make-call-node 'list more)
+                                  (make-constant-node nil)))))))
+      (setf (lambda-node-required lambda) (append (lambda-node-required lambda) (list rest))
+            (lambda-node-rest lambda) nil))))
 
 (defun %enclosing-candidate (lambda)
   "Return the candidate that is LAMBDA, or else the one nearest around it, among
@@ -308,6 +335,7 @@ and their calls."
             *tail-blocks* (make-hash-table :test 'eq))
       (%walk node node t t)
       (let ((candidates (remove-if-not '%viable-p (reverse *order*))))
+        (mapc '%fix-rest candidates)
         (dolist (candidate candidates)
           (dolist (call (candidate-calls candidate))
             (let ((caller (%enclosing-candidate (second call))))
