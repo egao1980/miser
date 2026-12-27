@@ -543,6 +543,28 @@ value, and runs of consecutive keys, taken modulo the index's size, would
 overlap in long clusters that linear probing walks entry by entry."
   (logand (ash (* hash #x9E3779B1) -28) mask))
 
+;;; The slots of a table are read one by one, so an operation on an ordinary
+;;; table that another thread changes meanwhile can pair a vector with an index
+;;; or fill of another age. It may then miss an entry or signal an error, but
+;;; must not read or write past the end of the vector it holds.
+
+(defun %signal-changed-table ()
+  (error "A hash table was changed by another thread during an operation on it. ~
+          Share it with :SYNCHRONIZED or WITH-LOCKED-HASH-TABLE."))
+
+(declaim (inline %checked-word))
+(defun %checked-word (vector offset word)
+  "Return WORD, the word of a key, after checking that VECTOR, a vector of pairs
+whose first key is at word OFFSET, has that pair."
+  (unless (< word (+ offset (%header-info vector)))
+    (%signal-changed-table))
+  word)
+
+(declaim (inline %pairs-held))
+(defun %pairs-held (vector fill)
+  "Return FILL, or the number of pairs that VECTOR has room for if it is less."
+  (min fill (ash (%header-info vector) -1)))
+
 (declaim (inline %empty-slot))
 (defun %empty-slot (index mask hash)
   "Return the first empty entry of INDEX, which has MASK + 1 entries, from HASH."
@@ -571,12 +593,13 @@ whose index CALL-SAVING dropped returns to *ADDRESS-TABLES*."
                       (t (%allocate-vector ':u32-vector size))))
          (fill 0))
     (when old
-      (dotimes (i (%slot table fill))
+      (dotimes (i (%pairs-held old (%slot table fill)))
         (let ((key (%object-ref-x old (+ offset (* 2 i))))
               (value (%object-ref-x old (+ offset (* 2 i) 1))))
           (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
-            (%object-set-x vector (+ offset (* 2 fill)) key)
-            (%object-set-x vector (+ offset (* 2 fill) 1) value)
+            (let ((word (%checked-word vector offset (+ offset (* 2 fill)))))
+              (%object-set-x vector word key)
+              (%object-set-x vector (+ word 1) value))
             (setq fill (+ fill 1))
             (%set-aref1 index (%empty-slot index (- size 1) (%hash table key)) fill)))))
     (when (eql (%slot table epoch) -1)
@@ -708,7 +731,7 @@ INDEX is the table's index, of MASK + 1 entries, and HASH is KEY's."
       (let ((entry (%aref1 index slot)))
         (when (eql entry 0)
           (return (values nil slot)))
-        (let ((word (- (* 2 entry) 1)))
+        (let ((word (%checked-word vector 1 (- (* 2 entry) 1))))
           (when (eq (%object-ref-x vector word) key)
             (return word))))
       (setq slot (logand (+ slot 1) mask)))))
@@ -725,7 +748,7 @@ empty entry that ends the run of entries from HASH."
       (let ((entry (%aref1 index slot)))
         (when (eql entry 0)
           (return (values nil slot)))
-        (let* ((word (+ offset (* 2 (- entry 1))))
+        (let* ((word (%checked-word vector offset (+ offset (* 2 (- entry 1)))))
                (other (%object-ref-x vector word)))
           (when (and (not (%tombstone-p other)) (%same-key-p table key other))
             (return (values word slot)))))
@@ -743,10 +766,12 @@ slot where the search ended, valid until the index changes."
            (%rebuild table (cond ((<= (* 2 (%slot table count)) (%limit size)) size)
                                  (t (* 2 size)))))))
   (let* ((index (%slot table index))
+         (vector (or (%slot table vector) (%signal-changed-table)))
          (fill (%slot table fill))
-         (word (+ (%slot table offset) (* 2 fill))))
-    (%object-set-x (%slot table vector) word key)
-    (%object-set-x (%slot table vector) (+ word 1) value)
+         (offset (%slot table offset))
+         (word (%checked-word vector offset (+ offset (* 2 fill)))))
+    (%object-set-x vector word key)
+    (%object-set-x vector (+ word 1) value)
     (%set-aref1 index (or slot (%empty-slot index (- (%slot table size) 1) hash)) (+ fill 1))
     (%set-slot table fill (+ fill 1))
     (%set-slot table count (+ (%slot table count) 1))
@@ -767,7 +792,7 @@ the empty slot for it."
       (let ((entry (%aref1 index slot)))
         (when (eql entry 0)
           (return (values nil slot)))
-        (let* ((word (- (* 2 entry) 1))
+        (let* ((word (%checked-word vector 1 (- (* 2 entry) 1)))
                (other (%object-ref-x vector word)))
           (when (or (eq other key)
                     (and (simple-string-p other)
@@ -862,7 +887,7 @@ removal would make unreachable."
       (let ((entry (%aref1 index next)))
         (when (eql entry 0)
           (return))
-        (let* ((key (%object-ref-x vector (+ offset (* 2 (- entry 1)))))
+        (let* ((key (%object-ref-x vector (%checked-word vector offset (+ offset (* 2 (- entry 1))))))
                (home (cond ((%tombstone-p key) next)
                            (t (%home (%hash table key) mask)))))
           (unless (cond ((<= hole next) (and (< hole home) (<= home next)))
@@ -906,7 +931,7 @@ the entry returned last may be removed, or its value changed."
   (%check-table table)
   (let* ((vector (%prepare table))
          (offset (%slot table offset))
-         (fill (cond (vector (%slot table fill)) (t 0)))
+         (fill (cond (vector (%pairs-held vector (%slot table fill))) (t 0)))
          (next 0))
     (lambda ()
       (loop
