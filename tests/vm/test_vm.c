@@ -2488,6 +2488,62 @@ int test_jit_shift(void)
     return 0;
 }
 
+/* Divide in native code. What it can't divide reaches the handler with both
+ * operands as they were. */
+int test_jit_division(void)
+{
+    const value least = FIX(MISER_MOST_NEGATIVE_FIXNUM);
+    const value cases[][2] = {
+        {FIX(7), FIX(0)}, {least, FIX(0)}, {FIX(7), make_character('a')},
+        {make_character('a'), FIX(7)}, {least, FIX(-1)},
+    };
+    struct assembler a;
+    value f, handler;
+    int loop, remainder, i;
+
+    for (remainder = 0; remainder < 2; remainder++) {
+        boot(1 << 20);
+        asm_begin(&a);
+        I(ENTRY_EXACT, 3); I(LDA, 2); I(CONS, 1); I(RETURN);
+        handler = asm_end(&a, 3);
+        set_trap_handler(MISER_TRAP_GENERIC_ARITHMETIC, handler);
+        set_trap_handler(MISER_TRAP_DIVISION_BY_ZERO, handler);
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 3);
+        LABEL(loop);
+        I(LDA, 1);
+        if (remainder) {
+            I(REMAINDER, 0);
+        } else {
+            I(QUOTIENT, 0);
+        }
+        I(STA_3);
+        I(LD_ADDI, 2, -1); I(STA_2); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop);
+        I(LD_RETURN, 3);
+        f = asm_end(&a, 4);
+        CHECK_RESULT(call(f, 3, FIX(-7), FIX(2), FIX(1024)), remainder ? FIX(-1) : FIX(-3));
+        CHECK_RESULT(call(f, 3, FIX(7), FIX(-1), FIX(2)), remainder ? FIX(0) : FIX(-7));
+        CHECK_RESULT(call(f, 3, FIX(7), least, FIX(2)), remainder ? FIX(7) : FIX(0));
+        if (remainder) {
+            CHECK_RESULT(call(f, 3, least, FIX(-1), FIX(2)), FIX(0));
+        }
+        CHECK(th->jit_entries == 3u + remainder);
+        for (i = 0; i < 5 - remainder; i++) {
+            uint64_t entries;
+
+            /* Leaving native code early stops its use for a while. */
+            CHECK(call(f, 3, FIX(7), FIX(2), FIX(1024)) == VM_RETURNED);
+            entries = th->jit_entries;
+            CHECK(call(f, 3, cases[i][0], cases[i][1], FIX(2)) == VM_RETURNED);
+            CHECK(is_cons(th->acc) && car(th->acc) == cases[i][0] && cdr(th->acc) == cases[i][1]);
+            CHECK(th->jit_entries == entries + 1);
+        }
+        end();
+    }
+    return 0;
+}
+
 /* Convert octets through character codes. The last code fits a character
  * but not a byte when the divisor changes. Don't truncate it on a miss. */
 int test_jit_bytes(void)

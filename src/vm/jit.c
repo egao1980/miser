@@ -2511,8 +2511,6 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
     case MISER_OP_ALLOCATE_VECTOR:
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
-    case MISER_OP_QUOTIENT:
-    case MISER_OP_REMAINDER:
     case MISER_OP_MV_LIST:
     case MISER_OP_VALUES_LIST:
         emit_step(b);
@@ -2550,6 +2548,33 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, MISER_UNBOUND_MARKER));
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
         break;
+    case MISER_OP_QUOTIENT:
+    case MISER_OP_REMAINDER: {
+        struct sljit_jump *negate, *done;
+
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, ACC, 0);
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
+        sljit_emit_op2(c, SLJIT_OR, TMP, 0, A, 0, B, 0);
+        check_fixnum(b, TMP);
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, B, 0, SLJIT_IMM, 0));
+        /* The tags divide away, and stay in the remainder. */
+        if (op == MISER_OP_REMAINDER) {
+            sljit_emit_op0(c, SLJIT_DIVMOD_SW);
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, B, 0);
+            break;
+        }
+        /* Only by -1 can the quotient overflow. */
+        negate = sljit_emit_cmp(c, SLJIT_EQUAL, B, 0, SLJIT_IMM, to_signed(make_fixnum(-1)));
+        sljit_emit_op0(c, SLJIT_DIV_SW);
+        sljit_emit_op2(c, SLJIT_SHL, ACC, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+        done = sljit_emit_jump(c, SLJIT_JUMP);
+        sljit_set_label(negate, sljit_emit_label(c));
+        sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_OVERFLOW, A, 0, SLJIT_IMM, 0, A, 0);
+        guard(b, sljit_emit_jump(c, SLJIT_OVERFLOW));
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        sljit_set_label(done, sljit_emit_label(c));
+        break;
+    }
     case MISER_OP_LDA_CLOSED:
         /* The code belongs to the template, not to any one closure. */
         sljit_emit_op1(c, SLJIT_MOV, A, 0, FIELD(fn));

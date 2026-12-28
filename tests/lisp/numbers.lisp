@@ -79,6 +79,54 @@
     (check (= sum (- (truncate (* 2048 2047) 2))))
     (check (< (- (ext:get-bytes-consed) before) 16384))))
 
+(deftest fixnum-division-in-native-code
+  ;; The least fixnum by -1 is no fixnum, and twice a remainder may be none.
+  (let* ((native-rem (compile nil '(lambda (a b) (rem a b))))
+         (native-quotient (compile nil '(lambda (a b) (prim:%quotient a b))))
+         (remainders (list native-rem #'rem))
+         (half (expt 2 60))
+         (numbers (list 0 1 -1 2 -2 3 -3 7 -7 8 -8 most-positive-fixnum most-negative-fixnum
+                        (1- most-positive-fixnum) (1+ most-negative-fixnum)
+                        (1- half) half (1+ half) (- 1 half) (- half) (- -1 half)))
+         (divisors (remove 0 numbers)))
+    ;; Often enough to run in native code.
+    (dotimes (i 2)
+      (dolist (a numbers)
+        (dolist (b divisors)
+          (dolist (name '(floor ceiling truncate round))
+            (multiple-value-bind (q r) (funcall name a b)
+              (unless (and (eql (+ (* q b) r) a)
+                           (< (abs r) (abs b))
+                           (or (eql r 0)
+                               (ecase name
+                                 ((floor) (eq (minusp r) (minusp b)))
+                                 ((ceiling) (not (eq (minusp r) (minusp b))))
+                                 ((truncate) (eq (minusp r) (minusp a)))
+                                 ((round) (or (< (* 2 (abs r)) (abs b))
+                                              (and (= (* 2 (abs r)) (abs b)) (evenp q)))))))
+                (check (equal (list name a b) (list q r))))))
+          (multiple-value-bind (q r) (truncate a b)
+            (unless (and (eql (funcall native-quotient a b) q)
+                         (eql (mod a b) (nth-value 1 (floor a b))))
+              (check (equal (list 'quotient a b) q)))
+            (dolist (function remainders)
+              (unless (eql (funcall function a b) r)
+                (check (equal (list 'rem a b) r))))))))
+    ;; Now leave native code.
+    (check (eql (funcall native-quotient (* 8 most-negative-fixnum) 8) most-negative-fixnum))
+    (dolist (function remainders)
+      (check (eql (funcall function 7/2 -2) 3/2))
+      (check (eql (funcall function -7 5/2) -2))
+      (check (eql (funcall function -7.5d0 2) -1.5d0))
+      (check (eql (funcall function (expt 10 30) 7) 1)))
+    (dolist (function (list* native-quotient #'mod #'floor #'ceiling #'truncate #'round
+                             remainders))
+      (check (handler-case (progn (funcall function 7 0) nil) (division-by-zero () t))))
+    (let ((before (ext:get-bytes-consed)))
+      (dotimes (i 2000)
+        (round i most-negative-fixnum))
+      (check (< (- (ext:get-bytes-consed) before) 16384)))))
+
 (deftest large-integer-products
   ;; Exercise the transform on all-ones digits and on a negative operand
   ;; whose low word is zero, without a second multiplication as the oracle.
