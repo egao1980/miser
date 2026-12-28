@@ -138,10 +138,11 @@ struct method_site {
     const value *cell;          /* whose first word is the cache */
     value unbound;              /* the marker of an unbound slot */
     const value *builtins;      /* the wrappers of built-in classes, by type code */
-    uint32_t argument;          /* the one to dispatch on, in bytes from FP */
+    uint32_t argument[2];       /* those to dispatch on, in bytes from FP */
     uint32_t added;             /* where to add arguments, in bytes from FP */
     uint32_t keys;              /* whether entries have a list of keywords */
-    uint32_t reader;            /* whether an entry can be a slot location */
+    uint32_t further;           /* bytes of arguments after the required ones */
+    uint32_t reader, writer;    /* whether an entry can be a slot location */
     uint32_t refills;
     int stale;
     struct method_site *next;

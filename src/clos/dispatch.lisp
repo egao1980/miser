@@ -1484,16 +1484,21 @@ many others, of which there may be LIMIT, directly on a cache hit."
   "What native code needs to know to find methods in a cache, the same for all.")
 
 (defun %dispatch-code (gf)
-  "Return a number that tells native code how calls of GF find a method in its cache:
-the position of the argument whose class is the key, or 7, plus 8 times the number of
-required arguments, plus 64 if entries hold keywords, plus 128 if they can be slot
-locations of readers. Return NIL if it can't do that."
-  (let* ((profile (g-profile gf)) (min (length (g-indices gf)))
-         (tailp (not (= min (length (g-lambda-list gf))))))
-    (when (and (null (cdr profile)) (null (cdar profile))
+  "Return a number that tells native code how calls of GF find a method in its cache,
+or NIL if it can't do that. From the lowest bits: the positions of the two arguments
+whose classes are the keys, 3 bits each, or 7 for none; the number of required arguments,
+3 bits; whether entries hold keywords; whether they can be slot locations of readers, or
+of writers; and how many further arguments there can be."
+  (let* ((profile (g-profile gf)) (ll (g-lambda-list gf)) (min (length (g-indices gf)))
+         (tailp (not (= min (length ll)))))
+    (when (and (null (cddr profile)) (null (cdar profile)) (null (cdadr profile))
                (direct-method-arity-p min tailp)
                (some #'direct-entry (g-methods gf)))
-      (+ (or (caar profile) 7) (* 8 min) (if tailp 64 0) (if (and (= min 1) profile (not tailp)) 128 0)))))
+      (logior (or (caar profile) 7) (ash (or (caadr profile) 7) 3) (ash min 6)
+              (if tailp 512 0)
+              (if (and (= min 1) profile (not tailp)) 1024 0)
+              (if (and (= min 2) (eql (caar profile) 1) (not tailp)) 2048 0)
+              (ash (cond ((%restp ll) 255) (t (length (section-parameters ll '&optional)))) 12)))))
 
 (defun discriminator (gf)
   "Build the standard discriminator and remember it for constructor eligibility."
