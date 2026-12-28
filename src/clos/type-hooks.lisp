@@ -44,7 +44,10 @@
   "Test OBJECT against the constant NAME, caching its class and two wrappers
 for each answer. Other meanings of NAME still go through TYPEP."
   (let* ((entry (published (car cache)))
-         (test (and (types:class-type-name-p name)
+         (test (and (or (types:class-type-name-p name)
+                        ;; Their classes have instances that are not made from their layouts.
+                        (eq name 'stream)
+                        (eq name 'structure-object))
                     (eq types:*find-class-hook* #'%find-class)
                     (eq types:*class-typep-hook* #'%class-typep)
                     (if (eq (car entry) *constructor-epoch*)

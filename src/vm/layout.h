@@ -275,6 +275,24 @@
 #define MISER_WRAPPER_SUCCESSOR_SLOT 3
 /* The slot of a CLOS wrapper that holds its dispatch hash fixnum. */
 #define MISER_WRAPPER_HASH_SLOT 4
+/* The slot of a package that holds the list of the packages it uses. */
+#define MISER_PACKAGE_USE_LIST_SLOT 2
+/* The slot of a package that holds the table of its internal symbols. */
+#define MISER_PACKAGE_INTERNAL_SLOT 6
+/* The slot of a package that holds the table of its external symbols. */
+#define MISER_PACKAGE_EXTERNAL_SLOT 7
+/* The slot of a hash table that holds the number of entries of its index. */
+#define MISER_HASH_TABLE_SIZE_SLOT 5
+/* The slot of a hash table that holds its index. */
+#define MISER_HASH_TABLE_INDEX_SLOT 11
+/* The slot of a hash table that holds the relocation counter its index is good for. */
+#define MISER_HASH_TABLE_EPOCH_SLOT 13
+/* The slot of a hash table that is true if its index depends on addresses. */
+#define MISER_HASH_TABLE_ADDRESS_SLOT 14
+/* The slot of a hash table that holds its lock, or NIL. */
+#define MISER_HASH_TABLE_LOCK_SLOT 15
+/* The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL, 3 with EQUAL, or 0 if only Lisp code can. */
+#define MISER_HASH_TABLE_PROBE_SLOT 16
 
 /* Widetags. */
 #define MISER_WIDETAG_SYMBOL 1
@@ -734,7 +752,9 @@
 #define MISER_TRAP_BIND_GLOBAL_VARIABLE 32
 /* Slow path for NEGATE. */
 #define MISER_TRAP_GENERIC_NEGATE 33
-#define MISER_TRAP_COUNT 34
+/* C called the callback of FUNCTION on a thread that it made. The call has the callback's arguments after FUNCTION; C gets its value, or zero if it has none. FUNCTION is NIL when such a thread ends. */
+#define MISER_TRAP_FOREIGN_THREAD 34
+#define MISER_TRAP_COUNT 35
 #define MISER_TRAP_TYPE_ERROR_ARGS 2
 #define MISER_TRAP_WRONG_ARGUMENT_COUNT_ARGS 2
 #define MISER_TRAP_UNDEFINED_FUNCTION_ARGS 1
@@ -769,6 +789,7 @@
 #define MISER_TRAP_TOO_MANY_ARGUMENTS_ARGS 2
 #define MISER_TRAP_BIND_GLOBAL_VARIABLE_ARGS 1
 #define MISER_TRAP_GENERIC_NEGATE_ARGS 1
+#define MISER_TRAP_FOREIGN_THREAD_ARGS 1
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_TRAP_LIST(X) \
@@ -805,7 +826,8 @@
     X(STRUCTURE_TYPE_ERROR, "structure-type-error", 2) \
     X(TOO_MANY_ARGUMENTS, "too-many-arguments", 2) \
     X(BIND_GLOBAL_VARIABLE, "bind-global-variable", 1) \
-    X(GENERIC_NEGATE, "generic-negate", 1)
+    X(GENERIC_NEGATE, "generic-negate", 1) \
+    X(FOREIGN_THREAD, "foreign-thread", 1)
 
 /* Primitives. */
 /* Write bytes START to END of a string or u8-vector to descriptor FD. Return the number written. */
@@ -922,7 +944,7 @@
 #define MISER_PRIM_SET_ROOT 55
 /* Return the word of OBJECT shifted right by 3, a fixnum that identifies a pointer by its address, which is stable until the image is saved or relocated. */
 #define MISER_PRIM_ADDRESS 56
-/* Return a new string whose UTF-8 encoding is bytes START to END of the u8-vector or string OBJECT, which must be valid WTF-8. */
+/* Return a new string whose UTF-8 encoding is bytes START to END of the u8-vector or string OBJECT, which must be valid WTF-8. END can be NIL for the end of a string. */
 #define MISER_PRIM_STRING_FROM_BYTES 57
 /* Return a new weak vector of LENGTH elements, all NIL, of the weakness kind WEAKNESS, one of the WEAKNESS- constants. */
 #define MISER_PRIM_MAKE_WEAK_VECTOR 58
@@ -1138,10 +1160,10 @@
 #define MISER_PRIM_OS_TERM_SIZE 163
 /* Wait up to TIMEOUT microseconds (NIL to wait indefinitely, 0 to poll) for raw terminal input into bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF, NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code. */
 #define MISER_PRIM_OS_TERM_READ 164
-/* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. */
+/* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. Here and in the other primitives that read bytes, NIL as the end stands for all bytes. */
 #define MISER_PRIM_COMPARE_BYTES 165
-/* Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT. */
-#define MISER_PRIM_FNV1A_BYTES 166
+/* Return the 32-bit hash of bytes START to END of the string or u8-vector OBJECT, as the header of a symbol with that name holds it. */
+#define MISER_PRIM_NAME_HASH 166
 /* Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL. */
 #define MISER_PRIM_CLOS_LOOKUP_1 167
 /* Look up ARG1 and ARG2's current wrappers in the 2-key CLOS dispatch cache held in CELL; return the entry's value, T if either argument needs the Lisp wrapper fallback, or NIL. */
@@ -1172,11 +1194,67 @@
 #define MISER_PRIM_OS_DETACH_SOCKET 180
 /* Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be rebased. */
 #define MISER_PRIM_REBASE_IMAGE 181
-/* Return the byte offset of character INDEX of the simple STRING, or its length in bytes if it has no more than INDEX characters. The offset found last is remembered. */
-#define MISER_PRIM_CHAR_OFFSET 182
 /* Return the least number of bytes to allocate between collections if WHICH is 0, or that number as a percentage of the live bytes, 0 if automatic, if WHICH is 1. Unless VALUE is NIL, set it to the fixnum VALUE first. */
-#define MISER_PRIM_GC_SETTING 183
-#define MISER_PRIM_COUNT 184
+#define MISER_PRIM_GC_SETTING 182
+/* Return a new string of characters START to END, or to the last if END is NIL, of the simple STRING. */
+#define MISER_PRIM_SUBSTRING 183
+/* Return a new string of the characters of the simple STRING, with those from START to END, or to the last if END is NIL, in upper case if MAP is 1, in lower case if MAP is 2, or in reverse order if MAP is 3. */
+#define MISER_PRIM_MAPPED_STRING 184
+/* Return a new simple string of LENGTH characters, each CHARACTER. */
+#define MISER_PRIM_FILLED_STRING 185
+/* Return T if the simple strings A and B have the same characters, or NIL. */
+#define MISER_PRIM_SAME_STRING_P 186
+/* Copy the UTF-8 encoding of characters START to END, or to the last if END is NIL, of the simple STRING to the u8-vector TARGET from TARGET-START, and return the index after it; or if it does not fit, return minus the number of bytes it takes. */
+#define MISER_PRIM_ENCODE_STRING 187
+/* Compare characters A-START to A-END of the simple string A with characters B-START to B-END of the simple string B, or their uppercase counterparts if FOLDED is true; NIL as the end stands for the length. Return 0 if they are the same, -(k + 1) if those of A are less and the k-th from A-START is the first that differs, or k + 1 if they are greater. */
+#define MISER_PRIM_COMPARE_STRINGS 188
+/* Return the hash for EQUALP of the simple STRING. */
+#define MISER_PRIM_FOLDED_HASH 189
+/* Return the number of characters whose encodings are bytes START to END of the string or u8-vector OBJECT. */
+#define MISER_PRIM_COUNT_CHARACTERS 190
+/* Return the index, from B-START, of the first place in characters B-START to B-END of the simple string B with characters A-START to A-END of the simple string A, or of the last if FROM-END is true, or NIL if there is none. Compare uppercase counterparts if FOLDED is true. Either can be a u8-vector, whose bytes stand for characters. */
+#define MISER_PRIM_SEARCH_STRING 191
+/* Return the symbol named by the simple string NAME, whose hash is HASH, in the symbol table TABLE of a package, or 0. */
+#define MISER_PRIM_FIND_IN_TABLE 192
+/* Return the symbol accessible in PACKAGE whose name is bytes START to END of the string or u8-vector NAME, or 0. SYMBOL-STATUS returns where it was. */
+#define MISER_PRIM_FIND_SYMBOL 193
+/* Return the word of VECTOR, the pairs of an EQUAL hash table with the index INDEX, that holds the simple string KEY, searching from SLOT; or -1 minus the empty slot that ends the search; or NIL if there is a key that is neither a string nor a symbol before that. */
+#define MISER_PRIM_PROBE_STRING 194
+/* Return a new string of the characters of the list of simple strings STRINGS, or NIL if it holds anything else. */
+#define MISER_PRIM_CONCATENATED_STRING 195
+/* Return a new string of the digits of INTEGER in BASE, from 2 to 36, with a minus sign if it is negative; or NIL if it is longer than 3840 bits and BASE is not a power of two. */
+#define MISER_PRIM_INTEGER_DIGITS 196
+/* Return true if STRING can be printed between double quotes as it is, if QUOTED is true; or else if it is an ASCII letter in uppercase and then only such letters, digits, and punctuation that the standard syntax reads as part of a symbol. */
+#define MISER_PRIM_READS_AS_WRITTEN 197
+/* Return the rational A / B if A, B and it are rationals with fixnum parts, or else NIL. B can be zero, and A and B any objects. */
+#define MISER_PRIM_DIVIDE_RATIONALS 198
+/* Return where the last FIND-SYMBOL of this thread found its symbol: 0 nowhere, 1 among the external symbols, 2 among the internal ones, or 3 in a package that the package uses. */
+#define MISER_PRIM_SYMBOL_STATUS 199
+/* Return what the simple vector TABLE, pairs of a simple string and a value, holds for bytes START to END of the string or u8-vector NAME, or NIL. The search starts at the hash of the name, modulo the number of pairs, a power of two, and ends at NIL. */
+#define MISER_PRIM_FIND_NAMED 200
+/* Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is not a character. */
+#define MISER_PRIM_STRING_FROM_ELEMENTS 201
+/* Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell. */
+#define MISER_PRIM_PROBE_TABLE 202
+/* Return the index of the first character of the simple string STRING from START on that is not a digit in BASE, or END; or NIL if STRING is not ASCII. */
+#define MISER_PRIM_DIGITS_END 203
+/* Return the integer that the characters of the simple string STRING from START to END, digits in BASE, denote; or NIL if STRING is not ASCII or there is another character. The time is quadratic. */
+#define MISER_PRIM_DIGITS_INTEGER 204
+/* Return a hash of INTEGER of 28 bits, which for a fixnum is its low bits. */
+#define MISER_PRIM_INTEGER_HASH 205
+/* Return the SIZE bits of INTEGER from POSITION on, both nonnegative fixnums, as CL:LDB does. */
+#define MISER_PRIM_INTEGER_FIELD 206
+/* Return a cons of the string of the fewest decimal digits that read back as the magnitude of FLOAT, which is finite and not zero, and the position of the decimal point in it. */
+#define MISER_PRIM_FLOAT_DECIMAL 207
+/* Return the double-float, or if SINGLE-P is true the single-float, nearest to INTEGER times ten to the SCALE; or NIL if that is zero or infinite, or if INTEGER is negative or has over 256 bits. */
+#define MISER_PRIM_DECIMAL_FLOAT 208
+/* Return the double-float, or if SINGLE-P is true the single-float, nearest to the quotient of the integers NUMERATOR and DENOMINATOR; or NIL if that is zero or infinite, or if one is over 1536 bits. */
+#define MISER_PRIM_RATIO_FLOAT 209
+/* Return the exact rational value of FLOAT, which is finite. */
+#define MISER_PRIM_FLOAT_RATIONAL 210
+/* Return the string of the decimal digits of the magnitude of the finite FLOAT times ten to the PLACES, a nonnegative fixnum, rounded to an integer, ties to even; or NIL if that takes long integers. */
+#define MISER_PRIM_FLOAT_FIXED 211
+#define MISER_PRIM_COUNT 212
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1343,7 +1421,7 @@
 #define MISER_PRIM_OS_TERM_SIZE_ARGS 0
 #define MISER_PRIM_OS_TERM_READ_ARGS 4
 #define MISER_PRIM_COMPARE_BYTES_ARGS 6
-#define MISER_PRIM_FNV1A_BYTES_ARGS 3
+#define MISER_PRIM_NAME_HASH_ARGS 3
 #define MISER_PRIM_CLOS_LOOKUP_1_ARGS 3
 #define MISER_PRIM_CLOS_LOOKUP_2_ARGS 4
 #define MISER_PRIM_OS_INSTALL_FILE_ARGS 2
@@ -1359,8 +1437,36 @@
 #define MISER_PRIM_OS_SOCKET_DESCRIPTOR_ARGS 1
 #define MISER_PRIM_OS_DETACH_SOCKET_ARGS 1
 #define MISER_PRIM_REBASE_IMAGE_ARGS 2
-#define MISER_PRIM_CHAR_OFFSET_ARGS 2
 #define MISER_PRIM_GC_SETTING_ARGS 2
+#define MISER_PRIM_SUBSTRING_ARGS 3
+#define MISER_PRIM_MAPPED_STRING_ARGS 4
+#define MISER_PRIM_FILLED_STRING_ARGS 2
+#define MISER_PRIM_SAME_STRING_P_ARGS 2
+#define MISER_PRIM_ENCODE_STRING_ARGS 5
+#define MISER_PRIM_COMPARE_STRINGS_ARGS 7
+#define MISER_PRIM_FOLDED_HASH_ARGS 1
+#define MISER_PRIM_COUNT_CHARACTERS_ARGS 3
+#define MISER_PRIM_SEARCH_STRING_ARGS 8
+#define MISER_PRIM_FIND_IN_TABLE_ARGS 3
+#define MISER_PRIM_FIND_SYMBOL_ARGS 4
+#define MISER_PRIM_PROBE_STRING_ARGS 5
+#define MISER_PRIM_CONCATENATED_STRING_ARGS 1
+#define MISER_PRIM_INTEGER_DIGITS_ARGS 2
+#define MISER_PRIM_READS_AS_WRITTEN_ARGS 2
+#define MISER_PRIM_DIVIDE_RATIONALS_ARGS 2
+#define MISER_PRIM_SYMBOL_STATUS_ARGS 0
+#define MISER_PRIM_FIND_NAMED_ARGS 4
+#define MISER_PRIM_STRING_FROM_ELEMENTS_ARGS 2
+#define MISER_PRIM_PROBE_TABLE_ARGS 3
+#define MISER_PRIM_DIGITS_END_ARGS 4
+#define MISER_PRIM_DIGITS_INTEGER_ARGS 4
+#define MISER_PRIM_INTEGER_HASH_ARGS 1
+#define MISER_PRIM_INTEGER_FIELD_ARGS 3
+#define MISER_PRIM_FLOAT_DECIMAL_ARGS 1
+#define MISER_PRIM_DECIMAL_FLOAT_ARGS 3
+#define MISER_PRIM_RATIO_FLOAT_ARGS 3
+#define MISER_PRIM_FLOAT_RATIONAL_ARGS 1
+#define MISER_PRIM_FLOAT_FIXED_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1530,7 +1636,7 @@
     X(OS_TERM_SIZE, "os-term-size", 0) \
     X(OS_TERM_READ, "os-term-read", 4) \
     X(COMPARE_BYTES, "compare-bytes", 6) \
-    X(FNV1A_BYTES, "fnv1a-bytes", 3) \
+    X(NAME_HASH, "name-hash", 3) \
     X(CLOS_LOOKUP_1, "clos-lookup-1", 3) \
     X(CLOS_LOOKUP_2, "clos-lookup-2", 4) \
     X(OS_INSTALL_FILE, "os-install-file", 2) \
@@ -1546,8 +1652,36 @@
     X(OS_SOCKET_DESCRIPTOR, "os-socket-descriptor", 1) \
     X(OS_DETACH_SOCKET, "os-detach-socket", 1) \
     X(REBASE_IMAGE, "rebase-image", 2) \
-    X(CHAR_OFFSET, "char-offset", 2) \
-    X(GC_SETTING, "gc-setting", 2)
+    X(GC_SETTING, "gc-setting", 2) \
+    X(SUBSTRING, "substring", 3) \
+    X(MAPPED_STRING, "mapped-string", 4) \
+    X(FILLED_STRING, "filled-string", 2) \
+    X(SAME_STRING_P, "same-string-p", 2) \
+    X(ENCODE_STRING, "encode-string", 5) \
+    X(COMPARE_STRINGS, "compare-strings", 7) \
+    X(FOLDED_HASH, "folded-hash", 1) \
+    X(COUNT_CHARACTERS, "count-characters", 3) \
+    X(SEARCH_STRING, "search-string", 8) \
+    X(FIND_IN_TABLE, "find-in-table", 3) \
+    X(FIND_SYMBOL, "find-symbol", 4) \
+    X(PROBE_STRING, "probe-string", 5) \
+    X(CONCATENATED_STRING, "concatenated-string", 1) \
+    X(INTEGER_DIGITS, "integer-digits", 2) \
+    X(READS_AS_WRITTEN, "reads-as-written", 2) \
+    X(DIVIDE_RATIONALS, "divide-rationals", 2) \
+    X(SYMBOL_STATUS, "symbol-status", 0) \
+    X(FIND_NAMED, "find-named", 4) \
+    X(STRING_FROM_ELEMENTS, "string-from-elements", 2) \
+    X(PROBE_TABLE, "probe-table", 3) \
+    X(DIGITS_END, "digits-end", 4) \
+    X(DIGITS_INTEGER, "digits-integer", 4) \
+    X(INTEGER_HASH, "integer-hash", 1) \
+    X(INTEGER_FIELD, "integer-field", 3) \
+    X(FLOAT_DECIMAL, "float-decimal", 1) \
+    X(DECIMAL_FLOAT, "decimal-float", 3) \
+    X(RATIO_FLOAT, "ratio-float", 3) \
+    X(FLOAT_RATIONAL, "float-rational", 1) \
+    X(FLOAT_FIXED, "float-fixed", 2)
 
 /* Image roots. */
 /* The symbol NIL. */

@@ -406,9 +406,9 @@ to DOCUMENTATION, a string or NIL, and return DOCUMENTATION."
 ;;;; Making symbols
 
 (defun name-hash (name)
-  "Return the 32-bit FNV-1a hash of the UTF-8 bytes of the string NAME, which a
-symbol's header holds."
-  (%primitive 'fnv1a-bytes name 0 (%byte-length name)))
+  "Return the 32-bit hash of the UTF-8 bytes of the string NAME, which a symbol's
+header holds."
+  (%primitive 'name-hash name 0 nil))
 
 (defun make-symbol (name)
   "Return a new uninterned symbol named NAME, or a simple string of its

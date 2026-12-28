@@ -83,7 +83,10 @@
    #:*policy*
    ;; The source file and position of the form being compiled or loaded.
    #:*source-file*
-   #:*source-position*)
+   #:*source-position*
+   #:%remembered-package
+   #:%remembered-designator
+   #:%make-simple-vector)
   (:documentation
    "Names that the compiler, the kernel, and the bootstrap agree on.
 

@@ -167,7 +167,7 @@ headers:
 check-headers: headers
 	git diff --exit-code -- src/vm/layout.h src/vm/opcodes.h src/vm/abi.h
 
-.PHONY: world subset release-world release bench-lisp test-xc test-lisp test-stripping test-subsets test-libraries test-host test-loop test-format test-pprint ansi-test self-host
+.PHONY: world subset release-world release bench-lisp test-xc test-lisp test-room test-stripping test-subsets test-libraries test-host test-loop test-format test-pprint ansi-test self-host
 
 # Build the cold world, build/cold.mir, with the cross-compiler.
 # The cross-compiled tapes go to build/xc/.
@@ -267,6 +267,16 @@ test-pprint:
 test-lisp: build/miser-vm
 	$(SBCL) --script tests/lisp/build.lisp
 	./build/miser-vm --control-stack-size 16 build/test.mir
+
+# The same with a VM that ends if native code allocates without having made
+# sure of room, and with one that says every third time that there is none.
+build/miser-room-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/vm-config $(JIT_OBJ) | build
+	$(CC) $(STRICT) $(CFLAGS) $(JIT_FLAGS) -g -DMISER_JIT_ROOM -DJIT_THRESHOLD=2 -o $@ $(VM_SRC) $(JIT_OBJ) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
+
+test-room: build/miser-vm build/miser-room-vm
+	$(SBCL) --script tests/lisp/build.lisp
+	MISER_JIT_ROOM=0 ./build/miser-room-vm --control-stack-size 16 build/test.mir
+	MISER_JIT_ROOM=3 ./build/miser-room-vm --control-stack-size 16 build/test.mir
 
 # Save a program stripped at levels 1 and 2 as worlds, and at level 3 as an
 # executable, and run what was saved.

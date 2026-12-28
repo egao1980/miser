@@ -298,12 +298,7 @@ linear probing then walks."
 
 (defun %integer-hash (integer)
   "Fold the bits of INTEGER into a hash, which for a fixnum is its EQ hash."
-  (let ((hash 0))
-    (loop
-      (when (%typep integer ':fixnum)
-        (return (%mix hash (logand integer #xFFFFFFF))))
-      (setq hash (%mix hash (logand integer #xFFFFFFF))
-            integer (ash integer -28)))))
+  (%primitive 'integer-hash integer))
 
 (defun %number-hash (number)
   "Return a hash of NUMBER that is the same for EQL numbers."
@@ -357,17 +352,10 @@ elements of ARRAY, and return the hash and true if one depends on an address."
               address (or address element-address))))))
 
 (defun %string-hash (string fold)
-  (let ((hash 0)
-        (offset 0)
-        (end (%byte-length string)))
-    (cond (fold
-           (loop
-             (when (>= offset end)
-               (return hash))
-             (multiple-value-bind (character next) (miser-internal/kernel/strings:decode-char string offset)
-               (setq hash (%mix hash (char-code (char-upcase character)))
-                     offset next))))
-          (t (logand (name-hash string) #xFFFFFFF)))))
+  "Return the hash of the simple STRING for EQUAL, or for EQUALP if FOLD: the one
+that %ARRAY-HASH gives a vector of the same characters."
+  (cond (fold (%primitive 'folded-hash string))
+        (t (logand (name-hash string) #xFFFFFFF))))
 
 (defun %equal-hash (object depth)
   "Return the hash of OBJECT for EQUAL, and true if it depends on an address."
@@ -421,12 +409,13 @@ elements of ARRAY, and return the hash and true if one depends on an address."
 ;;;; Tables
 
 (defstruct (hash-table (:constructor %make-hash-table
-                           (test test-function hash-function kind weakness size
-                            rehash-size rehash-threshold offset lock))
+                                     (test test-function hash-function kind weakness size
+                                       rehash-size rehash-threshold offset lock probe))
                        (:predicate hash-table-p) (:copier nil) (:conc-name %table-)
                        (:print-object %print-hash-table))
   test test-function hash-function kind weakness size rehash-size rehash-threshold
-  (count 0) (fill 0) (vector nil) (index nil) (offset 1) (epoch 0) (address-p nil) (lock nil))
+  (count 0) (fill 0) (vector nil) (index nil) (offset 1) (epoch 0) (address-p nil) (lock nil)
+  (probe 0))
 
 ;;; SIZE is the number of entries of the index, and FILL the number of pairs in
 ;;; use, holes included. A table's offset is the word of its vector that holds
@@ -438,10 +427,11 @@ elements of ARRAY, and return the hash and true if one depends on an address."
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %slot-word (slot)
     "Return the word of a hash table that holds SLOT, in the order of the
-DEFSTRUCT above."
+DEFSTRUCT above. C code knows some of them: HASH-TABLE-SIZE-SLOT and so on in
+src/layout.lisp."
     (+ 2 (position slot '(test test-function hash-function kind weakness size rehash-size
                           rehash-threshold count fill vector index offset epoch address-p
-                          lock)))))
+                          lock probe)))))
 
 (defmacro %slot (table slot)
   "Read SLOT of TABLE, a hash table."
@@ -687,7 +677,13 @@ of pairs is made when it gets its first entry."
                             (custom (cdr (cdr custom))))
                       kind weakness (%capacity size) rehash-size rehash-threshold
                       (cond ((%weakness-kind weakness) 3) (t 1))
-                      (and synchronized (%make-lock t)))))
+                      (and synchronized (%make-lock t))
+                      (cond (weakness 0)
+                            (t (case kind
+                                 ((:eq) 1)
+                                 ((:eql) 2)
+                                 ((:equal) 3)
+                                 (otherwise 0)))))))
 
 (defun hash-table-size (table)
   "Return the number of entries TABLE can hold before it grows."
@@ -812,28 +808,27 @@ slot where the search ended, valid until the index changes."
   "Return the word of VECTOR, the simple vector of pairs of a non-weak EQUAL
 table, that holds simple string KEY (whose FNV-1a hash is HASH), or NIL and
 the empty slot for it."
-  (let ((slot (%home hash mask))
-        (n (%byte-length key)))
-    (loop
-      (let ((entry (%aref1 index slot)))
-        (when (eql entry 0)
-          (return (values nil slot)))
-        (let* ((word (%checked-word vector 1 (- (* 2 entry) 1)))
-               (other (%object-ref-x vector word)))
-          (when (or (eq other key)
-                    (and (simple-string-p other)
-                         (= (%byte-length other) n)
-                         (= (%primitive 'compare-bytes key 0 n other 0 n) 0))
-                    (and (non-simple-string-p other)
-                         (equal key other)))
-            (return word))))
-      (setq slot (logand (+ slot 1) mask)))))
+  (let* ((slot (%home hash mask))
+         (found (%primitive 'probe-string vector index mask slot key)))
+    (cond ((null found)
+           (loop
+             (let ((entry (%aref1 index slot)))
+               (when (eql entry 0)
+                 (return (values nil slot)))
+               (let* ((word (%checked-word vector 1 (- (* 2 entry) 1)))
+                      (other (%object-ref-x vector word)))
+                 (when (or (eq other key)
+                           (cond ((simple-string-p other) (%primitive 'same-string-p key other))
+                                 (t (and (non-simple-string-p other) (equal key other)))))
+                   (return word))))
+             (setq slot (logand (+ slot 1) mask))))
+          ((< found 0) (values nil (- -1 found)))
+          (t found))))
 
-(defun gethash (key table &optional default)
-  "Return the value of KEY in TABLE and true, or DEFAULT and NIL."
-  (%check-table table)
+(defun %gethash (key table default)
+  "GETHASH for what PROBE-TABLE cannot tell."
   (when (%must-lock-p table)
-    (return-from gethash (%call-locked table (lambda () (gethash key table default)))))
+    (return-from %gethash (%call-locked table (lambda () (%gethash key table default)))))
   (let ((vector (%prepare table)))
     (cond ((null vector) (values default nil))
           ((%eq-key-p table key)
@@ -843,7 +838,7 @@ the empty slot for it."
                    (t (values default nil)))))
           ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
            (let ((word (%string-probe vector (%slot table index) (- (%slot table size) 1) key
-                                      (logand (%primitive 'fnv1a-bytes key 0 (%byte-length key))
+                                      (logand (%primitive 'name-hash key 0 nil)
                                               #xFFFFFFF))))
              (cond (word (values (%object-ref-x vector (+ word 1)) t))
                    (t (values default nil)))))
@@ -852,10 +847,20 @@ the empty slot for it."
                (cond ((or (null word) (%tombstone-p value)) (values default nil))
                      (t (values value t))))))))
 
-(defun %puthash (key table value)
+(defun gethash (key table &optional default)
+  "Return the value of KEY in TABLE and true, or DEFAULT and NIL."
   (%check-table table)
+  (let* ((vector (%slot table vector))
+         (word (%primitive 'probe-table table vector key)))
+    (cond ((null word) (%gethash key table default))
+          ((< word 0) (values default nil))
+          (t (values (%object-ref-x vector (+ word 1)) t)))))
+
+(defun %puthash-slowly (key table value)
+  "%PUTHASH for a new KEY, and for what PROBE-TABLE cannot tell."
   (when (%must-lock-p table)
-    (return-from %puthash (%call-locked table (lambda () (%puthash key table value)))))
+    (return-from %puthash-slowly
+      (%call-locked table (lambda () (%puthash-slowly key table value)))))
   (let ((vector (%prepare table)))
     (cond ((%eq-key-p table key)
            (multiple-value-bind (hash address) (%eq-hash key)
@@ -865,7 +870,7 @@ the empty slot for it."
                            value)
                      (t (%insert table key value hash address slot))))))
           ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
-           (let ((hash (logand (%primitive 'fnv1a-bytes key 0 (%byte-length key)) #xFFFFFFF)))
+           (let ((hash (logand (%primitive 'name-hash key 0 nil) #xFFFFFFF)))
              (multiple-value-bind (word slot)
                  (and vector (%string-probe vector (%slot table index) (- (%slot table size) 1) key hash))
                (cond (word (%object-set-x vector (+ word 1) value)
@@ -876,6 +881,21 @@ the empty slot for it."
                  (cond (word (%object-set-x vector (+ word 1) value)
                              value)
                        (t (%insert table key value hash address slot)))))))))
+
+(defun %puthash (key table value)
+  (%check-table table)
+  (let* ((vector (%slot table vector))
+         (word (%primitive 'probe-table table vector key)))
+    (cond ((or (null word) (null vector)) (%puthash-slowly key table value))
+          ((< 0 word)
+           (%object-set-x vector (+ word 1) value)
+           value)
+          ;; The key is new, and the index has room for it at this slot.
+          ((and (simple-string-p key) (eq (%slot table kind) ':equal))
+           (%insert table key value (logand (%primitive 'name-hash key 0 nil) #xFFFFFFF) nil
+                    (- -1 word)))
+          (t (multiple-value-bind (hash address) (%eq-hash key)
+               (%insert table key value hash address (- -1 word)))))))
 
 (defsetf gethash (key table &optional default) (value)
   (declare (ignore default))
@@ -1039,7 +1059,9 @@ deep."
 
 (defun sxhash (object)
   "Return a hash code of OBJECT, a nonnegative fixnum, equal for EQUAL objects."
-  (%sxhash object 4))
+  (cond ((simple-string-p object) (logand (name-hash object) #xFFFFFFF))
+        ((symbolp object) (logand (%header-info object) #xFFFFFFF))
+        (t (%sxhash object 4))))
 
 ;;;; Saving
 

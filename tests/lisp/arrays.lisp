@@ -17,6 +17,40 @@ signals, or NIL if it signals none."
     (type-error (condition)
       (list (type-error-datum condition) (type-error-expected-type condition)))))
 
+(deftest simple-vectors-made-and-copied
+  (flet ((make (size &rest arguments) (apply 'make-array size arguments)))
+    ;; Calls that the compiler sees, and calls through the full function.
+    (check (equalp (make-array 3) (make 3)))
+    (check (equalp (make-array 40 :initial-element 'x) (make 40 :initial-element 'x)))
+    (check (equalp (make-array '(2 3) :initial-element 1) (make '(2 3) :initial-element 1)))
+    (check (equalp (make-array 0 :initial-element 1) #()))
+    (dolist (size (list -1 1.5 'a array-dimension-limit))
+      (check (handler-case (progn (make-array size) nil) (type-error () t)))
+      (check (handler-case (progn (make size :initial-element 1) nil) (type-error () t)))))
+  (let ((vector (make-array 100)))
+    (dotimes (i 100) (setf (svref vector i) (list i)))
+    (let ((copy (replace (make-array 120 :initial-element nil) vector :start1 10 :start2 5)))
+      (check (eq (svref copy 10) (svref vector 5)))
+      (check (eq (svref copy 104) (svref vector 99)))
+      (check (null (svref copy 9)))
+      (check (null (svref copy 105))))
+    ;; New objects stored in bulk into an old vector must survive.
+    (miser-ext:gc)
+    (miser-ext:gc)
+    (let ((new (make-array 100)))
+      (dotimes (i 100) (setf (svref new i) (list (- i))))
+      (replace vector new)
+      (fill new 0))
+    (miser-ext:gc)
+    (dotimes (i 1000) (make-array 100 :initial-element (list i)))
+    (check (dotimes (i 100 t)
+             (unless (equal (svref vector i) (list (- i))) (return nil))))
+    (progn
+      (replace vector vector :start1 1 :end2 3)
+      (check (equal (map 'list #'car (subseq vector 0 6)) '(0 0 -1 -2 -4 -5))))
+    (check (handler-case (progn (replace vector vector :start1 101) nil) (error () t)))
+    (check (handler-case (progn (replace vector vector :start2 3 :end2 2) nil) (error () t)))))
+
 (deftest specialized-vectors
   (dolist (case (list (list 'bit '(0 1 1)) (list '(unsigned-byte 8) '(0 255 7))
                       (list '(signed-byte 16) '(-32768 5 32767))

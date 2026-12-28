@@ -11,6 +11,7 @@
            #:next-method-call #:install-method #:define-generic #:define-short
            #:define-long #:group-methods #:effective-arguments #:effective-option-form #:cached-slot-value
            #:cached-slot-boundp #:constant-initfunction #:start-instance #:finish-instance
+           #:plan-maker
            #:note-class #:set-class-source #:next-method-entry)
   (:documentation "The CLOS definition forms. All user initforms and method functions close over the definition environment."))
 
@@ -102,51 +103,77 @@ keyword parameters after the required ones if KEYSP."
         ((consp form) (or (%mentions-p symbol (car form)) (%mentions-p symbol (cdr form))))
         (t nil)))
 
-(defun %direct-tail-p (ll qualifiers)
+(defun %direct-tail-p (ll qualifiers body)
+  "True if a method with LL and BODY can take ordinary arguments, those after
+the required ones too."
   (and (listp ll) (null (cdr (last ll)))
+       (member qualifiers '(() (:before) (:after) (:around)) :test #'equal)
        (let* ((req (required-args ll))
               (tail (nthcdr (length req) ll)))
          (and (direct-method-arity-p (length req) tail)
-              (cond ((null tail)
-                     (member qualifiers '(() (:before) (:after) (:around)) :test #'equal))
-                    (qualifiers nil)
-                    ((or (eq (car tail) '&key)
-                         (and (eq (car tail) '&rest) (consp (cdr tail)) (eq (caddr tail) '&key)))
-                     (every (lambda (x)
-                              (or (not (member x lambda-list-keywords))
-                                  (member x '(&rest &key &allow-other-keys &aux))))
-                            tail)))))))
+              (every (lambda (x)
+                       (or (not (member x lambda-list-keywords))
+                           (member x '(&optional &rest &key &allow-other-keys &aux))))
+                     tail)
+              (or (null tail)
+                  (not (%mentions-p 'call-next-method (list tail body)))
+                  ;; The next method gets the original arguments, so they must
+                  ;; be in one list, and no default may need its variable.
+                  (and (not (%mentions-p 'call-next-method tail))
+                       (not (member '&optional tail))
+                       (or (not (eq (car tail) '&rest))
+                           (not (%mentions-p (cadr tail) (cddr tail))))))))))
+
+(defun %with-original-arguments (req raw rest tail)
+  "Return the lambda list TAIL with REST as its &REST parameter, and with RAW
+bound to the values of REQ."
+  (let* ((user (and (eq (car tail) '&rest) (cadr tail)))
+         (more (if user (cddr tail) tail))
+         (aux (member '&aux more)))
+    `(&rest ,rest ,@(ldiff more aux)
+            &aux ,@(mapcar #'list raw req) ,@(and user `((,user ,rest))) ,@(cdr aux))))
 
 (defun %direct-lambda (ll body)
   "Bind required-only parameters separately so SETQ cannot change the original
-arguments on CALL-NEXT-METHOD. Methods with &KEY that do not mention
+arguments on CALL-NEXT-METHOD. Methods with other parameters that do not mention
 CALL-NEXT-METHOD use a native ENTRY parameter list directly."
   (let* ((req (required-args ll))
          (tail (nthcdr (length req) ll))
+         (raw (loop :repeat (length req) :collect (gensym "ARG")))
+         (rest (gensym "REST")) (new (gensym "NEW")) (entry (gensym "ENTRY"))
          (next (gensym "NEXT")) (self (gensym "METHOD")) (context (gensym "CONTEXT")))
-    (cond ((null tail)
-           (let ((raw (loop :repeat (length req) :collect (gensym "ARG")))
-                 (new (gensym "NEW")) (entry (gensym "ENTRY")))
+    (flet ((with-next (call list body)
+             `(flet ((call-next-method (&rest ,new)
+                       ;; Without new arguments, the next method can take these directly.
+                       (let ((,entry (and (null ,new) (next-method-entry ,next))))
+                         (if ,entry
+                             ,call
+                             (next-method-call ,self ,context ,next ,list ,new))))
+                     (next-method-p () (not (null ,next))))
+                (declare (ignorable #'call-next-method #'next-method-p))
+                ,@body)))
+      (cond ((null tail)
              `(lambda (,@raw ,next ,self ,context)
                 (declare (ignorable ,next ,self ,context))
-                (flet ((call-next-method (&rest ,new)
-                         ;; Without new arguments, the next method can take these directly.
-                         (let ((,entry (and (null ,new) (next-method-entry ,next))))
-                           (if ,entry
-                               (funcall ,entry ,@raw (cdr ,next) (car ,next) ,context)
-                               (next-method-call ,self ,context ,next (list ,@raw) ,new))))
-                       (next-method-p () (not (null ,next))))
-                  (declare (ignorable #'call-next-method #'next-method-p))
-                  (let ,(mapcar #'list req raw) ,@body)))))
-          (t
-           (let ((decls (loop :while (and (consp (car body)) (eq (caar body) 'declare))
-                              :collect (pop body))))
-             `(lambda (,@req ,next ,self ,context ,@(%permissive-ll tail))
-                (declare (ignorable ,next ,self ,context))
-                ,@decls
-                (flet ((next-method-p () (not (null ,next))))
-                  (declare (ignorable #'next-method-p))
-                  ,@body)))))))
+                ,(with-next `(funcall ,entry ,@raw (cdr ,next) (car ,next) ,context)
+                   `(list ,@raw)
+                   `((let ,(mapcar #'list req raw) ,@body)))))
+            (t
+             (let ((decls (loop :while (and (consp (car body)) (eq (caar body) 'declare))
+                                :collect (pop body)))
+                   (nextp (%mentions-p 'call-next-method body)))
+               `(lambda (,@req ,next ,self ,context
+                         ,@(%permissive-ll
+                            (if nextp (%with-original-arguments req raw rest tail) tail)))
+                  (declare (ignorable ,next ,self ,context))
+                  ,@decls
+                  ,(if nextp
+                       (with-next `(apply ,entry ,@raw (cdr ,next) (car ,next) ,context ,rest)
+                         `(list* ,@raw ,rest)
+                         body)
+                       `(flet ((next-method-p () (not (null ,next))))
+                          (declare (ignorable #'next-method-p))
+                          ,@body)))))))))
 
 #+miser-xc-host
 (define-condition host-program-error (program-error simple-condition) ())
@@ -287,12 +314,14 @@ file (NOTE-CLASS)."
     `(let ,(loop :for var :in vars :for value :in (cdr args) :by #'cddr :collect `(,var ,value))
        (multiple-value-bind (,object ,slots ,locations ,plan)
            (start-instance ,class ',keys (load-time-value (list nil)) t)
-         (declare (ignorable ,slots ,locations))
+         (declare (ignorable ,locations))
          (cond (,object
                 ,@(loop :for var :in vars :for i :from 0
                         :collect `(setf (svref ,slots (svref ,locations ,i)) ,var))
                 (when ,plan (finish-instance ,object ,slots ,plan))
                 ,object)
+               ;; Without an object, this is the plan.
+               (,slots (funcall (plan-maker ,slots) ,@vars))
                (t (funcall 'make-instance ,class ,@(mapcan #'list key-forms vars))))))))
 
 (defun mop:extract-specializer-names (ll)
@@ -353,9 +382,7 @@ name SPEC names: a class name, (EQL form), or a class itself."
         ;; MAKE-METHOD-LAMBDA may splice its input. Keep the original lists
         ;; for the direct-entry check and installation, sharing literal objects.
         (let* ((expr (list* 'lambda (copy-list (%permissive-ll ll)) (copy-list body)))
-               (*entry-candidate* (and (%direct-tail-p ll qualifiers)
-                                       (or (null (nthcdr (length specs) ll))
-                                           (not (%mentions-p 'call-next-method body)))
+               (*entry-candidate* (and (%direct-tail-p ll qualifiers body)
                                        (list expr nil nil))))
           (multiple-value-bind (lambda-form options)
               (%definition-lambda name expr env)

@@ -2,7 +2,7 @@
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/widetags #:+widetag-u8-vector+)
   (:import-from #:miser-internal/kernel/strings
-                #:ensure-simple-string #:char-offset #:make-builder #:builder-add-char
+                #:ensure-simple-string #:string-octets #:make-builder #:builder-add-char
                 #:builder-string)
   (:import-from #:miser-ext
                 #:stream-encoding-error #:stream-encoding-error-code
@@ -285,13 +285,7 @@ returning a (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (*))."
       (error 'type-error :datum end :expected-type `(integer ,start ,length)))
     (multiple-value-bind (codec newline replacement) (parse-external-format external-format)
       (cond ((and (eq codec ':utf-8) (eq newline ':lf))
-             (let* ((bstart (char-offset s start))
-                    (bend (char-offset s end))
-                    (count (- bend bstart))
-                    (result (%allocate-vector ':u8-vector count)))
-               (when (> count 0)
-                 (%primitive 'replace-bytes result 0 s bstart bend))
-               result))
+             (string-octets s start end))
             (t (let ((buffer (%allocate-vector ':u8-vector (max 16 (- end start))))
                      (fill 0))
                  (do ((i start (1+ i)))

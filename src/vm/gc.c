@@ -14,7 +14,9 @@
 
 #include "miser.h"
 
-#define WARM_BLOCKS 4     /* unused blocks kept committed: 128 KB */
+#define WARM_BLOCKS 4     /* unused blocks that a trim keeps committed: 128 KB */
+#define MAX_FLOOR (8 * GC_MIN_THRESHOLD)    /* for many threads */
+#define MAX_WARM_BLOCKS 1024    /* and that any collection does: 32 MB */
 #define POISON 0xA5       /* fills free lines when MISER_GC_STRESS or _THRESHOLD is set */
 
 static const struct layout {
@@ -163,6 +165,9 @@ static struct {
     value *weak_vectors;
     size_t live;
     uint64_t *image_marks;    /* a bit per word of the image, in a full collection */
+    int young;                /* what is marked is old and stays */
+    size_t dirty;             /* lines scanned */
+    int64_t times[3];         /* after the roots, marking and sweeping */
 } gc;
 
 static struct block *block_of(const void *p)
@@ -434,14 +439,163 @@ static int scan_card(size_t card)
     return refs;
 }
 
+atomic_uchar card_table[(size_t)1 << CARD_TABLE_BITS] = {0};
+
+static int stored(const void *p)
+{
+    return atomic_load_explicit(&card_table[card_index(p)], memory_order_relaxed);
+}
+
+/* The image's cards hold whether they refer to the heap; those that no
+ * store has touched since refer to old objects only. */
 static void scan_cards(void)
 {
     size_t i;
 
     for (i = 0; i < vm.image.cards_count; i++) {
-        if (atomic_load_explicit(&vm.image.cards[i], memory_order_relaxed) && !scan_card(i)) {
-            atomic_store_explicit(&vm.image.cards[i], 0, memory_order_relaxed);
+        const char *card = vm.image.base + (i << CARD_SHIFT);
+        int fresh = stored(card) | stored(card + LINE_BYTES) | stored(card + 2 * LINE_BYTES) |
+                    stored(card + 3 * LINE_BYTES);
+
+        if (fresh || (vm.image.cards[i] && !gc.young)) {
+            vm.image.cards[i] = (unsigned char)scan_card(i);
         }
+    }
+}
+
+/* Mark what the words of the old object at p in [lo, hi) refer to. */
+static void scan_part(value *p, const value *lo, const value *hi)
+{
+    struct shape s;
+    size_t i, to;
+
+    object_shape(p, &s);
+    to = p + s.words > hi ? (size_t)(hi - p) : s.words;
+    i = p < lo ? (size_t)(lo - p) : 1;
+    if (i < to) {
+        defer_weak(p);
+    }
+    for (; i < to && (i < 32 || i < s.tail_end); i++) {
+        if (strong_word(p, &s, i)) {
+            mark(p[i]);
+        }
+    }
+}
+
+#define LINE_WORDS (LINE_BYTES / WORD_BYTES)
+_Static_assert(LINE_WORDS == 16, "a line has 16 mark bits");
+
+/* Scan the old objects on line j of the block, which has some. */
+static void scan_line(struct block *b, unsigned j)
+{
+    value *lo = (value *)b + j * LINE_WORDS;
+    unsigned shift = j % 4 * 16, i = j / 4;
+    uint64_t bits = b->marks[i] >> shift & 0xffff;
+    uint64_t before = b->marks[i] & (((uint64_t)1 << shift) - 1);
+
+    if (b->kind == BLOCK_CONSES) {
+        for (; bits; bits &= bits - 1) {
+            value *p = lo + lowest_bit(bits);
+
+            mark(p[1]);
+            mark(p[0]);
+        }
+        return;
+    }
+    /* An object may start on an earlier line. */
+    if (b->lines[j - 1] && !(bits & 1)) {
+        while (!before && i > 0) {
+            before = b->marks[--i];
+        }
+        if (before) {
+            value *p = (value *)b + i * 64 + highest_bit(before);
+
+            if (p + object_words(p) > lo) {
+                scan_part(p, lo, lo + LINE_WORDS);
+            }
+        }
+    }
+    for (; bits; bits &= bits - 1) {
+        scan_part(lo + lowest_bit(bits), lo, lo + LINE_WORDS);
+    }
+}
+
+/* Mark what the old objects refer to that were stored into since the last
+ * collection. */
+static void scan_old(void)
+{
+    struct chunk *c;
+    struct large *l;
+    unsigned i, k;
+
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++) {
+            struct block *b = (struct block *)(c->base + (size_t)i * BLOCK_BYTES);
+            const atomic_uchar *cards = &card_table[card_index(b)];
+
+            if (c->free >> i & 1) {
+                continue;
+            }
+            for (k = 0; k < LINES_PER_BLOCK; k += 8) {
+                uint64_t dirty, lines;
+
+                memcpy(&dirty, (const void *)(cards + k), 8);
+                if (!dirty) {
+                    continue;
+                }
+                memcpy(&lines, b->lines + k, 8);
+                for (dirty &= lines; dirty; dirty &= dirty - 1) {
+                    gc.dirty++;
+                    scan_line(b, k + lowest_bit(dirty) / 8);
+                }
+            }
+        }
+    }
+    for (l = vm.heap.large; l; l = l->next) {
+        value *p = (value *)(l + 1), *end = (value *)((char *)l + l->bytes);
+        value *lo = (value *)l;
+
+        for (; l->mark && lo < end; lo += LINE_WORDS) {
+            if (stored(lo)) {
+                gc.dirty++;
+                scan_part(p, lo, lo + LINE_WORDS);
+            }
+        }
+    }
+}
+
+void clear_cards(const char *base, size_t bytes)
+{
+    size_t i;
+
+    for (i = 0; i < bytes; i += 8 * LINE_BYTES) {
+        atomic_uchar *cards = &card_table[card_index(base + i) & ~(size_t)7];
+        uint64_t eight;
+
+        memcpy(&eight, (const void *)cards, 8);
+        if (eight) {
+            memset((void *)cards, 0, 8);
+        }
+    }
+}
+
+/* What a collection leaves is old, so no store is of interest now. */
+static void clear_card_table(void)
+{
+    struct chunk *c;
+    struct large *l;
+    unsigned i;
+
+    clear_cards(vm.image.base, vm.image.span);
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++) {
+            if (!(c->free >> i & 1)) {
+                clear_cards(c->base + (size_t)i * BLOCK_BYTES, BLOCK_BYTES);
+            }
+        }
+    }
+    for (l = vm.heap.large; l; l = l->next) {
+        clear_cards((char *)l, l->bytes);
     }
 }
 
@@ -692,8 +846,12 @@ static struct block *chunk_block(const struct chunk *c, unsigned i)
 static void clear_marks(void)
 {
     struct chunk *c;
+    struct large *l;
     unsigned i;
 
+    for (l = vm.heap.large; l; l = l->next) {
+        l->mark = 0;
+    }
     for (c = vm.heap.chunks; c; c = c->next) {
         for (i = 0; i < c->nblocks; i++) {
             if (!(c->free >> i & 1)) {
@@ -701,20 +859,21 @@ static void clear_marks(void)
 
                 memset(b->lines, 0, sizeof b->lines);
                 memset(b->marks, 0, sizeof b->marks);
+                b->cleared = 1;
             }
         }
     }
 }
 
-/* Make block i of c unused. Keep a few committed; the sweep releases
+/* Make block i of c unused. Keep warm of them committed; the sweep releases
  * the others together once it knows whether the chunk itself survives. */
-static void release_block(struct chunk *c, unsigned i, size_t page, int poison)
+static void release_block(struct chunk *c, unsigned i, size_t page, size_t warm, int poison)
 {
     struct block *b = chunk_block(c, i);
     uint64_t bit = (uint64_t)1 << i;
 
     c->free |= bit;
-    if (page > BLOCK_BYTES || (vm.heap.warm_blocks < WARM_BLOCKS && !b->released)) {
+    if (page > BLOCK_BYTES || (vm.heap.warm_blocks < warm && !b->released)) {
         if (poison) {
             memset((char *)b + sizeof *b, POISON, BLOCK_BYTES - sizeof *b);
         }
@@ -767,37 +926,59 @@ static void release_pages(struct block *b, size_t page, int trim, int poison)
     b->released = (unsigned char)(b->released | pages);
 }
 
-static void sweep(int trim)
+static void sweep(size_t warm, int trim)
 {
     struct chunk **link = &vm.heap.chunks;
     struct large **next = &vm.heap.large;
     size_t page = os_page_size();
     int poison = vm.heap.stress || vm.heap.fixed_threshold;
 
+    struct block *last[2] = {0, 0};
+
     vm.heap.partial[BLOCK_OBJECTS] = vm.heap.partial[BLOCK_CONSES] = 0;
+    vm.heap.warm_blocks = 0;
     while (*link) {
         struct chunk *c = *link;
         uint64_t all = c->nblocks == 64 ? ~(uint64_t)0 : ((uint64_t)1 << c->nblocks) - 1;
-        uint64_t used = ~c->free;
+        uint64_t committed = ~c->free | c->warm;
+        uint64_t was_warm = c->warm;
         unsigned i, j;
+
+        c->warm = 0;
 
         for (i = 0; i < c->nblocks; i++) {
             struct block *b = chunk_block(c, i);
             unsigned free_lines = 0;
 
             if (c->free >> i & 1) {
+                if ((was_warm >> i & 1) && (page > BLOCK_BYTES || vm.heap.warm_blocks < warm)) {
+                    c->warm |= (uint64_t)1 << i;
+                    vm.heap.warm_blocks++;
+                }
                 continue;
             }
             for (j = FIRST_LINE; j < LINES_PER_BLOCK; j++) {
                 free_lines += !b->lines[j];
             }
+            b->free_lines = (unsigned short)free_lines;
             if (free_lines == LINES_PER_BLOCK - FIRST_LINE) {
-                release_block(c, i, page, poison);
+                release_block(c, i, page, warm, poison);
                 continue;
             }
+            /* The emptiest blocks come first, and those with hardly any
+             * room are not worth a visit. */
             if (free_lines) {
-                b->next = vm.heap.partial[b->kind];
-                vm.heap.partial[b->kind] = b;
+                if (free_lines >= LINES_PER_BLOCK / 4 || !vm.heap.partial[b->kind]) {
+                    b->next = vm.heap.partial[b->kind];
+                    vm.heap.partial[b->kind] = b;
+                    if (!b->next) {
+                        last[b->kind] = b;
+                    }
+                } else if (free_lines >= LINES_PER_BLOCK / 8) {
+                    b->next = 0;
+                    last[b->kind]->next = b;
+                    last[b->kind] = b;
+                }
                 if (trim || poison) {
                     release_pages(b, page, trim, poison);
                 }
@@ -811,7 +992,7 @@ static void sweep(int trim)
             os_release(c->base, c->bytes);
             free(c);
         } else {
-            decommit_runs(c->base, BLOCK_BYTES, used & c->free & ~c->warm);
+            decommit_runs(c->base, BLOCK_BYTES, committed & all & c->free & ~c->warm);
             link = &c->next;
         }
     }
@@ -819,7 +1000,6 @@ static void sweep(int trim)
         struct large *l = *next;
 
         if (l->mark) {
-            l->mark = 0;
             next = &l->next;
         } else {
             *next = l->next;
@@ -866,7 +1046,7 @@ static void verify_cards(void)
         }
         for (i = 1; i < s.words && (i < 32 || i < s.tail_end) && !bad; i++) {
             if ((strong_word(p, &s, i) || weak_word(p, &s, i)) && heap_pointer(p[i]) &&
-                !atomic_load(&im->cards[image_offset(&p[i]) >> CARD_SHIFT])) {
+                !atomic_load(&im->cards[image_offset(&p[i]) >> CARD_SHIFT]) && !stored(&p[i])) {
                 bad = &p[i];
                 fprintf(stderr, "miser: word %zu of an object of widetag %u at image offset "
                                 "%#zx refers to the heap from a clean card\n",
@@ -875,7 +1055,7 @@ static void verify_cards(void)
         }
     }
     for (end = (value *)((char *)q + im->conses_bytes); q < end && !bad; q++) {
-        if (heap_pointer(*q) && !atomic_load(&im->cards[image_offset(q) >> CARD_SHIFT])) {
+        if (heap_pointer(*q) && !atomic_load(&im->cards[image_offset(q) >> CARD_SHIFT]) && !stored(q)) {
             bad = q;
             fprintf(stderr, "miser: the cons word at image offset %#zx refers to the heap "
                             "from a clean card\n", image_offset(q));
@@ -886,15 +1066,187 @@ static void verify_cards(void)
     }
 }
 
+/* MISER_GC_VERIFY: stop the program if an old object refers to a young one
+ * from a clean card. */
+static void verify_words(value *p)
+{
+    struct shape s;
+    size_t i;
+
+    object_shape(p, &s);
+    for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
+        if ((strong_word(p, &s, i) || weak_word(p, &s, i)) && heap_pointer(p[i]) &&
+            !gc_is_live(p[i]) && !stored(&p[i])) {
+            fprintf(stderr, "miser: word %zu of an old object of widetag %u refers to a young "
+                            "object of widetag %u from a clean card\n", i, header_widetag(p[0]),
+                    is_cons(p[i]) ? 0 : header_widetag(object_address(p[i])[0]));
+            vm_fatal("the write barrier missed a store into the heap");
+        }
+    }
+}
+
+/* What a collection of all objects would mark, block by block. */
+static struct {
+    uint64_t *marks;
+    size_t blocks, larges;
+} full_marks;
+
+static void verify_old(void)
+{
+    struct chunk *c;
+    struct large *l;
+    struct thread *t;
+    size_t n = 0, m = 0, i, live = gc.live;
+    int64_t *old;
+    value *p, *next;
+    int k;
+
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++) {
+            struct block *b = chunk_block(c, (unsigned)i);
+            size_t g;
+
+            n++;
+            if (c->free >> i & 1) {
+                continue;
+            }
+            for (g = 0; g < GRANULES_PER_BLOCK; g++) {
+                if (!(b->marks[g / 64] >> (g % 64) & 1)) {
+                    continue;
+                }
+                p = (value *)b + g;
+                if (b->kind != BLOCK_CONSES) {
+                    verify_words(p);
+                } else if ((heap_pointer(p[0]) && !gc_is_live(p[0]) && !stored(p)) ||
+                           (heap_pointer(p[1]) && !gc_is_live(p[1]) && !stored(p + 1))) {
+                    vm_fatal("the write barrier missed a store into a cons of the heap");
+                }
+            }
+        }
+    }
+    for (l = vm.heap.large; l; l = l->next) {
+        m++;
+        if (l->mark) {
+            verify_words((value *)(l + 1));
+        }
+    }
+    /* Mark all as a full collection does, keep that, and go back. */
+    full_marks.marks = calloc(n + 1, 2 * (GRANULES_PER_BLOCK / 8) + LINES_PER_BLOCK);
+    old = calloc(m + 1, sizeof *old);
+    if (!full_marks.marks || !old) {
+        vm_fatal("out of memory for MISER_GC_VERIFY");
+    }
+    full_marks.blocks = n;
+    full_marks.larges = m;
+    n = 0;
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++, n++) {
+            if (!(c->free >> i & 1)) {
+                char *to = (char *)(full_marks.marks + full_marks.blocks * (GRANULES_PER_BLOCK / 64)) +
+                           n * (GRANULES_PER_BLOCK / 8 + LINES_PER_BLOCK);
+
+                memcpy(to, chunk_block(c, (unsigned)i)->marks, GRANULES_PER_BLOCK / 8);
+                memcpy(to + GRANULES_PER_BLOCK / 8, chunk_block(c, (unsigned)i)->lines, LINES_PER_BLOCK);
+            }
+        }
+    }
+    for (l = vm.heap.large, m = 0; l; l = l->next) {
+        old[m++] = (int64_t)l->mark;
+    }
+    clear_marks();
+    gc.young = 0;
+    mark_range(vm.roots, MISER_ROOT_COUNT);
+    mark(vm.safepoint);
+    mark_range(vm.callbacks, vm.callback_count);
+    for (t = vm.threads; t; t = t->next) {
+        if (t->state != THREAD_EXITED) {
+            mark_thread(t);
+        }
+    }
+    for (i = 0; i < vm.image.cards_count; i++) {
+        const char *card = vm.image.base + (i << CARD_SHIFT);
+
+        if (vm.image.cards[i] || stored(card) || stored(card + 128) || stored(card + 256) ||
+            stored(card + 384)) {
+            scan_card(i);
+        }
+    }
+    drain();
+    process_ephemerons();
+    for (k = 0; k < 2; k++) {
+        for (p = k ? gc.weak_vectors : gc.weak_pointers; p; p = next) {
+            next = chained_next(p);
+            p[1] = 0;
+        }
+    }
+    gc.weak_pointers = gc.weak_vectors = 0;
+    n = 0;
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++, n++) {
+            if (!(c->free >> i & 1)) {
+                struct block *b = chunk_block(c, (unsigned)i);
+                char *from = (char *)(full_marks.marks + full_marks.blocks * (GRANULES_PER_BLOCK / 64)) +
+                             n * (GRANULES_PER_BLOCK / 8 + LINES_PER_BLOCK);
+
+                memcpy(full_marks.marks + n * (GRANULES_PER_BLOCK / 64), b->marks, GRANULES_PER_BLOCK / 8);
+                memcpy(b->marks, from, GRANULES_PER_BLOCK / 8);
+                memcpy(b->lines, from + GRANULES_PER_BLOCK / 8, LINES_PER_BLOCK);
+            }
+        }
+    }
+    for (l = vm.heap.large, m = 0; l; l = l->next, m++) {
+        l->pad = l->mark;
+        l->mark = (uint64_t)old[m];
+    }
+    free(old);
+    gc.young = 1;
+    gc.live = live;
+}
+
+/* All that a full collection marks must be marked now. */
+static void verify_young(void)
+{
+    struct chunk *c;
+    struct large *l;
+    size_t n = 0, i, k;
+
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++, n++) {
+            for (k = 0; !(c->free >> i & 1) && k < GRANULES_PER_BLOCK / 64; k++) {
+                if (full_marks.marks[n * (GRANULES_PER_BLOCK / 64) + k] & ~chunk_block(c, (unsigned)i)->marks[k]) {
+                    vm_fatal("a young collection missed a live object");
+                }
+            }
+        }
+    }
+    for (l = vm.heap.large; l; l = l->next) {
+        if (l->pad && !l->mark) {
+            vm_fatal("a young collection missed a live large object");
+        }
+    }
+    free(full_marks.marks);
+    full_marks.marks = 0;
+}
+
 /* Settings that ask for more than the automatic threshold are ignored
  * where the heap could then fill more than half of the machine's memory. */
 static void set_threshold(void)
 {
-    size_t live = vm.heap.live, room = vm.heap.memory / 2;
+    size_t live = vm.heap.live, room = vm.heap.memory / 2, floor = 0;
     size_t automatic = live / 2 * (vm.heap.scale ? vm.heap.scale : 1), target;
+    struct thread *t;
 
-    if (automatic < GC_MIN_THRESHOLD) {
-        automatic = GC_MIN_THRESHOLD;
+    /* Threads that run at once share the time between two collections. */
+    for (t = vm.threads; t; t = t->next) {
+        floor += t->state == THREAD_RUNNING || t->state == THREAD_STOPPED ? GC_MIN_THRESHOLD : 0;
+    }
+    if (floor < GC_MIN_THRESHOLD) {
+        floor = GC_MIN_THRESHOLD;
+    } else if (floor > MAX_FLOOR) {
+        floor = MAX_FLOOR;
+    }
+    if (automatic < floor) {
+        automatic = floor;
     }
     target = vm.heap.percent ? live / 100 * vm.heap.percent : automatic;
     if (target < vm.heap.minimum) {
@@ -906,7 +1258,30 @@ static void set_threshold(void)
             target = room > automatic ? room : automatic;
         }
     }
-    vm.heap.threshold = vm.heap.fixed_threshold ? vm.heap.fixed_threshold : target;
+    /* The heap may grow as far as without young collections. When less
+     * than one's allocation is left of that, all objects are due. */
+    vm.heap.young = 0;
+    if (vm.heap.fixed_threshold || vm.heap.stress) {
+        vm.heap.young = vm.heap.young_divisor && vm.heap.collections % 8;
+        target = vm.heap.fixed_threshold ? vm.heap.fixed_threshold : target;
+    } else if (vm.heap.young_divisor) {
+        size_t old = vm.heap.old_live, share, left;
+
+        target = target / (live ? live : 1) > 1000 ? target
+                 : (size_t)((double)target / (double)(live ? live : 1) * (double)old);
+        target = target < floor ? floor : target;
+        share = target / vm.heap.young_divisor;
+        share = share < floor ? floor : share;
+        share = share < vm.heap.minimum ? vm.heap.minimum : share;
+        left = old + target > live ? old + target - live : 0;
+        if (left >= share + share / 2) {
+            vm.heap.young = 1;
+            target = share;
+        } else {
+            target = left < floor ? floor : left;
+        }
+    }
+    vm.heap.threshold = target;
 }
 
 /* The caller holds the world lock, or there is no other thread yet. */
@@ -922,13 +1297,26 @@ static void collect(struct thread *th, int trim)
     struct thread *t;
     int64_t start = os_real_time(), now, cycle, elapsed;
     size_t allocated = vm.heap.allocated, before = vm.heap.live + vm.heap.allocated;
-    int died;
+    size_t threshold = vm.heap.threshold, warm;
+    int died, trim_pages;
 
+    for (t = vm.threads; t; t = t->next) {
+        heap_reset_regions(t);
+    }
     if (vm.heap.verify) {
         verify_cards();
     }
-    clear_marks();
-    gc.live = 0;
+    gc.young = vm.heap.young && !gc.image_marks && !trim;
+    gc.dirty = 0;
+    gc.live = gc.young ? vm.heap.live : 0;
+    if (gc.young) {
+        if (vm.heap.verify) {
+            verify_old();
+        }
+        scan_old();
+    } else {
+        clear_marks();
+    }
 
     /* Mark from the roots and, unless tracing the image, its dirty cards. */
     mark_range(vm.roots, MISER_ROOT_COUNT);
@@ -942,6 +1330,7 @@ static void collect(struct thread *th, int trim)
     if (!gc.image_marks) {
         scan_cards();
     }
+    gc.times[0] = os_real_time();
     drain();
 
     /* An ephemeron can keep another weak entry's key alive. Finish
@@ -954,16 +1343,32 @@ static void collect(struct thread *th, int trim)
     if (gc.image_marks) {
         scan_cards();
     }
+    if (gc.young && vm.heap.verify) {
+        verify_young();
+    }
+    clear_card_table();
+    gc.times[1] = os_real_time();
     /* The thread that collects runs Lisp, so it soon reaches a safepoint,
      * where it runs the finalizers of the objects that died. */
     if (died && finalizers_handled()) {
         atomic_fetch_or(&th->pending, PENDING_FINALIZERS);
     }
 
-    /* A steady heap can reuse its holes. Explicit collections, including
-     * the idle REPL's, still give unused pages back immediately. */
-    sweep(trim || gc.live < vm.heap.live);
+    /* A steady heap can reuse its holes, and the blocks that it fills before
+     * the next collection. Explicit collections, including the idle REPL's,
+     * still give unused pages back immediately. */
+    trim_pages = trim || gc.live < vm.heap.live - vm.heap.live / 4;
     vm.heap.live = gc.live;
+    if (gc.young) {
+        vm.heap.young_collections++;
+    } else {
+        vm.heap.old_live = gc.live;
+    }
+    set_threshold();
+    warm = trim ? 0 : vm.heap.threshold / BLOCK_BYTES;
+    warm = warm < WARM_BLOCKS ? WARM_BLOCKS : warm > MAX_WARM_BLOCKS ? MAX_WARM_BLOCKS : warm;
+    sweep(warm, trim_pages);
+    gc.times[2] = os_real_time();
     vm.heap.total_allocated += vm.heap.allocated;
     vm.heap.allocated = 0;
     vm.heap.collections++;
@@ -986,7 +1391,7 @@ static void collect(struct thread *th, int trim)
     elapsed = now - start;
     cycle = now - vm.heap.last_gc;
     vm.heap.gc_time += elapsed;
-    if (allocated < vm.heap.threshold || gc.live <= GC_MIN_THRESHOLD || vm.heap.scale == 0) {
+    if (allocated < threshold || gc.live <= GC_MIN_THRESHOLD || vm.heap.scale == 0) {
         vm.heap.scale = 1;
     } else if (vm.heap.last_gc && elapsed * 12 > cycle && vm.heap.scale < 2) {
         vm.heap.scale++;
@@ -1000,11 +1405,16 @@ static void collect(struct thread *th, int trim)
                 vm.heap.collections, (double)elapsed / 1000.0, allocated / 1024,
                 (before > gc.live ? before - gc.live : 0) / 1024, gc.live / 1024,
                 heap_committed() / 1024);
+        fprintf(stderr, ";   %s: roots %lld, mark %lld, sweep %lld us, %zu dirty cards\n",
+                gc.young ? "young" : "all", (long long)(gc.times[0] - start),
+                (long long)(gc.times[1] - gc.times[0]), (long long)(gc.times[2] - gc.times[1]),
+                gc.dirty);
     }
 }
 
 void gc_collect(struct thread *th)
 {
+    NOT_NATIVE(th, "collection");
     collect(th, 0);
 }
 
@@ -1012,6 +1422,7 @@ void gc_collect_all(struct thread *th, int full)
 {
     size_t words = vm.image.span / WORD_BYTES;
 
+    NOT_NATIVE(th, "collection");
     world_lock();
     stop_world(th);
     /* Without memory for the bitmap, the collection is an ordinary one. */

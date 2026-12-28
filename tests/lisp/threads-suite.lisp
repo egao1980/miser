@@ -16,6 +16,51 @@
   (miser-ext:finalize (list 1 2 3) (lambda () (setf (car box) ':finalized)))
   nil)
 
+(defun %finalized-when-dropped-p (holder dropped ran)
+  ;; A function of its own, so that its frame is gone at the next collection.
+  (loop :for i :below (length holder)
+        :always (cond ((svref dropped i)
+                       (and (null (svref holder i)) (eql (svref ran i) 1)))
+                      (t
+                       (and (eql (svref ran i) 0)
+                            (equal (svref holder i) (list i (list 'content i))))))))
+
+(defun %finalize-in-threads (threads count)
+  "Threads give an old vector new objects with finalizers, and drop every other
+one. Each finalizer must run once, and only after its object is dropped."
+  (let* ((size (* threads count))
+         (holder (make-array size :initial-element nil))
+         (dropped (make-array size :initial-element nil))
+         (ran (make-array size :initial-element 0))
+         (early (list nil)))
+    (flet ((work (thread)
+             (loop :for i :from (* thread count) :below (* (1+ thread) count)
+                   :do (let ((i i))
+                         (setf (svref holder i)
+                               (miser-ext:finalize (list i (list 'content i))
+                                                   (lambda ()
+                                                     (unless (svref dropped i) (setf (car early) i))
+                                                     (incf (svref ran i))))))
+                       (make-array 2000 :initial-element i)
+                       ;; Drop one that may be old by now.
+                       (let ((j (- i 100)))
+                         (when (and (>= j (* thread count)) (oddp j))
+                           (setf (svref dropped j) t
+                                 (svref holder j) nil))))))
+      (miser-ext:gc)
+      (mapc #'mt:join-thread
+            (loop :for thread :below threads
+                  :collect (mt:make-thread #'work :arguments (list thread))))
+      (miser-ext:gc)
+      (check (null (car early)))
+      (check (%finalized-when-dropped-p holder dropped ran))
+      ;; The others die now, most of them old.
+      (fill dropped t)
+      (fill holder nil)
+      (miser-ext:gc)
+      (check (equal (loop :for n :across ran :for i :from 0 :unless (eql n 1) :collect (cons i n)) '()))
+      (check (null (car early))))))
+
 (defstruct (atomic-box (:constructor make-atomic-box (count)))
   count
   (fixed 0 :read-only t))
@@ -224,6 +269,71 @@
                (setf (schar s 25) (code-char 233))))
         (setf (symbol-value '*publish-stop*) t))
       (check (eq (mt:join-thread reader) t)))))
+
+;; The byte length of a string can change more than once while CONCATENATE runs.
+(defun %check-string-functions-while-strings-change ()
+  "Call string functions on strings of 28 characters while this thread changes
+the byte lengths of their encodings. No function may signal an error or see
+another number of characters."
+  (let ((cell (vector (make-string 28 :initial-element #\a)))
+        (failures '()))
+    (flet ((current () (svref cell 0)))
+      (loop
+        :for (name function)
+          :in (list
+               (list 'concatenate
+                     (lambda () (= (length (concatenate 'string (current) "x" (current))) 57)))
+               (list 'write-string
+                     (lambda ()
+                       (= (length (with-output-to-string (s) (write-string (current) s))) 28)))
+               (list 'write-string-range
+                     (lambda ()
+                       (= (length (with-output-to-string (s)
+                                    (write-string (current) s :start 1 :end 27)))
+                          26)))
+               (list 'format (lambda () (= (length (format nil "~a" (current))) 28)))
+               (list 'prin1 (lambda () (= (length (prin1-to-string (current))) 30)))
+               (list 'string-upcase (lambda () (= (length (string-upcase (current))) 28)))
+               (list 'string= (lambda () (string= (current) (current)) t))
+               (list 'string=-range
+                     (lambda () (string= (current) (current) :start1 26 :start2 26) t))
+               (list 'string< (lambda () (<= 0 (or (string< (current) (current)) 0) 28)))
+               (list 'string/=-range
+                     (lambda ()
+                       (<= 26 (or (string/= (current) (current) :start1 26 :start2 26) 26) 28)))
+               (list 'sxhash (lambda () (integerp (sxhash (current)))))
+               (list 'make-symbol (lambda () (symbolp (make-symbol (current)))))
+               (list 'equalp-hash
+                     (lambda ()
+                       (let ((table (make-hash-table :test 'equalp)))
+                         (setf (gethash (current) table) t))))
+               (list 'read-line
+                     (lambda ()
+                       (= (length (read-line (make-string-input-stream (current)))) 28)))
+               (list 'string-to-octets
+                     (lambda () (<= 28 (length (miser-ext:string-to-octets (current))) 30)))
+               (list 'utf-8-encode
+                     (lambda ()
+                       (<= 28 (length (miser-internal/compiler/tape:utf-8-encode (current))) 30))))
+        :do (setf (symbol-value '*publish-stop*) nil)
+            (let* ((function function)
+                   (reader (mt:make-thread
+                            (lambda ()
+                              (handler-case (loop :until *publish-stop* :always (funcall function))
+                                (error () nil))))))
+              (unwind-protect
+                   (dotimes (round 20000)
+                     (let ((s (make-string 28 :initial-element #\a)))
+                       (setf (svref cell 0) s
+                             (schar s 25) (code-char 233)
+                             (schar s 26) (code-char 233)
+                             (schar s 25) #\a)))
+                (setf (symbol-value '*publish-stop*) t))
+              (unless (eq (mt:join-thread reader) t)
+                (push name failures)))))
+    (unless (null failures)
+      (format t "~&While strings changed, these failed: ~s~%" failures))
+    (check (null failures))))
 
 (defun %snapshot (buffer depth)
   (miser-internal/kernel/primitives:%primitive 'thread-frames buffer depth))
@@ -617,15 +727,24 @@
                                (push (cons (format nil "WORK-~D" i)
                                            (intern (format nil "WORK-~D" i) package))
                                      syms)))))))
-           (loop :for k :from 0
+           (loop :with sent := (make-array 8 :initial-element (list t))
+                 :for k :from 0
                  :until (mt:compare-and-swap (car done) t t)
                  :while (mt:thread-alive-p worker)
-                 :do (let ((iname (format nil "INT-~D" k)))
+                 :do (let ((iname (format nil "INT-~D" k))
+                           (served (list nil)))
+                       ;; An interrupt can come while another runs, but no more than 8 at
+                       ;; once, or they would fill the worker's stack.
+                       (loop :until (or (car (svref sent (mod k 8)))
+                                        (not (mt:thread-alive-p worker)))
+                             :do (mt:thread-yield))
+                       (setf (svref sent (mod k 8)) served)
                        (ignore-errors
                          (mt:interrupt-thread worker
                                               (lambda ()
                                                 (intern iname package)
-                                                (push iname interrupt-names)))))
+                                                (push iname interrupt-names)
+                                                (setf (car served) t)))))
                      (mt:thread-yield))
            (let ((worker-syms (mt:join-thread worker)))
              (mt:compare-and-swap (car done) nil t)
@@ -637,6 +756,55 @@
              (dolist (fname finalizer-names)
                (check (find-symbol fname package)))))
       (delete-package package))))
+
+(defun %check-package-changes ()
+  ;; Packages are renamed, made, and deleted, and a symbol exported and
+  ;; unexported, while other threads look them up. One of them sees the old or
+  ;; the new state.
+  (let* ((moved (make-package "MISER-TEST-MOVED" :use '()))
+         (kept (make-package "MISER-TEST-KEPT" :use '()))
+         (symbol (intern "MOVING" kept))
+         (user (make-package "MISER-TEST-USER" :use (list kept)))
+         (wrong '())
+         (done nil))
+    (flet ((change (index)
+             (dotimes (i 300)
+               (cond ((eql index 0)
+                      (rename-package moved "MISER-TEST-MOVED-2")
+                      (unless (and (null (find-package "MISER-TEST-MOVED"))
+                                   (eq (find-package "MISER-TEST-MOVED-2") moved))
+                        (push ':renamed wrong))
+                      (rename-package moved "MISER-TEST-MOVED")
+                      (delete-package (make-package "MISER-TEST-SHORT" :use '()))
+                      (when (find-package "MISER-TEST-SHORT")
+                        (push ':deleted wrong)))
+                     (t
+                      (export symbol kept)
+                      (unless (eq (nth-value 1 (find-symbol "MOVING" user)) ':inherited)
+                        (push ':exported wrong))
+                      (unexport symbol kept)
+                      (when (find-symbol "MOVING" user)
+                        (push ':unexported wrong))))))
+           (look ()
+             (loop :until done
+                   :do (unless (and (eq (find-package "MISER-TEST-KEPT") kept)
+                                    (eq (find-package (copy-seq "MISER-TEST-KEPT")) kept)
+                                    (member (find-package "MISER-TEST-MOVED") (list nil moved))
+                                    (eq (find-symbol "MOVING" kept) symbol)
+                                    (member (find-symbol "MOVING" user) (list nil symbol)))
+                         (push ':looked wrong)))))
+      (unwind-protect
+           (let ((changers 2)
+                 (mutex (mt:make-mutex)))
+             (%in-parallel 4 (lambda (index)
+                               (cond ((< index 2)
+                                      (unwind-protect (change index)
+                                        (mt:with-mutex (mutex)
+                                          (when (eql (decf changers) 0)
+                                            (setq done t)))))
+                                     (t (look)))))
+             (check (equal wrong '())))
+        (mapc 'delete-package (list user kept moved))))))
 
 (defun run-thread-suite ()
   ;; Suppression is local to this thread and survives a nested unwind.
@@ -711,6 +879,7 @@
     (check (= (gethash 'count table) 4000)))
 
   (%check-package-concurrency)
+  (%check-package-changes)
 
   ;; interrupt-causes
   (let ((log '())
@@ -734,6 +903,10 @@
       (miser-internal/threads/threads::%finalizers-pending)
       (check (null (car box))))
     (check (eq (car box) ':finalized)))
+  (let ((ballast (make-array 3000000 :initial-element 0)))
+    (dotimes (round 3)
+      (%finalize-in-threads 4 400))
+    (check (eql (length ballast) 3000000)))
 
   ;; thread-local-specials
   (let ((*special* ':outer))
@@ -1017,6 +1190,7 @@
     (check (eql (atomic-box-count box) 4000)))
 
   (%check-object-publication)
+  (%check-string-functions-while-strings-change)
 
   #-miser-no-clos
   (%check-concurrent-clos))

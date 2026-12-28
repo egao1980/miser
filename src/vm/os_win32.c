@@ -2856,6 +2856,39 @@ void os_thread_yield(void)
     SwitchToThread();
 }
 
+static void (*exit_run)(void *);
+static BOOLEAN (NTAPI *shutting_down)(void);
+static DWORD exit_index = FLS_OUT_OF_INDEXES;
+
+/* When the process ends, the threads that held locks are gone. */
+static void NTAPI thread_exits(PVOID arg)
+{
+    if (arg && !(shutting_down && shutting_down())) {
+        exit_run(arg);
+    }
+}
+
+long os_thread_at_exit(void (*run)(void *), void *arg)
+{
+    static SRWLOCK lock = SRWLOCK_INIT;
+    long code = 0;
+
+    AcquireSRWLockExclusive(&lock);
+    if (exit_index == FLS_OUT_OF_INDEXES) {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        FARPROC f = nt ? GetProcAddress(nt, "RtlDllShutdownInProgress") : 0;
+
+        memcpy(&shutting_down, &f, sizeof f);
+        exit_run = run;
+        exit_index = FlsAlloc(thread_exits);
+    }
+    if (exit_index == FLS_OUT_OF_INDEXES || !FlsSetValue(exit_index, arg)) {
+        code = fail();
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return code;
+}
+
 void *os_mutex_new(void)
 {
     SRWLOCK *m = malloc(sizeof *m);

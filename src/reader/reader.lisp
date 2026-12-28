@@ -39,13 +39,37 @@ stream it was read from and the file position there, if it has one."
 
 ;;;; Readtables
 
+(defun %make-ascii-table (value)
+  "Return a vector of VALUE for each ASCII character. It never changes, since
+several readtables and threads can use it."
+  (make-array 128 :initial-element value))
+
+(defmacro %change-table ((accessor object &rest arguments) index code value)
+  "Make VALUE the element for CODE of the table in the given place of OBJECT, its
+word INDEX, by putting a changed copy there. If another thread puts one there in
+the meantime, change that one."
+  (let ((table (gensym "TABLE")) (copy (gensym "COPY")))
+    `(loop
+       (let ((,table (,accessor ,object ,@arguments)))
+         (when (eq (svref ,table ,code) ,value)
+           (return))
+         (let ((,copy (copy-seq ,table)))
+           (setf (svref ,copy ,code) ,value)
+           #+miser-xc-host (progn ,index (setf (,accessor ,object ,@arguments) ,copy))
+           #-miser-xc-host (when (eq (miser-internal/kernel/primitives:%primitive
+                                      'compare-and-swap ,object ,index ,table ,copy)
+                                     ,table)
+                             (return)))))))
+
 (defstruct (readtable (:constructor %make-readtable) (:copier nil) (:predicate readtablep))
-  "Character syntax types, reader macro functions, and dispatch tables. Copying
-a readtable copies a few small vectors, since programs copy readtables often."
-  ;; The syntax types of the ASCII characters, by code.
-  (syntax (make-array 128 :initial-element ':constituent) :type simple-vector)
+  "Character syntax types, reader macro functions, and dispatch tables. A copy of
+a readtable shares the vectors, which never change: %CHANGE-TABLE makes new ones,
+since programs copy readtables often and rarely change them."
+  ;; The syntax types of the ASCII characters, by code. Keep this slot first,
+  ;; and the next one second, for %SET-SYNTAX.
+  (syntax (%make-ascii-table ':constituent) :type simple-vector)
   ;; The reader macro functions of the ASCII characters, by code, or NIL.
-  (macros (make-array 128 :initial-element nil) :type simple-vector)
+  (macros (%make-ascii-table nil) :type simple-vector)
   ;; The syntax types and reader macro functions of other characters that
   ;; have them, as a hash table from a character to (syntax . function), or
   ;; NIL if there are none.
@@ -115,8 +139,9 @@ them in readtables.")
 reader macro function."
   (let ((code (char-code char)))
     (cond ((< code 128)
-           (setf (svref (readtable-syntax readtable) code) type
-                 (svref (readtable-macros readtable) code) function))
+           ;; The first two slots, after the header and the layout.
+           (%change-table (readtable-syntax readtable) 2 code type)
+           (%change-table (readtable-macros readtable) 3 code function))
           (t (unless (readtable-others readtable)
                (setf (readtable-others readtable) (make-hash-table)))
              (setf (gethash char (readtable-others readtable)) (cons type function))))))
@@ -126,28 +151,29 @@ reader macro function."
     (maphash (lambda (key value) (setf (gethash key copy) value)) table)
     copy))
 
-;;; A dispatch table is a cons of a vector of the functions of the ASCII
+;;; A dispatch table is a vector of a vector of the functions of the ASCII
 ;;; sub-characters, by code, and a hash table of the functions of the others
 ;;; or NIL. Sub-characters are upcased.
 
 (defun %make-dispatch-table ()
-  (cons (make-array 128 :initial-element nil) nil))
+  (vector (%make-ascii-table nil) nil))
 
 (defun %copy-dispatch-table (table)
-  (cons (copy-seq (car table)) (and (cdr table) (%copy-table (cdr table)))))
+  (vector (svref table 0) (and (svref table 1) (%copy-table (svref table 1)))))
 
 (defun %dispatch-function (table sub-char)
-  (let ((code (char-code (char-upcase sub-char))))
-    (%standard-macro (cond ((< code 128) (svref (car table) code))
-                           ((cdr table) (values (gethash (char-upcase sub-char) (cdr table))))
+  (let ((code (char-code (char-upcase sub-char)))
+        (others (svref table 1)))
+    (%standard-macro (cond ((< code 128) (svref (svref table 0) code))
+                           (others (values (gethash (char-upcase sub-char) others)))
                            (t nil)))))
 
 (defun %set-dispatch-function (table sub-char function)
   (let ((code (char-code (char-upcase sub-char))))
-    (cond ((< code 128) (setf (svref (car table) code) function))
-          (t (unless (cdr table)
-               (setf (cdr table) (make-hash-table)))
-             (setf (gethash (char-upcase sub-char) (cdr table)) function)))))
+    (cond ((< code 128) (%change-table (svref table 0) 1 code function))
+          (t (unless (svref table 1)
+               (setf (svref table 1) (make-hash-table)))
+             (setf (gethash (char-upcase sub-char) (svref table 1)) function)))))
 
 (defun %copy-dispatch-entry (entry)
   (cons (car entry) (%copy-dispatch-table (cdr entry))))
@@ -155,14 +181,21 @@ reader macro function."
 (defun copy-readtable (&optional (from *readtable*) to)
   "Copy the readtable FROM, or the standard readtable if FROM is NIL, into TO or
 a new readtable, and return the copy."
-  (let ((from (or from *standard-readtable*))
-        (to (or to (%make-readtable))))
-    (setf (readtable-syntax to) (copy-seq (readtable-syntax from))
-          (readtable-macros to) (copy-seq (readtable-macros from))
-          (readtable-others to) (and (readtable-others from) (%copy-table (readtable-others from)))
-          (readtable-dispatch to) (mapcar '%copy-dispatch-entry (readtable-dispatch from))
-          (readtable-mode to) (readtable-mode from))
-    to))
+  (let* ((from (or from *standard-readtable*))
+         (syntax (readtable-syntax from))
+         (macros (readtable-macros from))
+         (others (and (readtable-others from) (%copy-table (readtable-others from))))
+         (dispatch (mapcar '%copy-dispatch-entry (readtable-dispatch from)))
+         (mode (readtable-mode from)))
+    (cond (to
+           (setf (readtable-syntax to) syntax
+                 (readtable-macros to) macros
+                 (readtable-others to) others
+                 (readtable-dispatch to) dispatch
+                 (readtable-mode to) mode)
+           to)
+          (t (%make-readtable :syntax syntax :macros macros :others others
+                              :dispatch dispatch :mode mode)))))
 
 (defun readtable-case (readtable)
   "Return the case sensitivity mode of READTABLE: :UPCASE, :DOWNCASE, :PRESERVE,
@@ -234,8 +267,8 @@ non-terminating."
 (defun %dispatch-alist (table)
   "Return an alist of (SUB-CHAR . FUNCTION) entries for dispatch TABLE."
   (let ((entries '())
-        (ascii (car table))
-        (others (cdr table)))
+        (ascii (svref table 0))
+        (others (svref table 1)))
     (dotimes (code 128)
       (let ((fn (%standard-macro (svref ascii code))))
         (when fn
@@ -497,13 +530,34 @@ standard): Backspace, Tab, Newline, Linefeed, Page, Return, Space, or Rubout."
           ((< code 128) char)
           (t (char-upcase char)))))
 
-(defun %collect-token (stream char escape-first-p)
+#-miser-xc-host
+(defun %short-integer (buffer fill base)
+  "Return the integer that the first FILL bytes of BUFFER denote in BASE if they
+are at most 17 of the digits 0 to 9 after an optional sign, or NIL."
+  (let* ((first (miser-internal/kernel/primitives:%byte-ref buffer 0))
+         (index (cond ((or (= first 43) (= first 45)) 1)
+                      (t 0)))
+         (value 0))
+    (when (and (< index fill) (<= fill 18))
+      (loop
+        (let ((weight (- (miser-internal/kernel/primitives:%byte-ref buffer index) 48)))
+          (unless (and (<= 0 weight) (< weight 10) (< weight base))
+            (return nil))
+          (setq value (+ (* value base) weight)
+                index (+ index 1))
+          (when (= index fill)
+            (return (cond ((= first 45) (- value))
+                          (t value)))))))))
+
+(defun %collect-token (stream char escape-first-p &optional kind)
   "Collect a token that starts with CHAR, which is escaped if ESCAPE-FIRST-P.
 Return the token, with the readtable case applied to its unescaped
 characters, a bit vector of its escaped characters or NIL if none is, and
 whether any character was escaped. A terminating macro character that ends
 the token is left unread, and so is a whitespace character if
-*PRESERVE-WHITESPACE*."
+*PRESERVE-WHITESPACE*. KIND is :SYMBOL or :ANY for a token to be read as an
+object, which :SYMBOL says is no number: the token may then be that symbol or
+short integer already."
   (let* ((syntax (readtable-syntax *readtable*))
          (mode (readtable-mode *readtable*))
          (reused *token-buffer*)
@@ -517,7 +571,10 @@ the token is left unread, and so is a whitespace character if
          (escaped nil)
          (any-escape-p escape-first-p)
          (multiple-p nil)
-         (first-escaped-p escape-first-p))
+         (first-escaped-p escape-first-p)
+         (colon 0)
+         (colons 0))
+    (declare (ignorable colon colons))
     ;; The buffer is not to be used again until this token is collected.
     (setq *token-buffer* nil)
     (loop
@@ -566,6 +623,11 @@ the token is left unread, and so is a whitespace character if
                                               (t char))))
           #-miser-xc-host
           (let ((code (char-code char)))
+            (when (= code 58)
+              ;; COLONS is 3 if the markers of a token are not one or two in a row.
+              (setq colons (cond ((= colons 0) (setq colon fill) 1)
+                                 ((and (= colons 1) (= fill (+ colon 1))) 2)
+                                 (t 3))))
             (cond ((and (< code #x80) (< fill size))
                    (miser-internal/kernel/primitives:%byte-set
                     buffer fill
@@ -588,20 +650,46 @@ the token is left unread, and so is a whitespace character if
             (setq escaped (%note-escape escaped length escape)))
           (setq length (+ length 1))))
       (setq char (read-char stream nil nil t)))
-    (let ((token (unless *read-suppress*
-                   (let ((raw #+miser-xc-host (subseq buffer 0 length)
-                              #-miser-xc-host
-                              (miser-internal/kernel/primitives:%primitive
-                               'string-from-bytes buffer 0 fill)))
-                     (cond ((eq mode ':invert) (%invert-case raw escaped))
-                           (t raw))))))
-      (when reused
-        (setq *token-buffer* #+miser-xc-host buffer #-miser-xc-host builder))
-      (values token escaped any-escape-p))))
+    (multiple-value-bind (symbol found)
+        #+miser-xc-host (values kind nil)
+      #-miser-xc-host
+      (let* ((plain-p (and kind (not any-escape-p) (not *read-suppress*)))
+             (integer (and plain-p (eq kind ':any) (= colons 0)
+                           (%short-integer buffer fill *read-base*))))
+        (cond (integer (values integer t))
+              ;; No number ends with a sign.
+              ((and plain-p (<= colons 2) (not (eq mode ':invert))
+                    (or (eq kind ':symbol)
+                        (member (miser-internal/kernel/primitives:%byte-ref buffer (- fill 1))
+                                '(43 45))))
+               (miser-internal/kernel/packages:find-token-symbol buffer fill colon colons))
+              (t (values nil nil))))
+      (let ((token (cond (found symbol)
+                         (*read-suppress* nil)
+                         (t (let ((raw #+miser-xc-host (subseq buffer 0 length)
+                                       #-miser-xc-host
+                                       (miser-internal/kernel/primitives:%primitive
+                                        'string-from-bytes buffer 0 fill)))
+                              (cond ((eq mode ':invert) (%invert-case raw escaped))
+                                    (t raw)))))))
+        (when reused
+          (setq *token-buffer* #+miser-xc-host buffer #-miser-xc-host builder))
+        (values token escaped any-escape-p)))))
+
+(defun %symbol-start-p (char)
+  "True if a token that starts with CHAR, unless it is escaped, can be neither a
+number nor a token of dots."
+  (let ((code (char-code char)))
+    (and (<= *read-base* 10)
+         (not (<= 48 code 57))
+         (not (member code '(43 45 46)))
+         (< code 128))))
 
 (defun %read-token (stream char)
-  (multiple-value-bind (token escaped any-escape-p) (%collect-token stream char nil)
-    (cond (*read-suppress* nil)
+  (multiple-value-bind (token escaped any-escape-p)
+      (%collect-token stream char nil (cond ((%symbol-start-p char) ':symbol)
+                                            (t ':any)))
+    (cond ((or (symbolp token) (numberp token)) token)       ; as it is, or NIL for *READ-SUPPRESS*
           ((and (not any-escape-p) (%parse-number stream token *read-base*)))
           ((and (not any-escape-p)
                 (char= (char token 0) #\.)
@@ -664,6 +752,9 @@ without a call for an ASCII character."
 (defun %digits-end (token start base)
   "Return the index of the first character of TOKEN, a simple string, at or after
 START that is not a digit in BASE."
+  #-miser-xc-host
+  (miser-internal/kernel/strings:digits-end token start (length token) base)
+  #+miser-xc-host
   (let ((length (length token)))
     (do ((index start (+ index 1)))
         ((or (>= index length) (not (%digit (schar token index) base))) index))))
@@ -671,6 +762,9 @@ START that is not a digit in BASE."
 (defun %digits-value (token start end base)
   "Return the integer that the digits in BASE of TOKEN, a simple string, from
 START to END denote."
+  #-miser-xc-host
+  (miser-internal/kernel/strings:digits-value token start end base)
+  #+miser-xc-host
   (let ((value 0))
     (do ((index start (+ index 1)))
         ((>= index end) value)
@@ -711,8 +805,12 @@ NIL. A ratio with a zero denominator is a reader error on STREAM."
     ((#\S #\F) 1f0)
     (otherwise 1d0)))
 
+(defvar *powers-of-ten*
+  (coerce (loop for i below 16 collect (expt 10 i)) 'simple-vector)
+  "The powers of ten below 10^16, which never change.")
+
 (defun %parse-float (token)
-  "Return the float that TOKEN denotes in decimal, or NIL."
+  "Return the float that TOKEN, a simple string, denotes in decimal, or NIL."
   (let ((length (length token))
         (index 0)
         (negative nil)
@@ -721,40 +819,36 @@ NIL. A ratio with a zero denominator is a reader error on STREAM."
         (fraction-digits 0)
         (marker nil)
         (exponent 0))
-    (flet ((digit ()
-             (and (< index length) (digit-char-p (char token index))))
+    (flet ((digits ()
+             ;; Skip digits, and return their value and their number.
+             (let* ((start index)
+                    (end (cond ((< start length) (%digits-end token start 10))
+                               (t start))))
+               (setf index end)
+               (values (if (= start end) 0 (%digits-value token start end 10)) (- end start))))
            (sign ()
              (cond ((and (< index length) (find (char token index) "+-"))
                     (prog1 (char= (char token index) #\-)
                       (incf index)))
                    (t nil))))
       (setf negative (sign))
-      (do ()
-          ((not (digit)))
-        (setf mantissa (+ (* mantissa 10) (digit)))
-        (incf digits)
-        (incf index))
+      (multiple-value-setq (mantissa digits) (digits))
       (when (and (< index length) (char= (char token index) #\.))
         (incf index)
-        (do ()
-            ((not (digit)))
-          (setf mantissa (+ (* mantissa 10) (digit)))
-          (incf fraction-digits)
-          (incf index)))
+        (multiple-value-bind (fraction count) (digits)
+          (setf fraction-digits count
+                mantissa (+ (cond ((zerop mantissa) 0)
+                                  ((< count 16) (* mantissa (svref *powers-of-ten* count)))
+                                  (t (* mantissa (expt 10 count))))
+                            fraction))))
       (when (and (< index length) (find (char-upcase (char token index)) "ESFDL"))
         (setf marker (char-upcase (char token index)))
         (incf index)
-        (let ((exponent-negative (sign))
-              (exponent-digits 0))
-          (do ()
-              ((not (digit)))
-            (setf exponent (+ (* exponent 10) (digit)))
-            (incf exponent-digits)
-            (incf index))
-          (when (zerop exponent-digits)
-            (return-from %parse-float nil))
-          (when exponent-negative
-            (setf exponent (- exponent)))))
+        (let ((exponent-negative (sign)))
+          (multiple-value-bind (value count) (digits)
+            (when (zerop count)
+              (return-from %parse-float nil))
+            (setf exponent (if exponent-negative (- value) value)))))
       (when (or (< index length)
                 (zerop (+ digits fraction-digits))
                 (and (null marker) (zerop fraction-digits)))
@@ -770,6 +864,9 @@ any format signals FLOATING-POINT-OVERFLOW, and one too small is zero, both
 found from its magnitude without computing a huge power of ten."
   (let ((prototype (%float-prototype marker)))
     (cond ((zerop mantissa) (float 0 prototype))
+          #-miser-xc-host
+          ((miser-internal/kernel/primitives:%primitive 'decimal-float mantissa scale
+                                                        (typep prototype 'single-float)))
           (t (let ((magnitude (+ scale (floor (* (integer-length mantissa) 30103) 100000))))
                ;; MAGNITUDE is within one of the decimal exponent of the value.
                (cond ((> magnitude 400)

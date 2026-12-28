@@ -415,13 +415,52 @@ static int has_kind(value kinds, const struct number *n, const value *ops)
            make_fixnum(((const int8_t *)(obj(kinds) + 1))[n->code]) == kind;
 }
 
-value float_dispatch(struct thread *th, unsigned trap, value a, value b)
+/* The same for %RATIONAL-OP, which supplies its names for the operations and the
+ * kinds of integers and ratios. */
+static int rational_dispatch(struct thread *th, unsigned trap, value a, value b, value *result)
+{
+    const value *handler, *path, *ops;
+    size_t available = 0;
+    value kinds = 0, operation = 0;
+    const int8_t *kind;
+
+    /* This has no effect but for a little garbage if a check below fails. */
+    if (!rational_arithmetic(th, trap == MISER_TRAP_GENERIC_ADD ? MISER_OP_ADD
+                                 : trap == MISER_TRAP_GENERIC_SUB ? MISER_OP_SUB : MISER_OP_MUL,
+                             a, b, result)) {
+        return 0;
+    }
+    handler = trap_handler(th, trap, 2, &available);
+    path = handler ? arithmetic_path(handler, available, &operation, &kinds) : NULL;
+    ops = path ? kernel_for(word_load(&path[6]), 3, available, trap, operation) : NULL;
+    if (!ops || header_length(obj(kinds)[0]) <= MISER_TYPE_CODE_FIXNUM ||
+        header_length(obj(kinds)[0]) <= MISER_WIDETAG_RATIO) {
+        return 0;
+    }
+    kind = (const int8_t *)(obj(kinds) + 1);
+    return make_fixnum(kind[MISER_TYPE_CODE_FIXNUM]) == word_load(&ops[3]) &&
+           make_fixnum(kind[MISER_WIDETAG_RATIO]) == word_load(&ops[4]);
+}
+
+/* Set *result and return 1 if the handler of the trap would do no more than
+ * number_result, rational_arithmetic, or integer_arithmetic does. */
+int number_dispatch(struct thread *th, unsigned trap, value a, value b, value *result)
 {
     const value *handler, *path, *real = NULL, *complex = NULL;
     struct number x, y;
     size_t available = 0;
     value kinds = 0, operation = 0;
 
+    if ((is_fixnum(a) || is_type(a, MISER_WIDETAG_BIGNUM)) &&
+        (is_fixnum(b) || is_type(b, MISER_WIDETAG_BIGNUM))) {
+        unsigned op = trap == MISER_TRAP_GENERIC_ADD ? MISER_OP_ADD
+                      : trap == MISER_TRAP_GENERIC_SUB ? MISER_OP_SUB : MISER_OP_MUL;
+
+        return word_handler(th, op) && integer_arithmetic(th, op, a, b, result);
+    }
+    if (is_type(a, MISER_WIDETAG_RATIO) || is_type(b, MISER_WIDETAG_RATIO)) {
+        return rational_dispatch(th, trap, a, b, result);
+    }
     if (!get_number(a, &x) || !get_number(b, &y) || !(x.format || y.format)) {
         return 0;
     }
@@ -446,5 +485,7 @@ value float_dispatch(struct thread *th, unsigned trap, value a, value b)
             return 0;
         }
     }
-    return has_kind(kinds, &x, x.complex ? complex : real) ? number_result(th, trap, &x, &y) : 0;
+    /* No float is a zero word. */
+    *result = has_kind(kinds, &x, x.complex ? complex : real) ? number_result(th, trap, &x, &y) : 0;
+    return *result != 0;
 }

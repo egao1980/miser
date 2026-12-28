@@ -255,7 +255,20 @@ includes, and itself.")
     (wrapper-successor-slot 3
      "The slot of a CLOS wrapper that holds its replacement wrapper, or NIL.")
     (wrapper-hash-slot 4
-     "The slot of a CLOS wrapper that holds its dispatch hash fixnum."))
+     "The slot of a CLOS wrapper that holds its dispatch hash fixnum.")
+    (package-use-list-slot 2 "The slot of a package that holds the list of the packages it uses.")
+    (package-internal-slot 6 "The slot of a package that holds the table of its internal symbols.")
+    (package-external-slot 7 "The slot of a package that holds the table of its external symbols.")
+    (hash-table-size-slot 5 "The slot of a hash table that holds the number of entries of its index.")
+    (hash-table-index-slot 11 "The slot of a hash table that holds its index.")
+    (hash-table-epoch-slot 13
+                           "The slot of a hash table that holds the relocation counter its index is good for.")
+    (hash-table-address-slot 14
+                             "The slot of a hash table that is true if its index depends on addresses.")
+    (hash-table-lock-slot 15 "The slot of a hash table that holds its lock, or NIL.")
+    (hash-table-probe-slot 16
+                           "The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL,
+3 with EQUAL, or 0 if only Lisp code can."))
   "Named integer constants, in order, as (name value docstring).")
 
 ;;;; Widetags and object layouts
@@ -774,7 +787,11 @@ there would be CALL-ARGUMENTS-LIMIT arguments or more.")
     (bind-global-variable (symbol)
      "BIND attempted to dynamically bind SYMBOL, a global variable (DEFGLOBAL). The handler must not
 return.")
-    (generic-negate (number) "Slow path for NEGATE."))
+    (generic-negate (number) "Slow path for NEGATE.")
+    (foreign-thread (function)
+                    "C called the callback of FUNCTION on a thread that it made. The call has the callback's
+arguments after FUNCTION; C gets its value, or zero if it has none. FUNCTION is NIL when such a
+thread ends."))
   "Traps, as (name arguments doc). A trap calls the function at the trap's
 number in the trap vector (root TRAP-VECTOR) with the arguments, as an
 ordinary Lisp call; its value becomes acc and execution continues after the
@@ -885,7 +902,7 @@ cannot be written.")
 address, which is stable until the image is saved or relocated.")
     (string-from-bytes (object start end)
      "Return a new string whose UTF-8 encoding is bytes START to END of the u8-vector or
-string OBJECT, which must be valid WTF-8.")
+string OBJECT, which must be valid WTF-8. END can be NIL for the end of a string.")
     (make-weak-vector (length weakness)
      "Return a new weak vector of LENGTH elements, all NIL, of the weakness kind WEAKNESS,
 one of the WEAKNESS- constants.")
@@ -1180,11 +1197,13 @@ or a negative error code.")
 bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF,
 NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code.")
     (compare-bytes (a a-start a-end b b-start b-end)
-     "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
+                   "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
 string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B
-at relative byte offset k, or +(k + 1) if A > B at relative byte offset k.")
-    (fnv1a-bytes (object start end)
-     "Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT.")
+at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. Here and in the other
+primitives that read bytes, NIL as the end stands for all bytes.")
+    (name-hash (object start end)
+               "Return the 32-bit hash of bytes START to END of the string or u8-vector OBJECT, as the header of
+a symbol with that name holds it.")
     (clos-lookup-1 (cell builtins arg)
      "Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL.")
     (clos-lookup-2 (cell builtins arg1 arg2)
@@ -1218,13 +1237,98 @@ open socket.")
      "Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative
 fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be
 rebased.")
-    (char-offset (string index)
-     "Return the byte offset of character INDEX of the simple STRING, or its length in bytes if it
-has no more than INDEX characters. The offset found last is remembered.")
     (gc-setting (which value)
      "Return the least number of bytes to allocate between collections if WHICH is 0, or that
 number as a percentage of the live bytes, 0 if automatic, if WHICH is 1. Unless VALUE is NIL,
-set it to the fixnum VALUE first."))
+set it to the fixnum VALUE first.")
+    (substring (string start end)
+               "Return a new string of characters START to END, or to the last if END is NIL, of the simple
+STRING.")
+    (mapped-string (string map start end)
+                   "Return a new string of the characters of the simple STRING, with those from START to END, or to
+the last if END is NIL, in upper case if MAP is 1, in lower case if MAP is 2, or in reverse
+order if MAP is 3.")
+    (filled-string (length character)
+                   "Return a new simple string of LENGTH characters, each CHARACTER.")
+    (same-string-p (a b) "Return T if the simple strings A and B have the same characters, or NIL.")
+    (encode-string (target target-start string start end)
+                   "Copy the UTF-8 encoding of characters START to END, or to the last if END is NIL, of the simple
+STRING to the u8-vector TARGET from TARGET-START, and return the index after it; or if it does not
+fit, return minus the number of bytes it takes.")
+    (compare-strings (a a-start a-end b b-start b-end folded)
+                     "Compare characters A-START to A-END of the simple string A with characters B-START to B-END of
+the simple string B, or their uppercase counterparts if FOLDED is true; NIL as the end stands
+for the length. Return 0 if they are the same, -(k + 1) if those of A are less and the k-th from
+A-START is the first that differs, or k + 1 if they are greater.")
+    (folded-hash (string) "Return the hash for EQUALP of the simple STRING.")
+    (count-characters (object start end)
+                      "Return the number of characters whose encodings are bytes START to END of the string or
+u8-vector OBJECT.")
+    (search-string (a a-start a-end b b-start b-end folded from-end)
+                   "Return the index, from B-START, of the first place in characters B-START to B-END of the simple
+string B with characters A-START to A-END of the simple string A, or of the last if FROM-END is
+true, or NIL if there is none. Compare uppercase counterparts if FOLDED is true. Either can be a
+u8-vector, whose bytes stand for characters.")
+    (find-in-table (table name hash)
+                   "Return the symbol named by the simple string NAME, whose hash is HASH, in the symbol table
+TABLE of a package, or 0.")
+    (find-symbol (package name start end)
+                 "Return the symbol accessible in PACKAGE whose name is bytes START to END of the string or
+u8-vector NAME, or 0. SYMBOL-STATUS returns where it was.")
+    (probe-string (vector index mask slot key)
+                  "Return the word of VECTOR, the pairs of an EQUAL hash table with the index INDEX, that holds
+the simple string KEY, searching from SLOT; or -1 minus the empty slot that ends the search; or
+NIL if there is a key that is neither a string nor a symbol before that.")
+    (concatenated-string (strings)
+                         "Return a new string of the characters of the list of simple strings STRINGS, or NIL if it holds
+anything else.")
+    (integer-digits (integer base)
+                    "Return a new string of the digits of INTEGER in BASE, from 2 to 36, with a minus sign if it is
+negative; or NIL if it is longer than 3840 bits and BASE is not a power of two.")
+    (reads-as-written (string quoted)
+                      "Return true if STRING can be printed between double quotes as it is, if QUOTED is true;
+or else if it is an ASCII letter in uppercase and then only such letters, digits, and
+punctuation that the standard syntax reads as part of a symbol.")
+    (divide-rationals (a b)
+                      "Return the rational A / B if A, B and it are rationals with fixnum parts, or else NIL. B can be
+zero, and A and B any objects.")
+    (symbol-status ()
+                   "Return where the last FIND-SYMBOL of this thread found its symbol: 0 nowhere, 1 among the
+external symbols, 2 among the internal ones, or 3 in a package that the package uses.")
+    (find-named (table name start end)
+                "Return what the simple vector TABLE, pairs of a simple string and a value, holds for bytes START
+to END of the string or u8-vector NAME, or NIL. The search starts at the hash of the name, modulo
+the number of pairs, a power of two, and ends at NIL.")
+    (string-from-elements (vector count)
+                          "Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is
+not a character.")
+    (probe-table (table vector key)
+                 "Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative
+fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell.")
+    (digits-end (string start end base)
+                "Return the index of the first character of the simple string STRING from START on that is not a
+digit in BASE, or END; or NIL if STRING is not ASCII.")
+    (digits-integer (string start end base)
+                    "Return the integer that the characters of the simple string STRING from START to END, digits in
+BASE, denote; or NIL if STRING is not ASCII or there is another character. The time is quadratic.")
+    (integer-hash (integer)
+                  "Return a hash of INTEGER of 28 bits, which for a fixnum is its low bits.")
+    (integer-field (integer size position)
+                   "Return the SIZE bits of INTEGER from POSITION on, both nonnegative fixnums, as CL:LDB does.")
+    (float-decimal (float)
+                   "Return a cons of the string of the fewest decimal digits that read back as the magnitude of FLOAT,
+which is finite and not zero, and the position of the decimal point in it.")
+    (decimal-float (integer scale single-p)
+                   "Return the double-float, or if SINGLE-P is true the single-float, nearest to INTEGER times ten to
+the SCALE; or NIL if that is zero or infinite, or if INTEGER is negative or has over 256 bits.")
+    (ratio-float (numerator denominator single-p)
+                 "Return the double-float, or if SINGLE-P is true the single-float, nearest to the quotient of the
+integers NUMERATOR and DENOMINATOR; or NIL if that is zero or infinite, or if one is over 1536 bits.")
+    (float-rational (float)
+                    "Return the exact rational value of FLOAT, which is finite.")
+    (float-fixed (float places)
+                 "Return the string of the decimal digits of the magnitude of the finite FLOAT times ten to the
+PLACES, a nonnegative fixnum, rounded to an integer, ties to even; or NIL if that takes long integers."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

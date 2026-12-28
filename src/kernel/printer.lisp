@@ -4,9 +4,9 @@
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-name #:layout-slots #:layout-print-function
                 #:layout-print-object #:slot-description-name #:slot-description-index)
-  (:import-from #:miser-internal/kernel/strings #:decode-char #:ensure-simple-string #:non-simple-string-p)
+  (:import-from #:miser-internal/kernel/strings #:ensure-simple-string #:non-simple-string-p)
   (:import-from #:miser-ext #:package-local-nicknames)
-  (:import-from #:miser-internal/format/digits #:float-digit-list #:unsigned-digits)
+  (:import-from #:miser-internal/format/digits #:float-text #:unsigned-digits)
   (:export
    #:output-object
    #:output-ugly-object
@@ -16,7 +16,9 @@
    #:*standard-pprint-dispatch*
    #:call-with-circle-detection
    #:circle-check
-   #:circle-tail-p)
+   #:circle-tail-p
+   #:plain-text
+   #:readable-text)
   (:documentation
    "The Lisp printer (section 22.1 of the standard): the printer control
 variables, WRITE and the functions built on it, PRINT-UNREADABLE-OBJECT, and
@@ -280,34 +282,39 @@ notation; with the exponent marker of its format unless that format is
            (when marker
              (write-char marker stream)
              (write-char #\0 stream)))
-          (t (multiple-value-bind (digits k) (float-digit-list float)
-               (cond ((<= -2 k 7)
-                      (cond ((<= k 0)
-                             (write-string "0." stream)
-                             (dotimes (i (- k))
-                               (write-char #\0 stream))
-                             (%output-digit-list digits stream))
-                            (t (dotimes (i k)
-                                 (write-char (or (pop digits) #\0) stream))
-                               (write-char #\. stream)
-                               (%output-digit-list (or digits '(#\0)) stream)))
-                      (when marker
-                        (write-char marker stream)
-                        (write-char #\0 stream)))
-                     (t (write-char (car digits) stream)
-                        (write-char #\. stream)
-                        (%output-digit-list (or (cdr digits) '(#\0)) stream)
-                        (write-char (or marker #\e) stream)
-                        (%output-digits (- k 1) 10 stream))))))))
-
-(defun %output-digit-list (digits stream)
-  (dolist (digit digits)
-    (write-char digit stream)))
+          (t (multiple-value-bind (digits k) (float-text float)
+               (let ((length (length digits)))
+                 (flet ((fraction (start)
+                          ;; The digits from START on, or a zero.
+                          (cond ((< start length) (write-string digits stream :start start))
+                                (t (write-char #\0 stream)))))
+                   (cond ((<= -2 k 7)
+                          (cond ((<= k 0)
+                                 (write-string "0." stream)
+                                 (dotimes (i (- k))
+                                   (write-char #\0 stream))
+                                 (write-string digits stream))
+                                (t (write-string digits stream :end (min k length))
+                                   (dotimes (i (- k length))
+                                     (write-char #\0 stream))
+                                   (write-char #\. stream)
+                                   (fraction k)))
+                          (when marker
+                            (write-char marker stream)
+                            (write-char #\0 stream)))
+                         (t (write-char (schar digits 0) stream)
+                            (write-char #\. stream)
+                            (fraction 1)
+                            (write-char (or marker #\e) stream)
+                            (%output-digits (- k 1) 10 stream))))))))))
 
 (defun %output-digits (integer base stream)
-  (when (< integer 0)
-    (write-char #\- stream))
-  (write-string (unsigned-digits (abs integer) base) stream))
+  (write-string (or (%primitive 'integer-digits integer base)
+                    (progn
+                      (when (< integer 0)
+                        (write-char #\- stream))
+                      (unsigned-digits (abs integer) base)))
+                stream))
 
 (defun %output-character (character stream)
   "Print CHARACTER, with #\\ and its name if it is not graphic when
@@ -320,19 +327,18 @@ notation; with the exponent marker of its format unless that format is
         (t (write-char character stream))))
 
 (defun %output-string (string stream)
-  (cond (*print-escape*
+  (cond ((not *print-escape*) (write-string string stream))
+        ((%primitive 'reads-as-written string t)
          (write-char #\" stream)
-         (let ((offset 0))
-           (loop
-             (when (>= offset (%byte-length string))
-               (return))
-             (multiple-value-bind (character next) (decode-char string offset)
+         (write-string string stream)
+         (write-char #\" stream))
+        (t (write-char #\" stream)
+           (dotimes (i (%header-info string))
+             (let ((character (schar string i)))
                (when (or (char= character #\") (char= character #\\))
                  (write-char #\\ stream))
-               (write-char character stream)
-               (setq offset next))))
-         (write-char #\" stream))
-        (t (write-string string stream))))
+               (write-char character stream)))
+           (write-char #\" stream))))
 
 ;;;; Symbols
 
@@ -391,27 +397,38 @@ a constituent or a letter whose case the reader changes."
                         (otherwise nil)))
               (return t)))))))
 
+(defun %plain-name-p (name)
+  "True if NAME, a symbol or package name, is printed as it is, though perhaps not
+only then."
+  (and (eq *print-case* ':upcase)
+       (eq (%readtable-case) ':upcase)
+       (or (not *print-escape*)
+           ;; In a greater base, letters can be digits.
+           (and (<= *print-base* 10)
+                (%primitive 'reads-as-written name nil)))))
+
 (defun %output-name (name stream)
   "Print NAME, a symbol or package name, so that the reader reads it back if
 *PRINT-ESCAPE* is true, with letters in the case that *PRINT-CASE* and the
 readtable case call for (section 22.1.3.3.2 of the standard)."
-  (let ((case (%readtable-case)))
-    (cond ((and *print-escape* (%escape-name-p name case))
-           (write-char #\| stream)
-           (dotimes (i (%header-info name))
-             (let ((character (schar name i)))
-               (when (or (char= character #\|) (char= character #\\))
-                 (write-char #\\ stream))
-               (write-char character stream)))
-           (write-char #\| stream))
-          ((eq case ':preserve) (write-string name stream))
-          ((eq case ':invert) (%output-inverted name stream))
-          (t (let ((upcase (eq case ':upcase))
-                   (word-start t))
+  (if (%plain-name-p name) (write-string name stream)
+      (let ((case (%readtable-case)))
+        (cond ((and *print-escape* (%escape-name-p name case))
+               (write-char #\| stream)
                (dotimes (i (%header-info name))
                  (let ((character (schar name i)))
-                   (write-char (%cased-character character upcase word-start) stream)
-                   (setq word-start (not (alphanumericp character))))))))))
+                   (when (or (char= character #\|) (char= character #\\))
+                     (write-char #\\ stream))
+                   (write-char character stream)))
+               (write-char #\| stream))
+              ((eq case ':preserve) (write-string name stream))
+              ((eq case ':invert) (%output-inverted name stream))
+              (t (let ((upcase (eq case ':upcase))
+                       (word-start t))
+                   (dotimes (i (%header-info name))
+                     (let ((character (schar name i)))
+                       (write-char (%cased-character character upcase word-start) stream)
+                       (setq word-start (not (alphanumericp character)))))))))))
 
 (defun %cased-character (character upcase word-start)
   "Return CHARACTER of a symbol name as it is printed for a readtable whose
@@ -670,6 +687,43 @@ return no values."
     (output-object object stream)
     (values)))
 
+(defun plain-text (object)
+  "Return the string that PRINC prints for OBJECT, for a string OBJECT itself and
+for a symbol its name, if that takes no more than looking at OBJECT and the
+printer variables; or return NIL."
+  (cond ((or *print-pretty* *print-circle*) nil)
+        ((stringp object) object)
+        ((symbolp object)
+         (and (eq *print-case* ':upcase)
+              (boundp '*readtable*)
+              *readtable*
+              (eq (readtable-case *readtable*) ':upcase)
+              (symbol-name object)))
+        ((%typep object ':fixnum)
+         (and (eql *print-base* 10)
+              (not *print-radix*)
+              (%primitive 'integer-digits object 10)))))
+
+(defun readable-text (object)
+  "Return the string that PRIN1 prints for OBJECT, for a symbol perhaps its name, if
+that takes no more than looking at OBJECT and the printer variables; or return NIL."
+  (cond ((or *print-pretty* *print-circle*) nil)
+        ((simple-string-p object)
+         (and (%primitive 'reads-as-written object t)
+              (concatenate 'string "\"" object "\"")))
+        ((symbolp object)
+         (let ((name (symbol-name object))
+               (package (symbol-package object)))
+           (and package
+                (let ((*print-escape* t))
+                  (%plain-name-p name))
+                (cond ((eq package (load-time-value (find-package "KEYWORD") t))
+                       (concatenate 'string ":" name))
+                      ((multiple-value-bind (found status) (find-symbol name *package*)
+                         (and status (eq found object)))
+                       name)))))
+        ((%typep object ':fixnum) (plain-text object))))
+
 (defun write-to-string (object &rest arguments)
   "Return a string of OBJECT printed as WRITE with ARGUMENTS prints it."
   (let ((stream (make-string-output-stream)))
@@ -678,15 +732,23 @@ return no values."
 
 (defun prin1-to-string (object)
   "Return a string of OBJECT printed by PRIN1."
-  (let ((stream (make-string-output-stream)))
-    (prin1 object stream)
-    (get-output-stream-string stream)))
+  (let ((text (readable-text object)))
+    (cond ((null text)
+           (let ((stream (make-string-output-stream)))
+             (prin1 object stream)
+             (get-output-stream-string stream)))
+          ((symbolp object) (copy-seq text))
+          (t text))))
 
 (defun princ-to-string (object)
   "Return a string of OBJECT printed by PRINC."
-  (let ((stream (make-string-output-stream)))
-    (princ object stream)
-    (get-output-stream-string stream)))
+  (let ((text (plain-text object)))
+    (cond ((null text)
+           (let ((stream (make-string-output-stream)))
+             (princ object stream)
+             (get-output-stream-string stream)))
+          ((%typep object ':fixnum) text)
+          (t (copy-seq text)))))
 
 (defmacro with-standard-io-syntax (&body body)
   "Evaluate BODY with the printer and reader variables bound to their standard

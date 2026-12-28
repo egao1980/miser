@@ -474,6 +474,12 @@ can't run between a successful wait and removing the message.
 `miser-ext:defglobal`. You can't bind it locally or dynamically, declare
 it special, redefine it as a constant or symbol macro, or make it unbound.
 
+**Strings.** Threads can read and change the same string without
+damaging it or causing errors. This doesn't make an operation on several
+characters atomic: while another thread changes a string, `string=` or
+`concatenate` may see some of its changes and not others. If you need a
+consistent value, use a lock.
+
 **Atomic updates.** These three macros return the value the place held
 before the operation:
 
@@ -667,8 +673,9 @@ directly or building higher-level interfaces such as CFFI.
   `call-arguments-limit` arguments. Use `miser-ffi:foreign-call-vector` or
   `miser-ffi:foreign-call-var-vector` when the pointer and signature would
   put the Lisp call over that limit. Callbacks live for the process
-  lifetime, must be entered on a thread currently inside `foreign-call`,
-  and cannot unwind across C frames. Builds without `:miser-ffi-full` use
+  lifetime and cannot unwind across C frames. C can call them on a thread
+  inside `foreign-call` or on [a thread of its own](#callbacks-on-foreign-threads).
+  Builds without `:miser-ffi-full` use
   a fixed signature table without `float`, varargs, structs by value, or
   callbacks. On 32-bit VMs this table cannot pass or return 64-bit
   integers. On wasm64, integer arguments and results must be 64 bits,
@@ -681,6 +688,30 @@ directly or building higher-level interfaces such as CFFI.
   closed when the world restarts. Reopen libraries from
   `miser-sys:*init-hooks*`. Rebuild signatures that use platform-dependent
   types there too: a signature records the types of the VM that made it.
+
+#### Callbacks on foreign threads
+
+C can call a callback on a thread that Miser did not make. The first
+callback gives the thread its own Lisp stacks and a
+`miser-thread:thread` object, and it keeps them until it ends. It sees the
+global values of special variables.
+
+- **Errors.** Nothing unwinds into C. If an error is not handled, the
+  debugger runs as usual, and its `abort` restart leaves the callback. With
+  the debugger disabled, Miser reports the error and leaves the callback;
+  the program goes on. `miser-thread:abort-thread` also leaves only the
+  callback. C then gets zero: 0, 0.0, or a null pointer. C often takes zero
+  for success, so a callback that can fail should handle its errors and
+  return its own code for them.
+- **Other threads.** `miser-thread:interrupt-thread` returns `t` at once,
+  and the function runs in the thread's current or next callback, or never
+  if there is none. `miser-thread:join-thread` waits until C ends the
+  thread, and returns no values. It waits forever if the thread itself
+  waits for the joining thread.
+- **Worlds.** Saving a world or running another needs these threads to have
+  ended, like all others.
+- **Limits.** If memory for the thread runs out, or the world has no thread
+  support, Miser says so on the standard error and C gets zero.
 
 ## Performance
 
@@ -818,10 +849,15 @@ pause during collection.
   and `MISER_GC_FACTOR` do the same from the start. A saved world does not
   keep these settings. Miser ignores them where the heap would fill more
   than half of the machine's memory.
-- **Pause time.** The heap has no generations. A large list built at
-  startup is traced on every collection while it remains reachable.
-  If you build the list before saving the world and leave it unchanged,
-  ordinary collections skip that traversal.
+- **Pause time.** Most collections are young: they trace only what was
+  allocated since the one before, and what old objects that changed
+  refer to. When the heap has grown enough, a collection traces all of
+  it, which takes longer the more is live. If you build a large list
+  before saving the world and leave it unchanged, ordinary collections
+  skip it altogether.
+- **Finalizers and weak pointers.** An object that has survived a
+  collection dies only in one that traces all. `(miser-ext:gc)` always
+  does.
 
 `time` reports allocation and GC time for a form. `room` reports heap
 usage and cumulative GC time. Set `MISER_GC_VERBOSE` to see the duration

@@ -575,9 +575,125 @@ static value weak_pointer(value x)
 static void collect(void)
 {
     vm.heap.stress = 1;
+    vm.heap.young = 0;
     gc_collect(th);
     vm.heap.stress = 0;
     vm.heap.threshold = (size_t)-1;
+}
+
+/* A collection that leaves what the last one marked alone. It poisons what
+ * it frees, and checks the barrier and what it marked. */
+static void collect_young(void)
+{
+    vm.heap.stress = 1;
+    vm.heap.verify = 1;
+    vm.heap.young = 1;
+    gc_collect(th);
+    vm.heap.verify = vm.heap.stress = 0;
+    vm.heap.threshold = (size_t)-1;
+}
+
+/* What only an old object refers to lives, whether it is young or old and
+ * wherever the old object is; young garbage goes at once, and old garbage
+ * with the next collection of all objects. */
+int test_young_collections(void)
+{
+    enum { N = 300, LARGE = 20000 };
+    value *all, *large, *pair, old, wp, table, dead;
+    size_t live, young;
+    int i, k;
+
+    boot(1 << 20);
+    vm.heap.young_divisor = 4;
+    vm.heap.threshold = (size_t)-1;
+    all = root();
+    large = root();
+    pair = root();
+    *all = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, N);
+    *large = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, LARGE);
+    CHECK(obj(*large)[0] & HEADER_FLAG(MISER_FLAG_LARGE));
+    /* Every third object dies, which leaves holes between old ones. */
+    for (i = 0; i < 3 * N; i++) {
+        value v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 40);
+
+        if (i % 3 == 0) {
+            store(&obj(*all)[1 + i / 3], v);
+        }
+    }
+    collect();
+    young = vm.heap.young_collections;
+    for (k = 0; k < 20; k++) {
+        for (i = 0; i < N; i++) {
+            /* Only the last word of an old object holds the new one. */
+            store(&obj(obj(*all)[1 + i])[40], make_cons(th, FIX(i), fresh(k)));
+        }
+        store(&obj(*large)[1 + k * 977], fresh(k));
+        collect_young();
+    }
+    CHECK(vm.heap.young_collections == young + 20);
+    for (i = 0; i < N; i++) {
+        old = obj(obj(*all)[1 + i])[40];
+        CHECK(is_cons(old) && car(old) == FIX(i) && intact(cdr(old), 19));
+    }
+    for (k = 0; k < 20; k++) {
+        CHECK(intact(obj(*large)[1 + k * 977], k));
+    }
+
+    /* An old object whose only reference moves to another old object. */
+    *pair = make_cons(th, fresh(7), vm.nil);
+    collect_young();
+    old = car(*pair);
+    store(&obj(obj(*all)[1])[3], old);
+    store(&obj(*pair)[0], vm.nil);
+    for (k = 0; k < 20; k++) {
+        for (i = 0; i < 3000; i++) {
+            fresh(i);
+        }
+        collect_young();
+        CHECK(obj(obj(*all)[1])[3] == old && intact(old, 7));
+    }
+
+    /* Old weak objects that refer to young ones, alive and dead. */
+    wp = weak_pointer(vm.nil);
+    table = weak_vector(MISER_WEAKNESS_KEY, 6);
+    collect_young();
+    store(&obj(wp)[MISER_WEAK_POINTER_VALUE], fresh(1));
+    dead = fresh(2);
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS], *all);
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 1], fresh(3));
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 2], dead);
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 3], fresh(4));
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 4],
+          obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 1]);
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 5], fresh(5));
+    collect_young();
+    CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == MISER_UNBOUND_MARKER);
+    CHECK(intact(obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 1], 3));
+    CHECK(obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 2] == MISER_TOMBSTONE_MARKER);
+    CHECK(obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 3] == MISER_TOMBSTONE_MARKER);
+    CHECK(intact(obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 5], 5));
+    store(&obj(wp)[MISER_WEAK_POINTER_VALUE], old);
+    collect_young();
+    CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == old);
+
+    /* Garbage. */
+    collect_young();
+    live = vm.heap.live;
+    for (i = 0; i < 1000; i++) {
+        fresh(i);
+    }
+    collect_young();
+    CHECK(vm.heap.live == live);
+    store(all, vm.nil);
+    collect_young();
+    CHECK(vm.heap.live == live);
+    CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == old);
+    store(large, vm.nil);
+    collect();
+    CHECK(vm.heap.live < live / 4);
+    CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == MISER_UNBOUND_MARKER);
+    end();
+    return 0;
 }
 
 /* Weak pointers, weak elements, and each kind of weak pair with every
@@ -1637,7 +1753,7 @@ int test_float_shortcuts(void)
     } while (0)
     const int64_t limit = INT64_C(1) << 53;
     value names[NOPERATIONS], handlers[NOPERATIONS], f[NOPERATIONS];
-    value binary, real, complex, kinds, table, z, big, tiny;
+    value binary, real, complex, rational, kinds, table, z, big, tiny, half, third;
     signed char *kind;
     int i;
 
@@ -1646,12 +1762,14 @@ int test_float_shortcuts(void)
     binary = symbol();
     real = symbol();
     complex = symbol();
+    rational = symbol();
     kinds = symbol();
     table = keep(alloc_object(th, MISER_WIDETAG_S8_VECTOR, 256));
     obj(kinds)[MISER_SYMBOL_VALUE] = table;
     kind = (signed char *)(obj(table) + 1);
     memset(kind, -1, 256);
     kind[MISER_TYPE_CODE_FIXNUM] = 0;
+    kind[MISER_WIDETAG_RATIO] = 1;
     kind[MISER_TYPE_CODE_SINGLE_FLOAT] = 2;
     kind[MISER_TYPE_CODE_FLONUM] = kind[MISER_WIDETAG_DOUBLE_FLOAT] = 3;
     kind[MISER_WIDETAG_COMPLEX_SINGLE_FLOAT] = 5;
@@ -1663,9 +1781,17 @@ int test_float_shortcuts(void)
         set_trap_handler(arithmetic_traps[i], handlers[i]);
         f[i] = arithmetic_loop(i);
     }
-    defun(binary, specialize(nil_function(3), 6, kinds, complex, vm.nil, vm.nil, vm.nil, real));
+    defun(binary, specialize(nil_function(3), 7, kinds, complex, vm.nil, vm.nil, vm.nil, real,
+                             rational));
     defun(real, specialize(nil_function(4), 5, names[0], names[1], names[2], FIX(2), FIX(3)));
     defun(complex, specialize(nil_function(5), 5, names[0], names[1], names[2], FIX(5), FIX(6)));
+    defun(rational, specialize(nil_function(3), 5, names[0], names[1], names[2], FIX(0), FIX(1)));
+    half = keep(primitive(MISER_PRIM_DIVIDE_RATIONALS, FIX(-3), FIX(-6), 0, 0));
+    third = keep(primitive(MISER_PRIM_DIVIDE_RATIONALS, FIX(1), FIX(3), 0, 0));
+    CHECK(is_type(half, MISER_WIDETAG_RATIO));
+    CHECK(primitive(MISER_PRIM_DIVIDE_RATIONALS, half, FIX(0), 0, 0) == vm.nil);
+    CHECK(primitive(MISER_PRIM_DIVIDE_RATIONALS, FIX(MISER_MOST_NEGATIVE_FIXNUM), FIX(-1), 0, 0) == vm.nil);
+    CHECK(primitive(MISER_PRIM_DIVIDE_RATIONALS, half, half, 0, 0) == FIX(1));
 
     for (i = 0; i < 2; i++) {
 #ifdef MISER_JIT
@@ -1710,6 +1836,19 @@ int test_float_shortcuts(void)
     tiny = make_complex(D(1.0), D(0x1p-200));
     CHECK_FLOAT(TIMES, tiny, tiny, vm.nil);
 
+    CHECK_FLOAT(PLUS, half, half, FIX(1));
+    CHECK_FLOAT(MINUS, half, half, FIX(0));
+    CHECK_FLOAT(TIMES, FIX(6), third, FIX(2));
+    CHECK_FLOAT(TIMES, FIX(MISER_MOST_NEGATIVE_FIXNUM), half, FIX(MISER_MOST_NEGATIVE_FIXNUM / 2));
+    CHECK_FLOAT(PLUS, FIX(MISER_MOST_NEGATIVE_FIXNUM), half, vm.nil);
+    CHECK_FLOAT(PLUS, half, vm.t, vm.nil);
+    CHECK_FLOAT(PLUS, half, D(1.0), vm.nil);
+    kind[MISER_WIDETAG_RATIO] = 0;
+    CHECK_FLOAT(PLUS, half, half, vm.nil);
+    kind[MISER_WIDETAG_RATIO] = 1;
+    defun(rational, nil_function(3));
+    CHECK_FLOAT(PLUS, half, half, vm.nil);
+
     kind[MISER_TYPE_CODE_FIXNUM] = 1;
     CHECK_FLOAT(TIMES, D(0.5), FIX(2), vm.nil);
     CHECK_FLOAT(TIMES, FIX(2), z, vm.nil);
@@ -1750,7 +1889,7 @@ int test_word_map(void)
     asm_begin(&a);
     I(ENTRY_EXACT, 3); I(CALL_PRIM, MISER_PRIM_INTEGER_LOGXOR, 1, 2); I(RETURN);
     handler = asm_end(&a, 3);
-    ops = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3));
+    ops = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 4));
     obj(ops)[3] = FIX(MISER_OP_LOGXOR);
     obj(handler)[MISER_TEMPLATE_FLAGS] = ops;
     defun(name, handler);
@@ -1912,7 +2051,7 @@ int test_jit_cache(void)
     CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
     unit = vm.jit_code_bytes - unit;
     {
-        size_t min_bytes = JIT_MIN_BYTES * (unit > 4096 ? unit / 4096 : 1);
+        size_t min_bytes = vm.jit_min_bytes * (unit > 4096 ? unit / 4096 : 1);
 
         while (vm.jit_code_bytes + 3 * unit < min_bytes) {
             CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
@@ -1969,7 +2108,7 @@ int test_jit_cache(void)
     }
     I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
     I(LD_RETURN, 0);
-    span = (int)((JIT_MIN_BYTES * (unit > 4096 ? unit / 4096 : 1)) / unit) + 32;
+    span = (int)((vm.jit_min_bytes * (unit > 4096 ? unit / 4096 : 1)) / unit) + 32;
     evictions = vm.jit_evictions;
     entries = vm.jit_compilations;
     for (i = 0; i < span; i++) {
@@ -3515,6 +3654,49 @@ static value line_function(int n, int opcode)
 
 /* A new function can have the address of a dead one that a site called.
  * It must run its own code, and count its own arguments. */
+/* The settings of a program that is no test: native code calls a function a
+ * few times before that is compiled, and more than the small cache of the
+ * other tests stays. */
+int test_jit_settings(void)
+{
+    struct assembler a;
+    int i;
+    value caller, first, f;
+    uint64_t evictions;
+
+    boot(1 << 20);
+    vm.jit_callee_threshold = JIT_CALLEE_THRESHOLD;
+    vm.jit_min_bytes = JIT_MIN_BYTES;
+    caller = countdown();
+    first = line_function(1, LDA_T);
+    CHECK_RESULT(call(caller, 2, FIX(4 * JIT_THRESHOLD), first), vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, caller, 0, 0, 0) == vm.t);
+    f = line_function(1, LDA_T);
+    CHECK_RESULT(call(caller, 2, FIX(JIT_CALLEE_THRESHOLD / 2), f), vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.nil);
+    CHECK_RESULT(call(caller, 2, FIX(4 * JIT_CALLEE_THRESHOLD), f), vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.t);
+    evictions = vm.jit_evictions;
+    while (vm.jit_code_bytes < (size_t)1024 * 1024) {
+        asm_begin(&a);
+        I(ENTRY_EXACT, 1); I(LDA, 0);
+        for (i = 0; i < 64; i++) {
+            I(ADD_FIXNUM, 0);
+        }
+        I(LDA_T); I(RETURN);
+        f = asm_end(&a, 1);
+        /* The interpreter makes the first call, and counts from there. */
+        CHECK_RESULT(call(caller, 2, FIX(JIT_THRESHOLD), f), vm.t);
+        CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.t);
+    }
+    collect();
+    collect();
+    CHECK(vm.jit_evictions == evictions);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, first, 0, 0, 0) == vm.t);
+    end();
+    return 0;
+}
+
 int test_jit_dead_callee(void)
 {
     value caller, saved, dead, f = 0;
@@ -5020,6 +5202,102 @@ int test_foreign_callbacks(void)
     end();
     return 0;
 }
+
+#ifndef MISER_NO_FFI
+struct caller {
+    int32_t (*callback)(int32_t);
+    int32_t from, sum;
+};
+
+static void call_back(void *arg)
+{
+    struct caller *c = arg;
+    int32_t i;
+
+    for (i = 0; i < 200; i++) {
+        c->sum += c->callback(c->from + i);
+    }
+}
+
+/* Have n system threads, which Lisp does not know, call the callback. */
+static int call_from_threads(struct caller *callers, int n)
+{
+    void *threads[4];
+    int i, started = 0;
+
+    enter_safe(th);
+    for (i = 0; i < n; i++) {
+        started += os_thread_start(call_back, &callers[i], &threads[i]) == 0;
+    }
+    for (i = 0; i < started; i++) {
+        os_thread_join(threads[i]);
+    }
+    leave_safe(th);
+    return started == n;
+}
+
+/* The function of a callback gets its arguments through the trap handler,
+ * which also hears of the end of each thread. */
+static int check_foreign_threads(void)
+{
+    struct assembler a;
+    struct caller callers[4];
+    value counts, handler, one, f, cb;
+    int i, ends;
+
+    counts = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2));
+    obj(counts)[1] = obj(counts)[2] = FIX(0);
+    asm_begin(&a);
+    ends = asm_label(&a);
+    I(ENTRY, K(descriptor(1, 1, 0, 0, 0, 1, vm.nil)));
+    I(LDA_CONST, K(counts)); I(STA, 2); I(LDA_FIXNUM, 1); I(STA, 4);
+    I(LDA, 0); I(JUMP_IF_NIL, ends);
+    I(LDA_FIXNUM, 1); I(STA, 3); I(CALL_PRIM, MISER_PRIM_ATOMIC_ADD, 2, 3);
+    I(MOVE, 1, 9); I(TAIL_CALL, 0, 9, 1);
+    LABEL(ends);
+    I(LDA_FIXNUM, 2); I(STA, 3); I(CALL_PRIM, MISER_PRIM_ATOMIC_ADD, 2, 3); I(RETURN);
+    handler = keep(asm_end(&a, 10));
+    set_trap_handler(MISER_TRAP_FOREIGN_THREAD, handler);
+    /* (lambda (x) (car (cons (+ x 1) nil))) */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA, 0); I(ADD_FIXNUM, 1); I(STA, 1); I(LDA_NIL); I(CONS, 1); I(CAR); I(RETURN);
+    f = keep(asm_end(&a, 2));
+    one = foreign_types(2, MISER_FOREIGN_TYPE_S32, MISER_FOREIGN_TYPE_S32);
+    cb = keep(primitive(MISER_PRIM_FOREIGN_CALLBACK, f, one, 0, 0));
+    CHECK(is_type(cb, MISER_WIDETAG_FOREIGN_POINTER));
+    for (i = 0; i < 4; i++) {
+        callers[i].callback = (int32_t (*)(int32_t))(uintptr_t)obj(cb)[MISER_FOREIGN_POINTER_ADDRESS];
+        callers[i].from = 1000 * i;
+        callers[i].sum = 0;
+    }
+    vm.heap.stress = 1;
+    CHECK(call_from_threads(callers, 4));
+    vm.heap.stress = 0;
+    for (i = 0; i < 4; i++) {
+        CHECK(callers[i].sum == 200 * 1000 * i + 200 * 201 / 2);
+        callers[i].sum = 0;
+    }
+    CHECK(obj(counts)[1] == FIX(800) && obj(counts)[2] == FIX(4));
+    CHECK(vm.threads == th && !th->next && vm.running == 1);
+    /* Without a handler, C gets zero. */
+    set_trap_handler(MISER_TRAP_FOREIGN_THREAD, vm.nil);
+    CHECK(call_from_threads(callers, 1) && callers[0].sum == 0);
+    return 0;
+}
+#endif
+
+/* Threads that C made can call back too, while others collect. */
+int test_foreign_threads(void)
+{
+    boot(1 << 20);
+#ifndef MISER_NO_FFI
+    CHECK(check_foreign_threads() == 0);
+#endif
+    end();
+    return 0;
+}
+
 /* Images. */
 
 #define IMAGE_FILE "miser-test.mir"
@@ -5232,7 +5510,8 @@ static int finds(const char *program, const char *image, char format)
 
 static int card_dirty(value *slot)
 {
-    return atomic_load(&vm.image.cards[((char *)slot - vm.image.base) >> CARD_SHIFT]) != 0;
+    return atomic_load(&vm.image.cards[((char *)slot - vm.image.base) >> CARD_SHIFT]) != 0 ||
+           atomic_load(&card_table[card_index(slot)]) != 0;
 }
 
 #define BAD_FILE "miser-test-bad.mir"

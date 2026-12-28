@@ -691,14 +691,17 @@ values of VARIABLES."
                    (getf description ':slots) variables)
              `(,(cond ((eq type 'list) 'list) (t 'vector)) ,@elements)))
           (t (let ((instance (gensym "INSTANCE"))
+                   (layout (gensym "LAYOUT"))
                    (word 1))
-               ;; A DEFSTRUCT that is not at top level defines the layout
-               ;; only when it runs, after the LOAD-TIME-VALUE form has been
-               ;; evaluated, so the constructor looks the layout up then.
-               `(let ((,instance (%allocate ':structure-instance ,(length variables))))
-                  (%object-set ,instance ':structure-instance ':layout
-                               (or (load-time-value (find-layout ',name) t)
-                                   (find-layout ',name t)))
+               ;; A DEFSTRUCT that is not at top level defines the layout only
+               ;; when it runs, after the LOAD-TIME-VALUE form has been
+               ;; evaluated, so the constructor looks the layout up then. It is
+               ;; at hand before the object is made so that native code can make
+               ;; and fill the object in one step.
+               `(let* ((,layout (or (load-time-value (find-layout ',name) t)
+                                    (find-layout ',name t)))
+                       (,instance (%allocate ':structure-instance ,(length variables))))
+                  (%object-set ,instance ':structure-instance ':layout ,layout)
                   ,@(mapcar (lambda (variable)
                               (setq word (+ word 1))
                               `(%object-set-x ,instance ,word ,variable))

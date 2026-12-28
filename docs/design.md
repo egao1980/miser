@@ -109,6 +109,79 @@ imply that the sum is a fixnum. On overflow, the VM calls a
 [Lisp handler](../src/numbers/arithmetic.lisp)
 and resumes at the next instruction with a bignum in the accumulator.
 
+## Calls of generic functions
+
+A generic function is an object that holds its *discriminating function*,
+a closure over a [cache](../src/clos/dispatch.lisp). The cache maps the
+wrappers of the arguments' classes to an *entry*, a method's function
+with what `call-next-method` needs, or, for a slot's reader or writer,
+to the slot's location. It has one entry or a hash table of them.
+
+Calling the discriminating function, which then calls the method, costs
+two calls and a lookup in C. So native code does the lookup at the call,
+and calls the method directly. The first call from a site makes a
+[method site](../src/vm/miser.h), which records the generic function, its
+discriminating function, the address of the cache, and which one or two
+arguments to dispatch on. All sites share one copy of the code. It:
+
+1. checks that the site still calls this generic function and that its
+   discriminating function is the same, so tracing, a custom
+   discriminating function, and a new definition all work as before;
+2. reads the wrappers, which must be current;
+3. looks in the cache for the entry;
+4. adds three arguments for the method, moving `&key` and `&rest`
+   arguments up, once it has checked the names of the former;
+5. jumps to the entry as to any function, from the method site.
+
+The last step compares the function with the one that the site called
+last, as an ordinary call does. What the site remembers is a method, not
+a class, so classes that inherit it count as one. A site that calls many
+methods keeps the first and finds the others in the thread's table of
+callees. If anything is unusual, such as an obsolete instance or a miss,
+the discriminating function gets the call as if nothing had been tried.
+
+A site cannot be out of date, since every call reads the cache that a
+new method or class empties. A method site doesn't change after a single
+store has published it, so threads need no lock and never see parts of
+two. It refers to its Lisp values weakly: each collection discards the
+method sites whose generic function died or changed. They are never saved.
+
+A call can still go the slow way after step 4, because the method has no
+native code yet, the stack is nearly full, or a collection waits. The VM
+then undoes the step and calls the generic function. At that point these
+are live, and nothing else is:
+
+- the arguments, which a move up by three has to be reversed for;
+- the register that holds the function. A tail call needs no frame
+  header, so it can come right after the arguments, where the method's
+  own ones went. The method site knows if it does and has the function;
+- the accumulator and the machine registers for `nil` and `t`, which the
+  lookup borrows. Every way out loads them again.
+
+Values that outlive the call are below the arguments and not touched. All
+other ways out come before step 4 and have only borrowed registers to
+give back. Compiling the VM with `MISER_JIT_UNDO` makes a chosen way out
+the only one, and [generated calls](../tests/shapes/shapes.lisp) compare
+each with the interpreter.
+
+Native code cannot collect, so it has to make sure of room before it
+allocates, in the part of the heap where the object will go: objects of up
+to a line, longer ones and conses each have their own. What there is no
+room for is left to the interpreter. `make test-room` runs the Lisp tests
+with a VM that ends when native code takes room that it has not asked for,
+even if there happens to be enough.
+
+With `eql` specializers, step 3 is a call of C, which compares the argument
+with each of their objects and then looks in the cache. More than 32 of
+them at one argument, numbers that `eq` can't compare, more than two
+arguments to dispatch on, and `apply` go through the discriminating
+function.
+
+On an Apple M-series processor, in nanoseconds with the loop around the
+call, before and after: one method 13.8 and 5.8, where a call of an
+ordinary function takes 6.1; one method and 50 classes 14.5 and 6.5; 8
+methods 15.0 and 7.3; 50 methods 19.7 and 7.7; a reader 12.4 and 4.5.
+
 ## Tapes and worlds
 
 `compile-file` writes a *tape* of instructions for extending a running
@@ -158,6 +231,14 @@ dynamic heap. When `lookup` is redefined, for example, a
 (*card*) where the symbol now points to the new function. Ordinary
 collections treat the image as live and scan only dirty cards for
 such pointers. A full collection traces the image as well.
+
+Most collections are *young*. An object that has been marked keeps its
+mark and counts as old, so a young collection marks only what was
+allocated since the last one. The write barrier also marks one byte of a
+table for each line of the heap that a pointer is stored in, which shows
+where old objects may refer to new ones. When less is left of the heap's
+allowance than a young collection is worth, the next one clears all
+marks and traces everything.
 
 ## Building the first world
 

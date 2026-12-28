@@ -723,6 +723,90 @@ return the values and what the cleanups added to LOG."
     (check (eq ':stopped (handler-case (%scan (lambda (sum) (when (> sum 12) (error "Stop."))) 5)
                            (error () ':stopped))))))
 
+(defun %call-below (n function)
+  "Call FUNCTION under N frames that each wait for the next."
+  (if (eql n 0)
+      (funcall function)
+      (let ((value (%call-below (- n 1) function)))
+        (if value value n))))
+
+(defun %exit-from-below (n *a*)
+  "Leave N frames in several ways, and return what each brought."
+  (let ((count 0)
+        (log '()))
+    (push (multiple-value-list (block nil (%call-below n (lambda () (return (values n *a* 'c)))))) log)
+    (push (multiple-value-list (block nil (%call-below n (lambda () (return (values)))))) log)
+    (push (block nil (%call-below n (lambda () (let ((*a* (list *a* n))) (return *a*))))) log)
+    (push *a* log)
+    (tagbody
+      again
+      (%call-below n (lambda () (when (< (incf count) 4) (go again)))))
+    (push count log)
+    (push (block outer
+            (block inner
+              (%call-below n (lambda ()
+                               (if (oddp n) (return-from outer 'outer) (return-from inner 'inner)))))
+            'past-inner)
+          log)
+    (push (block nil
+            (%call-below n (lambda ()
+                             (unwind-protect (%call-below n (lambda () (return count)))
+                               (setq count (+ count n))))))
+          log)
+    (push count log)
+    (push (catch 'tag (%call-below n (lambda () (throw 'tag (- n))))) log)
+    (push (handler-case (%call-below n (lambda () (error 'program-error)))
+            (program-error () 'handled))
+          log)
+    (nreverse log)))
+
+(defun %dead-exit ()
+  "Return a function whose exit no longer has a place to go."
+  (block nil (%call-below 1 (lambda () (lambda () (return 1))))))
+
+(deftest exits-over-many-frames-in-native-code
+  (labels ((run (n)
+             (equal (%exit-from-below n 'a)
+                    `((,n a c) () (a ,n) a 4 ,(if (oddp n) 'outer 'past-inner) 4 ,(+ 4 n) ,(- n) handled)))
+           (run-often (times)
+             (dotimes (i times t)
+               (unless (run (mod i 40))
+                 (return nil)))))
+    (check (run-often 600))
+    ;; Deeper than the native code remembers its callers.
+    (dolist (n '(15 16 17 63 64 65 127 128 129 255 256 257 1000))
+      (check (run n)))
+    (let ((threads '()))
+      (require "miser-thread")
+      (dotimes (i 4)
+        (push (funcall (find-symbol "MAKE-THREAD" "MISER-THREAD") (lambda () (run-often 300)))
+              threads))
+      (dolist (thread threads)
+        (check (funcall (find-symbol "JOIN-THREAD" "MISER-THREAD") thread))))
+    (dotimes (i 300)
+      (check (eq (handler-case (funcall (%dead-exit))
+                   (control-error () 'dead))
+                 'dead)))))
+
+(deftest global-function-objects-in-native-code
+  ;; #'NAME sees each new definition, and signals while there is none.
+  (let ((get (compile nil '(lambda () #'%changing-function))))
+    (flet ((result ()
+             (let (last)
+               (dotimes (i 300 last)
+                 (setq last (handler-case (funcall (funcall get) 1)
+                              (undefined-function (c) (cell-error-name c))))))))
+      (check (eq (result) '%changing-function))
+      (setf (fdefinition '%changing-function) (compile nil '(lambda (x) (+ x 1))))
+      (check (eql (result) 2))
+      (let ((n 5))
+        (setf (fdefinition '%changing-function) (lambda (x) (+ x n))))
+      (check (eql (result) 6))
+      (setf (fdefinition '%changing-function) #'print-object)
+      (check (eq (funcall get) #'print-object))
+      (fmakunbound '%changing-function)
+      (check (eq (result) '%changing-function)))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect
@@ -850,6 +934,62 @@ return the values and what the cleanups added to LOG."
                   (run '(lambda ()
                          (declare (optimize (debug 3)))
                          (flet ((all (&rest r) r)) (list (all 1 2) (all 3)))))))))
+
+;; Compiled native code calls these with more arguments than they have
+;; positional parameters, or fewer.
+(defun %rest-only (&rest r) r)
+
+(defun %rest-after (a &optional (b ':b) &rest r) (list a b r))
+
+(defun %some-keys (a &key b (c (list a) c-p) ((:other d) 4)) (list a b c c-p d))
+
+(defun %open-keys (&key b &allow-other-keys) b)
+
+(defun %rest-and-keys (a &optional b &rest r &key c d) (list a b r c d))
+
+(defun %no-list (a &key b) (if b (+ a b) a))
+
+(defun %tail-into-keys (n) (if (zerop n) (%some-keys n :other 5 :b 6) (%tail-into-keys (1- n))))
+
+(defun %tail-into-rest (a b c) (%rest-after c b a a b c))
+
+(defun %rest-and-key-calls (x)
+  (list (%rest-only) (%rest-only x) (%rest-only 1 x 3 4 5 6 7 8 9)
+        (%rest-after x) (%rest-after x 2) (%rest-after x 2 3) (%rest-after x 2 3 4)
+        (%some-keys x) (%some-keys x :c nil) (%some-keys x :b 1 :other 2 :c 3)
+        (%some-keys x :b 1 :b 2) (%some-keys x :none 1 :allow-other-keys t :b 2)
+        (%open-keys) (%open-keys :z 1 :b x :y 2)
+        (%rest-and-keys x) (%rest-and-keys x 1 :d 2) (%rest-and-keys x 1 :d 2 :c x)
+        (%tail-into-keys 2) (%tail-into-rest 1 2 x)))
+
+(defun %wrong-calls (x)
+  (list (handler-case (%some-keys x :none 1) (program-error () ':unknown))
+        (handler-case (%some-keys x :b) (program-error () ':odd))
+        (handler-case (%some-keys x :b 1 :none 2 :allow-other-keys nil) (program-error () ':unknown))
+        (handler-case (locally (declare (notinline %rest-after)) (funcall '%rest-after))
+          (program-error () ':few))))
+
+(deftest rest-and-key-arguments-in-native-code
+  (dotimes (i 3000)
+    (let ((calls (%rest-and-key-calls ':x)))
+      (when (or (< i 3) (> i 2990))
+        (check (equal calls
+                      '(() (:x) (1 :x 3 4 5 6 7 8 9)
+                        (:x :b ()) (:x 2 ()) (:x 2 (3)) (:x 2 (3 4))
+                        (:x nil (:x) nil 4) (:x nil nil t 4) (:x 1 3 t 2)
+                        (:x 1 (:x) nil 4) (:x 2 (:x) nil 4)
+                        nil :x
+                        (:x nil () nil nil) (:x 1 (:d 2) nil 2) (:x 1 (:d 2 :c :x) :x 2)
+                        (0 6 (0) nil 5) (:x 2 (1 1 2 :x)))))
+        (check (equal '(:unknown :odd :unknown :few) (%wrong-calls ':x))))))
+  ;; Each call has a list of its own, which may be kept and changed.
+  (let ((lists (loop for i below 5000 collect (%rest-only i (list i)))))
+    (setf (first (%rest-only 1 2)) ':changed)
+    (check (loop for l in lists for i from 0 always (equal l (list i (list i))))))
+  ;; A keyword call without &REST makes no list.
+  (let ((before (miser-ext:get-bytes-consed)))
+    (dotimes (i 100000) (%no-list i :b 1))
+    (check (< (- (miser-ext:get-bytes-consed) before) 400000))))
 
 ;;; Local functions outside tail position whose only calls are tail calls,
 ;;; through a RETURN-FROM to a block in tail position.

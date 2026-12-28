@@ -1,6 +1,5 @@
 (defpackage #:miser-internal/sequences/basic
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/arrays/storage #:miser-internal/sequences/common)
-  (:import-from #:miser-internal/kernel/strings #:make-builder #:builder-add-bytes #:builder-string)
   (:documentation
    "The basic sequence functions (CLHS 17): LENGTH, ELT, SUBSEQ, COPY-SEQ, FILL,
 REPLACE, REVERSE, NREVERSE, MAKE-SEQUENCE, and CONCATENATE."))
@@ -13,7 +12,8 @@ is the fill pointer."
   (cond ((listp sequence)
          (let ((length 0))
            (do ((tail sequence (cdr tail)))
-               ((endp tail) length)
+               ((null tail) length)
+             ;; CDR checks that TAIL is a list.
              (setq length (1+ length)))))
         ((vectorp sequence) (vector-length sequence))
         (t (sequence-error sequence))))
@@ -64,7 +64,8 @@ index of an element of SEQUENCE, an active one if SEQUENCE is a vector."
         ((vectorp sequence)
          (let* ((end (vector-bounds sequence start end))
                 (count (- end start)))
-           (cond ((header-p sequence)
+           (cond ((simple-string-p sequence) (%primitive 'substring sequence start end))
+                 ((header-p sequence)
                   (replace-elements (make-vector (array-data-code sequence) count)
                                     0 sequence start count))
                  (t (%primitive 'replace-vector (allocate-data (%type-code sequence) count)
@@ -79,7 +80,8 @@ as REPLACE does, and return NEW-SUBSEQUENCE."
 
 (defun copy-seq (sequence)
   "Return a new sequence with the elements of SEQUENCE."
-  (subseq sequence 0))
+  (cond ((simple-string-p sequence) (%primitive 'substring sequence 0 nil))
+        (t (subseq sequence 0))))
 
 (defun fill (sequence item &key (start 0) end)
   "Store ITEM in the elements of SEQUENCE from START to END, and return SEQUENCE."
@@ -100,6 +102,20 @@ as REPLACE does, and return NEW-SUBSEQUENCE."
 (defun replace (sequence-1 sequence-2 &key (start1 0) end1 (start2 0) end2)
   "Copy elements of SEQUENCE-2 from START2 to END2 into SEQUENCE-1 from START1 to
 END1, as many as fit, and return SEQUENCE-1."
+  (when (and (data-vector-p sequence-1) (data-vector-p sequence-2)
+             (%typep start1 ':fixnum) (%typep start2 ':fixnum)
+             (or (null end1) (%typep end1 ':fixnum))
+             (or (null end2) (%typep end2 ':fixnum)))
+    (let* ((length1 (%header-info sequence-1))
+           (length2 (%header-info sequence-2))
+           (limit1 (or end1 length1))
+           (limit2 (or end2 length2)))
+      ;; What isn't in order goes on to the checks that signal errors.
+      (when (and (<= 0 start1 limit1 length1) (<= 0 start2 limit2 length2))
+        (let ((count (min (- limit1 start1) (- limit2 start2))))
+          (when (plusp count)
+            (%primitive 'replace-vector sequence-1 start1 sequence-2 start2 (+ start2 count)))
+          (return-from replace sequence-1)))))
   (let* ((end1 (sequence-bounds sequence-1 start1 end1))
          (end2 (sequence-bounds sequence-2 start2 end2))
          (count (min (- end1 start1) (- end2 start2))))
@@ -125,6 +141,8 @@ END1, as many as fit, and return SEQUENCE-1."
 (defun reverse (sequence)
   "Return a new sequence of the elements of SEQUENCE in reverse order."
   (cond ((listp sequence) (revappend sequence nil))
+        ((simple-string-p sequence)
+         (%primitive 'mapped-string sequence 3 0 nil))
         ((vectorp sequence)
          (let ((length (vector-length sequence)))
            (vector-from-elements (array-data-code sequence)
@@ -154,22 +172,10 @@ INITIAL-ELEMENT if it is given."
               (t (check-element code initial-element))))
       (check-result result result-type))))
 
-(defun %concatenate-strings (sequences)
-  "Concatenate simple strings by copying their UTF-8 bytes, or return NIL
-if a sequence is not a simple string."
-  (let ((size 0))
-    (dolist (string sequences)
-      (unless (simple-string-p string)
-        (return-from %concatenate-strings nil))
-      (incf size (%byte-length string)))
-    (let ((builder (make-builder size)))
-      (dolist (string sequences (builder-string builder))
-        (builder-add-bytes builder string 0 (%byte-length string))))))
-
 (defun concatenate (result-type &rest sequences)
   "Return a new sequence of type RESULT-TYPE with the elements of SEQUENCES in order."
   (when (or (eq result-type 'string) (eq result-type 'simple-string))
-    (let ((result (%concatenate-strings sequences)))
+    (let ((result (%primitive 'concatenated-string sequences)))
       (when result
         (return-from concatenate result))))
   (let ((count 0))

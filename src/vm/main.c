@@ -19,7 +19,9 @@
  * MISER_GC_THRESHOLD=N whenever N bytes have been allocated, both filling
  * the memory they free with garbage; MISER_GC_VERIFY checks the write
  * barrier at each collection, and that OBJECT-REF and its kin stay within
- * their object; MISER_GC_VERBOSE prints a line about each collection.
+ * their object; MISER_GC_VERBOSE prints a line about each collection;
+ * MISER_GC_YOUNG=N lets N young collections share the allocation between
+ * two of the whole heap, and 0 turns them off.
  */
 
 #include <errno.h>

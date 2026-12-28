@@ -259,12 +259,7 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
   "Return the exact rational value of the real X."
   (check-real x)
   (cond ((rationalp x) x)
-        (t (let* ((parts (prim:%primitive 'float-decode x))
-                  (significand (i* (svref parts 0) (svref parts 2)))
-                  (exponent (svref parts 1)))
-             (if (eql (i-compare exponent 0) -1)
-                 (make-ratio significand (i-ash 1 (i-negate exponent)))
-                 (i-ash significand exponent))))))
+        (t (prim:%primitive 'float-rational x))))
 
 (defun %integer-float (x format)
   (if (eql format 2)
@@ -309,7 +304,8 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
   (check-real x)
   (case (kind x)
     ((0) (%integer-float x format))
-    ((1) (%ratio-float x format))
+    ((1) (or (prim:%primitive 'ratio-float (numerator x) (denominator x) (eql format 2))
+             (%ratio-float x format)))
     (otherwise
      (if (eql format 2)
          (prim:%primitive 'float-to-single x)

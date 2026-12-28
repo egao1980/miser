@@ -235,8 +235,10 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
                 store(slot, layout);
                 string_remember_layout(th, s, layout, end, past);
             } else {
+                string_write_begin(s);
                 write_splice((unsigned char *)view.bytes + from, end - start, insert, fill_char,
                              (size_t)n);
+                string_write_end(s);
             }
             os_mutex_unlock(mutex);
             return PRIM_OK;
@@ -283,6 +285,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
         buffer[MISER_STRING_BUFFER_INDEX] = layout;
         if (!(word_load(&p[0]) & HEADER_FLAG(MISER_FLAG_INDIRECT))) {
             words = object_words(p);
+            string_write_begin(s);
             word_fetch_or(&p[0], HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT));
             store(&p[1], b);
             if (words > 2) {
@@ -292,6 +295,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
                                               (words - 3) * WORD_BYTES));
             }
             word_fetch_and(&p[0], ~HEADER_FLAG(MISER_FLAG_ASCII));
+            string_write_end(s);
         } else {
             store(&p[1], b);
         }
@@ -313,7 +317,9 @@ static int fill_ascii(value s, size_t start, size_t end, uint32_t c)
     if (c < 0x80) {
         os_mutex_lock(mutex);
         if ((word_load(obj(s)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII)) {
+            string_write_begin(s);
             memset((unsigned char *)(obj(s) + 1) + start, (int)c, end - start);
+            string_write_end(s);
             stored = 1;
         }
         os_mutex_unlock(mutex);
@@ -563,6 +569,15 @@ int fill_vector(struct thread *th, value *args, value *result)
         return is_character(x) ? string_fill(th, v, start, end, character_code(x))
                                : element_error(th, x, v);
     }
+    if (status == PRIM_OK && start < end && is_type(v, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        value *p = obj(v) + 1;
+
+        for (i = start; i < end; i++) {
+            word_store(&p[i], x);
+        }
+        mark_cards(p + start, end - start);
+        return status;
+    }
     for (i = start; status == PRIM_OK && i < end; i++) {
         status = data_set(th, v, i, x);
     }
@@ -585,8 +600,30 @@ static int replacement_range(struct thread *th, const value *args, size_t *to, s
                        to, &limit);
 }
 
-/* Only matching numeric formats and inline ASCII strings can be moved
- * as raw bytes. Tagged elements need a write barrier. */
+enum { SHORT_COPY = 128 };
+
+/* Move the elements of a simple vector word by word, since other threads can
+ * read them, and then do for them all what a write barrier does. */
+static void move_values(value target, size_t to, value source, size_t start, size_t count)
+{
+    value *t = obj(target) + 1 + to, *s = obj(source) + 1 + start;
+    size_t i;
+
+    if (target == source && to > start) {
+        for (i = count; i-- > 0;) {
+            word_store(&t[i], word_load(&s[i]));
+        }
+    } else {
+        for (i = 0; i < count; i++) {
+            word_store(&t[i], word_load(&s[i]));
+        }
+    }
+    if (count) {
+        mark_cards(t, count);
+    }
+}
+
+/* Only matching formats can be moved without a look at each element. */
 static int move_elements(value target, size_t to, value source, size_t start, size_t count)
 {
     unsigned w = widetag_of(target);
@@ -599,17 +636,47 @@ static int move_elements(value target, size_t to, value source, size_t start, si
         n = element_bytes(w);
     } else if (w == MISER_WIDETAG_STRING) {
         value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
+        unsigned char copy[SHORT_COPY];
+        struct string_view view;
         int ok;
 
+        if (count <= sizeof copy) {
+            void *mutex;
+
+            /* Many threads may copy from one string. */
+            string_snapshot(source, &view);
+            if (!view.ascii) {
+                return 0;
+            }
+            memcpy(copy, view.bytes + start, count);
+            if (!string_unchanged(source, &view)) {
+                return 0;
+            }
+            mutex = string_mutex(target);
+            os_mutex_lock(mutex);
+            ok = (word_load(obj(target)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII);
+            if (ok) {
+                string_write_begin(target);
+                memcpy((unsigned char *)(obj(target) + 1) + to, copy, count);
+                string_write_end(target);
+            }
+            os_mutex_unlock(mutex);
+            return ok;
+        }
         lock_string_pair(target, source);
         ok = (word_load(obj(target)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII) &&
              (word_load(obj(source)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII);
         if (ok) {
+            string_write_begin(target);
             memmove((unsigned char *)(obj(target) + 1) + to,
                     (unsigned char *)(obj(source) + 1) + start, count);
+            string_write_end(target);
         }
         unlock_string_pair(target, source);
         return ok;
+    } else if (w == MISER_WIDETAG_SIMPLE_VECTOR) {
+        move_values(target, to, source, start, count);
+        return 1;
     } else {
         return 0;
     }
@@ -623,6 +690,21 @@ int jit_replace_vector(struct thread *th, const value *args)
 {
     size_t to, start, end;
 
+    if (is_type(args[0], MISER_WIDETAG_SIMPLE_VECTOR) &&
+        is_type(args[2], MISER_WIDETAG_SIMPLE_VECTOR) && is_fixnum(args[1] | args[3] | args[4])) {
+        uint64_t count = (uint64_t)fixnum_value(args[4]) - (uint64_t)fixnum_value(args[3]);
+        uint64_t room = header_length(obj(args[0])[0]), length = header_length(obj(args[2])[0]);
+
+        /* Negative numbers are large ones here. What is wrong is left to
+         * the checks below, which know the error. */
+        to = (size_t)fixnum_value(args[1]);
+        start = (size_t)fixnum_value(args[3]);
+        if (start <= length && count <= length - start && to <= room && count <= room - to) {
+            move_values(args[0], to, args[2], start, (size_t)count);
+            th->acc = args[0];
+            return 1;
+        }
+    }
     if (replacement_range(th, args, &to, &start, &end) != PRIM_OK ||
         !move_elements(args[0], to, args[2], start, end - start)) {
         return 0;

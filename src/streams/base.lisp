@@ -10,7 +10,6 @@
    #:output-designator
    #:input-designator
    #:checked-end
-   #:character-count
    #:utf-8-count)
   (:documentation
    "What all streams share (chapter 21 of the standard). A stream is a structure
@@ -77,14 +76,4 @@ bounding indices of a sequence of LENGTH elements."
 
 (defun utf-8-count (bytes start end)
   "Count UTF-8 characters in the byte range [START, END) of a string or u8-vector."
-  (let ((count 0))
-    (do ((i start (+ i 1)))
-        ((>= i end) count)
-      (unless (= (logand (%byte-ref bytes i) #xC0) #x80)
-        (incf count)))))
-
-(defun character-count (string start end)
-  "Return the number of characters whose UTF-8 encodings are bytes START to END
-of STRING."
-  (cond ((= (%byte-length string) (%header-info string)) (- end start))
-        (t (utf-8-count string start end))))
+  (%primitive 'count-characters bytes start end))

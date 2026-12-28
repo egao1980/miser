@@ -139,6 +139,7 @@ void vm_init(void)
     char *factor = os_getenv("MISER_GC_FACTOR");
     char *verify = os_getenv("MISER_GC_VERIFY");
     char *verbose = os_getenv("MISER_GC_VERBOSE");
+    char *young = os_getenv("MISER_GC_YOUNG");
 
 #ifdef MISER_PROFILE_DISPATCH
     if (!profiling) {
@@ -159,6 +160,8 @@ void vm_init(void)
         jit = os_getenv("MISER_JIT_LOG");
         vm.jit_log = jit && strcmp(jit, "0") != 0;
         free(jit);
+        vm.jit_callee_threshold = JIT_CALLEE_THRESHOLD;
+        vm.jit_min_bytes = JIT_MIN_BYTES;
     }
 #endif
     vm.argv = os_arguments(&vm.argc, 0);
@@ -166,6 +169,7 @@ void vm_init(void)
     heap_init();
     vm.heap.stress = stress != 0;
     vm.heap.verify = verify != 0;
+    vm.heap.young_divisor = young ? (unsigned)strtoul(young, 0, 10) : 2;
     vm.heap.verbose = verbose != 0;
     if (threshold && strtoul(threshold, 0, 10) > 0) {
         vm.heap.threshold = vm.heap.fixed_threshold = (size_t)strtoul(threshold, 0, 10);
@@ -177,6 +181,7 @@ void vm_init(void)
     free(threshold);
     free(verify);
     free(verbose);
+    free(young);
     if (threads_init() != 0) {
         vm_fatal("cannot make the locks for threads");
     }
@@ -398,6 +403,7 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
 
 int thread_init(struct thread *th, size_t stack_bytes)
 {
+    vm.stack_bytes = stack_bytes;
     return thread_setup(th, stack_bytes, THREAD_RUNNING);
 }
 
@@ -796,8 +802,8 @@ int word_handler(struct thread *th, unsigned op)
         return 0;
     }
     if (logical) {
-        ops = specialization(handler, 3);
-        index = op == MISER_OP_LOGAND ? 0 : op == MISER_OP_LOGIOR ? 1 : 2;
+        ops = specialization(handler, 4);
+        index = op == MISER_OP_LOGAND ? 0 : op == MISER_OP_LOGIOR ? 1 : op == MISER_OP_LOGXOR ? 2 : 3;
         return ops && word_load(&ops[index]) == make_fixnum(op);
     }
     path = arithmetic_path(handler, available, &operation, &kinds);
@@ -1202,6 +1208,19 @@ static inline int hot_callee(struct thread *th, const unsigned char *pc, int wor
 
 /* Use local doubles for comparisons. Taking the addresses of run's x and
  * y can make the C compiler spill the operands of ADD, SUB and MUL. */
+/* Set th->acc to the order of a and b, for all such results the address of a
+ * variable of run() would cost it a register. */
+static int compare_rationals(struct thread *th, value a, value b)
+{
+    int order;
+
+    if (!rational_order(a, b, &order)) {
+        return 0;
+    }
+    th->acc = make_fixnum(order);
+    return 1;
+}
+
 #define COMPARE(OP, number)                                               \
     a = fp[pc[0]];                                                        \
     b = acc;                                                              \
@@ -1216,7 +1235,11 @@ static inline int hot_callee(struct thread *th, const unsigned char *pc, int wor
         double lhs, rhs;                                                  \
                                                                           \
         if (!comparison_double(a, &lhs) || !comparison_double(b, &rhs)) { \
-            TRAP2(number, a, b);                                          \
+            if (!compare_rationals(th, a, b)) {                           \
+                TRAP2(number, a, b);                                      \
+            }                                                             \
+            lhs = (double)fixnum_value(th->acc);                          \
+            rhs = 0;                                                      \
         }                                                                 \
         acc = lhs OP rhs ? t : nil;                                       \
     }                                                                     \
@@ -1428,6 +1451,27 @@ unsigned switch_index(value key, value selector, unsigned count)
     return count;
 }
 
+/* Where the structures that include the one with a name keep its layout among
+ * those they inherit from, as last seen: a hint for native code, which checks
+ * the name. */
+static struct {
+    _Atomic value name;
+    _Atomic unsigned place;
+} included[256];
+
+static unsigned included_index(value name)
+{
+    return (unsigned)(name >> 4 ^ name >> 12) & 255;
+}
+
+int structure_place(value name)
+{
+    unsigned i = included_index(name);
+
+    return atomic_load_explicit(&included[i].name, memory_order_relaxed) == name
+           ? (int)atomic_load_explicit(&included[i].place, memory_order_relaxed) : -1;
+}
+
 /* A type test needs no slots, even for an obsolete layout. For an
  * access, both the instance and its current layout must allow it. */
 value *structure_slots(value v, value name, size_t need)
@@ -1454,6 +1498,12 @@ value *structure_slots(value v, value name, size_t need)
         if (i == n) {
             return NULL;
         }
+        if (structure_place(name) < 0) {
+            unsigned at = included_index(name);
+
+            atomic_store_explicit(&included[at].place, (unsigned)i, memory_order_relaxed);
+            atomic_store_explicit(&included[at].name, name, memory_order_relaxed);
+        }
     }
     if (need) {
         value length = word_load(&l[MISER_LAYOUT_LENGTH_SLOT]);
@@ -1478,6 +1528,57 @@ static inline int store_structure_slot(value object, value name, size_t index, v
 }
 
 #ifdef MISER_JIT
+/* EXIT_TO in native code. Return the address to go on at, with the frame of
+ * the landing in th->fp, or 0, before anything has changed, if the
+ * interpreter must do it: to signal an error, to run a cleanup, or because
+ * the landing has no native code. */
+uintptr_t jit_exit(struct thread *th, value point)
+{
+    value *entry, *e, *tp = template_of(atomic_load_explicit(&th->fn, memory_order_relaxed));
+    size_t target;
+    uintptr_t address;
+
+    if (!is_type(point, MISER_WIDETAG_EXIT_POINT) ||
+        obj(point)[MISER_EXIT_POINT_STATE] == vm.nil || th->nread_deadlines ||
+        !jit_enabled(th) || atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+        return 0;
+    }
+    target = (size_t)fixnum_value(obj(point)[MISER_EXIT_POINT_ENTRY]);
+    entry = th->ctl.base + target * ENTRY_WORDS;
+    if (target >= (size_t)(th->csp - th->ctl.base) / ENTRY_WORDS || target < th->exit_floor ||
+        entry[ENTRY_KIND] != make_fixnum(KIND_EXIT_POINT) || entry[ENTRY_DATUM] != point) {
+        return 0;
+    }
+    for (e = entry + ENTRY_WORDS; e < th->csp; e += ENTRY_WORDS) {
+        if (e[ENTRY_KIND] == make_fixnum(KIND_PROTECT)) {
+            return 0;
+        }
+    }
+    address = jit_landing(th, entry[ENTRY_FN], (size_t)fixnum_value(entry[ENTRY_PC]));
+    if (!address) {
+        return 0;
+    }
+    /* The entry stays; the code at the landing removes it. */
+    for (e = entry + ENTRY_WORDS; e < th->csp; e += ENTRY_WORDS) {
+        if (e[ENTRY_KIND] == make_fixnum(KIND_EXIT_POINT)) {
+            store(&obj(e[ENTRY_DATUM])[MISER_EXIT_POINT_STATE], vm.nil);
+        }
+    }
+    th->csp = entry + ENTRY_WORDS;
+    th->sp = th->fp + template_frame_size(tp);
+    th->fp = th->regs.base + fixnum_value(entry[ENTRY_FP]);
+    atomic_store_explicit(&th->fn, entry[ENTRY_FN], memory_order_relaxed);
+    jit_leave_frames(th, th->fp);
+    jit_return_to(th, th->fp);
+    unbind_to(th, th->binds.base + 2 * fixnum_value(entry[ENTRY_BINDINGS]));
+    th->cleanup_depth = (size_t)fixnum_value(entry[ENTRY_DEPTH]);
+    raise_sp(th, th->fp + template_frame_size(template_of(entry[ENTRY_FN])), vm.nil);
+    stack_rearm(&th->regs, th->sp);
+    stack_rearm(&th->binds, th->bsp);
+    stack_rearm(&th->ctl, th->csp);
+    return address;
+}
+
 /* A miss must precede any store. Leave traps, assigning a TLS index and
  * growing a stack or allocation region to the interpreter at this PC. */
 int jit_step(struct thread *th, const unsigned char *pc, value acc)
@@ -1607,7 +1708,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         info = (uint64_t)fixnum_value(acc);
         words = layout_words(pc[1], info);
         if (!words || words >= MISER_LARGE_OBJECT_BYTES / WORD_BYTES ||
-            !alloc_room(th, &th->small, words * WORD_BYTES)) {
+            !object_room(th, words * WORD_BYTES)) {
             return 0;
         }
         v = alloc_object(th, pc[1], info);
@@ -2629,6 +2730,12 @@ static int run(struct thread *th, value fn)
                     goto known_result;
                 }
             }
+            if (is_type(acc, MISER_WIDETAG_RATIO)
+                    ? rational_arithmetic(th, MISER_OP_SUB, make_fixnum(0), acc, &th->acc)
+                    : integer_arithmetic(th, MISER_OP_SUB, make_fixnum(0), acc, &th->acc)) {
+                acc = th->acc;
+                continue;
+            }
             if (unary) {
                 TRAP1(MISER_TRAP_GENERIC_NEGATE, acc);
             }
@@ -2870,6 +2977,13 @@ static int run(struct thread *th, value fn)
         integer_binary:
             if (((a | b) & 3) == 0 && fixnum_arithmetic(op, a, b, &arithmetic_result)) {
                 acc = arithmetic_result;
+                continue;
+            }
+            if (op != MISER_OP_QUOTIENT && op != MISER_OP_REMAINDER && word_handler(th, op) &&
+                integer_arithmetic(th, op, a, b, &th->acc)) {
+                acc = th->acc;
+                th->mv_count = 1;
+                RESUME_NATIVE();
                 continue;
             }
             th->trap_args[0] = make_fixnum(op);
@@ -3263,6 +3377,12 @@ static int run(struct thread *th, value fn)
         stack_rearm(&th->regs, th->sp);
         stack_rearm(&th->binds, th->bsp);
         stack_rearm(&th->ctl, th->csp);
+#ifdef MISER_JIT
+        SAVE();
+        if (jit_land(th)) {
+            goto native_exit;
+        }
+#endif
         continue;
 
     cleanup:
@@ -3421,10 +3541,9 @@ static int run(struct thread *th, value fn)
         /* The native and portable paths use the same checked chain of
          * live definitions. Never skip an entry poll or a debugger frame. */
         if (trapno >= MISER_TRAP_GENERIC_ADD && trapno <= MISER_TRAP_GENERIC_MUL) {
-            value v = float_dispatch(th, (unsigned)trapno, th->trap_args[0], th->trap_args[1]);
-
-            if (v) {
-                acc = v;
+            if (number_dispatch(th, (unsigned)trapno, th->trap_args[0], th->trap_args[1],
+                                &th->acc)) {
+                acc = th->acc;
                 th->mv_count = 1;
                 continue;
             }
@@ -3472,6 +3591,21 @@ struct thread *vm_current_thread(void)
     return current;
 }
 
+void vm_set_current_thread(struct thread *th)
+{
+    current = th;
+}
+
+value vm_trap_handler(unsigned trapno)
+{
+    value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
+
+    if (is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) && trapno < header_info(obj(vector)[0])) {
+        return word_load(&obj(vector)[1 + trapno]);
+    }
+    return vm.nil;
+}
+
 int vm_callback(struct thread *th, value f, unsigned nargs,
                 int (*argument)(struct thread *th, unsigned i, value *x, void *data), void *data,
                 value *result)
@@ -3516,7 +3650,6 @@ int vm_callback(struct thread *th, value f, unsigned nargs,
     th->fp = fp;
     th->pc = pc;
     th->nargs = n;
-    th->mv_count = 1;
     return status;
 }
 

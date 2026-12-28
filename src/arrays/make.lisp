@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/arrays/make
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/arrays/storage)
+  (:import-from #:miser-internal/kernel/widetags #:+widetag-simple-vector+)
   (:documentation
    "Making and changing arrays (CLHS 15): MAKE-ARRAY, VECTOR, ADJUST-ARRAY,
 VECTOR-PUSH, VECTOR-PUSH-EXTEND, and VECTOR-POP."))
@@ -111,10 +112,38 @@ It is filled with INITIAL-ELEMENT or INITIAL-CONTENTS, nested sequences, if
 given; it is expressly adjustable if ADJUSTABLE; it has a fill pointer if
 FILL-POINTER is true, T meaning the total size; and it shares the elements of
 DISPLACED-TO from DISPLACED-INDEX-OFFSET if DISPLACED-TO is given."
-  (%make-array (%dimensions dimensions) (element-type-code element-type)
-               initial-element initial-element-p initial-contents initial-contents-p
-               adjustable fill-pointer displaced-to
-               displaced-index-offset displaced-index-offset-p))
+  (let ((code (cond ((eq element-type t) +widetag-simple-vector+)
+                    (t (element-type-code element-type)))))
+    (cond ((and (%typep dimensions ':fixnum)
+                (<= 0 dimensions)
+                (< dimensions (min array-dimension-limit array-total-size-limit))
+                code
+                (not (or initial-contents-p adjustable fill-pointer displaced-to
+                         displaced-index-offset-p)))
+           ;; Most arrays are such simple vectors.
+           (let ((data (allocate-data code dimensions)))
+             (cond ((not initial-element-p))
+                   ((eql dimensions 0) (check-element code initial-element))
+                   ;; ALLOCATE-DATA leaves NIL in a simple vector.
+                   ((and (null initial-element) (eql code +widetag-simple-vector+)))
+                   (t (%primitive 'fill-vector data initial-element 0 dimensions)))
+             data))
+          (t (%make-array (%dimensions dimensions) code
+                          initial-element initial-element-p initial-contents initial-contents-p
+                          adjustable fill-pointer displaced-to
+                          displaced-index-offset displaced-index-offset-p)))))
+
+(defun %make-simple-vector (dimensions element)
+  "Do what MAKE-ARRAY does with DIMENSIONS and the :INITIAL-ELEMENT ELEMENT."
+  (cond ((and (%typep dimensions ':fixnum)
+              (<= 0 dimensions)
+              (< dimensions (min array-dimension-limit array-total-size-limit)))
+         (let ((data (%allocate-vector ':simple-vector dimensions)))
+           (unless (null element)
+             (%primitive 'fill-vector data element 0 dimensions))
+           data))
+        (t (%make-array (%dimensions dimensions) +widetag-simple-vector+ element t
+                        nil nil nil nil nil 0 nil))))
 
 (defun vector (&rest objects)
   "Return a new simple vector of OBJECTS."

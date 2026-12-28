@@ -195,6 +195,35 @@
     (check (= (gethash #x100005 table) #x100005))
     (check (< (- (get-internal-real-time) start) (* 20 internal-time-units-per-second)))))
 
+(deftest tables-against-lists
+  ;; Every kind of key in every kind of table, as the same operations on a list.
+  (let* ((point (make-hashed-point))
+         (text (make-array 3 :element-type 'character :initial-element #\a :fill-pointer 2))
+         (keys (vector nil t 'a :a 'b "a" (copy-seq "a") "b" "" "é" text (copy-seq text) 0 1 -1 1
+                       most-positive-fixnum most-negative-fixnum (expt 10 30) (expt 10 30) 1/3 2/6
+                       0d0 -0d0 1.5d0 (/ 3d0 2) 1f0 1f0 #c(1 2) (complex 1 2) #\a #\A (code-char 233)
+                       '(1 "a") (list 1 "a") (list 'x) point (copy-hashed-point point) #'car
+                       (find-class 'class) #*101 (copy-seq #*101) (vector 1) (make-hash-table)))
+         (seed 7))
+    (flet ((next (n)
+             (setq seed (mod (+ (* seed 1103515245) 12345) 2147483648))
+             (mod (floor seed 65536) n)))
+      (dolist (test '(eq eql equal equalp))
+        (dolist (options '(() (:weakness :key) (:synchronized t)))
+          (let ((table (apply #'make-hash-table :test test options))
+                (pairs '()))
+            (dotimes (i 2000)
+              (let* ((key (aref keys (next (length keys))))
+                     (pair (assoc key pairs :test test)))
+                (case (next 4)
+                  (0 (check (eq (remhash key table) (and pair t)))
+                   (setq pairs (remove pair pairs)))
+                  (1 (setf (gethash key table) i)
+                   (if pair (setf (cdr pair) i) (push (cons key i) pairs)))
+                  (t (check (equal (multiple-value-list (gethash key table 'none))
+                                   (if pair (list (cdr pair) t) '(none nil))))))))
+            (check (= (hash-table-count table) (length pairs)))))))))
+
 (defun mod-3-equal (a b) (= (mod a 3) (mod b 3)))
 (miser-ext:define-hash-table-test mod-3-equal (lambda (x) (mod x 3)))
 
@@ -272,6 +301,79 @@
     (register-garbage box)
     (miser-ext:gc)
     (check (eq (car box) ':finalized))))
+
+(defun finalize-to (counts i object)
+  "Count in COUNTS how often the finalizer of OBJECT runs, and return OBJECT."
+  (miser-ext:finalize object (lambda () (incf (svref counts i)))))
+
+(defun make-garbage (megabytes)
+  "Allocate enough for collections that nobody asked for, if the heap is large
+enough also some that leave old objects alone."
+  (let ((holder (list nil)))
+    (dotimes (i (* megabytes 1024))
+      (setf (car holder) (make-array 126 :initial-element holder)))))
+
+(defun %forget-young (counts i)
+  (finalize-to counts i (list 'young))
+  nil)
+
+(defun %publish-when-dead (holder state)
+  ;; Only the finalizer knows STATE until it runs.
+  (miser-ext:finalize (list 'publisher) (lambda () (setf (svref holder 5) state)))
+  nil)
+
+(defun %refer-to-itself (counts i)
+  (let ((object (list 'immortal)))
+    (miser-ext:finalize object (lambda () (incf (svref counts i)) (print object)))
+    (miser-ext:make-weak-pointer object)))
+
+(defun %finalize-twice (counts i)
+  (miser-ext:finalize (list 'first)
+                      (lambda () (incf (svref counts i)) (%forget-young counts (1+ i))))
+  nil)
+
+(deftest finalizers-of-young-and-old-objects
+  (let ((ballast (make-array 3000000 :initial-element 0))
+        (counts (make-array 10 :initial-element 0))
+        (holder (make-array 6 :initial-element nil)))
+    (setf (svref holder 0) (finalize-to counts 0 (list 'old 0))
+          (svref holder 1) (finalize-to counts 1 (list 'old 1)))
+    (miser-ext:gc)
+    ;; From now on HOLDER and what it refers to are old. The next object is
+    ;; young, and only an old one refers to it.
+    (setf (svref holder 2) (finalize-to counts 2 (list 'young 2))
+          (svref holder 3) (list (finalize-to counts 3 (list 'young 3))))
+    (%forget-young counts 4)
+    (make-garbage 24)
+    (check (equalp counts #(0 0 0 0 1 0 0 0 0 0)))
+    (check (equalp holder #((old 0) (old 1) (young 2) ((young 3)) nil nil)))
+    ;; An old object that has died goes with the next collection of all.
+    (setf (svref holder 0) nil (svref holder 2) nil (car (svref holder 3)) nil)
+    (make-garbage 24)
+    (miser-ext:gc)
+    (check (equalp counts #(1 0 1 1 1 0 0 0 0 0)))
+    (check (equal (svref holder 1) '(old 1)))
+    ;; What a finalizer stores in an old object lives on.
+    (%publish-when-dead holder (list 'state (list 1 2 3)))
+    (make-garbage 24)
+    (miser-ext:gc)
+    (make-garbage 24)
+    (check (equal (svref holder 5) '(state (1 2 3))))
+    ;; A function that refers to its object keeps it alive.
+    (let ((pointer (%refer-to-itself counts 5)))
+      (make-garbage 24)
+      (miser-ext:gc)
+      (check (equal (miser-ext:weak-pointer-value pointer) '(immortal)))
+      (check (eql (svref counts 5) 0))
+      (miser-ext:cancel-finalization (miser-ext:weak-pointer-value pointer)))
+    ;; A finalizer can register another one.
+    (%finalize-twice counts 6)
+    (make-garbage 24)
+    (miser-ext:gc)
+    (miser-ext:gc)
+    (check (equalp counts #(1 0 1 1 1 0 1 1 0 0)))
+    (check (equal (svref holder 1) '(old 1)))
+    (check (eql (length ballast) 3000000))))
 
 (deftest bytes-consed
   ;; The count grows with allocation and does not fall when garbage is collected.

@@ -79,6 +79,38 @@
     (check (= sum (- (truncate (* 2048 2047) 2))))
     (check (< (- (ext:get-bytes-consed) before) 16384))))
 
+(deftest fixnum-division-in-native-code
+  ;; The least fixnum by -1 is no fixnum, and twice a remainder may be none.
+  (let ((rem (compile nil '(lambda (a b) (rem a b))))
+        (values (list 0 1 -1 2 -2 3 -3 7 -7 8 -8 most-positive-fixnum most-negative-fixnum
+                      (1- most-positive-fixnum) (1+ most-negative-fixnum)
+                      (floor most-positive-fixnum 2) (1+ (floor most-positive-fixnum 2)))))
+    (dotimes (i 200)
+      (dolist (a values)
+        (dolist (b values)
+          (cond ((eql b 0)
+                 (when (< i 2)
+                   (check (handler-case (progn (funcall rem a b) nil) (division-by-zero () t)))
+                   (check (handler-case (progn (round a b) nil) (division-by-zero () t)))))
+                (t
+                 (dolist (name '(floor ceiling truncate round))
+                   (multiple-value-bind (q r) (funcall name a b)
+                     (unless (and (eql (+ (* q b) r) a)
+                                  (ecase name
+                                    ((floor) (or (eql r 0) (eq (minusp r) (minusp b))))
+                                    ((ceiling) (or (eql r 0) (not (eq (minusp r) (minusp b)))))
+                                    ((truncate) (or (eql r 0) (eq (minusp r) (minusp a))))
+                                    ((round) (or (< (* 2 (abs r)) (abs b))
+                                                 (and (eql (* 2 (abs r)) (abs b)) (evenp q)))))
+                                  (< (abs r) (abs b)))
+                       (check (equal (list name a b) (list q r))))))
+                 (unless (and (eql (funcall rem a b) (nth-value 1 (truncate a b)))
+                              (eql (mod a b) (nth-value 1 (floor a b))))
+                   (check (equal (list 'rem a b) (funcall rem a b)))))))))
+    (check (equal (list (gcd) (gcd -4) (gcd 12 -18) (gcd 12 18 -27 0)) '(0 4 6 3)))
+    (check (handler-case (progn (gcd 1.5) nil) (type-error () t)))
+    (check (handler-case (progn (gcd 1 2 'a) nil) (type-error () t)))))
+
 (deftest large-integer-products
   ;; Exercise the transform on all-ones digits and on a negative operand
   ;; whose low word is zero, without a second multiplication as the oracle.
@@ -113,6 +145,39 @@
   (check (= (signum -3d0) -1d0))
   (check (oddp (+ (ash 1 90) 1)))
   (check (evenp (ash 1 90))))
+
+(deftest rationals-near-the-fixnums
+  ;; The VM does arithmetic on rationals with fixnum parts. Compare it with the
+  ;; definitions in integers.
+  (let* ((integers (list 1 -1 2 -3 7 30 (1- (ash 1 30)) (- (ash 1 31))
+                         most-positive-fixnum (1- most-positive-fixnum)
+                         most-negative-fixnum (1+ most-negative-fixnum)
+                         (1+ most-positive-fixnum) (ash 1 70)))
+         (rationals (list* 0 (mapcan (lambda (n) (mapcar (lambda (d) (/ n d)) integers)) integers)))
+         (wrong '()))
+    (flet ((is-ratio (x n d)
+             (and (= (* (numerator x) d) (* n (denominator x)))
+                  (plusp (denominator x))
+                  (= (gcd (numerator x) (denominator x)) 1)
+                  (eq (integerp x) (= (denominator x) 1)))))
+      (dolist (a rationals)
+        (dolist (b rationals)
+          (let* ((an (numerator a)) (ad (denominator a))
+                 (bn (numerator b)) (bd (denominator b))
+                 (left (* an bd)) (right (* bn ad)))
+            (unless (and (is-ratio (+ a b) (+ left right) (* ad bd))
+                         (is-ratio (- a b) (- left right) (* ad bd))
+                         (is-ratio (* a b) (* an bn) (* ad bd))
+                         (or (eql b 0) (is-ratio (/ a b) left right))
+                         (is-ratio (- a) (- an) ad)
+                         (eq (< a b) (< left right))
+                         (eq (> a b) (> left right))
+                         (eq (<= a b) (<= left right))
+                         (eq (>= a b) (>= left right))
+                         (eq (= a b) (= left right)))
+              (push (list a b) wrong))))))
+    (check (equal wrong '()))
+    (check (handler-case (progn (/ 1/2 0) nil) (division-by-zero () t)))))
 
 (deftest comparison-functions
   (dolist (predicate '(= /= < > <= >=))
@@ -804,6 +869,31 @@ of a value the type and operands of the condition that it signals."
   (check (= (dpb -1 (byte 0 (ash 1 70)) 17) 17))
   (check (ldb-test (byte (ash 1 70) 100) -1)))
 
+(deftest shift-counts-and-field-sizes-of-any-size
+  ;; Often enough for native code, which has a way of its own for short results.
+  (let ((shift (compile nil '(lambda (x n) (ash x n))))
+        (field (compile nil '(lambda (x size position)
+                              (miser-internal/kernel/primitives:%primitive 'integer-field
+                                                                           x size position))))
+        (integers (list 0 1 -1 5 -5 most-positive-fixnum most-negative-fixnum
+                        (expt 2 64) (- (expt 2 64)) (1- (expt 3 100)) (- (expt 3 100)))))
+    (dotimes (i 300)
+      (dolist (x integers)
+        (dolist (n '(0 1 2 63 64 65 200 2047 2048 2049 5000))
+          (check (= (funcall shift x n) (* x (expt 2 n))))
+          (check (= (funcall shift x (- n)) (floor x (expt 2 n)))))
+        (dolist (n (list most-negative-fixnum (1+ most-negative-fixnum) (- (expt 2 64)) (- (expt 10 40))))
+          (check (eql (funcall shift x n) (if (minusp x) -1 0))))
+        (dolist (size '(0 1 63 64 65 2047 2048 2049))
+          (check (= (funcall field x size 3) (mod (floor x 8) (expt 2 size)))))
+        (dolist (size (list -1 -64 -65 -2048 most-negative-fixnum))
+          (check (handler-case (progn (funcall field x size 0) nil) (type-error () t)))))
+      (check (eql (funcall shift 0 most-positive-fixnum) 0))
+      (check (eql (funcall shift 0 (expt 10 40)) 0)))
+    (dolist (x '(1 -1))
+      (dolist (n (list most-positive-fixnum (expt 10 40)))
+        (check (handler-case (progn (funcall shift x n) nil) (serious-condition () t)))))))
+
 (deftest byte-field-evaluation
   (let ((calls '()))
     (check (= 255 (ldb (byte 8 (progn (push 'position calls) 3))
@@ -1011,4 +1101,82 @@ of a value the type and operands of the condition that it signals."
     (dotimes (i 100)
       (setq x (* x 1/2)))
     (check (= x (/ (1+ (expt 3 40000)) (* (expt 7 20000) (expt 2 100)))))
+    (check (< (- (get-internal-real-time) start) (* 5 internal-time-units-per-second)))))
+
+(deftest integers-around-word-boundaries
+  ;; Results of each length, with the carries, signs, and shifts at the edges;
+  ;; often enough for native code, and for the regions to run out of room.
+  (let ((numbers '()))
+    (dolist (bits '(61 62 63 64 65 127 128 129 1023 1024 1025 2048 6400))
+      (dolist (offset '(-1 0 1))
+        (push (+ (expt 2 bits) offset) numbers)
+        (push (- (+ (expt 2 bits) offset)) numbers)))
+    (dotimes (round 5)
+      (dolist (a numbers)
+        (dolist (b numbers)
+          (let ((sum (+ a b)) (product (* a b)))
+            (unless (and (= (- sum b) a) (= (- sum a) b)
+                         (= (+ (logand a b) (logior a b)) sum)
+                         (= (logxor a b) (- (logior a b) (logand a b)))
+                         (= (* 2 product) (- (* sum sum) (* a a) (* b b)))
+                         (= (truncate product b) a)
+                         (eq (< a b) (minusp (- a b)))
+                         (= (ash (ash a 67) -67) a)
+                         (= (ash a -3) (floor a 8)))
+              (check (null (list a b))))))))
+    (check t)))
+
+(deftest long-products-and-quotients
+  ;; Lengths on both sides of each change of algorithm.
+  (dolist (n '(31 32 33 47 48 49 65 97 129 513))
+    (dolist (m '(1 2 31 33 64 100 700))
+      (let* ((a (1- (ash 1 (* 64 n)))) (b (- (floor (ash 1 (* 64 m)) 7))) (product (* a b)))
+        (check (= product (- (ash b (* 64 n)) b)))
+        (check (= (* a a) (1+ (- (ash 1 (* 128 n)) (ash 1 (1+ (* 64 n)))))))
+        (check (equal (multiple-value-list (truncate (+ product (1+ b)) b)) (list a (1+ b))))
+        (check (= (gcd product (* 3 a)) (* a (gcd b 3))))))))
+
+(deftest rounding-ratios
+  (check (equal (multiple-value-list (floor -7/2)) '(-4 1/2)))
+  (check (equal (multiple-value-list (round 5/2)) '(2 1/2)))
+  (check (equal (multiple-value-list (round -7/2)) '(-4 1/2)))
+  (check (equal (multiple-value-list (ceiling 7/3 -2/5)) '(-5 1/3)))
+  (check (equal (multiple-value-list (truncate 7/3 2)) '(1 1/3)))
+  (check (equal (multiple-value-list (floor 4 2/3)) '(6 0)))
+  (check (equal (multiple-value-list (mod -7/3 1/2)) '(1/6))))
+
+(deftest long-decimal-conversions
+  (dolist (count '(18 19 20 1023 1024 1025 1155 1156 1157 2049 5000))
+    (let ((n (floor (expt 10 count) 7)))
+      (dolist (base '(2 3 10 16 36))
+        (let ((text (write-to-string n :base base :radix nil)))
+          (check (= (parse-integer text :radix base) n))
+          (check (= (let ((*read-base* base)) (parse-integer (concatenate 'string "-" text) :radix base)) (- n)))))
+      ;; Zeros inside and at the end keep their places.
+      (check (equal (write-to-string (* n (expt 10 count)) :base 10 :radix nil)
+                    (concatenate 'string (write-to-string n :base 10 :radix nil)
+                                 (make-string count :initial-element #\0))))))
+  (check (equal (multiple-value-list (parse-integer "  +12x" :junk-allowed t)) '(12 5)))
+  (check (equal (multiple-value-list (parse-integer "é77" :start 1)) '(77 3)))
+  (check (null (parse-integer "-" :junk-allowed t))))
+
+(deftest floats-and-exact-values
+  (check (equal (list (rational 0.1d0) (rational -1.5f0) (rational 1d22) (rational least-positive-double-float))
+                (list 3602879701896397/36028797018963968 -3/2 (expt 10 22) (/ (expt 2 1074)))))
+  ;; Halfway between two floats, and a little more.
+  (check (= (float (+ 1 (expt 2 -53)) 1d0) 1d0))
+  (check (> (float (+ 1 (expt 2 -53) (expt 2 -200)) 1d0) 1d0))
+  (check (= (float (/ (1- (expt 2 200)) (expt 2 200)) 1f0) 1f0))
+  (check (eql (read-from-string "9007199254740993.0d0") 9007199254740992d0))
+  (check (eql (read-from-string "9007199254740993.00000000000000000001d0") 9007199254740994d0))
+  (check (eql (read-from-string "4.9406564584124654d-324") least-positive-double-float))
+  (check (handler-case (progn (read-from-string "1.0d309") nil) (error () t)))
+  (check (equal (format nil "~,2F ~,0F ~,3F ~,25F" 0.125d0 2.5d0 -0.0005d0 0.1d0)
+                "0.12 2. -0.001 0.1000000000000000055511151")))
+
+(deftest hashes-of-long-integers
+  (let ((table (make-hash-table)) (start (get-internal-real-time)))
+    (dotimes (i 200)
+      (setf (gethash (ash (1+ i) 64000) table) i))
+    (check (loop for i below 200 always (eql (gethash (ash (1+ i) 64000) table) i)))
     (check (< (- (get-internal-real-time) start) (* 5 internal-time-units-per-second)))))

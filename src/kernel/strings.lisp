@@ -6,19 +6,23 @@
    #:builder-add-string
    #:builder-add-bytes
    #:builder-string
+   #:builder-clear
    #:builder-length
    #:builder-bytes
    #:builder-add-integer
    #:string-from-list
-   #:char-offset
-   #:decode-char
+   #:string-octets
    #:ensure-simple-string
    #:non-simple-string-p
-   #:simple-string=)
+   #:simple-string=
+   #:digits-end
+   #:digits-value)
   (:documentation
    "Strings (chapter 16 of the standard) other than the sequence and array
-functions. A string holds UTF-8; these functions work on its bytes where they
-can, since UTF-8 preserves the order of code points.
+functions. A string holds UTF-8. Another thread can store a character with a
+longer or shorter encoding in it at any time, which moves the bytes after it, so
+these functions refer to characters by their indices, which never change, and
+leave the bytes to the VM's primitives.
 
 A builder accumulates the UTF-8 encoding of characters in a byte vector, and
 BUILDER-STRING makes a string of them; strings are built this way rather than
@@ -27,29 +31,6 @@ character by character."))
 (in-package #:miser-internal/kernel/strings)
 
 ;;;; UTF-8
-
-(defun char-offset (string index)
-  "Return the byte offset of character INDEX of the simple STRING."
-  (cond ((= (%byte-length string) (%header-info string)) index)
-        (t (%primitive 'char-offset string index))))
-
-(defun %sequence-length (byte)
-  "Return the length of the UTF-8 sequence that starts with BYTE."
-  (cond ((< byte #x80) 1)
-        ((< byte #xE0) 2)
-        ((< byte #xF0) 3)
-        (t 4)))
-
-(defun decode-char (string offset)
-  "Return the character whose encoding starts at byte OFFSET of STRING, and the
-offset after it."
-  (let ((byte (%byte-ref string offset)))
-    (cond ((< byte #x80) (values (code-char byte) (+ offset 1)))
-          (t (let* ((length (%sequence-length byte))
-                    (code (logand byte (ash #x7F (- length)))))
-               (dotimes (i (- length 1))
-                 (setq code (logior (ash code 6) (logand (%byte-ref string (+ offset i 1)) #x3F))))
-               (values (code-char code) (+ offset length)))))))
 
 ;;;; Builders
 
@@ -96,8 +77,13 @@ be a whole number of UTF-8 encodings."
 
 (defun builder-add-char (builder character)
   "Add the encoding of CHARACTER to BUILDER, and return CHARACTER."
-  (let ((code (char-code character)))
-    (cond ((< code #x80) (%builder-byte builder code))
+  (let ((code (char-code character))
+        (bytes (car builder))
+        (fill (cdr builder)))
+    (cond ((and (< code #x80) (< fill (%header-info bytes)))
+           (%byte-set bytes fill code)
+           (rplacd builder (+ fill 1)))
+          ((< code #x80) (%builder-byte builder code))
           ((< code #x800)
            (%builder-byte builder (logior #xC0 (ash code -6)))
            (%builder-byte builder (logior #x80 (logand code #x3F))))
@@ -112,14 +98,35 @@ be a whole number of UTF-8 encodings."
     character))
 
 (defun builder-add-string (builder string &optional (start 0) end)
-  "Add characters START to END of the simple STRING to BUILDER."
-  (builder-add-bytes builder string (char-offset string start)
-                     (cond (end (char-offset string end)) (t (%byte-length string))))
-  string)
+  "Add characters START to END of the simple STRING to BUILDER, and return STRING."
+  (loop
+    (let ((fill (%primitive 'encode-string (car builder) (cdr builder) string start end)))
+      (when (>= fill 0)
+        (rplacd builder fill)
+        (return string))
+      (%builder-room builder (- fill)))))
+
+(defun string-octets (string start end)
+  "Return a new u8-vector of the UTF-8 encoding of characters START to END of the
+simple STRING."
+  (let* ((octets (%allocate-vector ':u8-vector (- end start)))
+         (fill (%primitive 'encode-string octets 0 string start end)))
+    ;; Another thread can change the size of the encoding before each try.
+    (loop until (>= fill 0)
+          do (setq octets (%allocate-vector ':u8-vector (- fill))
+                   fill (%primitive 'encode-string octets 0 string start end)))
+    (cond ((= fill (%header-info octets)) octets)
+          (t (let ((result (%allocate-vector ':u8-vector fill)))
+               (%primitive 'replace-vector result 0 octets 0 fill)
+               result)))))
 
 (defun builder-string (builder)
   "Return a new string of the characters in BUILDER."
   (%primitive 'string-from-bytes (car builder) 0 (cdr builder)))
+
+(defun builder-clear (builder)
+  "Make BUILDER, whose contents nothing else uses, empty again."
+  (rplacd builder 0))
 
 (defun string-from-list (characters)
   "Return a new string of the list CHARACTERS."
@@ -156,7 +163,7 @@ standard): a vector whose ultimate data is a simple string."
            (setq data (%object-ref data ':array-header ':data))))))
 
 (defun %slice (string start end)
-  (%primitive 'string-from-bytes string (char-offset string start) (char-offset string end)))
+  (%primitive 'substring string start end))
 
 (defun %flatten (array)
   "Return a simple string of the active characters of the non-simple string
@@ -195,123 +202,56 @@ must be a subtype of CHARACTER."
     (error 'type-error :datum size :expected-type `(integer 0 (,array-dimension-limit))))
   (unless (characterp initial-element)
     (error 'type-error :datum initial-element :expected-type 'character))
-  (unless (or (eq element-type 'character) (subtypep element-type 'character))
+  (unless (or (eq element-type 'character) (eq element-type 'base-char)
+              (subtypep element-type 'character))
     (error "A string's element type must be a subtype of CHARACTER, not ~S." element-type))
-  (cond ((< (char-code initial-element) 128)
-         (%primitive 'fill-vector (%allocate-vector ':string size) initial-element 0 size))
-        (t (let ((builder (make-builder)))
-             (dotimes (i size (builder-string builder))
-               (builder-add-char builder initial-element))))))
+  (%primitive 'filled-string size initial-element))
 
 ;;;; Comparison
 
-(defun %bounds (string start end)
-  "Return the byte offsets of characters START and END of STRING."
-  (values (char-offset string start)
-          (cond (end (char-offset string end)) (t (%byte-length string)))))
-
-(defun %char-index (string offset)
-  "Return the index of the character of the simple STRING whose encoding has the
-byte at OFFSET, or the length of STRING if OFFSET is its byte length."
-  (let ((length (%byte-length string)))
-    (cond ((= length (%header-info string)) offset)
-          ((>= offset length) (%header-info string))
-          (t (let ((index -1))
-               (dotimes (i (+ offset 1) index)
-                 (unless (= (logand (%byte-ref string i) #xC0) #x80)
-                   (setq index (+ index 1)))))))))
-
-(defun %compare-bytes (string-1 string-2 i end-1 j end-2)
-  "Compare bytes I to END-1 of the simple STRING-1 with bytes J to END-2 of the
-simple STRING-2, which UTF-8 orders as it does their characters. Return -1, 0,
-or 1, and the offset in STRING-1 of the first byte that differs, or of the end
-of the shorter."
-  (let ((r (%primitive 'compare-bytes string-1 i end-1 string-2 j end-2)))
-    (cond ((= r 0) (values 0 end-1))
-          ((< r 0) (values -1 (+ i (- (- r) 1))))
-          (t (values 1 (+ i (- r 1)))))))
+(declaim (inline %compare))
 
 (defun %compare (string-1 string-2 start-1 end-1 start-2 end-2 fold)
-  "Compare the substrings, ignoring case if FOLD. Return -1, 0, or 1, and the
-index in STRING-1 of the first difference, or of the end of the shorter."
-  (let ((string-1 (ensure-simple-string string-1))
-        (string-2 (ensure-simple-string string-2)))
-    (multiple-value-bind (i end-1) (%bounds string-1 start-1 end-1)
-      (multiple-value-bind (j end-2) (%bounds string-2 start-2 end-2)
-        (cond ((not fold)
-               (multiple-value-bind (order offset)
-                   (%compare-bytes string-1 string-2 i end-1 j end-2)
-                 (values order (%char-index string-1 offset))))
-              (t (let ((index start-1))
-                   (loop
-                     (cond ((>= i end-1) (return (values (cond ((>= j end-2) 0) (t -1)) index)))
-                           ((>= j end-2) (return (values 1 index))))
-                     (multiple-value-bind (a next-i) (decode-char string-1 i)
-                       (multiple-value-bind (b next-j) (decode-char string-2 j)
-                         (let ((a (char-code (char-upcase a)))
-                               (b (char-code (char-upcase b))))
-                           (cond ((< a b) (return (values -1 index)))
-                                 ((> a b) (return (values 1 index)))))
-                         (setq i next-i
-                               j next-j
-                               index (+ index 1))))))))))))
+  "Compare the substrings, ignoring case if FOLD. Return a negative number, 0, or
+a positive number, and the index in STRING-1 of the first difference, or of the
+end of the shorter."
+  (let* ((string-1 (if (simple-string-p string-1) string-1 (ensure-simple-string string-1)))
+         (string-2 (if (simple-string-p string-2) string-2 (ensure-simple-string string-2)))
+         (order (%primitive 'compare-strings string-1 start-1 end-1 string-2 start-2 end-2 fold)))
+    (values order (cond ((= order 0) (or end-1 (%header-info string-1)))
+                        ((< order 0) (- start-1 order 1))
+                        (t (+ start-1 order -1))))))
 
 (declaim (inline simple-string=))
 (defun simple-string= (string-1 string-2)
   "True if the simple strings STRING-1 and STRING-2 have the same characters."
-  (let ((n (%byte-length string-1)))
-    (and (= n (%byte-length string-2))
-         (= (%primitive 'compare-bytes string-1 0 n string-2 0 n) 0))))
+  (%primitive 'same-string-p string-1 string-2))
 
-(defun %equal-bytes-p (string-1 string-2 start-1 end-1 start-2 end-2)
-  (cond ((and (simple-string-p string-1) (simple-string-p string-2)
-              (eql start-1 0) (null end-1) (eql start-2 0) (null end-2))
-         (simple-string= string-1 string-2))
-        (t (let ((string-1 (ensure-simple-string string-1))
-                 (string-2 (ensure-simple-string string-2)))
-             (multiple-value-bind (i end-1) (%bounds string-1 start-1 end-1)
-               (multiple-value-bind (j end-2) (%bounds string-2 start-2 end-2)
-                 (and (= (- end-1 i) (- end-2 j))
-                      (= (%primitive 'compare-bytes string-1 i end-1 string-2 j end-2) 0))))))))
+(defun %same-part-p (string-1 string-2 start-1 end-1 start-2 end-2)
+  (eql 0 (%primitive 'compare-strings (ensure-simple-string string-1) start-1 end-1
+                     (ensure-simple-string string-2) start-2 end-2 nil)))
 
 (defun string= (string-1 string-2 &key (start1 0) end1 (start2 0) end2)
   "True if the substrings are the same."
-  (%equal-bytes-p string-1 string-2 start1 end1 start2 end2))
+  (cond ((and (simple-string-p string-1) (simple-string-p string-2)
+              (eql start1 0) (null end1) (eql start2 0) (null end2))
+         (simple-string= string-1 string-2))
+        (t (%same-part-p string-1 string-2 start1 end1 start2 end2))))
 
 (defun string-equal (string-1 string-2 &key (start1 0) end1 (start2 0) end2)
   "True if the substrings are the same, ignoring case."
   (cond ((and (simple-string-p string-1) (simple-string-p string-2)
               (eql start1 0) (null end1) (eql start2 0) (null end2))
-         (let ((length (%header-info string-1)))
-           (and (= length (%header-info string-2))
-                (dotimes (i length t)
-                  (let ((a (schar string-1 i))
-                        (b (schar string-2 i)))
-                    (unless (or (eql a b) (eql (char-upcase a) (char-upcase b)))
-                      (return nil)))))))
+         (and (= (%header-info string-1) (%header-info string-2))
+              (eql 0 (%primitive 'compare-strings string-1 0 nil string-2 0 nil t))))
         (t (= 0 (%compare string-1 string-2 start1 end1 start2 end2 t)))))
 
 (macrolet ((define-comparison (name predicate fold documentation)
              `(defun ,name (string-1 string-2 &key (start1 0) end1 (start2 0) end2)
                 ,documentation
-                ,(cond
-                   ((not fold)
-                    `(cond ((and (simple-string-p string-1) (simple-string-p string-2)
-                                 (eql start1 0) (null end1) (eql start2 0) (null end2))
-                            (let ((r (%primitive 'compare-bytes
-                                                 string-1 0 (%byte-length string-1)
-                                                 string-2 0 (%byte-length string-2))))
-                              (and (,predicate r 0)
-                                   (cond ((= r 0) (%header-info string-1))
-                                         ((< r 0) (%char-index string-1 (- (- r) 1)))
-                                         (t (%char-index string-1 (- r 1)))))))
-                           (t (multiple-value-bind (order index)
-                                  (%compare string-1 string-2 start1 end1 start2 end2 nil)
-                                (and (,predicate order 0) index)))))
-                   (t
-                    `(multiple-value-bind (order index)
-                         (%compare string-1 string-2 start1 end1 start2 end2 t)
-                       (and (,predicate order 0) index)))))))
+                (multiple-value-bind (order index)
+                    (%compare string-1 string-2 start1 end1 start2 end2 ,fold)
+                  (and (,predicate order 0) index)))))
   (define-comparison string/= /= nil
     "Return the index of the first difference of the substrings, or NIL.")
   (define-comparison string< < nil
@@ -347,21 +287,25 @@ END replaced by the results of FUNCTION on them."
   (let* ((string (ensure-simple-string designator))
          (length (%header-info string))
          (end (%check-bounds string start end))
-         (builder (make-builder (+ (%byte-length string) 1)))
-         (offset 0))
+         (builder (make-builder (+ (%byte-length string) 1))))
     (dotimes (i length (builder-string builder))
-      (multiple-value-bind (character next) (decode-char string offset)
+      (let ((character (schar string i)))
         (builder-add-char builder (cond ((and (<= start i) (< i end)) (funcall function character))
-                                        (t character)))
-        (setq offset next)))))
+                                        (t character)))))))
+
+(defun %change-case (map designator start end)
+  "Return a copy of the string DESIGNATOR designates with the characters from START
+to END changed as MAP says to the primitive MAPPED-STRING."
+  (let ((string (ensure-simple-string designator)))
+    (%primitive 'mapped-string string map start (%check-bounds string start end))))
 
 (defun string-upcase (string &key (start 0) end)
   "Return a copy of STRING with the characters from START to END in uppercase."
-  (%map-string 'char-upcase string start end))
+  (%change-case 1 string start end))
 
 (defun string-downcase (string &key (start 0) end)
   "Return a copy of STRING with the characters from START to END in lowercase."
-  (%map-string 'char-downcase string start end))
+  (%change-case 2 string start end))
 
 (defun string-capitalize (string &key (start 0) end)
   "Return a copy of STRING with each word from START to END capitalized."
@@ -376,12 +320,9 @@ END replaced by the results of FUNCTION on them."
   "Store characters START to END of NEW in the string STRING, and return STRING."
   (unless (stringp string)
     (error 'type-error :datum string :expected-type 'string))
-  (let ((offset (char-offset new start)))
-    (do ((i start (+ i 1)))
-        ((>= i end) string)
-      (multiple-value-bind (character next) (decode-char new offset)
-        (setf (char string i) character)
-        (setq offset next)))))
+  (do ((i start (+ i 1)))
+      ((>= i end) string)
+    (setf (char string i) (schar new i))))
 
 (defun nstring-upcase (string &key (start 0) end)
   "Like STRING-UPCASE, destructively."
@@ -437,6 +378,47 @@ END replaced by the results of FUNCTION on them."
 
 ;;;; Parsing
 
+(defun digits-end (string start end radix)
+  "Return the index of the first character of the simple STRING from START on that
+is not a digit in RADIX, or END."
+  (or (%primitive 'digits-end string start end radix)
+      (do ((index start (+ index 1)))
+          ((or (>= index end) (not (digit-char-p (schar string index) radix))) index))))
+
+(defun %long-digits-value (string start end radix)
+  "The same for a long run of digits, which is split in halves."
+  (let ((powers '()))
+    (labels ((power (count)
+               (cdr (or (assoc count powers)
+                        (car (push (cons count
+                                         (cond ((<= count 1024) (expt radix count))
+                                               (t (let ((root (power (ash count -1)))) (* root root)))))
+                                   powers)))))
+             (value (start end)
+               (cond ((<= (- end start) 1024)
+                      (or (%primitive 'digits-integer string start end radix)
+                          ;; The string has other characters elsewhere.
+                          (let ((value 0))
+                            (do ((index start (+ index 1)))
+                                ((>= index end) value)
+                              (setq value (+ (* value radix)
+                                             (digit-char-p (schar string index) radix)))))))
+                     (t (let ((count 1024))
+                          (loop
+                            (when (>= (* 2 count) (- end start))
+                              (return))
+                            (setq count (* 2 count)))
+                          (+ (* (value start (- end count)) (power count))
+                             (value (- end count) end)))))))
+      (value start end))))
+
+(defun digits-value (string start end radix)
+  "Return the integer that the characters of the simple STRING from START to END,
+all digits in RADIX, denote."
+  (or (and (<= (- end start) 1024)
+           (%primitive 'digits-integer string start end radix))
+      (%long-digits-value string start end radix)))
+
 (defun parse-integer (string &key (start 0) end (radix 10) junk-allowed)
   "Parse an integer in RADIX from STRING between START and END, skipping
 whitespace around it. Return the integer, or NIL if JUNK-ALLOWED and there is
@@ -444,9 +426,8 @@ none, and the index where parsing stopped."
   (let* ((string (ensure-simple-string string))
          (end (or end (%header-info string)))
          (index start)
-         (sign 1)
-         (value 0)
-         (digits nil))
+         (negative nil)
+         (value nil))
     (flet ((whitespace-p (character)
              (member character '(#\Space #\Tab #\Newline #\Return #\Page))))
       (loop
@@ -455,21 +436,30 @@ none, and the index where parsing stopped."
         (setq index (+ index 1)))
       (when (< index end)
         (case (schar string index)
-          ((#\-) (setq sign -1 index (+ index 1)))
+          ((#\-) (setq negative t index (+ index 1)))
           ((#\+) (setq index (+ index 1)))
           (otherwise nil)))
-      (loop
-        (let ((weight (and (< index end) (digit-char-p (schar string index) radix))))
-          (unless weight
-            (return))
-          (setq value (+ (* value radix) weight)
-                digits t
-                index (+ index 1))))
+      (cond ((<= (- end index) 8)
+             ;; So few digits take less time than two calls.
+             (loop
+               (let ((weight (and (< index end)
+                                  (let* ((character (schar string index))
+                                         (weight (- (char-code character) 48)))
+                                    (cond ((and (<= 0 weight 9) (< weight radix)) weight)
+                                          (t (digit-char-p character radix)))))))
+                 (unless weight
+                   (return))
+                 (setq value (+ (* (or value 0) radix) weight)
+                       index (+ index 1)))))
+            (t (let ((stop (digits-end string index end radix)))
+                 (when (< index stop)
+                   (setq value (digits-value string index stop radix) index stop)))))
       (unless junk-allowed
         (loop
           (unless (and (< index end) (whitespace-p (schar string index)))
             (return))
           (setq index (+ index 1))))
-      (cond ((and digits (or junk-allowed (= index end))) (values (* sign value) index))
+      (cond ((and value (or junk-allowed (= index end)))
+             (values (cond (negative (- value)) (t value)) index))
             (junk-allowed (values nil index))
             (t (error 'parse-error))))))

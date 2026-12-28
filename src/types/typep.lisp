@@ -396,6 +396,8 @@ itself if OBJECT is a simple vector and CODE is that of one."
     (cond (code
            (let ((elements (%elements object result-type)))
              (cond ((eql code +widetag-simple-vector+) elements)
+                   ((and (eql code +widetag-string+)
+                         (%primitive 'string-from-elements elements (%header-info elements))))
                    (t (let* ((count (%header-info elements))
                              (vector (cond ((eql code +widetag-string+)
                                             (%allocate-vector ':string count))
