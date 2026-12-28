@@ -281,6 +281,18 @@
 #define MISER_PACKAGE_INTERNAL_SLOT 6
 /* The slot of a package that holds the table of its external symbols. */
 #define MISER_PACKAGE_EXTERNAL_SLOT 7
+/* The slot of a hash table that holds the number of entries of its index. */
+#define MISER_HASH_TABLE_SIZE_SLOT 5
+/* The slot of a hash table that holds its index. */
+#define MISER_HASH_TABLE_INDEX_SLOT 11
+/* The slot of a hash table that holds the relocation counter its index is good for. */
+#define MISER_HASH_TABLE_EPOCH_SLOT 13
+/* The slot of a hash table that is true if its index depends on addresses. */
+#define MISER_HASH_TABLE_ADDRESS_SLOT 14
+/* The slot of a hash table that holds its lock, or NIL. */
+#define MISER_HASH_TABLE_LOCK_SLOT 15
+/* The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL, 3 with EQUAL, or 0 if only Lisp code can. */
+#define MISER_HASH_TABLE_PROBE_SLOT 16
 
 /* Widetags. */
 #define MISER_WIDETAG_SYMBOL 1
@@ -1220,7 +1232,9 @@
 #define MISER_PRIM_FIND_NAMED 201
 /* Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is not a character. */
 #define MISER_PRIM_STRING_FROM_ELEMENTS 202
-#define MISER_PRIM_COUNT 203
+/* Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell. */
+#define MISER_PRIM_PROBE_TABLE 203
+#define MISER_PRIM_COUNT 204
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1424,6 +1438,7 @@
 #define MISER_PRIM_SYMBOL_STATUS_ARGS 0
 #define MISER_PRIM_FIND_NAMED_ARGS 4
 #define MISER_PRIM_STRING_FROM_ELEMENTS_ARGS 2
+#define MISER_PRIM_PROBE_TABLE_ARGS 3
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1629,7 +1644,8 @@
     X(DIVIDE_RATIONALS, "divide-rationals", 2) \
     X(SYMBOL_STATUS, "symbol-status", 0) \
     X(FIND_NAMED, "find-named", 4) \
-    X(STRING_FROM_ELEMENTS, "string-from-elements", 2)
+    X(STRING_FROM_ELEMENTS, "string-from-elements", 2) \
+    X(PROBE_TABLE, "probe-table", 3)
 
 /* Image roots. */
 /* The symbol NIL. */

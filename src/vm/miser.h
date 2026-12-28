@@ -1163,6 +1163,7 @@ int find_in_table(struct thread *th, value *args, value *result);
 int find_symbol(struct thread *th, value *args, value *result);
 int find_named(struct thread *th, value *args, value *result);
 int probe_string(struct thread *th, value *args, value *result);
+int probe_table(struct thread *th, value *args, value *result);
 /* The length of the UTF-8 sequence that starts with byte, and the code of
  * the character it encodes. */
 size_t utf8_length(unsigned byte);

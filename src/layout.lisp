@@ -258,7 +258,17 @@ includes, and itself.")
      "The slot of a CLOS wrapper that holds its dispatch hash fixnum.")
     (package-use-list-slot 2 "The slot of a package that holds the list of the packages it uses.")
     (package-internal-slot 6 "The slot of a package that holds the table of its internal symbols.")
-    (package-external-slot 7 "The slot of a package that holds the table of its external symbols."))
+    (package-external-slot 7 "The slot of a package that holds the table of its external symbols.")
+    (hash-table-size-slot 5 "The slot of a hash table that holds the number of entries of its index.")
+    (hash-table-index-slot 11 "The slot of a hash table that holds its index.")
+    (hash-table-epoch-slot 13
+     "The slot of a hash table that holds the relocation counter its index is good for.")
+    (hash-table-address-slot 14
+     "The slot of a hash table that is true if its index depends on addresses.")
+    (hash-table-lock-slot 15 "The slot of a hash table that holds its lock, or NIL.")
+    (hash-table-probe-slot 16
+     "The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL,
+3 with EQUAL, or 0 if only Lisp code can."))
   "Named integer constants, in order, as (name value docstring).")
 
 ;;;; Widetags and object layouts
@@ -1290,7 +1300,10 @@ to END of the string or u8-vector NAME, or NIL. The search starts at the hash of
 the number of pairs, a power of two, and ends at NIL.")
     (string-from-elements (vector count)
                           "Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is
-not a character."))
+not a character.")
+    (probe-table (table vector key)
+                 "Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative
+fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

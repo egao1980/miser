@@ -700,6 +700,7 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_SYMBOL_STATUS:
     case MISER_PRIM_FIND_NAMED:
     case MISER_PRIM_PROBE_STRING:
+    case MISER_PRIM_PROBE_TABLE:
     case MISER_PRIM_FIXNUM_DIGITS:
     case MISER_PRIM_CONCATENATED_STRING:
     case MISER_PRIM_STRING_FROM_ELEMENTS:
@@ -790,6 +791,7 @@ DIRECT_PRIMITIVE(find_in_table)
 DIRECT_PRIMITIVE(find_symbol)
 DIRECT_PRIMITIVE(find_named)
 DIRECT_PRIMITIVE(probe_string)
+DIRECT_PRIMITIVE(probe_table)
 #undef DIRECT_PRIMITIVE
 
 /* The address of the function for a primitive that needs no more than its
@@ -808,6 +810,7 @@ static sljit_sw direct_primitive(unsigned prim)
     case MISER_PRIM_FIND_SYMBOL: return SLJIT_FUNC_ADDR(native_find_symbol);
     case MISER_PRIM_FIND_NAMED: return SLJIT_FUNC_ADDR(native_find_named);
     case MISER_PRIM_PROBE_STRING: return SLJIT_FUNC_ADDR(native_probe_string);
+    case MISER_PRIM_PROBE_TABLE: return SLJIT_FUNC_ADDR(native_probe_table);
     default: return 0;
     }
 }
