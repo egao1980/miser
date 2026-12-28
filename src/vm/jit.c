@@ -996,27 +996,68 @@ static void emit_no_room(struct sljit_compiler *c)
 }
 #endif
 
+/* A loop without calls keeps floats in registers. Bit i of a set stands for
+ * the slot float_loop.slot[i], whose home is register FLOAT_HOME(i). While
+ * the bit is set in IN, the value is in the register, and the frame can have
+ * an older one. The accumulator's register is FR0. A double in a register
+ * can always be packed without allocating. */
+enum { FLOAT_SCRATCHES = 2 };
+#define MAX_FLOAT_HOMES 12
+#define FLOAT_HOMES (SLJIT_NUMBER_OF_SCRATCH_FLOAT_REGISTERS - FLOAT_SCRATCHES < MAX_FLOAT_HOMES \
+                         ? SLJIT_NUMBER_OF_SCRATCH_FLOAT_REGISTERS - FLOAT_SCRATCHES : MAX_FLOAT_HOMES)
+#define FLOAT_HOME(i) SLJIT_FR(FLOAT_SCRATCHES + (i))
+_Static_assert(MAX_FLOAT_HOMES + FLOAT_SCRATCHES <= JIT_FLOATS, "every float has room in a thread");
+
+enum float_kind { NO_FLOAT, DOUBLE, SINGLE };
+
+struct float_state {
+    uint16_t in;
+    unsigned char acc;          /* the kind of the float in FR0 */
+    unsigned char boxed;        /* ACC has it too */
+    unsigned char seen, entered;        /* reached, and by a branch */
+};
+
+struct float_loop {
+    unsigned head, end, n;
+    unsigned slot[MAX_FLOAT_HOMES];
+    unsigned char kind[MAX_FLOAT_HOMES];
+    uint16_t written;           /* homes that differ from the frame */
+    struct sljit_label *spill;
+    struct float_loop *next;
+    /* For each offset from HEAD, the slots that can be read before they are
+     * written. In the high half, only by the loop. */
+    uint32_t live[];
+};
+
+#define ACC_LIVE ((uint32_t)1 << 15)
+
 struct point {
     unsigned length;            /* zero between instruction boundaries */
     unsigned destination;       /* bytecode offset for a switch entry */
     struct sljit_label *label;  /* non-NULL once emitted */
+    struct float_state floats;  /* before the instruction, in a float loop */
 };
 
 struct patch {
     struct sljit_jump *jump;
     unsigned target;
+    int tagged;                 /* an exit at which no float is in a register */
     struct patch *next;
+};
+
+/* A branch that moves floats on the way. */
+struct float_edge {
+    struct sljit_jump *jump;
+    unsigned target;
+    struct float_loop *from;
+    struct float_state state;
+    struct float_edge *next;
 };
 
 struct jump_table {
     struct sljit_read_only_buffer data;
     unsigned first, stride;
     struct jump_table *next;
-};
-
-struct float_carry {
-    unsigned slot, store, load;
-    int single;
 };
 
 struct builder {
@@ -1029,7 +1070,8 @@ struct builder {
     size_t sampled;
     struct point *points;
     struct patch *branches, *exits;
-    struct float_carry *carry;
+    struct float_loop *loops, *loop;    /* all, and the one at pc */
+    struct float_edge *edges;
     const value *constants;
     size_t nconstants;
     size_t offset;              /* of start in the template's code */
@@ -1063,13 +1105,55 @@ static void patch(struct builder *b, struct sljit_jump *jump, unsigned target, i
     if (!p) {
         return; /* SLJIT records the allocation failure. */
     }
-    *p = (struct patch){jump, target, *list};
+    *p = (struct patch){jump, target, 0, *list};
     *list = p;
 }
 
 static void guard(struct builder *b, struct sljit_jump *failure)
 {
     patch(b, failure, b->pc, 0);
+}
+
+/* Leave for the interpreter at target with every value in the frame. */
+static void tagged_exit(struct builder *b, struct sljit_jump *jump, unsigned target)
+{
+    patch(b, jump, target, 0);
+    if (b->exits) {
+        b->exits->tagged = 1;
+    }
+}
+
+static struct float_loop *float_loop_at(const struct builder *b, unsigned pc)
+{
+    struct float_loop *l = b->loops;
+
+    while (l && (pc < l->head || pc >= l->end)) {
+        l = l->next;
+    }
+    return l;
+}
+
+/* C code does not preserve the registers with floats. */
+static void keep_floats(struct builder *b, int restore)
+{
+    unsigned i, in;
+
+    if (!b->loop) {
+        return;
+    }
+    in = b->points[b->pc].floats.in;
+    for (i = 0; i < b->loop->n + 1; i++) {
+        int reg = i ? FLOAT_HOME(i - 1) : SLJIT_FR0;
+
+        if (i ? !(in >> (i - 1) & 1) : !b->points[b->pc].floats.acc) {
+            continue;
+        }
+        if (restore) {
+            sljit_emit_fop1(b->c, SLJIT_MOV_F64, reg, 0, FIELD(jit_floats[i]));
+        } else {
+            sljit_emit_fop1(b->c, SLJIT_MOV_F64, FIELD(jit_floats[i]), reg, 0);
+        }
+    }
 }
 
 static void jump_to(struct sljit_compiler *c, struct sljit_label *label)
@@ -2330,12 +2414,12 @@ static void pack_double(struct sljit_compiler *c, struct sljit_jump *zero)
     sljit_set_label(done, sljit_emit_label(c));
 }
 
-static void double_result(struct builder *b, int pack)
+static void double_result(struct builder *b, int freg, int pack)
 {
     struct sljit_compiler *c = b->c;
     struct sljit_jump *zero;
 
-    sljit_emit_fcopy(c, SLJIT_COPY_FROM_F64, SLJIT_FR0, TMP);
+    sljit_emit_fcopy(c, SLJIT_COPY_FROM_F64, freg, TMP);
     sljit_emit_op2(c, SLJIT_AND | SLJIT_SET_Z, HEADER, 0, TMP, 0, SLJIT_IMM, INT64_MAX);
     zero = sljit_emit_jump(c, SLJIT_ZERO);
     /* Only magnitudes strictly between 0x3000... and 0x5000... fit.
@@ -2356,11 +2440,11 @@ static void pack_single(struct sljit_compiler *c)
     sljit_emit_op2(c, SLJIT_OR, ACC, 0, TMP, 0, SLJIT_IMM, MISER_SINGLE_FLOAT_SUBTAG);
 }
 
-static void single_result(struct builder *b, int pack)
+static void single_result(struct builder *b, int freg, int pack)
 {
     struct sljit_compiler *c = b->c;
 
-    sljit_emit_fcopy(c, SLJIT_COPY32_FROM_F32, SLJIT_FR0, TMP);
+    sljit_emit_fcopy(c, SLJIT_COPY32_FROM_F32, freg, TMP);
     sljit_emit_op2(c, SLJIT_AND32, HEADER, 0, TMP, 0, SLJIT_IMM, 0x7f800000);
     guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, HEADER, 0, SLJIT_IMM, 0x7f800000));
     if (pack) {
@@ -2385,7 +2469,7 @@ static void float_arithmetic(struct builder *b, int op, struct sljit_jump *overf
     unpack_double(c, A, SLJIT_FR0);
     unpack_double(c, B, SLJIT_FR1);
     sljit_emit_fop2(c, op, SLJIT_FR0, 0, SLJIT_FR0, 0, SLJIT_FR1, 0);
-    double_result(b, 1);
+    double_result(b, SLJIT_FR0, 1);
     done = sljit_emit_jump(c, SLJIT_JUMP);
 
     sljit_set_label(other, sljit_emit_label(c));
@@ -2398,7 +2482,7 @@ static void float_arithmetic(struct builder *b, int op, struct sljit_jump *overf
     sljit_emit_fcopy(c, SLJIT_COPY32_TO_F32, SLJIT_FR0, A);
     sljit_emit_fcopy(c, SLJIT_COPY32_TO_F32, SLJIT_FR1, B);
     sljit_emit_fop2(c, op | SLJIT_32, SLJIT_FR0, 0, SLJIT_FR0, 0, SLJIT_FR1, 0);
-    single_result(b, 1);
+    single_result(b, SLJIT_FR0, 1);
     single_done = sljit_emit_jump(c, SLJIT_JUMP);
 
     /* Any other pair, even if the shortcut can take it, depends on the
@@ -2407,7 +2491,12 @@ static void float_arithmetic(struct builder *b, int op, struct sljit_jump *overf
     sljit_set_label(generic, sljit_emit_label(c));
     sljit_set_label(mixed, sljit_emit_label(c));
     sljit_set_label(overflow, sljit_emit_label(c));
-    emit_call(b, 0);
+    if (b->loop) {
+        /* The handler is a call. */
+        guard(b, sljit_emit_jump(c, SLJIT_JUMP));
+    } else {
+        emit_call(b, 0);
+    }
     sljit_set_label(done, sljit_emit_label(c));
     sljit_set_label(single_done, sljit_emit_label(c));
 }
@@ -2441,7 +2530,7 @@ static void shift_fixnum(struct builder *b, unsigned slot)
     sljit_emit_select(c, SLJIT_GREATER, B, SLJIT_IMM, 63, B);
     sljit_emit_op2(c, SLJIT_ASHR, A, 0, A, 0, B, 0);
     sljit_emit_op2(c, SLJIT_AND, ACC, 0, A, 0, SLJIT_IMM, ~MISER_FIXNUM_TAG_MASK);
-    if (b->carry) {
+    if (b->loop) {
         for (i = 0; i < 3; i++) {
             guard(b, miss[i]);
         }
@@ -2508,9 +2597,8 @@ static void binary(struct builder *b, unsigned op, unsigned slot)
         compare(c, SLJIT_EQUAL);
         break;
     }
-    /* A comparison in a promoted loop must exit rather than call a
-     * helper that could clobber the loop-carried floating register. */
-    if (b->carry || (op >= MISER_OP_ADD_FX && op <= MISER_OP_LD_ADD_FX)) {
+    if ((op >= MISER_OP_ADD_FX && op <= MISER_OP_LD_ADD_FX) ||
+        (b->loop && (op == MISER_OP_LOGAND || op == MISER_OP_LOGIOR || op == MISER_OP_LOGXOR))) {
         guard(b, other);
         if (overflow) {
             guard(b, overflow);
@@ -2525,7 +2613,9 @@ static void binary(struct builder *b, unsigned op, unsigned slot)
         emit_integer(b, op, slot);
     } else {
         sljit_emit_op1(c, SLJIT_MOV32, TMP, 0, SLJIT_IMM, op);
+        keep_floats(b, 0);
         CALL(c, SLJIT_ARGS3(W, W, W, 32), number_compare);
+        keep_floats(b, 1);
         guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
     }
@@ -2722,12 +2812,8 @@ static void float_input(struct builder *b, int word, int freg, int single)
 
 static void float_slot(struct builder *b, unsigned slot, int freg, int single)
 {
-    if (b->carry && slot == b->carry->slot) {
-        sljit_emit_fop1(b->c, single ? SLJIT_MOV_F32 : SLJIT_MOV_F64, freg, 0, SLJIT_FR2, 0);
-    } else {
-        sljit_emit_op1(b->c, SLJIT_MOV, A, 0, SLOT(slot));
-        float_input(b, A, freg, single);
-    }
+    sljit_emit_op1(b->c, SLJIT_MOV, A, 0, SLOT(slot));
+    float_input(b, A, freg, single);
 }
 
 static void float_binary(struct sljit_compiler *c, unsigned op, int single, int right)
@@ -2778,9 +2864,9 @@ static unsigned float_tail(struct builder *b, unsigned next, int single, int las
         }
         if (!single) {
             /* A boxed operand would call the live arithmetic handler. */
-            double_result(b, 0);
+            double_result(b, SLJIT_FR0, 0);
         } else if (last >= 0) {
-            single_result(b, 0);
+            single_result(b, SLJIT_FR0, 0);
         }
         if (reg != last) {
             float_slot(b, (unsigned)reg, SLJIT_FR1, single);
@@ -2789,23 +2875,12 @@ static unsigned float_tail(struct builder *b, unsigned next, int single, int las
         float_binary(c, op, single, register_on_right(op));
         next += b->points[next].length;
     }
-    if (b->carry && next == b->carry->store) {
-        /* Commit the STLD only after every guard, including the last
-         * result's representation check. Until then FR2 holds the old sum. */
-        if (single) {
-            single_result(b, 0);
-        } else {
-            double_result(b, 0);
-        }
-        sljit_emit_fop1(c, single ? SLJIT_MOV_F32 : SLJIT_MOV_F64, SLJIT_FR2, 0, SLJIT_FR0, 0);
-        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLOT(b->carry->load));
-        next += b->points[next].length;
-    } else if (float_store(b, next)) {
+    if (float_store(b, next)) {
         int tag = single ? MISER_WIDETAG_SINGLE_FLOAT_VECTOR : MISER_WIDETAG_DOUBLE_FLOAT_VECTOR;
         int move = single ? SLJIT_MOV_F32 : SLJIT_MOV_F64;
 
         if (single && last >= 0) {
-            single_result(b, 0);
+            single_result(b, SLJIT_FR0, 0);
         }
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(b->start[next + 1]));
         sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(b->start[next + 2]));
@@ -2816,9 +2891,9 @@ static unsigned float_tail(struct builder *b, unsigned next, int single, int las
         sljit_emit_fop1(c, move, SLJIT_MEM2(A, B), single ? 2 : 3, SLJIT_FR0, 0);
         next += b->points[next].length;
     } else if (single) {
-        single_result(b, 1);
+        single_result(b, SLJIT_FR0, 1);
     } else {
-        double_result(b, 1);
+        double_result(b, SLJIT_FR0, 1);
     }
     return next;
 }
@@ -2937,9 +3012,13 @@ static void vector_read(struct builder *b, unsigned reg, int simple_only)
         struct sljit_jump *done = sljit_emit_jump(c, SLJIT_JUMP);
 
         sljit_set_label(other, sljit_emit_label(c));
-        float_vector_paths(b);
+        if (!b->loop) {
+            float_vector_paths(b);
+        }
+        keep_floats(b, 0);
         sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, TH, 0);
         CALL(c, SLJIT_ARGS3(32, W, W, P), jit_vector_ref);
+        keep_floats(b, 1);
         guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
         sljit_set_label(done, sljit_emit_label(c));
@@ -4102,11 +4181,13 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         emit_slot_store(c, A);
         break;
     case MISER_OP_SET_AREF1:
+        keep_floats(b, 0);
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
         sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(p[1]));
         sljit_emit_op1(c, SLJIT_MOV, TMP, 0, ACC, 0);
         sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, TH, 0);
         CALL(c, SLJIT_ARGS4(32, W, W, W, P), jit_vector_set);
+        keep_floats(b, 1);
         guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
         break;
     case MISER_OP_VALUES:
@@ -4172,113 +4253,1064 @@ static int32_t branch_delta(const unsigned char *end, int wide)
     return delta;
 }
 
-/* Keep one slot in FR2 across a call-free loop. Its only write must be
- * a float result consumed by STLD; every read must have that precision.
- * No other edge may enter between the producer and the store. */
-static int loop_carry(struct builder *b, struct float_carry *carry)
+static void resume_at(struct builder *b, unsigned offset, struct sljit_label *exit)
 {
-    const unsigned char *code = b->start;
-    unsigned pc, slot;
-    int read = 0;
-
-    for (pc = 0; pc < b->bytes; pc += b->points[pc].length) {
-        unsigned op = code[pc], next = pc + b->points[pc].length;
-        int single = op >= MISER_OP_ADD_F32;
-
-        if (!float_step(op, single) && op != MISER_OP_LD_ADD_F32 && op != MISER_OP_LD_ADD_F64) {
-            continue;
-        }
-        if (next < b->bytes && code[next] == MISER_OP_CHECK_CLASS &&
-            code[next + 1] == (single ? MISER_CLASS_SINGLE_FLOAT : MISER_CLASS_DOUBLE_FLOAT)) {
-            next += b->points[next].length;
-        }
-        if (next >= b->bytes || (code[next] != MISER_OP_STLD4 && code[next] != MISER_OP_STLD)) {
-            continue;
-        }
-        carry->slot = code[next] == MISER_OP_STLD4 ? code[next + 1] & 15 : code[next + 1];
-        carry->load = code[next] == MISER_OP_STLD4 ? code[next + 1] >> 4 : code[next + 2];
-        carry->single = single;
-        carry->store = next;
-        break;
-    }
-    if (pc == b->bytes || carry->slot == carry->load ||
-        carry->slot >= b->frame || carry->load >= b->frame) {
-        return 0;
-    }
-    slot = carry->slot;
-    for (pc = 0; pc < b->bytes; pc += b->points[pc].length) {
-        unsigned p[3], op = decode(code + pc, p);
-        const char *format = instructions[op].format;
-
-        if (pc == carry->store) {
-            continue;
-        }
-        if (op >= MISER_OP_STA_0 && op <= MISER_OP_STA_15) {
-            if (op - MISER_OP_STA_0 == slot) {
-                return 0;
-            }
-            continue;
-        }
-        if ((op >= MISER_OP_JUMP && op <= MISER_OP_JUMP_IF_UNBOUND) || op == MISER_OP_STORE_JUMP) {
-            unsigned next = pc + b->points[pc].length;
-            int64_t target = (int64_t)next + branch_delta(code + next, op != code[pc]);
-
-            if (target != 0 && target < b->bytes) {
-                return 0;
-            }
-        } else if (op == MISER_OP_CHECK_CLASS) {
-            if (p[0] != MISER_CLASS_FIXNUM && p[0] != MISER_CLASS_SINGLE_FLOAT &&
-                p[0] != MISER_CLASS_DOUBLE_FLOAT) {
-                return 0;
-            }
-        } else if (op < MISER_OP_ADD_FX || op > MISER_OP_LD_AREF1_F32) {
-            switch (op) {
-            case MISER_OP_LDA: case MISER_OP_STA: case MISER_OP_LDA_CONST: case MISER_OP_LDA_FIXNUM:
-            case MISER_OP_MOVE: case MISER_OP_MOVE4: case MISER_OP_STLD: case MISER_OP_STLD4:
-            case MISER_OP_LD_LESS: case MISER_OP_LD_LESS_EQ: case MISER_OP_LESS: case MISER_OP_LESS_EQ:
-            case MISER_OP_GREATER: case MISER_OP_GREATER_EQ: case MISER_OP_NUM_EQ:
-            case MISER_OP_LD_ADDI: case MISER_OP_ADD_FIXNUM:
-                break;
-            default:
-                return 0;
-            }
-        }
-        if (*format == 'd') {
-            unsigned pair = p[0];
-
-            if ((pair & 15) == slot || (pair >> 4) == slot) {
-                return 0;
-            }
-        }
-        if (*format == 'r' && (p[0] == slot || (format[1] == 'r' && p[1] == slot))) {
-            unsigned load_add = carry->single ? MISER_OP_LD_ADD_F32 : MISER_OP_LD_ADD_F64;
-
-            if (!float_step(op, carry->single) && op != load_add) {
-                return 0;
-            }
-            read = 1;
-        }
-    }
-    return read;
+    sljit_emit_op1(b->c, SLJIT_MOV_U32, A, 0, SLJIT_IMM, offset);
+    jump_to(b->c, exit);
 }
 
-/* Interpreter entry, never a native backedge. On a bad seed the tagged
- * frame is already current. After import every exit spills an
- * allocation-free value from FR2. */
-static void import_carry(struct builder *b)
+/* Floats in registers. */
+
+static int float_home(const struct float_loop *l, unsigned slot)
+{
+    unsigned i;
+
+    for (i = 0; i < l->n; i++) {
+        if (l->slot[i] == slot) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
+/* The kind of the float that is in slot's home now. */
+static int home_kind(const struct float_loop *l, const struct float_state *s, unsigned slot)
+{
+    int i = float_home(l, slot);
+
+    return i >= 0 && (s->in >> i & 1) ? l->kind[i] : NO_FLOAT;
+}
+
+/* The kind that a typed instruction takes or makes. */
+static int float_instruction_kind(unsigned op)
+{
+    return op < MISER_OP_ADD_F64 || op > MISER_OP_LD_AREF1_F32 ? NO_FLOAT
+           : op >= MISER_OP_ADD_F32 ? SINGLE : DOUBLE;
+}
+
+static int float_read(unsigned op)
+{
+    return op == MISER_OP_AREF1_F64 || op == MISER_OP_LD_AREF1_F64 ||
+           op == MISER_OP_AREF1_F32 || op == MISER_OP_LD_AREF1_F32;
+}
+
+static int constant_kind(value v)
+{
+    return is_flonum(v) ? DOUBLE : is_single_float(v) ? SINGLE : NO_FLOAT;
+}
+
+static int class_kind(unsigned class)
+{
+    return class == MISER_CLASS_DOUBLE_FLOAT ? DOUBLE
+           : class == MISER_CLASS_SINGLE_FLOAT ? SINGLE : NO_FLOAT;
+}
+
+static int is_branch(unsigned op)
+{
+    return (op >= MISER_OP_JUMP && op <= MISER_OP_JUMP_IF_UNBOUND) || op == MISER_OP_STORE_JUMP;
+}
+
+static int is_generic_arithmetic(unsigned op)
+{
+    return op == MISER_OP_ADD || op == MISER_OP_SUB || op == MISER_OP_MUL || op == MISER_OP_LD_ADD;
+}
+
+static int is_comparison(unsigned op)
+{
+    return op == MISER_OP_LESS || op == MISER_OP_LESS_EQ || op == MISER_OP_GREATER ||
+           op == MISER_OP_GREATER_EQ || op == MISER_OP_NUM_EQ || op == MISER_OP_LD_LESS ||
+           op == MISER_OP_LD_LESS_EQ;
+}
+
+/* Every slot that op stores the accumulator in, or -1. */
+static int stored_slot(unsigned op, const unsigned *p)
+{
+    return op >= MISER_OP_STA_0 && op <= MISER_OP_STA_15 ? (int)(op - MISER_OP_STA_0)
+           : op == MISER_OP_STA || op == MISER_OP_STLD || op == MISER_OP_STLD_ARG ||
+             op == MISER_OP_STORE_JUMP ? (int)p[0]
+           : op == MISER_OP_STLD4 ? (int)(p[0] & 15) : -1;
+}
+
+/* What a loop with floats in registers can do. None of these can call Lisp,
+ * collect, or give the interpreter a way back into the middle. */
+static int fits_float_loop(unsigned op, const unsigned *p)
+{
+    if ((op >= MISER_OP_STA_0 && op <= MISER_OP_STA_15) || is_branch(op) || is_comparison(op) ||
+        is_generic_arithmetic(op) || (op >= MISER_OP_ADD_FX && op <= MISER_OP_LD_AREF1_F32)) {
+        return 1;
+    }
+    switch (op) {
+    case MISER_OP_NOP: case MISER_OP_LDA: case MISER_OP_STA: case MISER_OP_MOVE: case MISER_OP_MOVE4:
+    case MISER_OP_STLD: case MISER_OP_STLD4: case MISER_OP_LDA_CONST: case MISER_OP_LDA_FIXNUM:
+    case MISER_OP_LDA_NIL: case MISER_OP_LDA_T: case MISER_OP_LDA_CLOSED: case MISER_OP_LDA_GLOBAL:
+    case MISER_OP_RETURN: case MISER_OP_LD_RETURN: case MISER_OP_EQ: case MISER_OP_NOT:
+    case MISER_OP_ADD_FIXNUM: case MISER_OP_LD_ADDI: case MISER_OP_LOGAND: case MISER_OP_LOGIOR:
+    case MISER_OP_LOGXOR: case MISER_OP_SVREF: case MISER_OP_AREF1: case MISER_OP_LD_AREF1:
+    case MISER_OP_SET_AREF1: case MISER_OP_VECTOR_LENGTH:
+        return 1;
+    case MISER_OP_CHECK_CLASS:
+        return p[0] == MISER_CLASS_FIXNUM || class_kind(p[0]) || unsigned_byte_mask(p[0]) != 0;
+    default:
+        return 0;
+    }
+}
+
+static uint32_t home_set(const struct float_loop *l, size_t first, size_t count)
+{
+    uint32_t set = 0;
+    unsigned i;
+
+    for (i = 0; i < l->n; i++) {
+        if (l->slot[i] >= first && l->slot[i] - first < count) {
+            set |= (uint32_t)1 << i;
+        }
+    }
+    return set;
+}
+
+/* The slots and the accumulator that an instruction of a loop reads and
+ * writes. */
+static void slots_used(const struct float_loop *l, unsigned op, const unsigned *p,
+                       uint32_t *reads, uint32_t *writes)
+{
+    const char *format = instructions[op].format;
+    int stored = stored_slot(op, p);
+
+    *reads = ACC_LIVE;
+    *writes = 0;
+    if (stored >= 0) {
+        *writes = home_set(l, (size_t)stored, 1);
+        if (op == MISER_OP_STLD || op == MISER_OP_STLD_ARG || op == MISER_OP_STLD4) {
+            *reads |= home_set(l, op == MISER_OP_STLD4 ? p[0] >> 4 : p[1], 1);
+            /* The accumulator is stored first. */
+            *reads &= ~*writes;
+        }
+        return;
+    }
+    switch (op) {
+    case MISER_OP_MOVE:
+    case MISER_OP_MOVE4:
+        *reads = home_set(l, op == MISER_OP_MOVE ? p[0] : p[0] & 15, 1);
+        *writes = home_set(l, op == MISER_OP_MOVE ? p[1] : p[0] >> 4, 1);
+        return;
+    case MISER_OP_NOP:
+    case MISER_OP_JUMP:
+        *reads = 0;
+        return;
+    case MISER_OP_LDA: case MISER_OP_LDA_CONST: case MISER_OP_LDA_FIXNUM: case MISER_OP_LDA_NIL:
+    case MISER_OP_LDA_T: case MISER_OP_LDA_CLOSED: case MISER_OP_LDA_GLOBAL: case MISER_OP_LD_RETURN:
+    case MISER_OP_LD_LESS: case MISER_OP_LD_LESS_EQ: case MISER_OP_LD_ADDI: case MISER_OP_LD_ADD:
+    case MISER_OP_LD_AREF1: case MISER_OP_LD_ADD_FX: case MISER_OP_LD_ADD_F64:
+    case MISER_OP_LD_AREF1_F64: case MISER_OP_LD_ADD_F32: case MISER_OP_LD_AREF1_F32:
+        *reads = 0;
+        *writes = ACC_LIVE;
+        break;
+    }
+    for (; *format; format++, p++) {
+        if (*format == 'r') {
+            *reads |= home_set(l, *p, 1);
+        }
+    }
+}
+
+/* An instruction of the function, for looking at all of its loops. */
+struct step {
+    unsigned pc, next;          /* bytecode offsets in the template */
+    int64_t target;             /* of a branch or a landing, or -1 */
+    int branch;
+};
+
+/* What can be read at pc before it is written. Outside of the loop, that is
+ * anything. */
+static uint32_t live_at(const struct float_loop *l, unsigned pc)
+{
+    return pc >= l->head && pc < l->end ? l->live[pc - l->head] : UINT16_MAX;
+}
+
+/* Find what is live at each instruction of the loop. If the function has a
+ * landing, a trap can go there from anywhere, so all is live. */
+static void find_live(const struct builder *b, struct float_loop *l, const struct step *steps,
+                      unsigned first, unsigned last, int landings)
+{
+    int changed = 1;
+
+    while (changed) {
+        unsigned k;
+
+        changed = 0;
+        for (k = last + 1; k-- > first;) {
+            const struct step *t = &steps[k];
+            unsigned pc = t->pc - (unsigned)b->offset, p[3] = {0}, op = decode(b->start + pc, p);
+            uint32_t reads, writes, live = 0;
+
+            if (op != MISER_OP_JUMP && op != MISER_OP_STORE_JUMP && op != MISER_OP_RETURN &&
+                op != MISER_OP_LD_RETURN) {
+                live = live_at(l, t->next - (unsigned)b->offset);
+            }
+            if (t->branch) {
+                /* This can be before the block, but is then outside too. */
+                live |= t->target < (int64_t)b->offset ? UINT16_MAX
+                                                       : live_at(l, (unsigned)t->target - (unsigned)b->offset);
+            }
+            slots_used(l, op, p, &reads, &writes);
+            live = (live & ~(writes | writes << 16)) | reads | reads << 16 | (landings ? UINT16_MAX : 0);
+            if (live != l->live[pc - l->head]) {
+                l->live[pc - l->head] = live;
+                changed = 1;
+            }
+        }
+    }
+}
+
+/* The kind that a generic instruction can assume, as one operand is in a
+ * register, or NO_FLOAT if none is or they differ. */
+static int assumed_kind(const struct float_loop *l, const struct float_state *s, unsigned op,
+                        const unsigned *p)
+{
+    int two = op == MISER_OP_LD_ADD || op == MISER_OP_LD_LESS || op == MISER_OP_LD_LESS_EQ;
+    int left = home_kind(l, s, p[two]), right = two ? home_kind(l, s, p[0]) : s->acc;
+
+    return left && right && left != right ? NO_FLOAT : left | right;
+}
+
+static void now_in(const struct float_loop *l, struct float_state *s, unsigned slot, int kind)
+{
+    int i = float_home(l, slot);
+
+    if (i >= 0 && l->kind[i] == kind) {
+        s->in |= (uint16_t)(1 << i);
+    }
+}
+
+static void store_state(const struct float_loop *l, struct float_state *s, unsigned slot, int kind)
+{
+    int i = float_home(l, slot);
+
+    if (i >= 0) {
+        s->in &= (uint16_t)~(1 << i);
+        if (kind) {
+            now_in(l, s, slot, kind);
+        }
+    }
+}
+
+/* Where values are after an instruction. The emitters do just this. */
+static struct float_state float_after(const struct float_loop *l, struct float_state s, unsigned op,
+                                      const unsigned *p, const value *k)
+{
+    int stored = stored_slot(op, p), kind = float_instruction_kind(op);
+
+    if (stored >= 0) {
+        store_state(l, &s, (unsigned)stored, s.acc);
+        if (op == MISER_OP_STLD || op == MISER_OP_STLD4) {
+            s.acc = (unsigned char)home_kind(l, &s, op == MISER_OP_STLD ? p[1] : p[0] >> 4);
+            s.boxed = 0;
+        }
+        return s;
+    }
+    switch (op) {
+    case MISER_OP_NOP:
+    case MISER_OP_SET_AREF1:
+        return s;
+    case MISER_OP_MOVE:
+        store_state(l, &s, p[1], home_kind(l, &s, p[0]));
+        return s;
+    case MISER_OP_MOVE4:
+        store_state(l, &s, p[0] >> 4, home_kind(l, &s, p[0] & 15));
+        return s;
+    case MISER_OP_LDA:
+        s.acc = (unsigned char)home_kind(l, &s, p[0]);
+        s.boxed = 0;
+        return s;
+    case MISER_OP_LDA_CONST:
+        s.acc = (unsigned char)constant_kind(k[p[0]]);
+        s.boxed = s.acc != NO_FLOAT;
+        return s;
+    case MISER_OP_CHECK_CLASS:
+        if (s.acc && s.acc == class_kind(p[0])) {
+            return s;
+        }
+        break;
+    }
+    if (is_branch(op)) {
+        return s;
+    }
+    if (is_generic_arithmetic(op)) {
+        kind = assumed_kind(l, &s, op, p);
+    }
+    s.acc = (unsigned char)kind;
+    s.boxed = 0;
+    if (kind && !float_read(op)) {
+        now_in(l, &s, p[0], kind);
+        if (op == MISER_OP_LD_ADD || op == MISER_OP_LD_ADD_F64 || op == MISER_OP_LD_ADD_F32) {
+            now_in(l, &s, p[1], kind);
+        }
+    }
+    return s;
+}
+
+/* Control can reach pc in state s. Keep only what all ways agree on. */
+static int meet(const struct builder *b, struct float_loop *l, unsigned pc, struct float_state s)
+{
+    struct float_state *at = &b->points[pc].floats, old = *at;
+
+    s.in &= (uint16_t)live_at(l, pc);
+    if (!at->seen) {
+        at->in = s.in;
+        at->acc = s.acc;
+        at->boxed = s.boxed;
+        at->seen = 1;
+        return 1;
+    }
+    at->in &= s.in;
+    at->boxed &= s.boxed;
+    if (at->acc != s.acc) {
+        at->acc = NO_FLOAT;
+        at->boxed = 0;
+    }
+    return at->in != old.in || at->acc != old.acc || at->boxed != old.boxed;
+}
+
+/* A fixnum that the instruction before pc has loaded, for a constant that
+ * the program wrote as an integer. */
+static int literal_at(const struct builder *b, unsigned pc, int *n)
+{
+    if (pc < 2 || b->points[pc].floats.entered || b->points[pc - 2].length != 2 ||
+        b->start[pc - 2] != MISER_OP_LDA_FIXNUM) {
+        return 0;
+    }
+    *n = (int8_t)b->start[pc - 1];
+    return 1;
+}
+
+/* Choose the slots with the most typed uses. Return whether there is one. */
+static int choose_homes(const struct builder *b, struct float_loop *l)
+{
+    struct {
+        unsigned uses;
+        unsigned char kind;
+    } slots[256] = {{0, 0}};
+    unsigned pc, i, before = 0;
+
+    for (pc = l->head; pc < l->end; pc += b->points[pc].length) {
+        unsigned p[3] = {0}, op = decode(b->start + pc, p);
+        int kind = float_instruction_kind(op), stored = stored_slot(op, p);
+
+        if (kind && !float_read(op)) {
+            for (i = 0; i <= (op == MISER_OP_LD_ADD_F64 || op == MISER_OP_LD_ADD_F32); i++) {
+                if (p[i] < 256) {
+                    slots[p[i]].uses++;
+                    slots[p[i]].kind = (unsigned char)kind;
+                }
+            }
+        }
+        if (stored >= 0 && stored < 256 && before) {
+            slots[stored].uses++;
+            slots[stored].kind = (unsigned char)before;
+        }
+        if (op != MISER_OP_CHECK_CLASS && op != MISER_OP_SET_AREF1) {
+            before = (unsigned)(kind ? kind : op == MISER_OP_LDA_CONST
+                                                  ? constant_kind(b->constants[p[0]]) : NO_FLOAT);
+        }
+    }
+    for (l->n = 0; l->n < FLOAT_HOMES; l->n++) {
+        unsigned best = 0;
+
+        for (i = 1; i < 256; i++) {
+            if (slots[i].uses > slots[best].uses) {
+                best = i;
+            }
+        }
+        if (!slots[best].uses) {
+            break;
+        }
+        l->slot[l->n] = best;
+        l->kind[l->n] = slots[best].kind;
+        slots[best].uses = 0;
+    }
+    return l->n > 0;
+}
+
+/* The homes whose slots surely hold floats of their kind when the loop
+ * starts. A wrong guess leaves for the interpreter each time. */
+static unsigned loaded_homes(const struct builder *b, const struct float_loop *l,
+                             const unsigned char *code, const struct step *steps, unsigned n)
+{
+    unsigned set = 0, i, pc, k;
+
+    for (i = 0; i < l->n; i++) {
+        if (b->sample && l->slot[i] < b->sampled && constant_kind(b->sample[l->slot[i]]) == l->kind[i]) {
+            set |= 1u << i;
+        }
+    }
+    for (pc = l->head; pc < l->end; pc += b->points[pc].length) {
+        unsigned p[3] = {0}, op = decode(b->start + pc, p);
+
+        if (float_instruction_kind(op) && !float_read(op)) {
+            set |= home_set(l, p[0], 1);
+            if (op == MISER_OP_LD_ADD_F64 || op == MISER_OP_LD_ADD_F32) {
+                set |= home_set(l, p[1], 1);
+            }
+        }
+    }
+    for (k = 0; k + 1 < n; k++) {
+        unsigned p[3] = {0}, q[3] = {0}, op = decode(code + steps[k].pc, p);
+        int stored = stored_slot(decode(code + steps[k].next, q), q);
+        int home = stored < 0 ? -1 : float_home(l, (unsigned)stored);
+
+        if (home >= 0 && op == MISER_OP_LDA_CONST && p[0] < b->nconstants &&
+            constant_kind(b->constants[p[0]]) == l->kind[home]) {
+            set |= 1u << home;
+        }
+    }
+    return set;
+}
+
+static int surely_float(const struct builder *b, const struct float_loop *l,
+                        const struct float_state *s, unsigned slot, int kind)
+{
+    return home_kind(l, s, slot) == kind || (b->sample && slot < b->sampled &&
+                                             constant_kind(b->sample[slot]) == kind);
+}
+
+/* Find where every value of the loop is, or return 0. */
+static int place_floats(struct builder *b, struct float_loop *l, const unsigned char *code,
+                        const struct step *steps, unsigned n)
+{
+    struct float_state start = {0};
+    unsigned pc;
+    int changed = 1;
+
+    start.in = (uint16_t)(loaded_homes(b, l, code, steps, n) & l->live[0] >> 16 & ((1u << l->n) - 1));
+    for (pc = l->head; pc < l->end; pc += b->points[pc].length) {
+        b->points[pc].floats.seen = 0;
+    }
+    meet(b, l, l->head, start);
+    while (changed) {
+        changed = 0;
+        for (pc = l->head; pc < l->end; pc += b->points[pc].length) {
+            unsigned p[3] = {0}, op = decode(b->start + pc, p), next = pc + b->points[pc].length;
+            struct float_state s = b->points[pc].floats;
+
+            if (!s.seen) {
+                continue;
+            }
+            s = float_after(l, s, op, p, b->constants);
+            if (is_branch(op)) {
+                int64_t target = (int64_t)next + branch_delta(b->start + next, op != b->start[pc]);
+
+                if (target >= l->head && target < l->end) {
+                    changed |= meet(b, l, (unsigned)target, s);
+                }
+            }
+            if (next < l->end && op != MISER_OP_JUMP && op != MISER_OP_STORE_JUMP &&
+                op != MISER_OP_RETURN && op != MISER_OP_LD_RETURN) {
+                changed |= meet(b, l, next, s);
+            }
+        }
+    }
+    l->written = 0;
+    for (pc = l->head; pc < l->end; pc += b->points[pc].length) {
+        unsigned p[3] = {0}, op = decode(b->start + pc, p);
+        struct float_state s = b->points[pc].floats;
+        int stored = stored_slot(op, p), kind = s.acc, i, literal;
+
+        if (!s.seen) {
+            continue;
+        }
+        if (op == MISER_OP_MOVE || op == MISER_OP_MOVE4) {
+            stored = (int)(op == MISER_OP_MOVE ? p[1] : p[0] >> 4);
+            kind = home_kind(l, &s, op == MISER_OP_MOVE ? p[0] : p[0] & 15);
+        }
+        i = stored < 0 ? -1 : float_home(l, (unsigned)stored);
+        if (i >= 0 && kind == l->kind[i]) {
+            l->written |= (uint16_t)(1 << i);
+        }
+        /* A sum of a float and something else calls the handler, so it would
+         * leave the loop each time. */
+        if (is_generic_arithmetic(op)) {
+            int two = op == MISER_OP_LD_ADD, sum = assumed_kind(l, &s, op, p);
+
+            if (!sum ? s.acc || home_kind(l, &s, p[0]) || home_kind(l, &s, p[two])
+                     : !surely_float(b, l, &s, p[two], sum) ||
+                       (two ? !surely_float(b, l, &s, p[0], sum)
+                            : !s.acc && literal_at(b, pc, &literal))) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+/* Look for loops of only such instructions, the outermost first, that no
+ * branch enters but at the head. */
+static void find_float_loops(struct builder *b, const unsigned char *code, unsigned length)
+{
+    struct step *steps = malloc((size_t)length * sizeof *steps);
+    unsigned n = 0, pc, i, k, first;
+    int landings = 0;
+
+    for (pc = 0; steps && pc < length; pc = steps[n++].next) {
+        struct step *t = &steps[n];
+        unsigned p[3] = {0}, op;
+
+        if (code[pc] >= MISER_OP_COUNT || instructions[code[pc]].length > length - pc) {
+            break;
+        }
+        op = decode(code + pc, p);
+        *t = (struct step){pc, pc + instructions[code[pc]].length, -1, is_branch(op)};
+        if (t->branch || strchr(instructions[code[pc]].format, 'J')) {
+            t->target = (int64_t)t->next +
+                        branch_delta(code + t->next, strchr(instructions[code[pc]].format, 'J') != NULL);
+            landings |= !t->branch;
+        }
+    }
+    if (!steps || pc < length) {
+        free(steps);
+        return;
+    }
+    for (k = n; k-- > 0;) {
+        struct float_loop *l;
+        int64_t head = steps[k].target;
+        unsigned next = steps[k].next, end = next - (unsigned)b->offset;
+        int fits, floats = 0;
+
+        if (!steps[k].branch || steps[k].pc < b->offset || next > b->offset + b->bytes ||
+            head < (int64_t)b->offset || head > steps[k].pc) {
+            continue;
+        }
+        fits = b->points[head - (int64_t)b->offset].length &&
+               !float_loop_at(b, (unsigned)head - (unsigned)b->offset) &&
+               !float_loop_at(b, steps[k].pc - (unsigned)b->offset);
+        for (first = k + 1; fits && first > 0 && steps[first - 1].pc >= head; first--) {
+            unsigned p[3] = {0}, op = decode(code + steps[first - 1].pc, p);
+
+            fits = fits_float_loop(op, p) && operands_fit(op, p, b->frame, b->nconstants);
+            floats |= float_instruction_kind(op) != NO_FLOAT;
+        }
+        for (i = 0; fits && floats && i < n; i++) {
+            if (i < first || i > k) {
+                /* A landing is also an entry. */
+                fits = steps[i].target < head || steps[i].target >= next ||
+                       (steps[i].target == head && steps[i].branch);
+            }
+        }
+        if (!fits || !floats) {
+            continue;
+        }
+        l = calloc(1, sizeof *l + (size_t)(next - head) * sizeof *l->live);
+        if (!l) {
+            break;
+        }
+        l->head = (unsigned)head - (unsigned)b->offset;
+        l->end = end;
+        for (i = first; i <= k; i++) {
+            if (steps[i].branch && steps[i].target >= head && steps[i].target < next) {
+                b->points[steps[i].target - (int64_t)b->offset].floats.entered = 1;
+            }
+        }
+        b->points[l->head].floats.entered = 1;
+        if (choose_homes(b, l)) {
+            find_live(b, l, steps, first, k, landings);
+            if (place_floats(b, l, code, steps, n)) {
+                l->next = b->loops;
+                b->loops = l;
+                continue;
+            }
+        }
+        free(l);
+    }
+    free(steps);
+}
+
+static void move_float(struct sljit_compiler *c, int to, int from)
+{
+    /* This copies a single too. A move of the whole register is faster, as
+     * it does not have to merge or clear the high half. */
+    if (to != from && sljit_emit_simd_mov(c, SLJIT_SIMD_LOAD | SLJIT_SIMD_REG_128 | SLJIT_SIMD_FLOAT |
+                                                 SLJIT_SIMD_ELEM_64,
+                                          to, from, 0) == SLJIT_ERR_UNSUPPORTED) {
+        sljit_emit_fop1(c, SLJIT_MOV_F64, to, 0, from, 0);
+    }
+}
+
+/* Put the float in a register into ACC. It is always immediate. */
+static void pack_float(struct sljit_compiler *c, int freg, int kind)
+{
+    if (kind == SINGLE) {
+        sljit_emit_fcopy(c, SLJIT_COPY32_FROM_F32, freg, TMP);
+        pack_single(c);
+    } else {
+        sljit_emit_fcopy(c, SLJIT_COPY_FROM_F64, freg, TMP);
+        sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, INT64_MAX);
+        pack_double(c, sljit_emit_jump(c, SLJIT_ZERO));
+    }
+}
+
+static void pack_acc(struct builder *b, const struct float_state *s)
+{
+    if (s->acc && !s->boxed) {
+        pack_float(b->c, SLJIT_FR0, s->acc);
+    }
+}
+
+/* Bring the frame up to date for these homes, and keep ACC. */
+static void save_homes(struct builder *b, const struct float_loop *l, unsigned set)
+{
+    unsigned i;
+
+    if (!set) {
+        return;
+    }
+    sljit_emit_op1(b->c, SLJIT_MOV, HEADER, 0, ACC, 0);
+    for (i = 0; i < l->n; i++) {
+        if (set >> i & 1) {
+            pack_float(b->c, FLOAT_HOME(i), l->kind[i]);
+            sljit_emit_op1(b->c, SLJIT_MOV, SLOT(l->slot[i]), ACC, 0);
+        }
+    }
+    sljit_emit_op1(b->c, SLJIT_MOV, ACC, 0, HEADER, 0);
+}
+
+/* What has to move on the way to target. */
+static int float_moves(const struct builder *b, const struct float_loop *from,
+                       const struct float_state *s, unsigned target, unsigned *save, unsigned *load)
+{
+    const struct float_loop *to = target < b->bytes ? float_loop_at(b, target) : NULL;
+    const struct float_state *there = to ? &b->points[target].floats : NULL;
+    uint32_t live = from ? live_at(from, target) : 0;
+
+    *save = *load = 0;
+    if (from) {
+        *save = s->in & live & from->written;
+        if (to == from) {
+            *save &= ~(unsigned)there->in;
+        }
+    }
+    if (to && to != from) {
+        *load = there->in;
+    }
+    return from && s->acc && !s->boxed && (live & ACC_LIVE) && (to != from || !there->acc);
+}
+
+static void move_floats(struct builder *b, const struct float_loop *from,
+                        const struct float_state *s, unsigned target)
 {
     struct sljit_compiler *c = b->c;
-    struct float_carry *carry = b->carry;
-    struct sljit_jump *hit;
+    const struct float_loop *to = target < b->bytes ? float_loop_at(b, target) : NULL;
+    unsigned save, load, i;
+    int pack = float_moves(b, from, s, target, &save, &load);
 
-    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(carry->slot));
-    sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM,
-                   carry->single ? MISER_IMMEDIATE_SUBTAG_MASK : MISER_FIXNUM_TAG_MASK);
-    hit = sljit_emit_cmp(c, SLJIT_EQUAL, TMP, 0, SLJIT_IMM,
-                         carry->single ? MISER_SINGLE_FLOAT_SUBTAG : MISER_FLONUM_TAG);
-    sljit_emit_return(c, SLJIT_MOV_P, SLJIT_IMM, (sljit_sw)(uintptr_t)b->start);
-    sljit_set_label(hit, sljit_emit_label(c));
-    unpack_float(c, A, SLJIT_FR2, carry->single);
+    save_homes(b, from, save);
+    if (pack) {
+        pack_acc(b, s);
+    }
+    for (i = 0; load >> i; i++) {
+        if (load >> i & 1) {
+            int single = to->kind[i] == SINGLE;
+
+            sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(to->slot[i]));
+            sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM,
+                           single ? MISER_IMMEDIATE_SUBTAG_MASK : MISER_FIXNUM_TAG_MASK);
+            tagged_exit(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM,
+                                          single ? MISER_SINGLE_FLOAT_SUBTAG : MISER_FLONUM_TAG), target);
+            unpack_float(c, A, FLOAT_HOME(i), single);
+        }
+    }
+}
+
+/* Link a branch from the instruction at pc, which leaves the state s. */
+static void float_branch(struct builder *b, struct sljit_jump *jump, unsigned target,
+                         const struct float_state *s)
+{
+    unsigned save, load;
+    int native = target < b->bytes;
+    struct float_edge *e;
+
+    if (!float_moves(b, b->loop, s, target, &save, &load) && !save && !load) {
+        patch(b, jump, target, native);
+        return;
+    }
+    e = sljit_alloc_memory(b->c, sizeof *e);
+    if (e) {
+        *e = (struct float_edge){jump, target, b->loop, *s, b->edges};
+        b->edges = e;
+    }
+    if (native) {
+        patch(b, NULL, target, 1);
+    }
+}
+
+static void link_float_edges(struct builder *b)
+{
+    struct float_edge *e;
+
+    for (e = b->edges; e; e = e->next) {
+        sljit_set_label(e->jump, sljit_emit_label(b->c));
+        move_floats(b, e->from, &e->state, e->target);
+        if (e->target < b->bytes) {
+            jump_to(b->c, b->points[e->target].label);
+        } else {
+            resume_at(b, e->target, b->leave);
+        }
+    }
+}
+
+/* At an exit in a loop, bring the frame up to date. Return whether this has
+ * emitted all of the exit. */
+static int spill_floats_at(struct builder *b, unsigned pc)
+{
+    enum { SPILL_SINGLE = 1 << 14, SPILL_DOUBLE = 1 << 15 };
+    struct sljit_compiler *c = b->c;
+    struct float_loop *l = pc < b->bytes ? float_loop_at(b, pc) : NULL;
+    const struct float_state *s = &b->points[pc < b->bytes ? pc : 0].floats;
+    struct sljit_jump *skip;
+    unsigned set, i;
+
+    if (!l) {
+        return 0;
+    }
+    set = s->in & l->written;
+    if (s->acc && !s->boxed && (live_at(l, pc) & ACC_LIVE)) {
+        set |= s->acc == SINGLE ? SPILL_SINGLE : SPILL_DOUBLE;
+    }
+    if (!set) {
+        return 0;
+    }
+    sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, SLJIT_IMM, pc);
+    sljit_emit_op1(c, SLJIT_MOV_U32, B, 0, SLJIT_IMM, set);
+    if (l->spill) {
+        jump_to(c, l->spill);
+        return 1;
+    }
+    l->spill = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, ACC, 0);
+    for (i = 0; i < l->n; i++) {
+        if (l->written >> i & 1) {
+            sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, B, 0, SLJIT_IMM, 1 << i);
+            skip = sljit_emit_jump(c, SLJIT_ZERO);
+            pack_float(c, FLOAT_HOME(i), l->kind[i]);
+            sljit_emit_op1(c, SLJIT_MOV, SLOT(l->slot[i]), ACC, 0);
+            sljit_set_label(skip, sljit_emit_label(c));
+        }
+    }
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, HEADER, 0);
+    for (i = SINGLE; i >= DOUBLE; i--) {
+        sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, B, 0, SLJIT_IMM,
+                        i == SINGLE ? SPILL_SINGLE : SPILL_DOUBLE);
+        skip = sljit_emit_jump(c, SLJIT_ZERO);
+        pack_float(c, SLJIT_FR0, (int)i);
+        sljit_set_label(skip, sljit_emit_label(c));
+    }
+    jump_to(c, b->leave);
+    return 1;
+}
+
+static void check_float_result(struct builder *b, int freg, int kind)
+{
+    if (kind == SINGLE) {
+        single_result(b, freg, 0);
+    } else {
+        double_result(b, freg, 0);
+    }
+}
+
+/* The register with the float in slot, which is the spare one if the slot
+ * has no home. */
+static int float_operand(struct builder *b, const struct float_state *s, unsigned slot, int kind,
+                         int spare)
+{
+    int i = float_home(b->loop, slot);
+
+    if (i >= 0 && b->loop->kind[i] == kind) {
+        spare = FLOAT_HOME(i);
+    } else if (i >= 0 && (s->in >> i & 1)) {
+        save_homes(b, b->loop, 1u << i);
+    }
+    if (home_kind(b->loop, s, slot) != kind) {
+        float_slot(b, slot, spare, kind == SINGLE);
+    }
+    return spare;
+}
+
+/* FR0 can hold a float that read_float has not checked, but every result is.
+ * An exit needs FR0 as it was, so the result replaces it last. */
+static void float_instruction_code(struct builder *b, const struct float_state *s, unsigned op,
+                                   const unsigned *p, int kind)
+{
+    struct sljit_compiler *c = b->c;
+    int two = op == MISER_OP_LD_ADD || op == MISER_OP_LD_ADD_F64 || op == MISER_OP_LD_ADD_F32;
+    int x = SLJIT_FR0, y, right = register_on_right(op);
+    unsigned base = is_generic_arithmetic(op) ? op : float_operation(op);
+
+    if (two) {
+        /* This replaces the accumulator, so FR0 is free. */
+        base = MISER_OP_ADD;
+        x = float_operand(b, s, p[1], kind, SLJIT_FR0);
+    } else if (s->acc != kind) {
+        pack_acc(b, s);
+        float_input(b, ACC, SLJIT_FR0, kind == SINGLE);
+    }
+    y = float_operand(b, s, p[0], kind, SLJIT_FR1);
+    sljit_emit_fop2(c, float_op(base) | (kind == SINGLE ? SLJIT_32 : 0), SLJIT_FR1, 0,
+                    right ? x : y, 0, right ? y : x, 0);
+    check_float_result(b, SLJIT_FR1, kind);
+    move_float(c, SLJIT_FR0, SLJIT_FR1);
+}
+
+/* Store FR0 in a vector of its kind. Return the jump for any other. */
+static struct sljit_jump *store_float(struct builder *b, const unsigned *p, int kind)
+{
+    struct sljit_compiler *c = b->c;
+    struct sljit_jump *other;
+
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
+    sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(p[1]));
+    check_fixnum(b, B);
+    check_tag(b, A, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), -MISER_OBJECT_LOWTAG);
+    sljit_emit_op2(c, SLJIT_AND, TMP, 0, HEADER, 0, SLJIT_IMM, MISER_HEADER_WIDETAG_MASK);
+    other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM,
+                           kind == SINGLE ? MISER_WIDETAG_SINGLE_FLOAT_VECTOR
+                                          : MISER_WIDETAG_DOUBLE_FLOAT_VECTOR);
+    sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, HEADER, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
+    vector_address(b);
+    sljit_emit_fop1(c, kind == SINGLE ? SLJIT_MOV_F32 : SLJIT_MOV_F64,
+                    SLJIT_MEM2(A, B), kind == SINGLE ? 2 : 3, SLJIT_FR0, 0);
+    return other;
+}
+
+/* Read a vector into FR0, together with the arithmetic or the store that
+ * uses the float. A float that has to be boxed can then stay as it is, and
+ * every guard restarts at the read. Return the offset of the next one, and
+ * set *after if this took in another. */
+static unsigned read_float(struct builder *b, unsigned op, const unsigned *p, unsigned next, int kind,
+                           struct float_state *after)
+{
+    struct sljit_compiler *c = b->c;
+    unsigned end = b->loop->end, q[3] = {0}, use;
+
+    if (op == MISER_OP_LD_AREF1_F64 || op == MISER_OP_LD_AREF1_F32) {
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(*p++));
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, ACC, 0);
+    }
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
+    check_fixnum(b, B);
+    check_tag(b, A, MISER_LOWTAG_MASK, MISER_OBJECT_LOWTAG);
+    load_length(b, MISER_OBJECT_LOWTAG, kind == SINGLE ? MISER_WIDETAG_SINGLE_FLOAT_VECTOR
+                                                       : MISER_WIDETAG_DOUBLE_FLOAT_VECTOR);
+    vector_address(b);
+    sljit_emit_fop1(c, kind == SINGLE ? SLJIT_MOV_F32 : SLJIT_MOV_F64, SLJIT_FR0, 0,
+                    SLJIT_MEM2(A, B), kind == SINGLE ? 2 : 3);
+    while (next < end && b->start[next] == MISER_OP_CHECK_CLASS &&
+           class_kind(b->start[next + 1]) == kind && !b->points[next].floats.entered) {
+        next += b->points[next].length;
+    }
+    if (next < end && !b->points[next].floats.entered) {
+        use = decode(b->start + next, q);
+        if (float_instruction_kind(use) == kind && !float_read(use) &&
+            use != MISER_OP_LD_ADD_F64 && use != MISER_OP_LD_ADD_F32) {
+            float_instruction_code(b, &b->points[next].floats, use, q, kind);
+            *after = float_after(b->loop, b->points[next].floats, use, q, b->constants);
+            return next + b->points[next].length;
+        }
+    }
+    check_float_result(b, SLJIT_FR0, kind);
+    return next;
+}
+
+/* Compare when one operand is in a register. The other one can be anything. */
+static void compare_floats(struct builder *b, const struct float_state *s, unsigned op,
+                           const unsigned *p, int kind)
+{
+    struct sljit_compiler *c = b->c;
+    int two = op == MISER_OP_LD_LESS || op == MISER_OP_LD_LESS_EQ;
+    unsigned left = p[two];
+    int x = SLJIT_FR1, y = SLJIT_FR1, literal, condition;
+    struct sljit_jump *other = NULL, *done;
+
+    if (home_kind(b->loop, s, left)) {
+        x = FLOAT_HOME(float_home(b->loop, left));
+    }
+    if (!two && s->acc) {
+        y = SLJIT_FR0;
+    } else if (two && home_kind(b->loop, s, p[0])) {
+        y = FLOAT_HOME(float_home(b->loop, p[0]));
+    }
+    if (x == SLJIT_FR1 || y == SLJIT_FR1) {
+        if (y == SLJIT_FR1 && !two && literal_at(b, b->pc, &literal)) {
+            if (kind == SINGLE) {
+                sljit_emit_fset32(c, y, (float)literal);
+            } else {
+                sljit_emit_fset64(c, y, (double)literal);
+            }
+        } else {
+            if (x == SLJIT_FR1) {
+                sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(left));
+            } else if (two) {
+                sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
+            } else {
+                sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
+            }
+            sljit_emit_op2(c, SLJIT_AND, TMP, 0, A, 0, SLJIT_IMM,
+                           kind == SINGLE ? MISER_IMMEDIATE_SUBTAG_MASK : MISER_FIXNUM_TAG_MASK);
+            other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM,
+                                   kind == SINGLE ? MISER_SINGLE_FLOAT_SUBTAG : MISER_FLONUM_TAG);
+            unpack_float(c, A, SLJIT_FR1, kind == SINGLE);
+        }
+    }
+    condition = op == MISER_OP_LESS || op == MISER_OP_LD_LESS ? SLJIT_ORDERED_LESS
+                : op == MISER_OP_LESS_EQ || op == MISER_OP_LD_LESS_EQ ? SLJIT_ORDERED_LESS_EQUAL
+                : op == MISER_OP_GREATER ? SLJIT_ORDERED_GREATER
+                : op == MISER_OP_GREATER_EQ ? SLJIT_ORDERED_GREATER_EQUAL : SLJIT_ORDERED_EQUAL;
+    sljit_emit_fop1(c, SLJIT_CMP_F64 | (kind == SINGLE ? SLJIT_32 : 0) | SLJIT_SET(condition & ~1),
+                    x, 0, y, 0);
+    sljit_emit_select(c, condition, ACC, T_REG, 0, NIL_REG);
+    if (!other) {
+        return;
+    }
+    done = sljit_emit_jump(c, SLJIT_JUMP);
+
+    /* A is the operand that is not a float of this kind. */
+    sljit_set_label(other, sljit_emit_label(c));
+    keep_floats(b, 0);
+    sljit_emit_op1(c, SLJIT_MOV, FIELD(acc), ACC, 0);
+    pack_float(c, x == SLJIT_FR1 ? y : x, kind);
+    if (x == SLJIT_FR1) {
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, ACC, 0);
+    } else {
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, A, 0);
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, ACC, 0);
+    }
+    sljit_emit_op1(c, SLJIT_MOV32, TMP, 0, SLJIT_IMM, op);
+    CALL(c, SLJIT_ARGS3(W, W, W, 32), number_compare);
+    keep_floats(b, 1);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
+    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+    sljit_set_label(done, sljit_emit_label(c));
+}
+
+static void store_acc(struct builder *b, const struct float_state *s, unsigned slot)
+{
+    int i = float_home(b->loop, slot);
+
+    set_reg_tag(b, slot, s->acc ? 0 : b->acc_tag);
+    if (i >= 0 && s->acc == b->loop->kind[i]) {
+        move_float(b->c, FLOAT_HOME(i), SLJIT_FR0);
+        return;
+    }
+    pack_acc(b, s);
+    sljit_emit_op1(b->c, SLJIT_MOV, SLOT(slot), ACC, 0);
+}
+
+static void load_acc(struct builder *b, const struct float_state *s, unsigned slot)
+{
+    if (home_kind(b->loop, s, slot)) {
+        b->acc_tag = 0;
+        move_float(b->c, SLJIT_FR0, FLOAT_HOME(float_home(b->loop, slot)));
+    } else {
+        b->acc_tag = reg_tag(b, slot);
+        sljit_emit_op1(b->c, SLJIT_MOV, ACC, 0, SLOT(slot));
+    }
+}
+
+/* Emit an instruction that moves floats or computes with them, and return
+ * the offset of the next one. Return 0 for any other, whose operands are
+ * then in ACC and the frame. */
+static unsigned float_loop_instruction(struct builder *b, unsigned op, const unsigned *p,
+                                       const value *k, unsigned next, struct float_state *after)
+{
+    struct sljit_compiler *c = b->c;
+    struct float_state s = b->points[b->pc].floats, between;
+    int stored = stored_slot(op, p), kind = float_instruction_kind(op);
+    uint32_t reads, writes;
+
+    if (kind) {
+        b->acc_tag = 0;
+        if (float_read(op)) {
+            return read_float(b, op, p, next, kind, after);
+        }
+        float_instruction_code(b, &s, op, p, kind);
+        return next;
+    }
+    if (is_generic_arithmetic(op) || is_comparison(op)) {
+        kind = assumed_kind(b->loop, &s, op, p);
+        if (kind) {
+            b->acc_tag = 0;
+            if (is_comparison(op)) {
+                compare_floats(b, &s, op, p, kind);
+            } else {
+                float_instruction_code(b, &s, op, p, kind);
+            }
+            return next;
+        }
+    }
+    if (stored >= 0 && op != MISER_OP_STORE_JUMP) {
+        store_acc(b, &s, (unsigned)stored);
+        if (op == MISER_OP_STLD || op == MISER_OP_STLD4) {
+            between = s;
+            store_state(b->loop, &between, (unsigned)stored, s.acc);
+            load_acc(b, &between, op == MISER_OP_STLD ? p[1] : p[0] >> 4);
+        }
+        return next;
+    }
+    switch (op) {
+    case MISER_OP_LDA:
+        load_acc(b, &s, p[0]);
+        return next;
+    case MISER_OP_MOVE:
+    case MISER_OP_MOVE4: {
+        unsigned from = op == MISER_OP_MOVE ? p[0] : p[0] & 15;
+        unsigned to = op == MISER_OP_MOVE ? p[1] : p[0] >> 4;
+        int home = float_home(b->loop, to);
+
+        kind = home_kind(b->loop, &s, from);
+        if (!kind) {
+            break;
+        }
+        set_reg_tag(b, to, 0);
+        if (home >= 0 && b->loop->kind[home] == kind) {
+            move_float(c, FLOAT_HOME(home), FLOAT_HOME(float_home(b->loop, from)));
+        } else {
+            save_homes(b, b->loop, home_set(b->loop, from, 1));
+            sljit_emit_op1(c, SLJIT_MOV, SLOT(to), SLOT(from));
+        }
+        return next;
+    }
+    case MISER_OP_LDA_CONST:
+        kind = constant_kind(k[p[0]]);
+        if (kind == SINGLE) {
+            sljit_emit_fset32(c, SLJIT_FR0, single_float_value(k[p[0]]));
+        } else if (kind) {
+            sljit_emit_fset64(c, SLJIT_FR0, flonum_value(k[p[0]]));
+        }
+        return 0;
+    case MISER_OP_CHECK_CLASS:
+        if (s.acc && s.acc == class_kind(p[0])) {
+            return next;
+        }
+        break;
+    case MISER_OP_SET_AREF1:
+        if (s.acc && !home_kind(b->loop, &s, p[0]) && !home_kind(b->loop, &s, p[1])) {
+            struct sljit_jump *other = store_float(b, p, s.acc);
+            struct sljit_jump *done = sljit_emit_jump(c, SLJIT_JUMP);
+
+            sljit_set_label(other, sljit_emit_label(c));
+            pack_acc(b, &s);
+            instruction(b, op, p, k);
+            sljit_set_label(done, sljit_emit_label(c));
+            return next;
+        }
+        break;
+    }
+    slots_used(b->loop, op, p, &reads, &writes);
+    save_homes(b, b->loop, s.in & reads & b->loop->written);
+    if (reads & ACC_LIVE) {
+        pack_acc(b, &s);
+    }
+    return 0;
 }
 
 /* Go back to the interpreter at the offset in A, and store the state that
@@ -4287,24 +5319,12 @@ static void import_carry(struct builder *b)
 static void emit_exit_code(struct builder *b)
 {
     struct sljit_compiler *c = b->c;
-    struct float_carry *carry = b->carry;
 
     b->leave_next = sljit_emit_label(c);
     sljit_emit_op1(c, SLJIT_MOV_P, FIELD(jit_next), HEADER, 0);
     b->leave = sljit_emit_label(c);
     sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, to_signed((uintptr_t)b->start));
     sljit_emit_op1(c, SLJIT_MOV, FIELD(acc), ACC, 0);
-    if (carry) {
-        if (carry->single) {
-            sljit_emit_fcopy(c, SLJIT_COPY32_FROM_F32, SLJIT_FR2, TMP);
-            pack_single(c);
-        } else {
-            sljit_emit_fcopy(c, SLJIT_COPY_FROM_F64, SLJIT_FR2, TMP);
-            sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, INT64_MAX);
-            pack_double(c, sljit_emit_jump(c, SLJIT_ZERO));
-        }
-        sljit_emit_op1(c, SLJIT_MOV, SLOT(carry->slot), ACC, 0);
-    }
     sljit_emit_op1(c, SLJIT_MOV_P, FIELD(fp), FP, 0);
     sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, FP, 0, SLJIT_IMM, (sljit_sw)b->frame * WORD_BYTES);
     sljit_emit_op1(c, SLJIT_MOV_P, FIELD(sp), HEADER, 0);
@@ -4330,12 +5350,6 @@ static struct sljit_jump *branch(struct sljit_compiler *c, unsigned op, const un
         return sljit_emit_cmp(c, op == MISER_OP_JUMP_IF_EQ ? SLJIT_EQUAL : SLJIT_NOT_EQUAL,
                               ACC, 0, SLOT(p[0]));
     }
-}
-
-static void resume_at(struct builder *b, unsigned offset, struct sljit_label *exit)
-{
-    sljit_emit_op1(b->c, SLJIT_MOV_U32, A, 0, SLJIT_IMM, offset);
-    jump_to(b->c, exit);
 }
 
 /* Unresolved branches double as the worklist. A block can be reached
@@ -4392,7 +5406,8 @@ static int emit_switch(struct builder *b, const value *k, size_t constants,
         }
         delta = branch_delta(b->start + i + stride, op == MISER_OP_JUMP_W);
         dest = i + stride + (unsigned)delta;
-        b->points[i].destination = delta >= 0 && dest < b->bytes && b->points[dest].length ? dest : i;
+        b->points[i].destination = delta >= 0 && dest < b->bytes && b->points[dest].length &&
+                                   !float_loop_at(b, dest) ? dest : i;
     }
     selector = k[index];
     /* For a short run of single symbol keys, native comparisons cost
@@ -4496,16 +5511,19 @@ static void link_exits(struct builder *b, unsigned bytes)
     struct patch *p;
     struct sljit_label *exit = NULL;
     unsigned last = 0;
+    int tagged = 0;
 
     for (p = b->exits; p; p = p->next) {
         /* All guards for one instruction share its exit. */
-        if (!exit || last != p->target) {
+        if (!exit || last != p->target || tagged != p->tagged) {
             int resumable;
 
             exit = sljit_emit_label(b->c);
             last = p->target;
+            tagged = p->tagged;
             if (last < bytes && takes_list(b->start[last]) &&
-                last + b->points[last].length < bytes) {
+                last + b->points[last].length < bytes &&
+                !float_loop_at(b, last + b->points[last].length)) {
                 /* The object, in A, is not a cons. The end of a list is
                  * too common to leave for. */
                 struct sljit_jump *other = sljit_emit_cmp(b->c, SLJIT_NOT_EQUAL, A, 0, NIL_REG, 0);
@@ -4514,12 +5532,15 @@ static void link_exits(struct builder *b, unsigned bytes)
                 jump_to(b->c, b->points[last + b->points[last].length].label);
                 sljit_set_label(other, sljit_emit_label(b->c));
             }
-            resumable = last < bytes && can_resume(b->start, last, bytes);
+            resumable = last < bytes && can_resume(b->start, last, bytes) &&
+                        !float_loop_at(b, last + b->points[last].length);
             if (resumable) {
                 sljit_set_label(sljit_emit_op_addr(b->c, SLJIT_MOV_ADDR, HEADER, 0),
                                 b->points[last + b->points[last].length].label);
             }
-            resume_at(b, last, resumable ? b->leave_next : b->leave);
+            if (tagged || !spill_floats_at(b, last)) {
+                resume_at(b, last, resumable ? b->leave_next : b->leave);
+            }
         }
         sljit_set_label(p->jump, exit);
     }
@@ -4740,10 +5761,10 @@ static void log_function(const value *tp)
 static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
                                      const unsigned char *start, unsigned bytes, int loop,
                                      const value *sample, struct point *points,
-                                     struct jump_table **tables, struct native_code *block)
+                                     struct jump_table **tables, struct float_loop **float_loops,
+                                     struct native_code *block)
 {
     struct builder b = {0};
-    struct float_carry carry = {0};
     const value *k = template_constants(tp), *d;
     const unsigned char *entry = template_code(tp);
     size_t length = (size_t)fixnum_value(tp[MISER_TEMPLATE_BYTECODE_LENGTH]);
@@ -4752,6 +5773,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     size_t calls = 0, exits = 0;
     int loaded = -1;            /* the fixnum in ACC, if the last instruction loaded it */
     int complete = 0, floats = 0;
+    struct float_state floating = {0};
     struct sljit_label *body;
 
     if (offset > length || bytes > length - offset) {
@@ -4789,10 +5811,14 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     b.nconstants = header_info(tp[0]);
     b.offset = offset;
     b.sites = block->sites;
-    if (loop && floats && loop_carry(&b, &carry)) {
-        b.carry = &carry;
+    if (floats) {
+        find_float_loops(&b, entry, (unsigned)length);
+        *float_loops = b.loops;
     }
-    sljit_emit_enter(c, 0, SLJIT_ARGS2(P, P, W_R), SCRATCHES | SLJIT_ENTER_FLOAT(b.carry ? 3 : 2),
+    /* All are scratch registers, so every block has the same frame. */
+    sljit_emit_enter(c, 0, SLJIT_ARGS2(P, P, W_R),
+                     SCRATCHES | SLJIT_ENTER_FLOAT(FLOAT_SCRATCHES + (b.loops ? FLOAT_HOMES : 0)) |
+                         SLJIT_ENTER_VECTOR(b.loops ? FLOAT_SCRATCHES + FLOAT_HOMES : 0),
                      SAVEDS, 0);
     sljit_emit_op1(c, SLJIT_MOV_P, FP, 0, FIELD(fp));
     sljit_emit_op1(c, SLJIT_MOV_U32, HEAD, 0, FIELD(jit_head));
@@ -4810,11 +5836,9 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
         emit_entries(&b, block, d + 6);
     }
     body = sljit_emit_label(c);
-    if (b.carry) {
-        import_carry(&b);
-    }
+    move_floats(&b, NULL, &floating, 0);
     for (;;) {
-        unsigned p[3], after, op = decode(start + b.pc, p);
+        unsigned p[3] = {0}, after, op = decode(start + b.pc, p);
         int fallthrough = 1;
 
         next = b.pc + points[b.pc].length;
@@ -4824,6 +5848,11 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
         points[b.pc].label = sljit_emit_label(c);
         if (!points[b.pc].label) {
             return 0;
+        }
+        b.loop = float_loop_at(&b, b.pc);
+        memset(&floating, 0, sizeof floating);
+        if (b.loop) {
+            floating = float_after(b.loop, points[b.pc].floats, op, p, k);
         }
         if ((op >= MISER_OP_JUMP && op <= MISER_OP_JUMP_IF_UNBOUND) || op == MISER_OP_STORE_JUMP) {
             int32_t delta = branch_delta(start + next, op != start[b.pc]);
@@ -4839,10 +5868,19 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
                 complete |= !loop || target == 0;
             }
             if (op == MISER_OP_STORE_JUMP) {
-                set_reg_tag(&b, p[0], b.acc_tag);
+                if (b.loop) {
+                    store_acc(&b, &points[b.pc].floats, p[0]);
+                    op = MISER_OP_JUMP;
+                } else {
+                    set_reg_tag(&b, p[0], b.acc_tag);
+                }
+            } else if (b.loop) {
+                float_loop_instruction(&b, op, p, k, next, &floating);
             }
-            patch(&b, branch(c, op, p), (unsigned)target, target < bytes);
+            float_branch(&b, branch(c, op, p), (unsigned)target, &floating);
             fallthrough = op != MISER_OP_JUMP && op != MISER_OP_STORE_JUMP;
+        } else if (b.loop && (after = float_loop_instruction(&b, op, p, k, next, &floating)) != 0) {
+            next = after;
         } else if (op == MISER_OP_SWITCH) {
             b.acc_tag = 0;
             if (!emit_switch(&b, k, header_info(tp[0]), &next, tables)) {
@@ -4881,7 +5919,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             b.acc_tag = 0;
             next = typed_float(&b, op, p, next);
         } else if ((op == MISER_OP_AREF1 || op == MISER_OP_LD_AREF1) &&
-                   word_vector_path(&b, op, p, next)) {
+                   !b.loop && word_vector_path(&b, op, p, next)) {
             b.acc_tag = 0;
             next += WORD_MAP_BYTES;
         } else if (!instruction(&b, op, p, k)) {
@@ -4894,7 +5932,11 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
                     fprintf(stderr, " leaves at %lu %s\n", (unsigned long)(offset + b.pc),
                             instructions[op].name);
                 }
-                resume_at(&b, b.pc, b.leave);
+                if (b.loop) {
+                    guard(&b, sljit_emit_jump(c, SLJIT_JUMP));
+                } else {
+                    resume_at(&b, b.pc, b.leave);
+                }
                 fallthrough = 0;
                 /* An exit to elsewhere ends a function as a return does. */
                 complete |= !loop && op == MISER_OP_THROW;
@@ -4904,6 +5946,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             add_landing(&b, block, b.pc + points[b.pc].length);
         }
         if (fallthrough) {
+            move_floats(&b, b.loop, &floating, next);
             if (next == bytes) {
                 if (bytes == length - offset) {
                     return 0;
@@ -4930,6 +5973,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
         }
         return 0;
     }
+    link_float_edges(&b);
     link_exits(&b, bytes);
     /* Labels, until compile can ask for their addresses. */
     block->entry = (uintptr_t)b.entry;
@@ -5019,6 +6063,7 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
     void *code = NULL;
     struct point *points;
     struct jump_table *tables = NULL;
+    struct float_loop *float_loops = NULL;
     size_t length = (size_t)fixnum_value(tp[MISER_TEMPLATE_BYTECODE_LENGTH]);
     int loop = bytes != 0;
     unsigned span;
@@ -5039,7 +6084,8 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
         free(points);
         return 0;
     }
-    body = emit_code(c, tp, loop ? pc : pc + 2, span, loop, sample, points, &tables, block);
+    body = emit_code(c, tp, loop ? pc : pc + 2, span, loop, sample, points, &tables,
+                     &float_loops, block);
     if (body && (code = sljit_generate_code(c, 0, NULL))) {
         size_t i;
 
@@ -5069,6 +6115,12 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
         report_error(c);
         free(block->sites);
         free(block->landings);
+    }
+    while (float_loops) {
+        struct float_loop *l = float_loops;
+
+        float_loops = l->next;
+        free(l);
     }
     free(points);
     sljit_free_compiler(c);

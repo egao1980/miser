@@ -1990,6 +1990,82 @@ int test_jit_reduction(void)
     return 0;
 }
 
+/* Two sums stay in registers: x += v[i], y += x. The frame gets both
+ * wherever the interpreter goes on. */
+int test_jit_float_registers(void)
+{
+    struct assembler a;
+    int loop, done, i;
+    size_t load, back, span;
+    value f, v, boxed, zero = MISER_FLONUM_POSITIVE_ZERO;
+    const unsigned char *code;
+
+    boot(1 << 20);
+    exit_on_traps();
+    v = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 1024));
+    for (i = 0; i < 1024; i++) {
+        CHECK(vector_set(th, v, FIX(i), flonum_encode(1.0)) == PRIM_OK);
+    }
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 5);
+    LABEL(loop);
+    I(LD_LESS, 1, 3); I(JUMP_IF_NIL, done);
+    load = a.length;
+    I(LD_AREF1_F64, 3, 0); I(ADD_F64, 2); I(STLD4, 0x42); I(ADD_F64, 2);
+    I(STLD4, 0x34); I(ADD_FIXNUM, 1);
+    back = a.length;
+    I(STORE_JUMP, 3, loop);
+    LABEL(done);
+    span = a.length - (size_t)a.labels[loop];
+    I(LD_RETURN, 2);
+    f = asm_end(&a, 5);
+    CHECK_RESULT(call(f, 5, v, FIX(1024), flonum_encode(0.5), FIX(0), zero), flonum_encode(1024.5));
+    code = template_code(template_of(f));
+    th->fp = th->regs.base;
+    th->sp = th->fp + 5;
+    th->fp[0] = v;
+
+    th->fp[1] = FIX(10);
+    th->fp[2] = flonum_encode(1.5);
+    th->fp[3] = FIX(0);
+    th->fp[4] = flonum_encode(-7.0);
+    th->pc = code + a.labels[loop];
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == code + a.labels[done]);
+    CHECK(th->fp[2] == flonum_encode(11.5) && th->fp[4] == flonum_encode(63.0));
+
+    /* A sum that has to be boxed. */
+    boxed = keep(make_double(th, 1e300));
+    CHECK(vector_set(th, v, FIX(5), boxed) == PRIM_OK);
+    th->fp[2] = flonum_encode(1.5);
+    th->fp[3] = FIX(2);
+    th->fp[4] = zero;
+    th->pc = code + a.labels[loop];
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == code + load && th->acc == vm.t && th->fp[3] == FIX(5));
+    CHECK(th->fp[2] == flonum_encode(4.5) && th->fp[4] == flonum_encode(10.5));
+
+    /* A variable that is boxed at the start. */
+    th->fp[4] = boxed;
+    th->pc = code + a.labels[loop];
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == code + a.labels[loop]);
+    CHECK(th->fp[2] == flonum_encode(4.5) && th->fp[4] == boxed);
+
+    /* A stop for the collector. */
+    th->fp[2] = flonum_encode(-1.0);
+    th->fp[3] = FIX(0);
+    th->fp[4] = flonum_encode(0.25);
+    atomic_store(&th->pending, PENDING_STOP);
+    jit_run(th, template_of(f), span);
+    CHECK(th->pc == code + back && th->acc == FIX(1) && th->fp[3] == FIX(0));
+    CHECK(th->fp[2] == zero && th->fp[4] == flonum_encode(0.25));
+    end();
+    return 0;
+}
+
 /* A phase that stops just short of filling the cache must not prevent
  * the next phase from compiling new loops, and active code must keep
  * its site entries across collections and clock evictions. */
