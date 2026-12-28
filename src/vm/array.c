@@ -637,20 +637,19 @@ static int move_elements(value target, size_t to, value source, size_t start, si
     } else if (w == MISER_WIDETAG_STRING) {
         value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
         unsigned char copy[SHORT_COPY];
+        struct string_view view;
         int ok;
 
         if (count <= sizeof copy) {
             void *mutex;
 
-            /* Many threads may copy from one string. A writer sets INDIRECT
-             * before it writes anything but characters into a string, so if
-             * that is still clear, what was read before is characters. */
-            if ((word_load_acquire(obj(source)) & mask) != HEADER_FLAG(MISER_FLAG_ASCII)) {
+            /* Many threads may copy from one string. */
+            string_snapshot(source, &view);
+            if (!view.ascii) {
                 return 0;
             }
-            memcpy(copy, (unsigned char *)(obj(source) + 1) + start, count);
-            atomic_thread_fence(memory_order_acquire);
-            if ((word_load(obj(source)) & mask) != HEADER_FLAG(MISER_FLAG_ASCII)) {
+            memcpy(copy, view.bytes + start, count);
+            if (!string_unchanged(source, &view)) {
                 return 0;
             }
             mutex = string_mutex(target);

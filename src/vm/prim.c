@@ -50,6 +50,17 @@ void string_snapshot(value s, struct string_view *view)
             return;
         }
         if (flags == HEADER_FLAG(MISER_FLAG_ASCII)) {
+            view->version = string_version(s);
+            if (view->version & 1) {
+                void *mutex = string_mutex(s);
+
+                os_mutex_lock(mutex);
+                os_mutex_unlock(mutex);
+                continue;
+            }
+            if ((word_load(&p[0]) & mask) != flags) {
+                continue;
+            }
             view->holder = s;
             view->index_slot = 0;
             view->layout = vm.nil;
@@ -81,16 +92,78 @@ void string_snapshot(value s, struct string_view *view)
 }
 
 /* Whether the bytes of the string s that were read after string_snapshot
- * returned view are all of one state of s. A writer that changes the length of
- * an encoding sets INDIRECT in an ASCII string first, or the layout of another
- * one; every writer changes the layout. */
-static int string_unchanged(value s, const struct string_view *view)
+ * returned view are all of one moment. A writer changes the version of an ASCII
+ * string, and the layout of another one, before and after its stores. */
+int string_unchanged(value s, const struct string_view *view)
 {
     atomic_thread_fence(memory_order_acquire);
+    if (view->ascii) {
+        return word_load(&vm.string_versions[string_lock_index(s)].number) == view->version;
+    }
     if (view->holder == s && (word_load(obj(s)) & HEADER_FLAG(MISER_FLAG_INDIRECT))) {
         return 0;
     }
-    return !view->index_slot || word_load(view->index_slot) == view->layout;
+    return word_load(view->index_slot) == view->layout;
+}
+
+/* Reading a string that other threads may change: between read_string and
+ * read_done, view describes its bytes; if read_done returns 0, the string has
+ * changed, and the caller reads it again. After some tries it gets a copy, so
+ * that writers cannot keep it from finishing, and a thread that reads several
+ * strings never holds the mutex of one. end_read releases the copy. */
+struct string_read {
+    value string;
+    unsigned tries;
+    unsigned char *copy;
+    struct string_view view;
+};
+
+#define STRING_READS 4
+
+static void begin_read(struct string_read *r, value s)
+{
+    r->string = s;
+    r->tries = 0;
+    r->copy = 0;
+}
+
+static void read_string(struct string_read *r)
+{
+    void *mutex;
+
+    if (r->copy) {
+        return;
+    }
+    if (r->tries >= STRING_READS) {
+        mutex = string_mutex(r->string);
+        os_mutex_lock(mutex);
+        string_snapshot(r->string, &r->view);
+        r->copy = malloc(r->view.length + 1);
+        if (r->copy) {
+            memcpy(r->copy, r->view.bytes, r->view.length);
+            r->view.bytes = r->copy;
+            r->view.index_slot = 0;
+        }
+        os_mutex_unlock(mutex);
+        if (r->copy) {
+            return;
+        }
+    }
+    string_snapshot(r->string, &r->view);
+}
+
+static int read_done(struct string_read *r)
+{
+    if (r->copy || string_unchanged(r->string, &r->view)) {
+        return 1;
+    }
+    r->tries++;
+    return 0;
+}
+
+static void end_read(struct string_read *r)
+{
+    free(r->copy);
 }
 
 /* The bytes of the string s and their number, and in *holder the object
@@ -646,7 +719,7 @@ static int substring(struct thread *th, value string, value start, value end, in
     struct string_view view;
     void *mutex = 0;
     size_t length, from, to, n;
-    int status;
+    int status, tries;
 
     if (!is_type(string, MISER_WIDETAG_STRING)) {
         return prim_type_error(th, string, MISER_CLASS_SIMPLE_STRING);
@@ -661,32 +734,39 @@ static int substring(struct thread *th, value string, value start, value end, in
     }
     from = (size_t)fixnum_value(start);
     to = (size_t)fixnum_value(end);
-    string_snapshot(string, &view);
-    if (!view.ascii) {
-        mutex = string_mutex(string);
-        os_mutex_lock(mutex);
+    for (tries = 0;; tries++) {
         string_snapshot(string, &view);
-    }
-    if (!view.ascii) {
-        from = from ? string_view_offset(th, string, &view, from) : 0;
-        to = to == length ? view.length : string_view_offset(th, string, &view, to);
-    }
-    n = map == MAP_COPY ? to - from : view.length;
-    if (n > sizeof short_copy) {
-        copy = malloc(n);
-        status = copy ? PRIM_OK : prim_heap_error(th, n);
-    }
-    if (status == PRIM_OK && n) {
-        memcpy(copy, view.bytes + (map == MAP_COPY ? from : 0), n);
-    }
-    if (mutex) {
-        os_mutex_unlock(mutex);
-    } else if (status == PRIM_OK && inline_string_moved(string, string)) {
-        /* A wider character came while the characters were read. */
-        if (copy != short_copy) {
-            free(copy);
+        if (!view.ascii || tries == STRING_READS) {
+            mutex = string_mutex(string);
+            os_mutex_lock(mutex);
+            string_snapshot(string, &view);
         }
-        return substring(th, string, start, end, map, result);
+        if (!view.ascii) {
+            from = from ? string_view_offset(th, string, &view, from) : 0;
+            to = to == length ? view.length : string_view_offset(th, string, &view, to);
+        }
+        n = map == MAP_COPY ? to - from : view.length;
+        if (n > sizeof short_copy && copy == short_copy) {
+            copy = malloc(n);
+            if (!copy) {
+                copy = short_copy;
+                status = prim_heap_error(th, n);
+            }
+        }
+        if (status == PRIM_OK && n) {
+            memcpy(copy, view.bytes + (map == MAP_COPY ? from : 0), n);
+        }
+        if (mutex) {
+            os_mutex_unlock(mutex);
+        } else if (status == PRIM_OK && !string_unchanged(string, &view)) {
+            /* It may not be ASCII by now, and longer. */
+            if (copy != short_copy) {
+                free(copy);
+                copy = short_copy;
+            }
+            continue;
+        }
+        break;
     }
     if (status == PRIM_OK) {
         if (map == MAP_REVERSE) {
@@ -707,44 +787,66 @@ static int concatenated_string(struct thread *th, value strings, value *result)
 {
     unsigned char short_copy[SHORT_STRING], *copy = short_copy;
     struct string_view view;
-    size_t n = 0, k, done = 0;
+    size_t n, k, done;
     value tail;
-    int status, again = 0;
+    int status, tries, good;
 
     *result = vm.nil;
-    for (tail = strings; is_cons(tail); tail = word_load(&obj(tail)[1])) {
-        value string = word_load(&obj(tail)[0]);
+    for (tries = 0;; tries++) {
+        int locked = tries == STRING_READS;
 
-        if (!is_type(string, MISER_WIDETAG_STRING)) {
-            return PRIM_OK;
+        /* Another thread can store wider characters. In the end leave room for
+         * the widest ones, and lock each string. */
+        n = done = 0;
+        for (tail = strings; is_cons(tail); tail = word_load(&obj(tail)[1])) {
+            value string = word_load(&obj(tail)[0]);
+
+            if (!is_type(string, MISER_WIDETAG_STRING)) {
+                return PRIM_OK;
+            }
+            if (locked) {
+                k = 4 * header_length(word_load(obj(string)));
+            } else {
+                string_bytes(string, &k);
+            }
+            n += k;
         }
-        string_bytes(string, &k);
-        n += k;
-    }
-    if (n > sizeof short_copy && !(copy = malloc(n))) {
-        return prim_heap_error(th, n);
-    }
-    for (tail = strings; is_cons(tail) && !again; tail = word_load(&obj(tail)[1])) {
-        value string = word_load(&obj(tail)[0]);
+        if (n > sizeof short_copy && !(copy = malloc(n))) {
+            return prim_heap_error(th, n);
+        }
+        good = 1;
+        for (tail = strings; is_cons(tail) && good; tail = word_load(&obj(tail)[1])) {
+            value string = word_load(&obj(tail)[0]);
 
-        if (!is_type(string, MISER_WIDETAG_STRING)) {
+            if (!is_type(string, MISER_WIDETAG_STRING)) {
+                good = 0;
+                break;
+            }
+            if (locked) {
+                os_mutex_lock(string_mutex(string));
+            }
+            string_snapshot(string, &view);
+            k = view.length;
+            good = k <= n - done;
+            if (good) {
+                memcpy(copy + done, view.bytes, k);
+                done += k;
+                good = string_unchanged(string, &view);
+            }
+            if (locked) {
+                os_mutex_unlock(string_mutex(string));
+            }
+        }
+        if (good || locked) {
             break;
         }
-        string_snapshot(string, &view);
-        k = view.length;
-        again = k > n - done;
-        if (!again) {
-            memcpy(copy + done, view.bytes, k);
-            done += k;
-            again = !string_unchanged(string, &view);
+        if (copy != short_copy) {
+            free(copy);
+            copy = short_copy;
         }
     }
-    /* Another thread can have stored a wider character. */
-    if (again || done != n) {
-        status = concatenated_string(th, strings, result);
-    } else {
-        status = new_string(th, strings, copy, n, 1, result);
-    }
+    /* Not good after all if another thread changed the list. */
+    status = good ? new_string(th, strings, copy, done, 1, result) : PRIM_OK;
     if (copy != short_copy) {
         free(copy);
     }
@@ -932,16 +1034,16 @@ int compare_bytes(struct thread *th, value *args, value *result)
 /* As byte_range, but start and end are indexes of characters if object is a
  * string. They are looked up in the bytes that this returns, so a character
  * that another thread stores with a longer encoding cannot come between.
- * unchanged(object, view) tells whether what was read is good. */
+ * range_done(object, r) tells whether what was read is good. */
 static int character_range(struct thread *th, value object, value start, value end,
-                           const unsigned char **bytes, size_t *length, struct string_view *view)
+                           const unsigned char **bytes, size_t *length, struct string_read *r)
 {
     size_t characters, from, to;
 
     if (!is_type(object, MISER_WIDETAG_STRING)) {
-        view->ascii = 1;
+        r->view.ascii = 1;
         return byte_range(th, object, start, end, 0, (unsigned char **)bytes, length,
-                          &view->holder);
+                          &r->view.holder);
     }
     characters = header_length(word_load(obj(object)));
     if (end == vm.nil) {
@@ -952,26 +1054,26 @@ static int character_range(struct thread *th, value object, value start, value e
     }
     from = (size_t)fixnum_value(start);
     to = (size_t)fixnum_value(end);
-    string_snapshot(object, view);
-    if (!view->ascii) {
-        from = from ? string_view_offset(th, object, view, from) : 0;
-        to = to == characters ? view->length : string_view_offset(th, object, view, to);
+    read_string(r);
+    if (!r->view.ascii) {
+        from = from ? string_view_offset(th, object, &r->view, from) : 0;
+        to = to == characters ? r->view.length : string_view_offset(th, object, &r->view, to);
         to = to < from ? from : to;
     }
-    *bytes = view->bytes + from;
+    *bytes = r->view.bytes + from;
     *length = to - from;
     return PRIM_OK;
 }
 
-static int unchanged(value object, const struct string_view *view)
+static int range_done(value object, struct string_read *r)
 {
-    return !is_type(object, MISER_WIDETAG_STRING) || string_unchanged(object, view);
+    return !is_type(object, MISER_WIDETAG_STRING) || read_done(r);
 }
 
 /* ENCODE-STRING: (target target-start string start end). */
 int encode_string(struct thread *th, value *args, value *result)
 {
-    struct string_view view;
+    struct string_read r;
     const unsigned char *from;
     size_t fill, room, n;
     int status;
@@ -988,15 +1090,17 @@ int encode_string(struct thread *th, value *args, value *result)
         return prim_type_error(th, args[2], MISER_CLASS_SIMPLE_STRING);
     }
     fill = (size_t)fixnum_value(args[1]);
+    begin_read(&r, args[2]);
     do {
-        status = character_range(th, args[2], args[3], args[4], &from, &n, &view);
+        status = character_range(th, args[2], args[3], args[4], &from, &n, &r);
         if (status != PRIM_OK) {
             return status;
         }
         if (n <= room - fill) {
             memcpy((unsigned char *)(obj(args[0]) + 1) + fill, from, n);
         }
-    } while (!string_unchanged(args[2], &view));
+    } while (!read_done(&r));
+    end_read(&r);
     *result = make_fixnum(n <= room - fill ? (int64_t)(fill + n) : -(int64_t)n);
     return PRIM_OK;
 }
@@ -1005,11 +1109,13 @@ int encode_string(struct thread *th, value *args, value *result)
 int compare_strings(struct thread *th, value *args, value *result)
 {
     int folded = args[6] != vm.nil, order;
-    struct string_view view_a, view_b;
+    struct string_read view_a, view_b;
     const unsigned char *a, *b;
     size_t len_a, len_b, common, i;
     int status;
 
+    begin_read(&view_a, args[0]);
+    begin_read(&view_b, args[3]);
     do {
         status = character_range(th, args[0], args[1], args[2], &a, &len_a, &view_a);
         if (status != PRIM_OK) {
@@ -1049,10 +1155,12 @@ int compare_strings(struct thread *th, value *args, value *result)
             }
         }
         /* The index of the character that byte i of a is part of. */
-        if (!view_a.ascii) {
+        if (!view_a.view.ascii) {
             i = i < len_a ? count_encodings(a, i + 1) - 1 : count_encodings(a, len_a);
         }
-    } while (!unchanged(args[0], &view_a) || !unchanged(args[3], &view_b));
+    } while (!range_done(args[0], &view_a) || !range_done(args[3], &view_b));
+    end_read(&view_a);
+    end_read(&view_b);
     *result = make_fixnum(order * ((int64_t)i + 1));
     return PRIM_OK;
 }
@@ -1061,7 +1169,7 @@ int compare_strings(struct thread *th, value *args, value *result)
  * same characters alike: src/kernel/hash-tables.lisp mixes them so. */
 static int folded_hash(struct thread *th, value string, value *result)
 {
-    struct string_view view;
+    struct string_read r;
     const unsigned char *s;
     size_t n, i;
     uint32_t hash;
@@ -1069,10 +1177,11 @@ static int folded_hash(struct thread *th, value string, value *result)
     if (!is_type(string, MISER_WIDETAG_STRING)) {
         return prim_type_error(th, string, MISER_CLASS_SIMPLE_STRING);
     }
+    begin_read(&r, string);
     do {
-        string_snapshot(string, &view);
-        s = view.bytes;
-        n = view.length;
+        read_string(&r);
+        s = r.view.bytes;
+        n = r.view.length;
         hash = 0;
         for (i = 0; i < n;) {
             uint32_t code = s[i];
@@ -1087,7 +1196,8 @@ static int folded_hash(struct thread *th, value string, value *result)
             }
             hash = hash * 31 + code;
         }
-    } while (!string_unchanged(string, &view));
+    } while (!read_done(&r));
+    end_read(&r);
     *result = make_fixnum((int64_t)(hash & 0xFFFFFFF));
     return PRIM_OK;
 }
@@ -1096,7 +1206,8 @@ static int folded_hash(struct thread *th, value string, value *result)
 int same_string(value a, value b)
 {
     const value mask = HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT);
-    struct string_view view_a, view_b;
+    struct string_read ra, rb;
+    value va, vb;
     const unsigned char *s, *t;
     size_t n, m;
     int same, ascii;
@@ -1104,10 +1215,18 @@ int same_string(value a, value b)
     if (a == b) {
         return 1;
     }
+    begin_read(&ra, a);
+    begin_read(&rb, b);
     do {
-        value h = word_load_acquire(obj(a)), g = word_load_acquire(obj(b));
+        value h, g;
 
-        ascii = (h & mask) == HEADER_FLAG(MISER_FLAG_ASCII) &&
+        va = string_version(a);
+        vb = string_version(b);
+        h = word_load_acquire(obj(a));
+        g = word_load_acquire(obj(b));
+
+        ascii = !((va | vb) & 1) && !ra.tries && !rb.tries &&
+                (h & mask) == HEADER_FLAG(MISER_FLAG_ASCII) &&
                 (g & mask) == HEADER_FLAG(MISER_FLAG_ASCII);
         if (ascii) {
             n = header_length(h);
@@ -1115,12 +1234,12 @@ int same_string(value a, value b)
             s = (const unsigned char *)(obj(a) + 1);
             t = (const unsigned char *)(obj(b) + 1);
         } else {
-            string_snapshot(a, &view_a);
-            string_snapshot(b, &view_b);
-            s = view_a.bytes;
-            t = view_b.bytes;
-            n = view_a.length;
-            m = view_b.length;
+            read_string(&ra);
+            read_string(&rb);
+            s = ra.view.bytes;
+            t = rb.view.bytes;
+            n = ra.view.length;
+            m = rb.view.length;
         }
         if (n != m) {
             same = 0;
@@ -1143,8 +1262,18 @@ int same_string(value a, value b)
         } else {
             same = !memcmp(s, t, n);
         }
-    } while (ascii ? inline_string_moved(a, a) || inline_string_moved(b, b)
-                   : !string_unchanged(a, &view_a) || !string_unchanged(b, &view_b));
+        if (ascii) {
+            atomic_thread_fence(memory_order_acquire);
+            if (word_load(&vm.string_versions[string_lock_index(a)].number) == va &&
+                word_load(&vm.string_versions[string_lock_index(b)].number) == vb) {
+                return same;
+            }
+            ra.tries = rb.tries = 1;
+            continue;
+        }
+    } while (ascii || !read_done(&ra) || !read_done(&rb));
+    end_read(&ra);
+    end_read(&rb);
     return same;
 }
 
@@ -1170,13 +1299,14 @@ int count_characters(struct thread *th, value *args, value *result)
 /* READS-AS-WRITTEN: (string quoted). */
 static int reads_as_written(struct thread *th, value *args, value *result)
 {
-    struct string_view view;
+    struct string_read r;
     const unsigned char *bytes;
     size_t length, i;
     int plain;
 
+    begin_read(&r, args[0]);
     do {
-        int status = character_range(th, args[0], make_fixnum(0), vm.nil, &bytes, &length, &view);
+        int status = character_range(th, args[0], make_fixnum(0), vm.nil, &bytes, &length, &r);
 
         if (status != PRIM_OK) {
             return status;
@@ -1192,7 +1322,8 @@ static int reads_as_written(struct thread *th, value *args, value *result)
                         (c && strchr("+*/%&=<>!?$_.^~@{}[]", c));
             }
         }
-    } while (!string_unchanged(args[0], &view));
+    } while (!read_done(&r));
+    end_read(&r);
     *result = plain ? vm.t : vm.nil;
     return PRIM_OK;
 }
@@ -1201,11 +1332,13 @@ static int reads_as_written(struct thread *th, value *args, value *result)
 int search_string(struct thread *th, value *args, value *result)
 {
     int folded = args[6] != vm.nil, from_end = args[7] != vm.nil;
-    struct string_view view_a, view_b;
+    struct string_read view_a, view_b;
     const unsigned char *a, *b;
     size_t n, m, i, k;
     int status;
 
+    begin_read(&view_a, args[0]);
+    begin_read(&view_b, args[3]);
     do {
         status = character_range(th, args[0], args[1], args[2], &a, &n, &view_a);
         if (status != PRIM_OK) {
@@ -1234,7 +1367,9 @@ int search_string(struct thread *th, value *args, value *result)
                 break;
             }
         }
-    } while (!unchanged(args[0], &view_a) || !unchanged(args[3], &view_b));
+    } while (!range_done(args[0], &view_a) || !range_done(args[3], &view_b));
+    end_read(&view_a);
+    end_read(&view_b);
     return PRIM_OK;
 }
 
@@ -1253,13 +1388,15 @@ uint32_t name_hash(const unsigned char *bytes, size_t length)
 /* Whether length bytes are the encoding of the simple string s. */
 static int has_bytes(value s, const unsigned char *bytes, size_t length)
 {
-    struct string_view view;
+    struct string_read r;
     int same;
 
+    begin_read(&r, s);
     do {
-        string_snapshot(s, &view);
-        same = view.length == length && !memcmp(view.bytes, bytes, length);
-    } while (!string_unchanged(s, &view));
+        read_string(&r);
+        same = r.view.length == length && !memcmp(r.view.bytes, bytes, length);
+    } while (!read_done(&r));
+    end_read(&r);
     return same;
 }
 
@@ -1301,22 +1438,28 @@ static value table_symbol(value table, const unsigned char *bytes, size_t n, uin
     return make_fixnum(0);
 }
 
-/* The bytes of a name, all of the simple string object if start is 0 and end
- * NIL. The caller tests unchanged(object, view) when it is done with them. */
+/* Bytes start to end of a name, to the last if end is NIL. The caller tests
+ * range_done(object, r) when it is done with them. */
 static int name_range(struct thread *th, value object, value start, value end,
-                      const unsigned char **bytes, size_t *length, struct string_view *view)
+                      const unsigned char **bytes, size_t *length, struct string_read *r)
 {
     unsigned char *from;
     int status;
 
-    if (start == make_fixnum(0) && end == vm.nil && is_type(object, MISER_WIDETAG_STRING)) {
-        string_snapshot(object, view);
-        *bytes = view->bytes;
-        *length = view->length;
+    if (is_type(object, MISER_WIDETAG_STRING)) {
+        read_string(r);
+        if (end == vm.nil) {
+            end = make_fixnum((int64_t)r->view.length);
+        }
+        if (prim_check_range(th, object, start, end, r->view.length) != PRIM_OK) {
+            end_read(r);
+            return MISER_TRAP_INDEX_OUT_OF_BOUNDS;
+        }
+        *bytes = r->view.bytes + fixnum_value(start);
+        *length = (size_t)(fixnum_value(end) - fixnum_value(start));
         return PRIM_OK;
     }
-    view->index_slot = 0;
-    status = byte_range(th, object, start, end, 0, &from, length, &view->holder);
+    status = byte_range(th, object, start, end, 0, &from, length, &r->view.holder);
     *bytes = from;
     return status;
 }
@@ -1324,7 +1467,7 @@ static int name_range(struct thread *th, value object, value start, value end,
 /* FIND-IN-TABLE: (table name hash). */
 int find_in_table(struct thread *th, value *args, value *result)
 {
-    struct string_view view;
+    struct string_read r;
 
     if (!is_type(args[0], MISER_WIDETAG_SIMPLE_VECTOR)) {
         return prim_type_error(th, args[0], MISER_CLASS_SIMPLE_VECTOR);
@@ -1335,10 +1478,12 @@ int find_in_table(struct thread *th, value *args, value *result)
     if (!is_fixnum(args[2])) {
         return prim_type_error(th, args[2], MISER_CLASS_FIXNUM);
     }
+    begin_read(&r, args[1]);
     do {
-        string_snapshot(args[1], &view);
-        *result = table_symbol(args[0], view.bytes, view.length, (uint32_t)fixnum_value(args[2]));
-    } while (!string_unchanged(args[1], &view));
+        read_string(&r);
+        *result = table_symbol(args[0], r.view.bytes, r.view.length, (uint32_t)fixnum_value(args[2]));
+    } while (!read_done(&r));
+    end_read(&r);
     return PRIM_OK;
 }
 
@@ -1355,7 +1500,7 @@ int find_symbol(struct thread *th, value *args, value *result)
 {
     value package = args[0], none = make_fixnum(0), symbol, tail;
     const unsigned char *bytes;
-    struct string_view view;
+    struct string_read r;
     unsigned where;
     size_t length;
     uint32_t hash;
@@ -1368,8 +1513,9 @@ int find_symbol(struct thread *th, value *args, value *result)
     /* The caller has read the count of finished updates, and reads that of
      * started ones next. */
     atomic_thread_fence(memory_order_acquire);
+    begin_read(&r, args[1]);
     do {
-        status = name_range(th, args[1], args[2], args[3], &bytes, &length, &view);
+        status = name_range(th, args[1], args[2], args[3], &bytes, &length, &r);
         if (status != PRIM_OK) {
             return status;
         }
@@ -1392,7 +1538,8 @@ int find_symbol(struct thread *th, value *args, value *result)
                                       bytes, length, hash);
             }
         }
-    } while (!unchanged(args[1], &view));
+    } while (!range_done(args[1], &r));
+    end_read(&r);
     atomic_thread_fence(memory_order_acquire);
     th->symbol_status = symbol == none ? 0 : where;
     *result = symbol;
@@ -1403,7 +1550,7 @@ int find_symbol(struct thread *th, value *args, value *result)
 int find_named(struct thread *th, value *args, value *result)
 {
     const unsigned char *bytes;
-    struct string_view view;
+    struct string_read r;
     size_t length, mask, i, probes;
     value table = args[0];
     int status;
@@ -1413,8 +1560,9 @@ int find_named(struct thread *th, value *args, value *result)
     }
     mask = header_length(obj(table)[0]) / 2 - 1;
     atomic_thread_fence(memory_order_acquire);
+    begin_read(&r, args[1]);
     do {
-        status = name_range(th, args[1], args[2], args[3], &bytes, &length, &view);
+        status = name_range(th, args[1], args[2], args[3], &bytes, &length, &r);
         if (status != PRIM_OK) {
             return status;
         }
@@ -1431,7 +1579,8 @@ int find_named(struct thread *th, value *args, value *result)
                 break;
             }
         }
-    } while (!unchanged(args[1], &view));
+    } while (!range_done(args[1], &r));
+    end_read(&r);
     return PRIM_OK;
 }
 
@@ -1489,17 +1638,19 @@ int probe_string(struct thread *th, value *args, value *result)
 int hash_name(struct thread *th, value *args, value *result)
 {
     const unsigned char *bytes;
-    struct string_view view;
+    struct string_read r;
     size_t length;
     int status;
 
+    begin_read(&r, args[0]);
     do {
-        status = name_range(th, args[0], args[1], args[2], &bytes, &length, &view);
+        status = name_range(th, args[0], args[1], args[2], &bytes, &length, &r);
         if (status != PRIM_OK) {
             return status;
         }
         *result = make_fixnum((int64_t)name_hash(bytes, length));
-    } while (!unchanged(args[0], &view));
+    } while (!range_done(args[0], &r));
+    end_read(&r);
     return PRIM_OK;
 }
 

@@ -1143,6 +1143,11 @@ static inline void string_write_end(value s)
     word_store(version, word_load(version) + 1);
 }
 
+static inline value string_version(value s)
+{
+    return word_load_acquire(&vm.string_versions[string_lock_index(s)].number);
+}
+
 /* Bits 0..29 of a string's layout fixnum count same-width writes; bits 30..60
  * count character-boundary changes. Cached offsets depend only on the latter. */
 #define STRING_WRITE_BITS 30
@@ -1176,9 +1181,12 @@ struct string_view {
     size_t length;
     value holder;
     value layout;
+    value version; /* of the lock of an ASCII string */
     int ascii;
 };
 void string_snapshot(value s, struct string_view *view);
+/* Whether all that was read of s since string_snapshot is of one moment. */
+int string_unchanged(value s, const struct string_view *view);
 size_t string_view_offset(struct thread *th, value s, const struct string_view *view, size_t i);
 const unsigned char *held_string_bytes(value s, size_t *bytes, value *holder);
 /* The UTF-8 bytes of a string, and their number in *bytes. */

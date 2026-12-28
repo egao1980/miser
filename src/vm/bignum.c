@@ -2039,7 +2039,7 @@ int digits_end(struct thread *th, value *args, value *result)
         while (i < to && digit_weight(view.bytes[i]) < base) {
             i++;
         }
-        if (!inline_string_moved(args[0], args[0])) {
+        if (string_unchanged(args[0], &view)) {
             *result = make_fixnum((int64_t)i);
         }
     }
@@ -2119,7 +2119,7 @@ static int digits_integer(struct thread *th, value *args, value *result)
             }
         }
     }
-    if (inline_string_moved(string, string)) {
+    if (!string_unchanged(string, &view)) {
         return PRIM_OK;
     }
     while (len < n) {
