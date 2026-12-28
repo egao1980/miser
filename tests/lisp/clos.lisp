@@ -76,6 +76,76 @@
            (check (typep object (type-of object))))
       (setf (find-class name) nil))))
 
+(defclass tail-a () ())
+
+(defclass tail-b (tail-a) ())
+
+(defvar *tail-log* '())
+
+(defgeneric tail-optional (x &optional p q)
+  (:method ((x tail-a) &optional (p 1) (q p qp)) (list p q qp)))
+
+(defgeneric tail-rest (x &rest more)
+  (:method ((x tail-a) &rest more) (list :a more))
+  (:method ((x tail-b) &rest more)
+    (push 1 more)
+    (setq x 5)
+    (list more x (call-next-method))))
+
+(defgeneric tail-key (x y &key p)
+  (:method ((x tail-a) y &key p (q (list y p))) (list :a y p q))
+  (:method ((x tail-b) y &rest all &key p r)
+    (setq y 9 p 8)
+    (list all p r (next-method-p) (call-next-method) (call-next-method x 3 :p 4 :r 1))))
+
+(defgeneric tail-daemons (x &key p)
+  (:method ((x tail-a) &key p) (push (list :primary p) *tail-log*) p)
+  (:method :before ((x tail-b) &key p &allow-other-keys) (push (list :before p) *tail-log*))
+  (:method :after ((x tail-a) &rest all) (push (list :after all) *tail-log*))
+  (:method :around ((x tail-b) &key z p) (list z p (call-next-method))))
+
+(defgeneric tail-both (x &optional p &rest more)
+  (:method ((x tail-b) &optional p &key q) (list p q)))
+
+(deftest arguments-after-the-required-ones
+  (macrolet ((try (form) `(handler-case ,form (program-error () ':error))))
+    (let ((b (make-instance 'tail-b)))
+      (dotimes (i 600)
+        (setf *tail-log* '())
+        (let ((results
+                (list (tail-optional b) (tail-optional b 2) (tail-optional b 2 3)
+                      (try (tail-optional b 1 2 3)) (try (tail-optional b 1 2 3 4 5 6 7))
+                      (tail-rest b) (tail-rest b 2) (tail-rest b 2 3) (tail-rest b 1 2 3 4 5 6)
+                      (tail-key b 1) (tail-key b 1 :p 2) (tail-key b 1 :p 2 :r 3)
+                      (tail-key b 1 :p 2 :r 3 :q 4 :p 7)
+                      (try (tail-key b 1 :zz 1)) (try (tail-key b 1 :p 1 :zz 1))
+                      (try (tail-key b 1 :p 1 :r 1 :zz 1))
+                      (tail-key b 1 :zz 1 :allow-other-keys t)
+                      (tail-key b 1 :allow-other-keys t :zz 1)
+                      (try (tail-key b 1 :p)) (try (tail-key b 1 :p 1 :r))
+                      (try (tail-key b 1 :p 1 :r 2 :q))
+                      (tail-daemons b :p 1) (tail-daemons b :z 1 :p 2 :any 4)
+                      (tail-both b) (tail-both b 1) (tail-both b 1 :q 2)
+                      (try (tail-both b 1 :z 2)))))
+          (when (or (< i 2) (> i 597))
+            (check (equal results
+                          '((1 1 nil) (2 2 nil) (2 3 t) :error :error
+                            ((1) 5 (:a ())) ((1 2) 5 (:a (2))) ((1 2 3) 5 (:a (2 3)))
+                            ((1 1 2 3 4 5 6) 5 (:a (1 2 3 4 5 6)))
+                            (() 8 nil t (:a 1 nil (1 nil)) (:a 3 4 (3 4)))
+                            ((:p 2) 8 nil t (:a 1 2 (1 2)) (:a 3 4 (3 4)))
+                            ((:p 2 :r 3) 8 3 t (:a 1 2 (1 2)) (:a 3 4 (3 4)))
+                            ((:p 2 :r 3 :q 4 :p 7) 8 3 t (:a 1 2 4) (:a 3 4 (3 4)))
+                            :error :error :error
+                            ((:zz 1 :allow-other-keys t) 8 nil t (:a 1 nil (1 nil)) (:a 3 4 (3 4)))
+                            ((:allow-other-keys t :zz 1) 8 nil t (:a 1 nil (1 nil)) (:a 3 4 (3 4)))
+                            :error :error :error
+                            (nil 1 1) (1 2 2)
+                            (nil nil) (1 nil) (1 2) :error)))
+            (check (equal *tail-log*
+                          '((:after (:z 1 :p 2 :any 4)) (:primary 2) (:before 2)
+                            (:after (:p 1)) (:primary 1) (:before 1))))))))))
+
 (deftest properly-named-class-redefinition
   (dolist (new-name (list nil (gensym "RENAMED")))
     (let* ((name (gensym "ORIGINAL"))

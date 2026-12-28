@@ -645,7 +645,7 @@ of those that lost methods or dispatched on EQL specializers."
   ;; arbitrary method combinations. Preserve the actual current method,
   ;; even if it is not the first method in CONTEXT.
   (let ((req (length (required-args ll))))
-    (cond ((not (%restp ll))
+    (cond ((= req (length ll))
            (ecase req
              ((1) (lambda (args next self context)
                     (funcall direct (car args) next self context)))
@@ -882,12 +882,17 @@ Return FUNCTION."
                       (list ':allow-other-keys))
               :test #'eq :from-end t)))))
 
+(defun %checks-keys-p (gf)
+  "True if GF, or a method of it, has keyword parameters."
+  (let ((ll (g-lambda-list gf)))
+    (and (%restp ll)
+         (or (member '&key ll)
+             (some (lambda (m) (member '&key (m-lambda-list m))) (g-methods gf)))
+         t)))
+
 (defun %keyword-checker (gf methods fn)
   (let ((ll (g-lambda-list gf)))
-    (cond ((or (not (%restp ll))
-               (not (or (member '&key ll)
-                        (some (lambda (m) (member '&key (m-lambda-list m))) (g-methods gf)))))
-           fn)
+    (cond ((not (%checks-keys-p gf)) fn)
           (t
            (let ((start (+ (length (g-indices gf)) (length (section-parameters ll '&optional))))
                  (keys (%allowed-keys gf methods))
@@ -951,12 +956,18 @@ Return FUNCTION."
   ;; METHODS as its next methods. Keep that context even after invalidation.
   (when (and mode methods (eq (mc-name (g-combination gf)) 'standard))
     (let* ((primary (car methods))
-           (entry (direct-entry primary)))
-      (cond ((some #'m-qualifiers methods)
-             (let ((entry (and (not (eq mode ':key))
-                               (comb:direct-combination gf methods (length (g-indices gf))))))
-               (and entry (list* entry gf methods))))
-            (entry
+           (tailp (eq mode ':tail))
+           (entry (if (some #'m-qualifiers methods)
+                      (comb:direct-combination gf methods (length (g-indices gf)) tailp)
+                      (direct-entry primary))))
+      (cond ((null entry) nil)
+            ;; The keys to accept, or NIL if there are none to check.
+            (tailp
+             (let ((checkp (%checks-keys-p gf)))
+               (unless (and checkp (section-parameters (g-lambda-list gf) '&optional))
+                 (list* entry (and checkp (%allowed-keys gf methods)) gf methods))))
+            ((some #'m-qualifiers methods) (list* entry gf methods))
+            (t
              (case mode
                ((:reader)
                 (or (%accessor-slot-location primary (car args) (car keys) nil)
@@ -964,8 +975,6 @@ Return FUNCTION."
                ((:writer)
                 (or (%accessor-slot-location primary (cadr args) (car keys) t)
                     (list* entry gf methods)))
-               ((:key)
-                (list* entry (%allowed-keys gf methods) gf methods))
                (otherwise
                 (list* entry gf methods))))))))
 
@@ -1287,14 +1296,28 @@ dispatched positions, of which at least one has EQL specializers."
   (or (and (consp keys) (eq key (car keys)))
       (%valid-key-rest-p key keys)))
 
-(defun %key-slow (gf cell hit req k1 v1 more)
-  (let ((tail (cond (more (list* k1 v1 more))
-                    ((not (eq v1 +missing-arg+)) (list k1 v1))
-                    ((not (eq k1 +missing-arg+)) (list k1))
-                    (t nil))))
+(defun %valid-tail-p (plist keys)
+  "True if PLIST has a value for each of its names, and KEYS includes them."
+  (do ((tail plist (cddr tail)))
+      ((null tail) t)
+    (unless (and (cdr tail) (%valid-key-p (car tail) keys)) (return nil))))
+
+(defun %tail-slow (gf cell limit hit req k1 v1 k2 v2 more)
+  "Call GF on REQ and further arguments, up to the first missing one, checking
+them all. A cache hit HIT takes them directly."
+  (let* ((tail (cond (more (list* k1 v1 k2 v2 more))
+                     ((not (eq v2 +missing-arg+)) (list k1 v1 k2 v2))
+                     ((not (eq k2 +missing-arg+)) (list k1 v1 k2))
+                     ((not (eq v1 +missing-arg+)) (list k1 v1))
+                     ((not (eq k1 +missing-arg+)) (list k1))
+                     (t nil))))
+    (when (> (length tail) limit)
+      (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
+                                   :format-arguments (list (g-name gf) (+ (length req) (length tail)))))
     (cond ((consp hit)
-           (%check-keys (g-name gf) tail (cadr hit) nil)
            (let ((context (cddr hit)))
+             (when (cadr hit)
+               (%check-keys (g-name gf) tail (cadr hit) (every #'%rest-only-method-p (cdr context))))
              (ecase (length req)
                ((1) (apply (car hit) (car req) (cddr context) (cadr context) context tail))
                ((2) (apply (car hit) (car req) (cadr req) (cddr context) (cadr context) context tail))
@@ -1302,7 +1325,7 @@ dispatched positions, of which at least one has EQL specializers."
                            (cddr context) (cadr context) context tail)))))
           (t
            (let ((args (nconc req tail)))
-             (funcall (or hit (%miss gf args cell ':key)) args))))))
+             (funcall (or hit (%miss gf args cell ':tail)) args))))))
 
 (defun %lookup-other (gf cell pos1 pos2 a0 a1 a2)
   (macrolet ((pick (p) `(case ,p ((0) a0) ((1) a1) (otherwise a2))))
@@ -1318,25 +1341,55 @@ dispatched positions, of which at least one has EQL specializers."
           ((eq cell (g-cache gf))
            (%unspecialized-hit cell)))))
 
-(defun %key-discriminator (gf min profile cell)
-  "Pass required and up to one keyword pair directly on a cache hit."
+(defun %tail-discriminator (gf min limit profile cell)
+  "Pass the required and up to four more arguments, of which there may be LIMIT,
+directly on a cache hit."
   (let* ((pos1 (caar profile))
          (pos2 (caadr profile))
          (fast2 (and pos2 (eql pos1 0))))
-    (macrolet ((key-body (req lookup-form)
-                 `(lambda (,@req &optional (k1 +missing-arg+) (v1 +missing-arg+) &rest more)
-                    (declare (optimize (debug 1)))
-                    (let ((hit ,lookup-form))
-                      (if (consp hit)
-                          (let ((context (cddr hit)))
-                            (cond ((eq k1 +missing-arg+)
-                                   (funcall (car hit) ,@req (cddr context) (cadr context) context))
-                                  ((and (null more)
-                                        (not (eq v1 +missing-arg+))
-                                        (%valid-key-p k1 (cadr hit)))
-                                   (funcall (car hit) ,@req (cddr context) (cadr context) context k1 v1))
-                                  (t (%key-slow gf cell hit (list ,@req) k1 v1 more))))
-                          (%key-slow gf cell hit (list ,@req) k1 v1 more)))))
+    (declare (fixnum limit))
+    (macrolet ((tail-body (req lookup-form)
+                 (flet ((pass (&rest more)
+                          `(funcall (car hit) ,@req (cddr context) (cadr context) context ,@more)))
+                   `(lambda (,@req &optional (k1 +missing-arg+) (v1 +missing-arg+)
+                                     (k2 +missing-arg+) (v2 +missing-arg+) &rest more)
+                      (declare (optimize (debug 1)))
+                      (let ((hit ,lookup-form))
+                        (or-slow
+                         (when (consp hit)
+                           (let ((keys (cadr hit)) (context (cddr hit)))
+                             (cond ((eq k1 +missing-arg+) ,(pass))
+                                   ((eq v1 +missing-arg+)
+                                    (if (and (null keys) (<= 1 limit)) ,(pass 'k1) (slow)))
+                                   ((eq k2 +missing-arg+)
+                                    (if (if keys (%valid-key-p k1 keys) (<= 2 limit))
+                                        ,(pass 'k1 'v1)
+                                        (slow)))
+                                   ((eq v2 +missing-arg+)
+                                    (if (and (null keys) (<= 3 limit)) ,(pass 'k1 'v1 'k2) (slow)))
+                                   (more
+                                    (if (if keys
+                                            (and (%valid-key-p k1 keys) (%valid-key-p k2 keys) (%valid-tail-p more keys))
+                                            (eql limit most-positive-fixnum))
+                                        (apply (car hit) ,@req (cddr context) (cadr context) context
+                                               k1 v1 k2 v2 more)
+                                        (slow)))
+                                   ((if keys
+                                        (and (%valid-key-p k1 keys) (%valid-key-p k2 keys))
+                                        (<= 4 limit))
+                                    ,(pass 'k1 'v1 'k2 'v2))
+                                   (t (slow)))))
+                         (%tail-slow gf cell limit hit (list ,@req) k1 v1 k2 v2 more))))))
+               ;; FORM returns the values of a call, unless it calls SLOW.
+               (or-slow (form slow)
+                 (destructuring-bind (when test body) form
+                   (declare (ignore when))
+                   `(block call
+                      (tagbody
+                        (macrolet ((slow () '(go slow)))
+                          (when ,test (return-from call ,body)))
+                        slow
+                        (return-from call ,slow)))))
                (lookup-1 (arg)
                  `(let ((h (prim:%primitive 'clos-lookup-1 cell *built-in-wrappers* ,arg)))
                     (if (eq h t) (%fixed-lookup-1 gf cell ,arg) h)))
@@ -1344,16 +1397,14 @@ dispatched positions, of which at least one has EQL specializers."
                  `(let ((h (prim:%primitive 'clos-lookup-2 cell *built-in-wrappers* ,a1 ,a2)))
                     (if (eq h t) (%fixed-lookup-2 gf cell ,a1 ,a2) h))))
       (ecase min
-        ((1) (key-body (x)
-                       (if pos1
-                           (lookup-1 x)
-                           (%lookup-other gf cell nil nil x nil nil))))
-        ((2) (key-body (x y)
-                       (if fast2
-                           (lookup-2 x y)
-                           (%lookup-other gf cell pos1 pos2 x y nil))))
-        ((3) (key-body (x y z)
-                       (%lookup-other gf cell pos1 pos2 x y z)))))))
+        ((1) (if pos1
+                 (tail-body (x) (lookup-1 x))
+                 (tail-body (x) (%lookup-other gf cell nil nil x nil nil))))
+        ((2) (cond (fast2 (tail-body (x y) (lookup-2 x y)))
+                   ((and (eql pos1 0) (null pos2)) (tail-body (x y) (lookup-1 x)))
+                   (t (tail-body (x y) (%lookup-other gf cell pos1 pos2 x y nil)))))
+        ((3) (tail-body (x y z)
+                        (%lookup-other gf cell pos1 pos2 x y z)))))))
 
 (defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
@@ -1377,8 +1428,8 @@ dispatched positions, of which at least one has EQL specializers."
              (cond (1-key-p (%fixed-discriminator gf min profile cell))
                    (2-key-p (%fixed-discriminator-2 gf min profile cell))
                    (t (%eql-discriminator gf min profile cell))))
-            ((and directp (not eqlp) (direct-method-arity-p min t) restp (zerop opt))
-             (%key-discriminator gf min profile cell))
+            ((and directp (not eqlp) (direct-method-arity-p min t) (not (eql min max)))
+             (%tail-discriminator gf min (if restp most-positive-fixnum opt) profile cell))
             ;; With one required argument only the first position can contribute a key.
             ((and (= min 1) (or (null max) (= max 1)))
              (lambda (&rest args)
