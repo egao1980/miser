@@ -179,6 +179,7 @@ void vm_init(void)
     free(threshold);
     free(verify);
     free(verbose);
+    free(young);
     if (threads_init() != 0) {
         vm_fatal("cannot make the locks for threads");
     }

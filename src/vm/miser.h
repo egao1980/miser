@@ -3,6 +3,9 @@
 #ifndef MISER_MISER_H
 #define MISER_MISER_H
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <stdatomic.h>
 
 #include "value.h"
@@ -298,11 +301,36 @@ struct heap {
     size_t fixed_threshold;
     int verify;
     size_t old_live;              /* bytes marked by the last collection of all objects */
-    size_t budget;                /* the heap's bytes at which all objects are due */
     unsigned young_divisor;       /* young collections per threshold; 0 for none */
     int young;                    /* whether the next collection is a young one */
     unsigned long young_collections;
 };
+
+/* The number of the lowest and of the highest bit that is set in BITS,
+ * which is not 0. */
+static inline unsigned lowest_bit(uint64_t bits)
+{
+#ifdef _MSC_VER
+    unsigned long i;
+
+    _BitScanForward64(&i, bits);
+    return i;
+#else
+    return (unsigned)__builtin_ctzll(bits);
+#endif
+}
+
+static inline unsigned highest_bit(uint64_t bits)
+{
+#ifdef _MSC_VER
+    unsigned long i;
+
+    _BitScanReverse64(&i, bits);
+    return i;
+#else
+    return 63 - (unsigned)__builtin_clzll(bits);
+#endif
+}
 
 /* One byte for each line of memory, by address: a store marks it, whatever
  * it stores into. Lines 4 GB apart share a byte. No line holds both old

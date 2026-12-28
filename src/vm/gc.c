@@ -166,8 +166,8 @@ static struct {
     size_t live;
     uint64_t *image_marks;    /* a bit per word of the image, in a full collection */
     int young;                /* what is marked is old and stays */
-    size_t dirty;
-    int64_t times[4];         /* after stopping, roots, marking, sweeping */
+    size_t dirty;             /* lines scanned */
+    int64_t times[3];         /* after the roots, marking and sweeping */
 } gc;
 
 static struct block *block_of(const void *p)
@@ -495,7 +495,7 @@ static void scan_line(struct block *b, unsigned j)
 
     if (b->kind == BLOCK_CONSES) {
         for (; bits; bits &= bits - 1) {
-            value *p = lo + __builtin_ctzll(bits);
+            value *p = lo + lowest_bit(bits);
 
             mark(p[1]);
             mark(p[0]);
@@ -508,7 +508,7 @@ static void scan_line(struct block *b, unsigned j)
             before = b->marks[--i];
         }
         if (before) {
-            value *p = (value *)b + i * 64 + 63 - __builtin_clzll(before);
+            value *p = (value *)b + i * 64 + highest_bit(before);
 
             if (p + object_words(p) > lo) {
                 scan_part(p, lo, lo + LINE_WORDS);
@@ -516,7 +516,7 @@ static void scan_line(struct block *b, unsigned j)
         }
     }
     for (; bits; bits &= bits - 1) {
-        scan_part(lo + __builtin_ctzll(bits), lo, lo + LINE_WORDS);
+        scan_part(lo + lowest_bit(bits), lo, lo + LINE_WORDS);
     }
 }
 
@@ -546,7 +546,7 @@ static void scan_old(void)
                 memcpy(&lines, b->lines + k, 8);
                 for (dirty &= lines; dirty; dirty &= dirty - 1) {
                     gc.dirty++;
-                    scan_line(b, k + (unsigned)__builtin_ctzll(dirty) / 8);
+                    scan_line(b, k + lowest_bit(dirty) / 8);
                 }
             }
         }
@@ -1131,8 +1131,7 @@ static void verify_old(void)
         }
     }
     /* Mark all as a full collection does, keep that, and go back. */
-    full.marks = calloc(n + 1, sizeof ((struct block *)0)->marks + sizeof ((struct block *)0)->marks +
-                                   sizeof ((struct block *)0)->lines);
+    full.marks = calloc(n + 1, 2 * (GRANULES_PER_BLOCK / 8) + LINES_PER_BLOCK);
     old = calloc(m + 1, sizeof *old);
     if (!full.marks || !old) {
         vm_fatal("out of memory for MISER_GC_VERIFY");

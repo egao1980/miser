@@ -145,7 +145,7 @@ static struct block *new_block(int kind)
     if (!c && !(c = new_chunk())) {
         return 0;
     }
-    i = (unsigned)__builtin_ctzll(c->free);
+    i = lowest_bit(c->free);
     b = (struct block *)(c->base + (size_t)i * BLOCK_BYTES);
     if (c->warm >> i & 1) {
         c->warm &= ~((uint64_t)1 << i);
