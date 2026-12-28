@@ -22,7 +22,8 @@
                 #:with-locked-hash-table #:weak-pointer #:make-weak-pointer #:weak-pointer-p
                 #:weak-pointer-value #:weak-vector #:make-weak-vector #:weak-vector-p
                 #:weak-vector-ref #:weak-vector-length
-                #:finalize #:cancel-finalization #:gc #:get-bytes-consed)
+                #:finalize #:cancel-finalization #:gc #:get-bytes-consed
+                #:bytes-consed-between-gcs)
   (:export
    #:refresh-relocation-epoch
    #:run-pending-finalizers
@@ -232,6 +233,18 @@ objects that died. Return NIL."
 counting the space that each thread has taken for its allocations, which
 grows and never falls."
   (svref (%primitive 'heap-statistics) 1))
+
+(defun bytes-consed-between-gcs ()
+  "Return the least number of bytes that the program allocates between two
+collections. SETF of it to a larger number makes collections rarer and the program
+larger. Miser allocates more than that while much is live, and never less than 1 MB."
+  (%primitive 'gc-minimum nil))
+
+(defun (setf bytes-consed-between-gcs) (bytes)
+  (unless (typep bytes '(and fixnum unsigned-byte))
+    (error 'type-error :datum bytes :expected-type '(and fixnum unsigned-byte)))
+  (%primitive 'gc-minimum bytes)
+  bytes)
 
 (defun call-deferring-finalizers (function)
   "Call FUNCTION and return its values, leaving the finalizers of the objects

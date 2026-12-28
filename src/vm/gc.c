@@ -887,6 +887,21 @@ static void verify_cards(void)
     }
 }
 
+/* The caller holds the world lock, or there is no other thread yet. */
+void gc_set_minimum(uint64_t bytes)
+{
+    size_t minimum = bytes > SIZE_MAX ? SIZE_MAX : (size_t)bytes;
+
+    if (minimum < GC_MIN_THRESHOLD) {
+        minimum = GC_MIN_THRESHOLD;
+    }
+    /* A smaller one takes effect after the next collection. */
+    vm.heap.minimum = minimum;
+    if (!vm.heap.fixed_threshold && vm.heap.threshold < minimum) {
+        vm.heap.threshold = minimum;
+    }
+}
+
 static void collect(struct thread *th, int trim)
 {
     struct thread *t;
@@ -967,7 +982,7 @@ static void collect(struct thread *th, int trim)
     vm.heap.last_gc = now;
     target = gc.live / 2 * vm.heap.scale;
     vm.heap.threshold = vm.heap.fixed_threshold ? vm.heap.fixed_threshold
-                        : target > GC_MIN_THRESHOLD ? target : GC_MIN_THRESHOLD;
+                        : target > vm.heap.minimum ? target : vm.heap.minimum;
     if (vm.heap.verbose) {
         fprintf(stderr, "; GC %lu: %.3f ms, %zu KB allocated, %zu KB freed, %zu KB live, heap %zu KB\n",
                 vm.heap.collections, (double)elapsed / 1000.0, allocated / 1024,

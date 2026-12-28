@@ -42,6 +42,7 @@ command line, including the program name.
 |---|---|
 | `MISER_PRELOAD` | Source file or tape to load before `-e`, `-l`, and FILE in interactive sessions. |
 | `MISER_GC_VERBOSE` | Print one line per collection on standard error. |
+| `MISER_GC_MINIMUM` | Bytes to allocate at least between collections. |
 | `HOME`, `USERPROFILE` | Home directory for `user-homedir-pathname`, in order of preference. |
 | `PATH` | On Unix, locate `miser` when invoked by name. |
 
@@ -797,7 +798,11 @@ pause during collection.
 
 - **Frequency.** Allocation triggers collection. Miser adjusts the
   allocation threshold based on the size of the live heap and the time
-  spent collecting.
+  spent collecting. A program with memory to spare, such as a batch job,
+  can collect less often: `(setf (miser-ext:bytes-consed-between-gcs)
+  67108864)` allocates at least 64 MB between collections, as does the
+  environment variable `MISER_GC_MINIMUM=67108864` from the start. The
+  default and the least value is 1 MB. A saved world doesn't keep it.
 - **Pause time.** The heap has no generations. A large list built at
   startup is traced on every collection while it remains reachable.
   If you build the list before saving the world and leave it unchanged,
@@ -1187,5 +1192,5 @@ resets `y` to zero.
 | Experimental features | Stripping level 4 and `miser-exe:define-executable-feature` |
 | Diagnostics | Formats of backtraces, GC logs, stripping reports and JIT diagnostics |
 | Source locations | Which definitions `miser-ext:definition-source` finds and the positions it reports |
-| Environment | `MISER_GC_` variables except `MISER_GC_VERBOSE` |
+| Environment | `MISER_GC_` variables except `MISER_GC_VERBOSE` and `MISER_GC_MINIMUM` |
 | Bare VM | `miser-vm` options except `--version` and `--control-stack-size` |

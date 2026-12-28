@@ -19,7 +19,7 @@
 void heap_init(void)
 {
     memset(&vm.heap, 0, sizeof vm.heap);
-    vm.heap.threshold = GC_MIN_THRESHOLD;
+    vm.heap.threshold = vm.heap.minimum = GC_MIN_THRESHOLD;
 }
 
 void heap_free(void)

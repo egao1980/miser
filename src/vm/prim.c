@@ -1150,6 +1150,25 @@ static int heap_statistics(struct thread *th, value *result)
     return PRIM_OK;
 }
 
+/* GC-MINIMUM: (bytes). */
+static int gc_minimum(struct thread *th, value *args, value *result)
+{
+    uint64_t minimum;
+
+    if (args[0] != vm.nil && (!is_fixnum(args[0]) || fixnum_value(args[0]) < 0)) {
+        return prim_type_error(th, args[0], MISER_CLASS_FIXNUM);
+    }
+    world_lock();
+    if (args[0] != vm.nil) {
+        gc_set_minimum((uint64_t)fixnum_value(args[0]));
+    }
+    minimum = vm.heap.minimum;
+    world_unlock();
+    *result = make_fixnum((int64_t)(minimum > MISER_MOST_POSITIVE_FIXNUM ? MISER_MOST_POSITIVE_FIXNUM
+                                                                         : minimum));
+    return PRIM_OK;
+}
+
 /* WRITE-IMAGE (path function flags control-stack-size). */
 static int write_image(struct thread *th, value *args, value *result)
 {
@@ -1395,6 +1414,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         gc_collect_all(th, args[0] != vm.nil);
         *result = vm.nil;
         return PRIM_OK;
+    case MISER_PRIM_GC_MINIMUM:
+        return gc_minimum(th, args, result);
     case MISER_PRIM_WEAKEN_FROM_ROOTS:
         *result = gc_weaken_from_roots(th, args[0]) == 0 ? vm.t : vm.nil;
         return PRIM_OK;

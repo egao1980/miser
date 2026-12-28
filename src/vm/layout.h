@@ -1095,7 +1095,9 @@
 #define MISER_PRIM_OS_DETACH_SOCKET 177
 /* Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be rebased. */
 #define MISER_PRIM_REBASE_IMAGE 178
-#define MISER_PRIM_COUNT 179
+/* Return the least number of bytes to allocate between collections. Unless BYTES is NIL, set it to the fixnum BYTES first. */
+#define MISER_PRIM_GC_MINIMUM 179
+#define MISER_PRIM_COUNT 180
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1277,7 +1279,8 @@
     X(INTEGER_GCD, "integer-gcd", 2) \
     X(OS_SOCKET_DESCRIPTOR, "os-socket-descriptor", 1) \
     X(OS_DETACH_SOCKET, "os-detach-socket", 1) \
-    X(REBASE_IMAGE, "rebase-image", 2)
+    X(REBASE_IMAGE, "rebase-image", 2) \
+    X(GC_MINIMUM, "gc-minimum", 1)
 
 /* Image roots. */
 /* The symbol NIL. */

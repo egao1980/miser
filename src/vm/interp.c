@@ -86,6 +86,7 @@ void vm_init(void)
 {
     char *stress = os_getenv("MISER_GC_STRESS");
     char *threshold = os_getenv("MISER_GC_THRESHOLD");
+    char *minimum = os_getenv("MISER_GC_MINIMUM");
     char *verify = os_getenv("MISER_GC_VERIFY");
     char *verbose = os_getenv("MISER_GC_VERBOSE");
 
@@ -113,11 +114,15 @@ void vm_init(void)
     vm.heap.stress = stress != 0;
     vm.heap.verify = verify != 0;
     vm.heap.verbose = verbose != 0;
+    if (minimum) {
+        gc_set_minimum(strtoull(minimum, 0, 10));
+    }
     if (threshold && strtoul(threshold, 0, 10) > 0) {
         vm.heap.threshold = vm.heap.fixed_threshold = (size_t)strtoul(threshold, 0, 10);
     }
     free(stress);
     free(threshold);
+    free(minimum);
     free(verify);
     free(verbose);
     if (threads_init() != 0) {

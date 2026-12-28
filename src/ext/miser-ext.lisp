@@ -91,7 +91,8 @@
    #:*module-provider-functions*
    #:*module-directories*
    #:defglobal
-   #:symbol-global-value)
+   #:symbol-global-value
+   #:bytes-consed-between-gcs)
   (:documentation
    "Miser's general extensions: global variables (DEFGLOBAL), compilation policy,
 type conflict warnings, compiling strings, recursive macro expansion,

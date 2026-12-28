@@ -5,6 +5,28 @@
 
 (in-package #:miser-internal/tests/lisp/hash-tables)
 
+(deftest bytes-between-collections
+  (let ((minimum (miser-ext:bytes-consed-between-gcs)))
+    (flet ((collected-after ()
+             ;; Each piece of garbage is far below the smallest threshold.
+             (let ((pointer (miser-ext:make-weak-pointer (list 1))) (n 0))
+               (loop :while (miser-ext:weak-pointer-value pointer)
+                     :do (make-array 1000) (incf n))
+               n)))
+      (unwind-protect
+           (progn
+             (setf (miser-ext:bytes-consed-between-gcs) 0)
+             (check (= (miser-ext:bytes-consed-between-gcs) (* 1024 1024)))
+             (check (eql 20000000 (setf (miser-ext:bytes-consed-between-gcs) 20000000)))
+             (check (eql 20000000 (miser-ext:bytes-consed-between-gcs)))
+             (miser-ext:gc)
+             ;; 1000 elements are 8 KB, or 4 KB on a 32-bit VM.
+             (check (> (collected-after) 1000))
+             (dolist (wrong '(-1 1.5 nil 100000000000000000000000))
+               (check (eq ':refused (handler-case (setf (miser-ext:bytes-consed-between-gcs) wrong)
+                                      (type-error () ':refused))))))
+        (setf (miser-ext:bytes-consed-between-gcs) minimum)))))
+
 (deftest tests-and-growth
   (dolist (test '(eq eql equal equalp))
     (let ((table (make-hash-table :test test)))
