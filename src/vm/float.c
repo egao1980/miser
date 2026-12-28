@@ -443,7 +443,7 @@ static int rational_dispatch(struct thread *th, unsigned trap, value a, value b,
 }
 
 /* Set *result and return 1 if the handler of the trap would do no more than
- * number_result or rational_arithmetic does. */
+ * number_result, rational_arithmetic, or integer_arithmetic does. */
 int number_dispatch(struct thread *th, unsigned trap, value a, value b, value *result)
 {
     const value *handler, *path, *real = NULL, *complex = NULL;
@@ -451,6 +451,13 @@ int number_dispatch(struct thread *th, unsigned trap, value a, value b, value *r
     size_t available = 0;
     value kinds = 0, operation = 0;
 
+    if ((is_fixnum(a) || is_type(a, MISER_WIDETAG_BIGNUM)) &&
+        (is_fixnum(b) || is_type(b, MISER_WIDETAG_BIGNUM))) {
+        unsigned op = trap == MISER_TRAP_GENERIC_ADD ? MISER_OP_ADD
+                      : trap == MISER_TRAP_GENERIC_SUB ? MISER_OP_SUB : MISER_OP_MUL;
+
+        return word_handler(th, op) && integer_arithmetic(th, op, a, b, result);
+    }
     if (is_type(a, MISER_WIDETAG_RATIO) || is_type(b, MISER_WIDETAG_RATIO)) {
         return rational_dispatch(th, trap, a, b, result);
     }

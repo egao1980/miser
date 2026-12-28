@@ -537,7 +537,8 @@ Convert a float remainder only after computing the exact rational result."
 (mark-specialization #'generic-arithmetic
                      '#(#.(miser-internal/layout:opcode 'miser-internal/layout::logand)
                         #.(miser-internal/layout:opcode 'miser-internal/layout::logior)
-                        #.(miser-internal/layout:opcode 'miser-internal/layout::logxor)))
+                        #.(miser-internal/layout:opcode 'miser-internal/layout::logxor)
+                        #.(miser-internal/layout:opcode 'miser-internal/layout::ash)))
 
 (traps:set-trap-handler 'generic-add 'add2)
 (traps:set-trap-handler 'generic-sub 'subtract2)
