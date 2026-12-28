@@ -39,37 +39,36 @@ stream it was read from and the file position there, if it has one."
 
 ;;;; Readtables
 
-(defun %make-ascii-table (value)
-  "Return a vector of VALUE for each ASCII character. It never changes, since
-several readtables and threads can use it."
-  (make-array 128 :initial-element value))
+(defun %make-ascii-table (&rest values)
+  "Return a vector with each of VALUES for each ASCII character in turn. It never
+changes, since several readtables and threads can use it."
+  (let ((table (make-array (* 128 (length values)))))
+    (dotimes (i (length table) table)
+      (setf (svref table i) (nth (floor i 128) values)))))
 
-(defmacro %change-table ((accessor object &rest arguments) index code value)
-  "Make VALUE the element for CODE of the table in the given place of OBJECT, its
-word INDEX, by putting a changed copy there. If another thread puts one there in
-the meantime, change that one."
+(defmacro %change-table ((accessor object &rest arguments) index &rest changes)
+  "Make each of CHANGES, a list (CODE VALUE), in the table in the given place of
+OBJECT, its word INDEX, by putting a changed copy there. If another thread puts
+one there in the meantime, change that one."
   (let ((table (gensym "TABLE")) (copy (gensym "COPY")))
     `(loop
-       (let ((,table (,accessor ,object ,@arguments)))
-         (when (eq (svref ,table ,code) ,value)
-           (return))
-         (let ((,copy (copy-seq ,table)))
-           (setf (svref ,copy ,code) ,value)
-           #+miser-xc-host (progn ,index (setf (,accessor ,object ,@arguments) ,copy))
-           #-miser-xc-host (when (eq (miser-internal/kernel/primitives:%primitive
-                                      'compare-and-swap ,object ,index ,table ,copy)
-                                     ,table)
-                             (return)))))))
+       (let* ((,table (,accessor ,object ,@arguments))
+              (,copy (copy-seq ,table)))
+         ,@(mapcar (lambda (change) `(setf (svref ,copy ,(first change)) ,(second change))) changes)
+         #+miser-xc-host (progn ,index (setf (,accessor ,object ,@arguments) ,copy) (return))
+         #-miser-xc-host (when (eq (miser-internal/kernel/primitives:%primitive
+                                    'compare-and-swap ,object ,index ,table ,copy)
+                                   ,table)
+                           (return))))))
 
 (defstruct (readtable (:constructor %make-readtable) (:copier nil) (:predicate readtablep))
   "Character syntax types, reader macro functions, and dispatch tables. A copy of
 a readtable shares the vectors, which never change: %CHANGE-TABLE makes new ones,
 since programs copy readtables often and rarely change them."
-  ;; The syntax types of the ASCII characters, by code. Keep this slot first,
-  ;; and the next one second, for %SET-SYNTAX.
-  (syntax (%make-ascii-table ':constituent) :type simple-vector)
-  ;; The reader macro functions of the ASCII characters, by code, or NIL.
-  (macros (%make-ascii-table nil) :type simple-vector)
+  ;; The syntax types of the ASCII characters, by code, and after them their
+  ;; reader macro functions or NIL, so that both change at once. Keep this
+  ;; slot first, for %SET-SYNTAX.
+  (syntax (%make-ascii-table ':constituent nil) :type simple-vector)
   ;; The syntax types and reader macro functions of other characters that
   ;; have them, as a hash table from a character to (syntax . function), or
   ;; NIL if there are none.
@@ -128,10 +127,11 @@ them in readtables.")
   (cond ((typep function 'fixnum) (svref *standard-macros* function))
         (t function)))
 
-(defun %macro-function (char readtable)
-  "Return the reader macro function of CHAR in READTABLE, or NIL."
+(defun %macro-function (char readtable &optional (syntax (readtable-syntax readtable)))
+  "Return the reader macro function of CHAR in READTABLE, whose vector for the
+ASCII characters is SYNTAX, or NIL."
   (let ((code (char-code char)))
-    (%standard-macro (cond ((< code 128) (svref (readtable-macros readtable) code))
+    (%standard-macro (cond ((< code 128) (svref syntax (+ 128 code)))
                            (t (cdr (%other-entry char readtable)))))))
 
 (defun %set-syntax (char type function readtable)
@@ -139,9 +139,8 @@ them in readtables.")
 reader macro function."
   (let ((code (char-code char)))
     (cond ((< code 128)
-           ;; The first two slots, after the header and the layout.
-           (%change-table (readtable-syntax readtable) 2 code type)
-           (%change-table (readtable-macros readtable) 3 code function))
+           ;; The first slot, after the header and the layout.
+           (%change-table (readtable-syntax readtable) 2 (code type) ((+ 128 code) function)))
           (t (unless (readtable-others readtable)
                (setf (readtable-others readtable) (make-hash-table)))
              (setf (gethash char (readtable-others readtable)) (cons type function))))))
@@ -170,7 +169,7 @@ reader macro function."
 
 (defun %set-dispatch-function (table sub-char function)
   (let ((code (char-code (char-upcase sub-char))))
-    (cond ((< code 128) (%change-table (svref table 0) 1 code function))
+    (cond ((< code 128) (%change-table (svref table 0) 1 (code function)))
           (t (unless (svref table 1)
                (setf (svref table 1) (make-hash-table)))
              (setf (gethash (char-upcase sub-char) (svref table 1)) function)))))
@@ -183,19 +182,16 @@ reader macro function."
 a new readtable, and return the copy."
   (let* ((from (or from *standard-readtable*))
          (syntax (readtable-syntax from))
-         (macros (readtable-macros from))
          (others (and (readtable-others from) (%copy-table (readtable-others from))))
          (dispatch (mapcar '%copy-dispatch-entry (readtable-dispatch from)))
          (mode (readtable-mode from)))
     (cond (to
            (setf (readtable-syntax to) syntax
-                 (readtable-macros to) macros
                  (readtable-others to) others
                  (readtable-dispatch to) dispatch
                  (readtable-mode to) mode)
            to)
-          (t (%make-readtable :syntax syntax :macros macros :others others
-                              :dispatch dispatch :mode mode)))))
+          (t (%make-readtable :syntax syntax :others others :dispatch dispatch :mode mode)))))
 
 (defun readtable-case (readtable)
   "Return the case sensitivity mode of READTABLE: :UPCASE, :DOWNCASE, :PRESERVE,
@@ -289,7 +285,6 @@ true, or NIL otherwise. Return NIL."
   (unless (readtablep readtable)
     (error 'type-error :datum readtable :expected-type 'readtable))
   (let* ((syntax (readtable-syntax readtable))
-         (macros (readtable-macros readtable))
          (others (readtable-others readtable))
          (dispatch (readtable-dispatch readtable)))
     (flet ((visit (char raw-fn syn)
@@ -299,7 +294,7 @@ true, or NIL otherwise. Return NIL."
                    (funcall function char fn (eq syn ':non-terminating)
                             (and disp t) (and disp (%dispatch-alist (cdr disp)))))))))
       (dotimes (code 128)
-        (let ((raw-fn (svref macros code)))
+        (let ((raw-fn (svref syntax (+ 128 code))))
           (when raw-fn
             (visit (code-char code) raw-fn (svref syntax code)))))
       (when others
@@ -367,7 +362,7 @@ first significant character is END-CHAR."
         (case (%char-syntax char syntax)
           ((:whitespace))
           ((:terminating :non-terminating)
-           (let* ((handler (%macro-function char *readtable*))
+           (let* ((handler (%macro-function char *readtable* syntax))
                   (position (and source-p
                                  (not (eq handler #'%read-comment))
                                  (%char-start-position stream char))))
