@@ -979,6 +979,7 @@ struct builder {
     struct patch *branches, *exits;
     struct float_carry *carry;
     const value *constants;
+    size_t nconstants;
     size_t offset;              /* of start in the template's code */
     struct call_site *sites;
     size_t nsites;
@@ -3046,6 +3047,109 @@ static void emit_allocate(struct builder *b, int cons, size_t bytes)
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_MEM1(TH), ptr, A, 0, SLJIT_IMM, (sljit_sw)bytes);
 }
 
+/* An ALLOCATE of a structure whose length was just loaded, a store of it in a
+ * register, and stores in its words of what a register or constant holds.
+ * Nothing between them can start a collection or let another thread see the
+ * object, so they need no fences or card marks. Return where the instructions
+ * end, or 0 if they are something else. */
+static unsigned emit_new_structure(struct builder *b, unsigned next, int length)
+{
+    struct sljit_compiler *c = b->c;
+    const unsigned char *start = b->start;
+    unsigned p[3] = {0}, q[3], op, set, home, i, at, count = 0;
+    unsigned words = MISER_STRUCTURE_INSTANCE_FIXED_WORDS + (unsigned)length;
+    struct { unsigned op, operand; } source[LINE_BYTES / WORD_BYTES] = {{0, 0}};
+
+    if (length < 0 || words > LINE_BYTES / WORD_BYTES || vm.heap.verify ||
+        next >= b->bytes || !b->points[next].length) {
+        return 0;
+    }
+    op = decode(start + next, p);
+    if (op == MISER_OP_STLD4) {
+        op = MISER_OP_STLD;
+        p[1] = p[0] >> 4;
+        p[0] &= 15;
+    }
+    if (op >= MISER_OP_STA_0 && op <= MISER_OP_STA_15) {
+        home = op - MISER_OP_STA_0;
+    } else if (op == MISER_OP_STA || op == MISER_OP_STLD) {
+        home = p[0];
+    } else {
+        return 0;
+    }
+    if (home >= b->frame) {
+        return 0;
+    }
+    at = next + b->points[next].length;
+    for (;;) {
+        unsigned then = at;
+
+        if (at >= b->bytes || !b->points[at].length) {
+            break;
+        }
+        if (op == MISER_OP_STLD) {
+            /* It has loaded the first word too. */
+            op = MISER_OP_LDA;
+            p[0] = p[1];
+        } else {
+            op = decode(start + at, p);
+            then = at + b->points[at].length;
+        }
+        if (then >= b->bytes || !b->points[then].length) {
+            break;
+        }
+        set = decode(start + then, q);
+        if (set != MISER_OP_OBJECT_SET || q[0] != home || !q[1] || q[1] >= words ||
+            source[q[1]].op ||
+            !(op == MISER_OP_LDA_NIL || op == MISER_OP_LDA_T || op == MISER_OP_LDA_FIXNUM ||
+              (op == MISER_OP_LDA && p[0] != home && p[0] < b->frame) ||
+              (op == MISER_OP_LDA_CONST && p[0] < b->nconstants))) {
+            break;
+        }
+        source[q[1]].op = op;
+        source[q[1]].operand = p[0];
+        count = q[1];
+        at = then + b->points[then].length;
+    }
+    if (!count) {
+        return 0;
+    }
+    guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, ACC, 0, SLJIT_IMM,
+                            to_signed(make_fixnum(length))));
+    emit_allocate(b, 0, (size_t)words * WORD_BYTES);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, SLJIT_IMM,
+                   to_signed(make_header(MISER_WIDETAG_STRUCTURE_INSTANCE, 0, length)));
+    for (i = 1; i < words; i++) {
+        int reg = B;
+
+        switch (source[i].op) {
+        case MISER_OP_LDA:
+            sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(source[i].operand));
+            break;
+        case MISER_OP_LDA_CONST:
+            sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_MEM0(),
+                           (sljit_sw)(uintptr_t)&b->constants[source[i].operand]);
+            break;
+        case MISER_OP_LDA_FIXNUM:
+            sljit_emit_op1(c, SLJIT_MOV, B, 0, FIX8(source[i].operand));
+            break;
+        default:
+            reg = source[i].op == MISER_OP_LDA_T ? T_REG : NIL_REG;
+        }
+        sljit_emit_op1(c, SLJIT_MOV, WORD(A, i), reg, 0);
+        if (i == count) {
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, reg, 0);
+        }
+    }
+    emit_release_fence(c);
+    sljit_emit_op2(c, SLJIT_OR, A, 0, A, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, SLOT(home), A, 0);
+    set_reg_tag(b, home, 0);
+    /* If the interpreter makes the object, native code goes on from there. */
+    patch(b, NULL, next, 1);
+    return at;
+}
+
 static int emit_make_closure(struct builder *b, const unsigned *p, const value *k)
 {
     struct sljit_compiler *c = b->c;
@@ -4363,6 +4467,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     size_t offset = (size_t)(start - entry);
     unsigned next;
     size_t calls = 0;
+    int loaded = -1;            /* the fixnum in ACC, if the last instruction loaded it */
     int complete = 0, floats = 0;
     struct sljit_label *body;
 
@@ -4394,6 +4499,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     }
     b.points = points;
     b.constants = k;
+    b.nconstants = header_info(tp[0]);
     b.offset = offset;
     b.sites = block->sites;
     if (loop && floats && loop_carry(&b, &carry)) {
@@ -4421,7 +4527,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
         import_carry(&b);
     }
     for (;;) {
-        unsigned p[3], op = decode(start + b.pc, p);
+        unsigned p[3], after, op = decode(start + b.pc, p);
         int fallthrough = 1;
 
         next = b.pc + points[b.pc].length;
@@ -4472,6 +4578,10 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             emit_return(&b, op, p);
             complete = 1;
             fallthrough = 0;
+        } else if (op == MISER_OP_ALLOCATE && p[0] == MISER_WIDETAG_STRUCTURE_INSTANCE &&
+                   (after = emit_new_structure(&b, next, loaded)) != 0) {
+            b.acc_tag = 0;
+            next = after;
         } else if (op == MISER_OP_SCHAR) {
             b.acc_tag = 0;
             next = string_read(&b, p[0], next);
@@ -4507,11 +4617,13 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             } else if (points[next].label) {
                 jump_to(c, points[next].label);
             } else {
+                loaded = op == MISER_OP_LDA_FIXNUM ? (int8_t)p[0] : -1;
                 b.pc = next;
                 continue;
             }
         }
         b.acc_tag = 0;
+        loaded = -1;
         if (!next_block(&b)) {
             break;
         }
