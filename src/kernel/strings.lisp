@@ -6,6 +6,7 @@
    #:builder-add-string
    #:builder-add-bytes
    #:builder-string
+   #:builder-clear
    #:builder-length
    #:builder-bytes
    #:builder-add-integer
@@ -120,6 +121,10 @@ be a whole number of UTF-8 encodings."
 (defun builder-string (builder)
   "Return a new string of the characters in BUILDER."
   (%primitive 'string-from-bytes (car builder) 0 (cdr builder)))
+
+(defun builder-clear (builder)
+  "Make BUILDER, whose contents nothing else uses, empty again."
+  (rplacd builder 0))
 
 (defun string-from-list (characters)
   "Return a new string of the list CHARACTERS."
@@ -355,13 +360,28 @@ END replaced by the results of FUNCTION on them."
                                         (t character)))
         (setq offset next)))))
 
+(defun %change-case (function first change designator start end)
+  "As %MAP-STRING for FUNCTION, which adds CHANGE to the codes of the 26 ASCII
+characters from the code FIRST and leaves the other ones alone."
+  (let* ((string (ensure-simple-string designator))
+         (length (%header-info string)))
+    (cond ((= (%byte-length string) length)
+           (let ((end (%check-bounds string start end))
+                 (last (+ first 25))
+                 (bytes (%allocate-vector ':u8-vector length)))
+             (dotimes (i length (%primitive 'string-from-bytes bytes 0 length))
+               (let ((byte (%byte-ref string i)))
+                 (%byte-set bytes i (cond ((and (<= first byte last) (<= start i) (< i end)) (+ byte change))
+                                          (t byte)))))))
+          (t (%map-string function string start end)))))
+
 (defun string-upcase (string &key (start 0) end)
   "Return a copy of STRING with the characters from START to END in uppercase."
-  (%map-string 'char-upcase string start end))
+  (%change-case 'char-upcase 97 -32 string start end))
 
 (defun string-downcase (string &key (start 0) end)
   "Return a copy of STRING with the characters from START to END in lowercase."
-  (%map-string 'char-downcase string start end))
+  (%change-case 'char-downcase 65 32 string start end))
 
 (defun string-capitalize (string &key (start 0) end)
   "Return a copy of STRING with each word from START to END capitalized."

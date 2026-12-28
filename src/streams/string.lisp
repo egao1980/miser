@@ -3,7 +3,7 @@
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
   (:import-from #:miser-internal/kernel/early-macros #:parse-body)
   (:import-from #:miser-internal/kernel/strings
-                #:make-builder #:builder-string #:builder-bytes #:builder-length
+                #:make-builder #:builder-string #:builder-clear #:builder-bytes #:builder-length
                 #:decode-char #:char-offset #:ensure-simple-string)
   (:export
    #:string-input-stream-p
@@ -226,10 +226,14 @@ it holds. Only what was written since the column was last found is searched."
 (defun get-output-stream-string (stream)
   "Return the characters written to the string output STREAM since the last
 call, and clear them."
-  (prog1 (builder-string (%output-builder stream))
-    (setf (%output-builder stream) (make-builder)
-          (%output-mark stream) 0
-          (%stream-column stream) 0)))
+  (let ((builder (%output-builder stream)))
+    (prog1 (builder-string builder)
+      ;; Use the builder again, but don't keep much memory for that.
+      (if (<= (%header-info (builder-bytes builder)) 1024)
+          (builder-clear builder)
+          (setf (%output-builder stream) (make-builder)))
+      (setf (%output-mark stream) 0
+            (%stream-column stream) 0))))
 
 (defun make-string-input-stream (string &optional (start 0) end)
   "Return a stream that reads the characters of STRING from START to END."
