@@ -453,7 +453,16 @@ Cold initialization finds packages before the cache exists."
        (packagep *package*)
        (%package-local-nicknames *package*)
        (%package-name *package*)
-       (let ((target (cdr (assoc name (%package-local-nicknames *package*) :test 'string=))))
+       (let* ((name (ensure-simple-string name))
+              (length (%header-info name))
+              (target nil))
+         (dolist (entry (%package-local-nicknames *package*))
+           (let ((nickname (car entry)))
+             ;; Few of the names that aren't equal have the same length.
+             (when (and (or (not (simple-string-p nickname))
+                            (eql (%header-info nickname) length))
+                        (string= nickname name))
+               (return (setq target (cdr entry))))))
          (and target (%package-name target) target))))
 
 (defun %find-package-locked (name)
