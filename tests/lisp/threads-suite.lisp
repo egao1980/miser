@@ -16,6 +16,15 @@
   (miser-ext:finalize (list 1 2 3) (lambda () (setf (car box) ':finalized)))
   nil)
 
+(defun %finalized-when-dropped-p (holder dropped ran)
+  ;; A function of its own, so that its frame is gone at the next collection.
+  (loop :for i :below (length holder)
+        :always (cond ((svref dropped i)
+                       (and (null (svref holder i)) (eql (svref ran i) 1)))
+                      (t
+                       (and (eql (svref ran i) 0)
+                            (equal (svref holder i) (list i (list 'content i))))))))
+
 (defun %finalize-in-threads (threads count)
   "Threads give an old vector new objects with finalizers, and drop every other
 one. Each finalizer must run once, and only after its object is dropped."
@@ -44,17 +53,12 @@ one. Each finalizer must run once, and only after its object is dropped."
                   :collect (mt:make-thread #'work :arguments (list thread))))
       (miser-ext:gc)
       (check (null (car early)))
-      (check (loop :for i :below size
-                   :always (cond ((svref dropped i)
-                                  (and (null (svref holder i)) (eql (svref ran i) 1)))
-                                 (t
-                                  (and (eql (svref ran i) 0)
-                                       (equal (svref holder i) (list i (list 'content i))))))))
+      (check (%finalized-when-dropped-p holder dropped ran))
       ;; The others die now, most of them old.
       (fill dropped t)
       (fill holder nil)
       (miser-ext:gc)
-      (check (every (lambda (n) (eql n 1)) ran))
+      (check (equal (loop :for n :across ran :for i :from 0 :unless (eql n 1) :collect (cons i n)) '()))
       (check (null (car early))))))
 
 (defstruct (atomic-box (:constructor make-atomic-box (count)))

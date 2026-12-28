@@ -343,6 +343,7 @@ enough also some that leave old objects alone."
     (miser-ext:gc)
     (miser-ext:gc)
     (check (equalp counts #(1 0 1 1 1 0 1 1 0 0)))
+    (check (equal (svref holder 1) '(old 1)))
     (check (eql (length ballast) 3000000))))
 
 (deftest bytes-consed
