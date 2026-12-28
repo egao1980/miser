@@ -1337,7 +1337,7 @@ one and MORE, checking them all. A cache hit HIT takes them directly."
            (%unspecialized-hit cell)))))
 
 (defun %tail-discriminator (gf min limit profile cell)
-  "Pass the required arguments and up to five keywords with their values, or as
+  "Pass the required arguments and up to three keywords with their values, or as
 many others, of which there may be LIMIT, directly on a cache hit."
   (let* ((pos1 (caar profile))
          (pos2 (caadr profile))

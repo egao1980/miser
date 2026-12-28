@@ -108,6 +108,7 @@
   (:method ((x tail-b) &optional p &key q) (list p q)))
 
 (defgeneric tail-many (x &key a b c d e f)
+  (:documentation "Up to three keywords go directly to the method, more in a list.")
   (:method ((x tail-b) &key a b c d e f) (list a b c d e f)))
 
 (deftest arguments-after-the-required-ones
@@ -150,7 +151,6 @@
                             (:after (:p 1)) (:primary 1) (:before 1))))))))))
 
 (deftest every-number-of-keywords
-  ;; Up to five go directly, more in a list. The last one is wrong or lacks a value.
   (let ((b (make-instance 'tail-b)) (names '(:a :b :c :d :e :f :a)))
     (dotimes (i 300)
       (dotimes (n 8)
@@ -158,6 +158,7 @@
                (expected (loop :for v :from 1 :to 6 :collect (and (<= v n) v))))
           (check (equal expected (apply #'tail-many b plist)))
           (check (equal (list ':a plist) (tail-rest-of plist)))
+          ;; The last one is wrong or lacks a value.
           (dolist (wrong '((:zz 1) (:a) ("a" 1)))
             (check (eq ':error (handler-case (apply #'tail-many b (append plist wrong))
                                  (program-error () ':error)))))
