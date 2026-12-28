@@ -1016,11 +1016,16 @@
           (addresses '())
           (reused 0))
       (labels ((make (addresses)
-                 ;; Prefer one at an address that a site has seen.
+                 ;; Prefer one at an address that a site has seen, which can take
+                 ;; a collection or two to become free.
                  (let ((gf nil))
-                   (dotimes (i (if addresses 500 1) gf)
-                     (setq gf (make-instance 'standard-generic-function :name nil :lambda-list '(x y)))
-                     (when (member (prim:%primitive 'address gf) addresses) (return gf)))))
+                   (dotimes (round (if (and addresses (zerop reused)) 20 1) gf)
+                     (dotimes (i (if addresses 500 1))
+                       (setq gf (make-instance 'standard-generic-function :name nil :lambda-list '(x y)))
+                       (when (member (prim:%primitive 'address gf) addresses)
+                         (return-from make gf)))
+                     (when addresses
+                       (miser-ext:gc)))))
                (run (k)
                  (let* ((class (make-instance 'standard-class :name nil))
                         (gf (make addresses))

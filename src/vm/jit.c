@@ -1001,6 +1001,36 @@ static void emit_copy_words(struct sljit_compiler *c, int to, int from, int end,
 
 enum { EXTRA_WORDS = 16 };      /* the most that are matched with &KEY here */
 
+#ifdef MISER_JIT_UNDO
+/* For tests: MISER_JIT_UNDO=N makes native calls take their Nth way out
+ * whenever they reach it, and prints how often. */
+static int undo_points;
+static sljit_sw undone;
+
+static void print_undone(void)
+{
+    fprintf(stderr, "%d ways out, %ld calls undone\n", undo_points, (long)undone);
+}
+
+static struct sljit_jump *way_out(struct sljit_compiler *c, struct sljit_jump *jump)
+{
+    char *text = os_getenv("MISER_JIT_UNDO");
+    int chosen = text ? atoi(text) : -1;
+
+    free(text);
+    if (++undo_points == chosen) {
+        sljit_set_label(jump, sljit_emit_label(c));
+        sljit_emit_op2(c, SLJIT_ADD, SLJIT_MEM0(), to_signed((uintptr_t)&undone), SLJIT_MEM0(),
+                       to_signed((uintptr_t)&undone), SLJIT_IMM, 1);
+        jump = sljit_emit_jump(c, SLJIT_JUMP);
+        atexit(print_undone);
+    }
+    return jump;
+}
+#else
+#define way_out(c, jump) (jump)
+#endif
+
 /* The site in B passes the callee A, whose code is TMP, more arguments than
  * it has positional parameters, or too few. Give &REST and &KEY parameters
  * their values here, as ENTRY would. Leave to C, before anything else has
@@ -1013,11 +1043,11 @@ static void emit_extra_arguments(struct sljit_compiler *c, struct sljit_label **
     struct sljit_label *next, *match, *build, *label;
     size_t i;
 
-    fail[0] = sljit_emit_cmp(c, SLJIT_EQUAL, TARGET(full_entry), SLJIT_IMM, 0);
-    fail[1] = poll(c);
+    fail[0] = way_out(c, sljit_emit_cmp(c, SLJIT_EQUAL, TARGET(full_entry), SLJIT_IMM, 0));
+    fail[1] = way_out(c, poll(c));
     sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, SITE(count));
-    fail[2] = sljit_emit_cmp(c, SLJIT_LESS | SLJIT_32, X, 0, TARGET(arity));
-    fail[3] = sljit_emit_cmp(c, SLJIT_GREATER | SLJIT_32, X, 0, SLJIT_IMM, 255);
+    fail[2] = way_out(c, sljit_emit_cmp(c, SLJIT_LESS | SLJIT_32, X, 0, TARGET(arity)));
+    fail[3] = way_out(c, sljit_emit_cmp(c, SLJIT_GREATER | SLJIT_32, X, 0, SLJIT_IMM, 255));
     sljit_emit_op1(c, SLJIT_MOV, FIELD(acc), A, 0);
 
     sljit_emit_op1(c, SLJIT_MOV_U32, HEADER, 0, SITE(first));
@@ -1031,19 +1061,19 @@ static void emit_extra_arguments(struct sljit_compiler *c, struct sljit_label **
     sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, ARG, 0);
     sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, TARGET(key_bytes));
     sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, X, 0);
-    undo[0] = sljit_emit_cmp(c, SLJIT_GREATER, A, 0, FIELD(regs.fast));
+    undo[0] = way_out(c, sljit_emit_cmp(c, SLJIT_GREATER, A, 0, FIELD(regs.fast)));
     sljit_emit_op2(c, SLJIT_SUB, WORD_REG, 0, ARG, 0, EXTRA, 0);
     /* Two words for each cons. */
     no_list = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, TARGET(rest), SLJIT_IMM, 0);
     sljit_emit_op2(c, SLJIT_SHL, HEADER, 0, WORD_REG, 0, SLJIT_IMM, 1);
     sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, HEADER, 0, FIELD(conses.ptr));
-    undo[1] = sljit_emit_cmp(c, SLJIT_GREATER, HEADER, 0, FIELD(conses.limit));
+    undo[1] = way_out(c, sljit_emit_cmp(c, SLJIT_GREATER, HEADER, 0, FIELD(conses.limit)));
     sljit_set_label(no_list, sljit_emit_label(c));
 
     no_keys = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, A, 0);
     sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, WORD_REG, 0, SLJIT_IMM, WORD_BYTES);
-    undo[2] = sljit_emit_jump(c, SLJIT_NOT_ZERO);
-    undo[3] = sljit_emit_cmp(c, SLJIT_GREATER, WORD_REG, 0, SLJIT_IMM, EXTRA_WORDS * WORD_BYTES);
+    undo[2] = way_out(c, sljit_emit_jump(c, SLJIT_NOT_ZERO));
+    undo[3] = way_out(c, sljit_emit_cmp(c, SLJIT_GREATER, WORD_REG, 0, SLJIT_IMM, EXTRA_WORDS * WORD_BYTES));
     sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, TARGET(keys));
     label = sljit_emit_label(c);
     sljit_emit_op1(c, SLJIT_MOV, WORD_REG, 0, WORD(HEADER, 1));
@@ -1067,7 +1097,7 @@ static void emit_extra_arguments(struct sljit_compiler *c, struct sljit_label **
     sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, HEADER, 0, TARGET(keys_end)), match);
     known = sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, TARGET(allow_other_keys), SLJIT_IMM, 0);
     sljit_set_label(known, next);
-    undo[4] = sljit_emit_jump(c, SLJIT_JUMP);
+    undo[4] = way_out(c, sljit_emit_jump(c, SLJIT_JUMP));
     sljit_set_label(found, sljit_emit_label(c));
     sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TARGET(keys));
     sljit_emit_op2(c, SLJIT_SUB, HEADER, 0, HEADER, 0, A, 0);
@@ -1078,7 +1108,7 @@ static void emit_extra_arguments(struct sljit_compiler *c, struct sljit_label **
 
     /* Without &KEY, more arguments than parameters are wrong without &REST. */
     sljit_set_label(no_keys, sljit_emit_label(c));
-    undo[5] = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, TARGET(rest), SLJIT_IMM, 0);
+    undo[5] = way_out(c, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, TARGET(rest), SLJIT_IMM, 0));
     sljit_set_label(done, sljit_emit_label(c));
 
     no_rest = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, TARGET(rest), SLJIT_IMM, 0);
@@ -1146,8 +1176,8 @@ static void emit_wrapper(struct sljit_compiler *c, struct sljit_jump *fail[7])
     sljit_emit_op1(c, SLJIT_MOV_U8, X, 0, WORD(A, 0));
     instance = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_STANDARD_INSTANCE);
     structure = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_STRUCTURE_INSTANCE);
-    fail[0] = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_ARRAY_HEADER);
-    fail[1] = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_FUNCALLABLE_INSTANCE);
+    fail[0] = way_out(c, sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_ARRAY_HEADER));
+    fail[1] = way_out(c, sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_FUNCALLABLE_INSTANCE));
     /* The wrapper of NIL comes first. */
     other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, ACC, 0, NIL_REG, 0);
     sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_IMM, 0);
@@ -1159,14 +1189,14 @@ static void emit_wrapper(struct sljit_compiler *c, struct sljit_jump *fail[7])
     code[1] = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0);
     sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_IMM, MISER_TYPE_CODE_CONS);
     sljit_emit_op2(c, SLJIT_AND, A, 0, ACC, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
-    fail[2] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, SLJIT_IMM, MISER_CONS_LOWTAG);
+    fail[2] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, SLJIT_IMM, MISER_CONS_LOWTAG));
     label = sljit_emit_label(c);
     sljit_set_label(other, label);
     sljit_set_label(code[0], label);
     sljit_set_label(code[1], label);
     sljit_emit_op1(c, SLJIT_MOV_P, A, 0, METHODS(builtins));
     sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM2(A, X), SLJIT_WORD_SHIFT);
-    fail[3] = sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, NIL_REG, 0);
+    fail[3] = way_out(c, sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, NIL_REG, 0));
     done[0] = sljit_emit_jump(c, SLJIT_JUMP);
 
     sljit_set_label(structure, sljit_emit_label(c));
@@ -1174,12 +1204,12 @@ static void emit_wrapper(struct sljit_compiler *c, struct sljit_jump *fail[7])
     sljit_emit_op2(c, SLJIT_AND, A, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
     sljit_emit_op1(c, SLJIT_MOV, X, 0, WORD(A, 0));
     sljit_emit_op2(c, SLJIT_AND, ACC, 0, X, 0, SLJIT_IMM, MISER_HEADER_WIDETAG_MASK);
-    fail[4] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, ACC, 0, SLJIT_IMM, MISER_WIDETAG_STRUCTURE_INSTANCE);
+    fail[4] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, ACC, 0, SLJIT_IMM, MISER_WIDETAG_STRUCTURE_INSTANCE));
     sljit_emit_op2(c, SLJIT_LSHR, X, 0, X, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
-    fail[5] = sljit_emit_cmp(c, SLJIT_LESS_EQUAL, X, 0, SLJIT_IMM, MISER_LAYOUT_WRAPPER_SLOT);
+    fail[5] = way_out(c, sljit_emit_cmp(c, SLJIT_LESS_EQUAL, X, 0, SLJIT_IMM, MISER_LAYOUT_WRAPPER_SLOT));
     sljit_emit_op1(c, SLJIT_MOV, ACC, 0,
                    WORD(A, MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_WRAPPER_SLOT));
-    fail[6] = sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, NIL_REG, 0);
+    fail[6] = way_out(c, sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, NIL_REG, 0));
     done[1] = sljit_emit_jump(c, SLJIT_JUMP);
 
     sljit_set_label(instance, sljit_emit_label(c));
@@ -1219,13 +1249,13 @@ static void emit_probe(struct sljit_compiler *c, int two, struct sljit_jump *fai
     if (other) {
         fail[(*nfail)++] = other;
     }
-    fail[(*nfail)++] = sljit_emit_jump(c, SLJIT_JUMP);
+    fail[(*nfail)++] = way_out(c, sljit_emit_jump(c, SLJIT_JUMP));
 
     sljit_set_label(vector, sljit_emit_label(c));
-    fail[(*nfail)++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+    fail[(*nfail)++] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG));
     sljit_emit_op2(c, SLJIT_SUB, HEADER, 0, TMP, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
     sljit_emit_op1(c, SLJIT_MOV_U8, X, 0, WORD(HEADER, 0));
-    fail[(*nfail)++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_SIMPLE_VECTOR);
+    fail[(*nfail)++] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_SIMPLE_VECTOR));
     sljit_emit_op2(c, SLJIT_AND, A, 0, T_REG, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
     sljit_emit_op1(c, SLJIT_MOV, A, 0,
                    WORD(A, MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT));
@@ -1250,14 +1280,14 @@ static void emit_probe(struct sljit_compiler *c, int two, struct sljit_jump *fai
         sljit_emit_op2(c, SLJIT_SHL, TMP, 0, A, 0, SLJIT_IMM, SLJIT_WORD_SHIFT);
         sljit_emit_op2(c, SLJIT_ADD, TMP, 0, TMP, 0, HEADER, 0);
         sljit_emit_op1(c, SLJIT_MOV, TMP, 0, WORD(TMP, 1));
-        fail[(*nfail)++] = sljit_emit_cmp(c, SLJIT_EQUAL, TMP, 0, SLJIT_IMM, to_signed(vm.nil));
+        fail[(*nfail)++] = way_out(c, sljit_emit_cmp(c, SLJIT_EQUAL, TMP, 0, SLJIT_IMM, to_signed(vm.nil)));
         other = NULL;
         found[(*nfound)++] = emit_match_keys(c, two, &other);
         if (other) {
             sljit_set_label(other, sljit_emit_label(c));
         }
     }
-    fail[(*nfail)++] = sljit_emit_jump(c, SLJIT_JUMP);
+    fail[(*nfail)++] = way_out(c, sljit_emit_jump(c, SLJIT_JUMP));
 }
 
 /* Check that the names among the arguments from X to NIL_REG are all in the
@@ -1270,7 +1300,7 @@ static void emit_check_names(struct sljit_compiler *c, struct sljit_jump *fail[]
     none = sljit_emit_cmp(c, SLJIT_EQUAL, T_REG, 0, SLJIT_IMM, to_signed(vm.nil));
     sljit_emit_op2(c, SLJIT_SUB, ACC, 0, NIL_REG, 0, X, 0);
     sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM, WORD_BYTES);
-    fail[(*nfail)++] = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+    fail[(*nfail)++] = way_out(c, sljit_emit_jump(c, SLJIT_NOT_ZERO));
     next = sljit_emit_label(c);
     done = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, X, 0, NIL_REG, 0);
     sljit_emit_op1(c, SLJIT_MOV, ACC, 0, WORD(X, 0));
@@ -1282,12 +1312,12 @@ static void emit_check_names(struct sljit_compiler *c, struct sljit_jump *fail[]
     sljit_set_label(found, next);
     sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(HEADER), WORD_BYTES - MISER_CONS_LOWTAG);
     sljit_set_label(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, to_signed(vm.nil)), match);
-    fail[(*nfail)++] = sljit_emit_jump(c, SLJIT_JUMP);
+    fail[(*nfail)++] = way_out(c, sljit_emit_jump(c, SLJIT_JUMP));
     sljit_set_label(any, sljit_emit_label(c));
     sljit_emit_op2(c, SLJIT_AND, HEADER, 0, ACC, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
-    fail[(*nfail)++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+    fail[(*nfail)++] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG));
     sljit_emit_op1(c, SLJIT_MOV_U8, ACC, 0, SLJIT_MEM1(ACC), -MISER_OBJECT_LOWTAG);
-    fail[(*nfail)++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, ACC, 0, SLJIT_IMM, MISER_WIDETAG_SYMBOL);
+    fail[(*nfail)++] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, ACC, 0, SLJIT_IMM, MISER_WIDETAG_SYMBOL));
     jump_to(c, next);
     match = sljit_emit_label(c);
     sljit_set_label(none, match);
@@ -1302,20 +1332,20 @@ static void emit_access_slot(struct sljit_compiler *c, struct shared_labels *sha
     struct sljit_label *done;
 
     sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
-    fail[(*nfail)++] = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+    fail[(*nfail)++] = way_out(c, sljit_emit_jump(c, SLJIT_NOT_ZERO));
     sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, METHODS(argument[0]));
     sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM2(FP, X), 0);
     /* Other instances have their slots elsewhere. */
     sljit_emit_op2(c, SLJIT_AND, A, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
     sljit_emit_op1(c, SLJIT_MOV_U8, X, 0, WORD(A, 0));
-    fail[(*nfail)++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_STANDARD_INSTANCE);
+    fail[(*nfail)++] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_STANDARD_INSTANCE));
     sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(A, MISER_STANDARD_INSTANCE_SLOTS));
     sljit_emit_op2(c, SLJIT_SHL, TMP, 0, TMP, 0, SLJIT_IMM, SLJIT_WORD_SHIFT - MISER_FIXNUM_TAG_BITS);
     sljit_emit_op2(c, SLJIT_ADD, X, 0, A, 0, TMP, 0);
     writer = sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, METHODS(writer), SLJIT_IMM, 0);
-    fail[(*nfail)++] = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, METHODS(reader), SLJIT_IMM, 0);
+    fail[(*nfail)++] = way_out(c, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, METHODS(reader), SLJIT_IMM, 0));
     sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(X), WORD_BYTES - MISER_OBJECT_LOWTAG);
-    fail[(*nfail)++] = sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, METHODS(unbound));
+    fail[(*nfail)++] = way_out(c, sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, METHODS(unbound)));
 
     done = sljit_emit_label(c);
     sljit_emit_op1(c, SLJIT_MOV, NIL_REG, 0, SLJIT_IMM, to_signed(vm.nil));
@@ -1362,9 +1392,9 @@ static void emit_find_method(struct sljit_compiler *c, struct shared_labels *sha
         emit_wrapper(c, fail + nfail);
         nfail += 7;
         sljit_emit_op2(c, SLJIT_AND, A, 0, ACC, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
-        fail[nfail++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
+        fail[nfail++] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
                                        WORD(A, MISER_STRUCTURE_INSTANCE_FIXED_WORDS +
-                                                   MISER_WRAPPER_SUCCESSOR_SLOT), NIL_REG, 0);
+                                                   MISER_WRAPPER_SUCCESSOR_SLOT), NIL_REG, 0));
         if (!i) {
             sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, ACC, 0);
             sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, METHODS(argument[1]));
@@ -1381,7 +1411,7 @@ static void emit_find_method(struct sljit_compiler *c, struct shared_labels *sha
     /* Without a class to dispatch on there can be only one entry. */
     sljit_set_label(any, sljit_emit_label(c));
     sljit_emit_op2(c, SLJIT_AND, X, 0, TMP, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
-    fail[nfail++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_CONS_LOWTAG);
+    fail[nfail++] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_CONS_LOWTAG));
 
     label = sljit_emit_label(c);
     for (i = 0; i < nfound; i++) {
@@ -1400,7 +1430,7 @@ static void emit_find_method(struct sljit_compiler *c, struct shared_labels *sha
     sljit_emit_op1(c, SLJIT_MOV_U32, ACC, 0, METHODS(further));
     sljit_emit_op2(c, SLJIT_ADD, NIL_REG, 0, X, 0, ACC, 0);
     sljit_emit_op2(c, SLJIT_ADD, ACC, 0, NIL_REG, 0, SLJIT_IMM, 3 * WORD_BYTES);
-    fail[nfail++] = sljit_emit_cmp(c, SLJIT_GREATER, ACC, 0, FIELD(regs.fast));
+    fail[nfail++] = way_out(c, sljit_emit_cmp(c, SLJIT_GREATER, ACC, 0, FIELD(regs.fast)));
     plain = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, METHODS(keys), SLJIT_IMM, 0);
     sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, SLJIT_MEM1(TMP), -MISER_CONS_LOWTAG);
     sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM1(TMP), WORD_BYTES - MISER_CONS_LOWTAG);
@@ -1462,13 +1492,13 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, SITE(target));
     other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, TARGET(callee));
     hit = sljit_emit_label(c);
-    slow[0] = poll(c);
+    slow[0] = way_out(c, poll(c));
     /* The new frame goes over the arguments. A tail call needs less. */
     sljit_emit_op1(c, SLJIT_MOV_U32, HEADER, 0, SITE(first));
     sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, HEADER, 0, FP, 0);
     sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, TARGET(frame));
     sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, HEADER, 0);
-    slow[1] = sljit_emit_cmp(c, SLJIT_GREATER, X, 0, FIELD(regs.fast));
+    slow[1] = way_out(c, sljit_emit_cmp(c, SLJIT_GREATER, X, 0, FIELD(regs.fast)));
 
     emit_enter_callee(c, offsetof(struct native_code, entry),
                       offsetof(struct native_code, tail_entry));
@@ -1477,7 +1507,7 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
      * symbol stand for the function that they hold now. */
     sljit_set_label(other, sljit_emit_label(c));
     sljit_emit_op2(c, SLJIT_AND, HEADER, 0, A, 0, SLJIT_IMM, 3);
-    slow[2] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 3);
+    slow[2] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 3));
     sljit_emit_op2(c, SLJIT_AND, X, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
     sljit_emit_op1(c, SLJIT_MOV_U8, HEADER, 0, WORD(X, 0));
     symbol = sljit_emit_cmp(c, SLJIT_EQUAL, HEADER, 0, SLJIT_IMM, MISER_WIDETAG_SYMBOL);
@@ -1495,8 +1525,8 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     sljit_emit_op2(c, SLJIT_AND, X, 0, X, 0, SLJIT_IMM, CALLEE_MASK);
     sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, TH, 0);
     sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, SLJIT_MEM1(X), offsetof(struct thread, jit_callees));
-    slow[3] = sljit_emit_cmp(c, SLJIT_EQUAL, TMP, 0, SLJIT_IMM, 0);
-    slow[4] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, TARGET(callee));
+    slow[3] = way_out(c, sljit_emit_cmp(c, SLJIT_EQUAL, TMP, 0, SLJIT_IMM, 0));
+    slow[4] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, TARGET(callee)));
     sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, SITE(count));
     sljit_emit_op2(c, SLJIT_SUB32, X, 0, X, 0, TARGET(arity));
     extra = sljit_emit_cmp(c, SLJIT_GREATER | SLJIT_32, X, 0, TARGET(optional));
@@ -1513,7 +1543,7 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(X, MISER_SYMBOL_FUNCTION));
     sljit_set_label(sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, TARGET(callee)), hit);
     sljit_emit_op2(c, SLJIT_AND, HEADER, 0, A, 0, SLJIT_IMM, 3);
-    slow[5] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 3);
+    slow[5] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 3));
     sljit_emit_op2(c, SLJIT_AND, X, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
     sljit_emit_op1(c, SLJIT_MOV_U8, HEADER, 0, WORD(X, 0));
     jump_to(c, after_sym);
@@ -1524,7 +1554,7 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, SITE(target));
     sljit_set_label(sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, TARGET(callee)), hit);
     sljit_emit_op2(c, SLJIT_AND, HEADER, 0, A, 0, SLJIT_IMM, 3);
-    slow[6] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 3);
+    slow[6] = way_out(c, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, 3));
     sljit_emit_op2(c, SLJIT_AND, X, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
     sljit_emit_op1(c, SLJIT_MOV_U8, HEADER, 0, WORD(X, 0));
     jump_to(c, after_inst);

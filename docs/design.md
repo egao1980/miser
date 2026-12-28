@@ -146,6 +146,24 @@ store has published it, so threads need no lock and never see parts of
 two. It refers to its Lisp values weakly: each collection discards the
 method sites whose generic function died or changed. They are never saved.
 
+A call can still go the slow way after step 4, because the method has no
+native code yet, the stack is nearly full, or a collection waits. The VM
+then undoes the step and calls the generic function. At that point these
+are live, and nothing else is:
+
+- the arguments, which a move up by three has to be reversed for;
+- the register that holds the function. A tail call needs no frame
+  header, so it can come right after the arguments, where the method's
+  own ones went. The method site knows if it does and has the function;
+- the accumulator and the machine registers for `nil` and `t`, which the
+  lookup borrows. Every way out loads them again.
+
+Values that outlive the call are below the arguments and not touched. All
+other ways out come before step 4 and have only borrowed registers to
+give back. Compiling the VM with `MISER_JIT_UNDO` makes a chosen way out
+the only one, and [generated calls](../tests/shapes/shapes.lisp) compare
+each with the interpreter.
+
 Calls with `eql` specializers, or with more than two arguments to
 dispatch on, go through the discriminating function, and so does `apply`.
 
