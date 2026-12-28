@@ -302,7 +302,8 @@ static int tls_commit(struct thread *th, size_t words)
     if (th->tls_words >= words) {
         return 0;
     }
-    if (os_commit(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0) {
+    if (os_commit(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0 ||
+        add_cards(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0) {
         return -1;
     }
     for (i = th->tls_words; i < words; i++) {

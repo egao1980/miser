@@ -5,10 +5,10 @@
 SUBSTITUTE, and NSUBSTITUTE with their -IF and -IF-NOT forms, REMOVE-DUPLICATES,
 and DELETE-DUPLICATES.
 
-Each first marks the elements to remove or replace, a bit per element of the
-range, calling the test at most once per element, and then makes the result.
-DELETE reuses the conses of a list; for a vector it makes a new one, as REMOVE
-does."))
+REMOVE and DELETE walk a whole list once. Otherwise, each function first marks
+the elements to remove or replace, a bit per element of the range, calling the
+test at most once per element, and then makes the result. DELETE reuses the
+conses of a list; for a vector it makes a new one, as REMOVE does."))
 
 (in-package #:miser-internal/sequences/remove)
 
@@ -133,63 +133,39 @@ MARKS, of which there are MARKED, reusing the conses of a list if DESTRUCTIVE."
              (replace-elements elements next sequence end (- length end))
              (vector-from-elements (array-data-code sequence) elements)))))
 
-(defun %remove-from-list (predicate list count key)
+(defun %remove-from-list (predicate list count key destructive)
   "Do what %REMOVE does with the whole LIST, from its start, in one walk."
-  (let ((left count)
-        (tail list))
-    (flet ((matchp (element)
-             (and (or (null left) (plusp left))
-                  (funcall predicate (apply-key key element))
-                  (progn (when left (decf left)) t))))
-      (declare (inline matchp))
-      ;; Nothing is copied before there is something to remove.
-      (loop
-        (when (null tail)
-          (return-from %remove-from-list list))
-        (when (matchp (car tail))
-          (return))
-        (setq tail (cdr tail)))
-      (let* ((head (list nil))
-             (last head))
-        (flet ((add (element)
-                 (let ((cell (list element)))
-                   (setf (cdr last) cell)
-                   (setq last cell))))
-          (declare (inline add))
-          (loop
-            (when (eq list tail)
-              (return))
-            (add (car list))
-            (setq list (cdr list)))
-          (loop
-            (setq tail (cdr tail))
-            (when (null tail)
-              (return (cdr head)))
-            (let ((element (car tail)))
-              (unless (matchp element)
-                (add element)))))))))
-
-(defun %delete-from-list (predicate list count key)
-  "Do what %REMOVE does with the whole LIST if it may be changed."
-  (let* ((left count)
-         (head (cons nil list))
+  (let* ((head (cons nil list))
          (last head)
+         (kept list)
+         (run 0)
          (tail list))
+    ;; The RUN elements from KEPT to TAIL stay, but are not copied before one
+    ;; after them goes. Count them: if another thread changes LIST, KEPT may
+    ;; never get to TAIL.
     (loop
-      (when (null tail)
+      (when (or (null tail) (eql count 0))
+        (unless (or destructive (eq kept list))
+          (setf (cdr last) (copy-list kept)))
         (return (cdr head)))
-      (cond ((and (or (null left) (plusp left))
-                  (funcall predicate (apply-key key (car tail))))
-             (when left (decf left))
-             (setf (cdr last) (cdr tail)))
-            (t (setq last tail)))
+      (cond ((funcall predicate (apply-key key (car tail)))
+             (when count
+               (setq count (1- count)))
+             (dotimes (i run)
+               (let ((cons (cond (destructive kept) (t (list (car kept))))))
+                 (setf (cdr last) cons)
+                 (setq last cons
+                       kept (cdr kept))))
+             (setq kept (cdr tail)
+                   run 0)
+             (setf (cdr last) kept))
+            (t (setq run (1+ run))))
       (setq tail (cdr tail)))))
 
 (defun %remove (predicate sequence from-end start end count key destructive)
   (let ((count (check-count count)))
     (cond ((and (listp sequence) (not from-end) (eql start 0) (null end))
-           (cond (destructive (%delete-from-list predicate sequence count key))
-                 (t (%remove-from-list predicate sequence count key))))
+           (%remove-from-list predicate sequence count key destructive))
           (t (multiple-value-bind (marks marked end)
                  (%mark predicate sequence from-end start end count key)
                (%drop sequence start end marks marked destructive))))))

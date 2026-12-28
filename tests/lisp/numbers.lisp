@@ -81,35 +81,36 @@
 
 (deftest fixnum-division-in-native-code
   ;; The least fixnum by -1 is no fixnum, and twice a remainder may be none.
-  (let ((rem (compile nil '(lambda (a b) (rem a b))))
-        (values (list 0 1 -1 2 -2 3 -3 7 -7 8 -8 most-positive-fixnum most-negative-fixnum
-                      (1- most-positive-fixnum) (1+ most-negative-fixnum)
-                      (floor most-positive-fixnum 2) (1+ (floor most-positive-fixnum 2)))))
+  (let ((native-rem (compile nil '(lambda (a b) (rem a b))))
+        (numbers (list 0 1 -1 2 -2 3 -3 7 -7 8 -8 most-positive-fixnum most-negative-fixnum
+                       (1- most-positive-fixnum) (1+ most-negative-fixnum)
+                       (floor most-positive-fixnum 2) (1+ (floor most-positive-fixnum 2)))))
+    ;; Often enough to run in native code.
     (dotimes (i 200)
-      (dolist (a values)
-        (dolist (b values)
-          (cond ((eql b 0)
-                 (when (< i 2)
-                   (check (handler-case (progn (funcall rem a b) nil) (division-by-zero () t)))
-                   (check (handler-case (progn (round a b) nil) (division-by-zero () t)))))
-                (t
-                 (dolist (name '(floor ceiling truncate round))
-                   (multiple-value-bind (q r) (funcall name a b)
-                     (unless (and (eql (+ (* q b) r) a)
-                                  (ecase name
-                                    ((floor) (or (eql r 0) (eq (minusp r) (minusp b))))
-                                    ((ceiling) (or (eql r 0) (not (eq (minusp r) (minusp b)))))
-                                    ((truncate) (or (eql r 0) (eq (minusp r) (minusp a))))
-                                    ((round) (or (< (* 2 (abs r)) (abs b))
-                                                 (and (eql (* 2 (abs r)) (abs b)) (evenp q)))))
-                                  (< (abs r) (abs b)))
-                       (check (equal (list name a b) (list q r))))))
-                 (unless (and (eql (funcall rem a b) (nth-value 1 (truncate a b)))
-                              (eql (mod a b) (nth-value 1 (floor a b))))
-                   (check (equal (list 'rem a b) (funcall rem a b)))))))))
-    (check (equal (list (gcd) (gcd -4) (gcd 12 -18) (gcd 12 18 -27 0)) '(0 4 6 3)))
-    (check (handler-case (progn (gcd 1.5) nil) (type-error () t)))
-    (check (handler-case (progn (gcd 1 2 'a) nil) (type-error () t)))))
+      (dolist (a numbers)
+        (dolist (b (remove 0 numbers))
+          (dolist (name '(floor ceiling truncate round))
+            (multiple-value-bind (q r) (funcall name a b)
+              (unless (and (eql (+ (* q b) r) a)
+                           (< (abs r) (abs b))
+                           (or (eql r 0)
+                               (ecase name
+                                 ((floor) (eq (minusp r) (minusp b)))
+                                 ((ceiling) (not (eq (minusp r) (minusp b))))
+                                 ((truncate) (eq (minusp r) (minusp a)))
+                                 ((round) (or (< (* 2 (abs r)) (abs b))
+                                              (and (= (* 2 (abs r)) (abs b)) (evenp q)))))))
+                (check (equal (list name a b) (list q r))))))
+          (unless (and (eql (funcall native-rem a b) (nth-value 1 (truncate a b)))
+                       (eql (mod a b) (nth-value 1 (floor a b))))
+            (check (equal (list 'rem a b) (funcall native-rem a b)))))))
+    (dolist (function (list native-rem #'rem #'mod #'floor #'ceiling #'truncate #'round))
+      (check (handler-case (progn (funcall function 7 0) nil) (division-by-zero () t))))))
+
+(deftest gcd-of-any-number-of-integers
+  (check (equal (list (gcd) (gcd -4) (gcd 12 -18) (gcd 12 18 -27 0)) '(0 4 6 3)))
+  (check (handler-case (progn (gcd 1.5) nil) (type-error () t)))
+  (check (handler-case (progn (gcd 1 2 'a) nil) (type-error () t))))
 
 (deftest large-integer-products
   ;; Exercise the transform on all-ones digits and on a negative operand

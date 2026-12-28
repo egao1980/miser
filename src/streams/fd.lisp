@@ -588,13 +588,14 @@ number, and the size of the last."
 (defun fd-read-characters (stream string start end)
   "Copy characters from the buffer of the file STREAM into elements START to END
 of the simple STRING, up to the first that needs more than decoding, and return
-the index after the last one copied."
+the index after the last one copied, or NIL if STREAM's encoding always does."
   (%with-input-lock (stream)
     (%begin-input stream)
     (let ((codec (%file-codec stream))
           (buffer (%file-buffer stream))
           (first (%file-start stream)))
-      (cond ((or (%file-pending stream) (not (%ascii-codec-p codec))) start)
+      (cond ((not (%ascii-codec-p codec)) nil)
+            ((%file-pending stream) start)
             (t (multiple-value-bind (next count size)
                    (%scan-characters codec (eq (%file-newline stream) ':crlf) buffer first
                                      (%file-fill stream) (- end start))

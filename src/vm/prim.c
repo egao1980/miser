@@ -1591,7 +1591,7 @@ int find_named(struct thread *th, value *args, value *result)
 int probe_string(struct thread *th, value *args, value *result)
 {
     value vector = args[0], index = args[1], key = args[4];
-    size_t length, mask, slot;
+    size_t length, mask, slot, tries;
     const void *entries;
     unsigned w;
 
@@ -1610,7 +1610,8 @@ int probe_string(struct thread *th, value *args, value *result)
     }
     entries = obj(index) + 1;
     length = header_length(obj(vector)[0]);
-    for (;; slot = (slot + 1) & mask) {
+    /* The index has room, unless another thread is changing the table. */
+    for (tries = 0; tries <= mask; tries++, slot = (slot + 1) & mask) {
         size_t entry = w == MISER_WIDETAG_U8_VECTOR ? ((const uint8_t *)entries)[slot]
                        : w == MISER_WIDETAG_U16_VECTOR ? ((const uint16_t *)entries)[slot]
                        : ((const uint32_t *)entries)[slot];
@@ -1632,6 +1633,7 @@ int probe_string(struct thread *th, value *args, value *result)
             return PRIM_OK;
         }
     }
+    return PRIM_OK;
 }
 
 /* NAME-HASH: (object start end). */
@@ -1683,7 +1685,7 @@ static inline int is_boxed_number(value v)
 int probe_table(struct thread *th, value *args, value *result)
 {
     value table = args[0], vector = args[1], key = args[2], index, size, kind, code;
-    size_t length, mask, slot;
+    size_t length, mask, slot, tries;
     const void *entries;
     uint64_t hash;
     unsigned w;
@@ -1749,7 +1751,9 @@ int probe_table(struct thread *th, value *args, value *result)
     }
     entries = obj(index) + 1;
     length = header_length(obj(vector)[0]);
-    for (slot = scramble(hash) & mask;; slot = (slot + 1) & mask) {
+    slot = scramble(hash) & mask;
+    /* The index has room, unless another thread is changing the table. */
+    for (tries = 0; tries <= mask; tries++, slot = (slot + 1) & mask) {
         size_t entry = w == MISER_WIDETAG_U8_VECTOR ? ((const uint8_t *)entries)[slot]
                        : w == MISER_WIDETAG_U16_VECTOR ? ((const uint16_t *)entries)[slot]
                        : ((const uint32_t *)entries)[slot];
@@ -1766,6 +1770,7 @@ int probe_table(struct thread *th, value *args, value *result)
             return PRIM_OK;
         }
     }
+    return PRIM_OK;
 }
 
 /* Return the current (non-obsolete) CLOS wrapper of V, or vm.nil if V needs

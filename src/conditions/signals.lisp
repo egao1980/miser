@@ -106,14 +106,17 @@ HANDLER-BIND, which the ANSI tests follow, says that the search continues
 after a handler declines, though section 9.1.4 of the standard says that the
 other handlers of its HANDLER-BIND are then not considered."
   (let ((type *break-on-signals*))
-    (when (and type (%applies-p type condition))
+    (when type
       (let ((*break-on-signals* nil))
-        (break "~A~%BREAK was entered because of *BREAK-ON-SIGNALS*." condition))))
+        (when (%applies-p type condition)
+          (break "~A~%BREAK was entered because of *BREAK-ON-SIGNALS*." condition)))))
   (do ((clusters *handler-clusters* (cdr clusters)))
       ((null clusters) nil)
-    (dolist (binding (car clusters))
-      (when (%applies-p (car binding) condition)
-        (let ((*handler-clusters* (cdr clusters)))
+    ;; The type may be undefined: the test must not signal that error to the
+    ;; cluster it is testing.
+    (let ((*handler-clusters* (cdr clusters)))
+      (dolist (binding (car clusters))
+        (when (%applies-p (car binding) condition)
           (funcall (cdr binding) condition))))))
 
 (defvar *warning-observers* '()
