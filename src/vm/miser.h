@@ -405,7 +405,12 @@ static inline void mark_card(const value *slot)
         image_profile_write(slot);
     }
 #endif
-    atomic_store_explicit(&card_table[card_index(slot)], 1, memory_order_relaxed);
+    atomic_uchar *card = &card_table[card_index(slot)];
+
+    /* Threads that store into the same objects would fight over it. */
+    if (!atomic_load_explicit(card, memory_order_relaxed)) {
+        atomic_store_explicit(card, 1, memory_order_relaxed);
+    }
 }
 
 static inline void store(value *slot, value v)

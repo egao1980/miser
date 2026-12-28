@@ -2183,10 +2183,17 @@ static void emit_card_mark(struct sljit_compiler *c, int addr)
     }
     CALL(c, SLJIT_ARGS1V(P), jit_mark_card);
 #else
+    struct sljit_jump *marked;
+
     sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, addr, 0, SLJIT_IMM, LINE_SHIFT);
     sljit_emit_op2(c, SLJIT_AND, TMP, 0, TMP, 0, SLJIT_IMM, (1 << CARD_TABLE_BITS) - 1);
     sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, SLJIT_IMM, to_signed((uintptr_t)card_table));
-    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM2(HEADER, TMP), 0, SLJIT_IMM, 1);
+    /* Threads that store into the same objects would fight over the card. */
+    sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, HEADER, 0, TMP, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, TMP, 0, SLJIT_MEM1(HEADER), 0);
+    marked = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(HEADER), 0, SLJIT_IMM, 1);
+    sljit_set_label(marked, sljit_emit_label(c));
 #endif
 }
 
