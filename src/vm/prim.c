@@ -1511,6 +1511,120 @@ int hash_name(struct thread *th, value *args, value *result)
     return PRIM_OK;
 }
 
+/* The words of a hash table that hold these slots. */
+enum {
+    TABLE_SIZE = MISER_HASH_TABLE_SIZE_SLOT + 2,
+    TABLE_INDEX = MISER_HASH_TABLE_INDEX_SLOT + 2,
+    TABLE_EPOCH = MISER_HASH_TABLE_EPOCH_SLOT + 2,
+    TABLE_ADDRESS = MISER_HASH_TABLE_ADDRESS_SLOT + 2,
+    TABLE_LOCK = MISER_HASH_TABLE_LOCK_SLOT + 2,
+    TABLE_PROBE = MISER_HASH_TABLE_PROBE_SLOT + 2
+};
+
+#define HASH_BITS UINT64_C(0xFFFFFFF)
+
+/* %MIX, %HOME and %ADDRESS-HASH in src/kernel/hash-tables.lisp. */
+static inline uint64_t scramble(uint64_t hash)
+{
+    return hash * UINT64_C(0x9E3779B1) >> 28;
+}
+
+static inline int is_boxed_number(value v)
+{
+    return widetag_of(v) >= MISER_WIDETAG_DOUBLE_FLOAT &&
+           widetag_of(v) <= MISER_WIDETAG_COMPLEX_DOUBLE_FLOAT;
+}
+
+/* PROBE-TABLE: (table vector key). As %EQ-PROBE and %STRING-PROBE, for the
+ * tables and keys that need nothing else. */
+int probe_table(struct thread *th, value *args, value *result)
+{
+    value table = args[0], vector = args[1], key = args[2], index, size, kind, code;
+    size_t length, mask, slot;
+    const void *entries;
+    uint64_t hash;
+    unsigned w;
+
+    *result = vm.nil;
+    if (!is_type(table, MISER_WIDETAG_STRUCTURE_INSTANCE) ||
+        header_info(word_load(obj(table))) + 1 < TABLE_PROBE ||
+        word_load(&obj(table)[TABLE_LOCK]) != vm.nil) {
+        return PRIM_OK;
+    }
+    if (!is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        if (vector == vm.nil) {
+            *result = make_fixnum(-1);
+        }
+        return PRIM_OK;
+    }
+    kind = word_load(&obj(table)[TABLE_PROBE]);
+    index = word_load_acquire(&obj(table)[TABLE_INDEX]);
+    size = word_load(&obj(table)[TABLE_SIZE]);
+    if (kind == make_fixnum(0) || !is_headered(index) || !is_fixnum(size)) {
+        return PRIM_OK;
+    }
+    if (is_type(key, MISER_WIDETAG_SYMBOL)) {
+        hash = header_info(word_load(obj(key))) & HASH_BITS;
+    } else if (is_fixnum(key)) {
+        hash = (uint64_t)fixnum_value(key) & HASH_BITS;
+    } else if ((key & MISER_IMMEDIATE_SUBTAG_MASK) == MISER_CHARACTER_SUBTAG) {
+        hash = key >> MISER_IMMEDIATE_PAYLOAD_SHIFT;
+    } else if (kind == make_fixnum(3)) {
+        value name[3], probe[5];
+
+        if (!is_type(key, MISER_WIDETAG_STRING)) {
+            return PRIM_OK;
+        }
+        name[0] = key;
+        name[1] = make_fixnum(0);
+        name[2] = vm.nil;
+        if (hash_name(th, name, &code) != PRIM_OK) {
+            return PRIM_OK;
+        }
+        probe[0] = vector;
+        probe[1] = index;
+        probe[2] = size - make_fixnum(1);
+        probe[3] = make_fixnum((int64_t)scramble((uint64_t)fixnum_value(code) & HASH_BITS));
+        probe[4] = key;
+        return probe_string(th, probe, result);
+    } else if (is_cons(key) ||
+               (is_headered(key) && (kind == make_fixnum(1) || !is_boxed_number(key)))) {
+        if (word_load(&obj(table)[TABLE_ADDRESS]) != vm.nil &&
+            word_load(&obj(table)[TABLE_EPOCH]) != make_fixnum(relocation_counter())) {
+            return PRIM_OK;
+        }
+        hash = scramble((key >> 3) & HASH_BITS) & HASH_BITS;
+    } else {
+        return PRIM_OK;
+    }
+    w = widetag_of(index);
+    mask = (size_t)fixnum_value(size) - 1;
+    if (mask >= header_length(obj(index)[0]) ||
+        (w != MISER_WIDETAG_U8_VECTOR && w != MISER_WIDETAG_U16_VECTOR &&
+         w != MISER_WIDETAG_U32_VECTOR)) {
+        return PRIM_OK;
+    }
+    entries = obj(index) + 1;
+    length = header_length(obj(vector)[0]);
+    for (slot = scramble(hash) & mask;; slot = (slot + 1) & mask) {
+        size_t entry = w == MISER_WIDETAG_U8_VECTOR ? ((const uint8_t *)entries)[slot]
+                       : w == MISER_WIDETAG_U16_VECTOR ? ((const uint16_t *)entries)[slot]
+                       : ((const uint32_t *)entries)[slot];
+
+        if (!entry) {
+            *result = make_fixnum(-1 - (int64_t)slot);
+            return PRIM_OK;
+        }
+        if (2 * entry > length) {
+            return PRIM_OK;
+        }
+        if (word_load_acquire(&obj(vector)[2 * entry - 1]) == key) {
+            *result = make_fixnum((int64_t)(2 * entry - 1));
+            return PRIM_OK;
+        }
+    }
+}
+
 /* Return the current (non-obsolete) CLOS wrapper of V, or vm.nil if V needs
  * the Lisp slow path (array header, condition, obsolete instance, unfinalized
  * class). Acquire loads synchronize with release stores of wrappers. */
@@ -2655,6 +2769,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return PRIM_OK;
     case MISER_PRIM_FIND_NAMED:
         return find_named(th, args, result);
+    case MISER_PRIM_PROBE_TABLE:
+        return probe_table(th, args, result);
     case MISER_PRIM_PROBE_STRING:
         return probe_string(th, args, result);
     case MISER_PRIM_DIVIDE_RATIONALS:

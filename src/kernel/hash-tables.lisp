@@ -409,12 +409,13 @@ that %ARRAY-HASH gives a vector of the same characters."
 ;;;; Tables
 
 (defstruct (hash-table (:constructor %make-hash-table
-                           (test test-function hash-function kind weakness size
-                            rehash-size rehash-threshold offset lock))
+                                     (test test-function hash-function kind weakness size
+                                       rehash-size rehash-threshold offset lock probe))
                        (:predicate hash-table-p) (:copier nil) (:conc-name %table-)
                        (:print-object %print-hash-table))
   test test-function hash-function kind weakness size rehash-size rehash-threshold
-  (count 0) (fill 0) (vector nil) (index nil) (offset 1) (epoch 0) (address-p nil) (lock nil))
+  (count 0) (fill 0) (vector nil) (index nil) (offset 1) (epoch 0) (address-p nil) (lock nil)
+  (probe 0))
 
 ;;; SIZE is the number of entries of the index, and FILL the number of pairs in
 ;;; use, holes included. A table's offset is the word of its vector that holds
@@ -426,10 +427,11 @@ that %ARRAY-HASH gives a vector of the same characters."
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %slot-word (slot)
     "Return the word of a hash table that holds SLOT, in the order of the
-DEFSTRUCT above."
+DEFSTRUCT above. C code knows some of them: HASH-TABLE-SIZE-SLOT and so on in
+src/layout.lisp."
     (+ 2 (position slot '(test test-function hash-function kind weakness size rehash-size
                           rehash-threshold count fill vector index offset epoch address-p
-                          lock)))))
+                          lock probe)))))
 
 (defmacro %slot (table slot)
   "Read SLOT of TABLE, a hash table."
@@ -675,7 +677,13 @@ of pairs is made when it gets its first entry."
                             (custom (cdr (cdr custom))))
                       kind weakness (%capacity size) rehash-size rehash-threshold
                       (cond ((%weakness-kind weakness) 3) (t 1))
-                      (and synchronized (%make-lock t)))))
+                      (and synchronized (%make-lock t))
+                      (cond (weakness 0)
+                            (t (case kind
+                                 ((:eq) 1)
+                                 ((:eql) 2)
+                                 ((:equal) 3)
+                                 (otherwise 0)))))))
 
 (defun hash-table-size (table)
   "Return the number of entries TABLE can hold before it grows."
@@ -817,11 +825,10 @@ the empty slot for it."
           ((< found 0) (values nil (- -1 found)))
           (t found))))
 
-(defun gethash (key table &optional default)
-  "Return the value of KEY in TABLE and true, or DEFAULT and NIL."
-  (%check-table table)
+(defun %gethash (key table default)
+  "GETHASH for what PROBE-TABLE cannot tell."
   (when (%must-lock-p table)
-    (return-from gethash (%call-locked table (lambda () (gethash key table default)))))
+    (return-from %gethash (%call-locked table (lambda () (%gethash key table default)))))
   (let ((vector (%prepare table)))
     (cond ((null vector) (values default nil))
           ((%eq-key-p table key)
@@ -840,10 +847,20 @@ the empty slot for it."
                (cond ((or (null word) (%tombstone-p value)) (values default nil))
                      (t (values value t))))))))
 
-(defun %puthash (key table value)
+(defun gethash (key table &optional default)
+  "Return the value of KEY in TABLE and true, or DEFAULT and NIL."
   (%check-table table)
+  (let* ((vector (%slot table vector))
+         (word (%primitive 'probe-table table vector key)))
+    (cond ((null word) (%gethash key table default))
+          ((< word 0) (values default nil))
+          (t (values (%object-ref-x vector (+ word 1)) t)))))
+
+(defun %puthash-slowly (key table value)
+  "%PUTHASH for a new KEY, and for what PROBE-TABLE cannot tell."
   (when (%must-lock-p table)
-    (return-from %puthash (%call-locked table (lambda () (%puthash key table value)))))
+    (return-from %puthash-slowly
+      (%call-locked table (lambda () (%puthash-slowly key table value)))))
   (let ((vector (%prepare table)))
     (cond ((%eq-key-p table key)
            (multiple-value-bind (hash address) (%eq-hash key)
@@ -864,6 +881,21 @@ the empty slot for it."
                  (cond (word (%object-set-x vector (+ word 1) value)
                              value)
                        (t (%insert table key value hash address slot)))))))))
+
+(defun %puthash (key table value)
+  (%check-table table)
+  (let* ((vector (%slot table vector))
+         (word (%primitive 'probe-table table vector key)))
+    (cond ((or (null word) (null vector)) (%puthash-slowly key table value))
+          ((< 0 word)
+           (%object-set-x vector (+ word 1) value)
+           value)
+          ;; The key is new, and the index has room for it at this slot.
+          ((and (simple-string-p key) (eq (%slot table kind) ':equal))
+           (%insert table key value (logand (%primitive 'name-hash key 0 nil) #xFFFFFFF) nil
+                    (- -1 word)))
+          (t (multiple-value-bind (hash address) (%eq-hash key)
+               (%insert table key value hash address (- -1 word)))))))
 
 (defsetf gethash (key table &optional default) (value)
   (declare (ignore default))

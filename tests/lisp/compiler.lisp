@@ -723,6 +723,71 @@ return the values and what the cleanups added to LOG."
     (check (eq ':stopped (handler-case (%scan (lambda (sum) (when (> sum 12) (error "Stop."))) 5)
                            (error () ':stopped))))))
 
+(defun %call-below (n function)
+  "Call FUNCTION under N frames that each wait for the next."
+  (if (eql n 0)
+      (funcall function)
+      (let ((value (%call-below (- n 1) function)))
+        (if value value n))))
+
+(defun %exit-from-below (n *a*)
+  "Leave N frames in several ways, and return what each brought."
+  (let ((count 0)
+        (log '()))
+    (push (multiple-value-list (block nil (%call-below n (lambda () (return (values n *a* 'c)))))) log)
+    (push (multiple-value-list (block nil (%call-below n (lambda () (return (values)))))) log)
+    (push (block nil (%call-below n (lambda () (let ((*a* (list *a* n))) (return *a*))))) log)
+    (push *a* log)
+    (tagbody
+      again
+      (%call-below n (lambda () (when (< (incf count) 4) (go again)))))
+    (push count log)
+    (push (block outer
+            (block inner
+              (%call-below n (lambda ()
+                               (if (oddp n) (return-from outer 'outer) (return-from inner 'inner)))))
+            'past-inner)
+          log)
+    (push (block nil
+            (%call-below n (lambda ()
+                             (unwind-protect (%call-below n (lambda () (return count)))
+                               (setq count (+ count n))))))
+          log)
+    (push count log)
+    (push (catch 'tag (%call-below n (lambda () (throw 'tag (- n))))) log)
+    (push (handler-case (%call-below n (lambda () (error 'program-error)))
+            (program-error () 'handled))
+          log)
+    (nreverse log)))
+
+(defun %dead-exit ()
+  "Return a function whose exit no longer has a place to go."
+  (block nil (%call-below 1 (lambda () (lambda () (return 1))))))
+
+(deftest exits-over-many-frames-in-native-code
+  (labels ((run (n)
+             (equal (%exit-from-below n 'a)
+                    `((,n a c) () (a ,n) a 4 ,(if (oddp n) 'outer 'past-inner) 4 ,(+ 4 n) ,(- n) handled)))
+           (run-often (times)
+             (dotimes (i times t)
+               (unless (run (mod i 40))
+                 (return nil)))))
+    (check (run-often 600))
+    ;; Deeper than the native code remembers its callers.
+    (dolist (n '(15 16 17 63 64 65 127 128 129 255 256 257 1000))
+      (check (run n)))
+    (let ((threads '()))
+      (require "miser-thread")
+      (dotimes (i 4)
+        (push (funcall (find-symbol "MAKE-THREAD" "MISER-THREAD") (lambda () (run-often 300)))
+              threads))
+      (dolist (thread threads)
+        (check (funcall (find-symbol "JOIN-THREAD" "MISER-THREAD") thread))))
+    (dotimes (i 300)
+      (check (eq (handler-case (funcall (%dead-exit))
+                   (control-error () 'dead))
+                 'dead)))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect

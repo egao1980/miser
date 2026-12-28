@@ -747,6 +747,7 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_SYMBOL_STATUS:
     case MISER_PRIM_FIND_NAMED:
     case MISER_PRIM_PROBE_STRING:
+    case MISER_PRIM_PROBE_TABLE:
     case MISER_PRIM_CONCATENATED_STRING:
     case MISER_PRIM_STRING_FROM_ELEMENTS:
     case MISER_PRIM_CHAR_OFFSET:
@@ -825,6 +826,7 @@ DIRECT_PRIMITIVE(find_in_table)
 DIRECT_PRIMITIVE(find_symbol)
 DIRECT_PRIMITIVE(find_named)
 DIRECT_PRIMITIVE(probe_string)
+DIRECT_PRIMITIVE(probe_table)
 #undef DIRECT_PRIMITIVE
 
 /* The address of the function for a primitive that needs no more than its
@@ -846,6 +848,7 @@ static sljit_sw direct_primitive(unsigned prim)
     case MISER_PRIM_FIND_SYMBOL: return SLJIT_FUNC_ADDR(native_find_symbol);
     case MISER_PRIM_FIND_NAMED: return SLJIT_FUNC_ADDR(native_find_named);
     case MISER_PRIM_PROBE_STRING: return SLJIT_FUNC_ADDR(native_probe_string);
+    case MISER_PRIM_PROBE_TABLE: return SLJIT_FUNC_ADDR(native_probe_table);
     default: return 0;
     }
 }
@@ -1082,6 +1085,7 @@ static struct sljit_jump *poll(struct sljit_compiler *c)
 }
 
 static int can_resume(const unsigned char *start, unsigned pc, unsigned bytes);
+static int32_t branch_delta(const unsigned char *end, int wide);
 
 static void emit_call(struct builder *b, int tail)
 {
@@ -1117,6 +1121,41 @@ static void emit_call(struct builder *b, int tail)
         /* The label, until compile can ask for its address. */
         site->resume = (uintptr_t)sljit_emit_label(c);
     }
+}
+
+/* The interpreter does what jit_exit declines. */
+static void emit_exit_to(struct builder *b, unsigned slot)
+{
+    struct sljit_compiler *c = b->c;
+
+    sljit_emit_op1(c, SLJIT_MOV_P, FIELD(fp), FP, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U32, FIELD(jit_head), HEAD, 0);
+    sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(slot));
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    CALL(c, SLJIT_ARGS2(W, P, W), jit_exit);
+    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV_P, FP, 0, FIELD(fp));
+    sljit_emit_op1(c, SLJIT_MOV_U32, HEAD, 0, FIELD(jit_head));
+    sljit_emit_ijump(c, SLJIT_JUMP, A, 0);
+}
+
+/* Compile the landing of an exit point, which no branch may lead to. */
+static void add_landing(struct builder *b, struct native_code *block, unsigned next)
+{
+    int64_t target = (int64_t)next + branch_delta(b->start + next, 1);
+    size_t i;
+
+    if (target < 0 || target >= b->bytes || !b->points[target].length) {
+        return;
+    }
+    for (i = 0; i < block->nlandings; i++) {
+        if (block->landings[i].pc == (size_t)target) {
+            return;
+        }
+    }
+    patch(b, NULL, (unsigned)target, 1);
+    /* Once there is code, compile fills in the rest. */
+    block->landings[block->nlandings++].pc = (size_t)target;
 }
 
 static void emit_return(struct builder *b, unsigned op, const unsigned *p)
@@ -3324,10 +3363,21 @@ static int emit_make_closure(struct builder *b, const unsigned *p, const value *
     return 1;
 }
 
+/* Jump if the string at src is indirect by now. */
+static struct sljit_jump *moved_string(struct sljit_compiler *c, int src)
+{
+    emit_acquire_fence(c);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM1(src), -MISER_OBJECT_LOWTAG);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM,
+                    HEADER_FLAG(MISER_FLAG_INDIRECT));
+    return sljit_emit_jump(c, SLJIT_NOT_ZERO);
+}
+
 static void emit_byte_op(struct builder *b, unsigned op, const unsigned *p)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *not_obj, *fast, *slow, *retry = NULL, *done;
+    struct sljit_jump *not_obj, *fast, *slow, *retry = NULL, *done, *inline_done, *wide[3] = {0};
+    unsigned i;
     struct sljit_label *slow_label;
     int src = op == MISER_OP_BYTE_REF ? A : ACC;
 
@@ -3363,14 +3413,38 @@ static void emit_byte_op(struct builder *b, unsigned op, const unsigned *p)
     }
     done = sljit_emit_jump(c, SLJIT_JUMP);
 
+    /* A string that is not ASCII, with its bytes in it. */
+    sljit_set_label(slow, sljit_emit_label(c));
+    slow = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_WIDETAG_STRING);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(src), WORD_BYTES - MISER_OBJECT_LOWTAG);
+    wide[0] = moved_string(c, src);
+    if (op == MISER_OP_BYTE_LENGTH) {
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, HEADER, 0);
+    } else {
+        check_fixnum(b, ACC);
+        wide[1] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, ACC, 0, HEADER, 0);
+        sljit_emit_op2(c, SLJIT_LSHR, B, 0, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+        sljit_emit_op2(c, SLJIT_ADD, B, 0, B, 0, A, 0);
+        sljit_emit_op1(c, SLJIT_MOV_U8, B, 0, SLJIT_MEM1(B), 3 * WORD_BYTES - MISER_OBJECT_LOWTAG);
+        wide[2] = moved_string(c, src);
+        sljit_emit_op2(c, SLJIT_SHL, ACC, 0, B, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+    }
+    inline_done = sljit_emit_jump(c, SLJIT_JUMP);
+
     slow_label = sljit_emit_label(c);
     sljit_set_label(not_obj, slow_label);
     sljit_set_label(slow, slow_label);
+    for (i = 0; i < 3; i++) {
+        if (wide[i]) {
+            sljit_set_label(wide[i], slow_label);
+        }
+    }
     if (retry) {
         sljit_set_label(retry, slow_label);
     }
     emit_step(b);
     sljit_set_label(done, sljit_emit_label(c));
+    sljit_set_label(inline_done, sljit_emit_label(c));
 }
 
 static unsigned char small_vector_tag(value v)
@@ -4612,7 +4686,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     size_t length = (size_t)fixnum_value(tp[MISER_TEMPLATE_BYTECODE_LENGTH]);
     size_t offset = (size_t)(start - entry);
     unsigned next;
-    size_t calls = 0;
+    size_t calls = 0, exits = 0;
     int loaded = -1;            /* the fixnum in ACC, if the last instruction loaded it */
     int complete = 0, floats = 0;
     struct sljit_label *body;
@@ -4629,9 +4703,13 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
         points[next].length = instructions[op].length;
         floats |= op >= MISER_OP_ADD_F64 && op <= MISER_OP_LD_AREF1_F32;
         op = narrow_form(op);
+        exits += op == MISER_OP_EXIT_POINT || op == MISER_OP_CATCH;
         calls += (op >= MISER_OP_CALL && op <= MISER_OP_TAIL_APPLY) || arithmetic_trap(op);
     }
     if (calls && !(block->sites = calloc(calls, sizeof *block->sites))) {
+        return 0;
+    }
+    if (!loop && exits && !(block->landings = calloc(exits, sizeof *block->landings))) {
         return 0;
     }
     b.c = c;
@@ -4731,6 +4809,11 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
         } else if (op == MISER_OP_SCHAR) {
             b.acc_tag = 0;
             next = string_read(&b, p[0], next);
+        } else if (op == MISER_OP_EXIT_TO) {
+            emit_exit_to(&b, p[0]);
+            /* It ends a function as a return does. */
+            complete |= !loop;
+            fallthrough = 0;
         } else if (op >= MISER_OP_ADD_F64 && op <= MISER_OP_LD_AREF1_F32) {
             b.acc_tag = 0;
             next = typed_float(&b, op, p, next);
@@ -4751,8 +4834,11 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
                 resume_at(&b, b.pc, b.leave);
                 fallthrough = 0;
                 /* An exit to elsewhere ends a function as a return does. */
-                complete |= !loop && (op == MISER_OP_EXIT_TO || op == MISER_OP_THROW);
+                complete |= !loop && op == MISER_OP_THROW;
             }
+        }
+        if (block->landings && (op == MISER_OP_EXIT_POINT || op == MISER_OP_CATCH)) {
+            add_landing(&b, block, b.pc + points[b.pc].length);
         }
         if (fallthrough) {
             if (next == bytes) {
@@ -4888,6 +4974,12 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
         for (i = 0; i < block->nsites; i++) {
             block->sites[i].resume = label_address(block->sites[i].resume);
         }
+        for (i = 0; i < block->nlandings; i++) {
+            struct landing *l = &block->landings[i];
+
+            l->address = sljit_get_label_addr(points[l->pc].label);
+            l->pc += 2;         /* the native code starts after ENTRY */
+        }
         block->entry = label_address(block->entry);
         block->tail_entry = label_address(block->tail_entry);
         block->full_entry = label_address(block->full_entry);
@@ -4903,6 +4995,7 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
     } else {
         report_error(c);
         free(block->sites);
+        free(block->landings);
     }
     free(points);
     sljit_free_compiler(c);
@@ -4918,6 +5011,7 @@ static void free_block(struct native_code *block)
     }
     sljit_free_code(block->code, NULL);
     free(block->sites);
+    free(block->landings);
 }
 
 static size_t jit_byte_limit_for(size_t heap)
@@ -5373,6 +5467,61 @@ void jit_resume(struct thread *th)
     if (jit_enabled(th) && !th->nread_deadlines &&
         !atomic_load_explicit(&th->pending, memory_order_relaxed)) {
         execute(th, next.code, next.address);
+    }
+}
+
+/* Where the native code of the function fn goes on after an exit to the
+ * offset pc, or 0. Any code for the whole function will do: at a landing,
+ * all that it needs is in the frame. */
+uintptr_t jit_landing(struct thread *th, value fn, size_t pc)
+{
+    const unsigned char *key = template_code(template_of(fn));
+    const struct jit_site *site = jit_site(th, key, 0);
+    size_t i;
+
+    if (site->pc == key && site->compiled) {
+        struct native_code *block = site->compiled;
+
+        for (i = 0; i < block->nlandings; i++) {
+            if (block->landings[i].pc == pc) {
+                mark_used(block);
+                return block->landings[i].address;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Go on in native code after the interpreter has done an exit. */
+int jit_land(struct thread *th)
+{
+    value fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
+    const unsigned char *code = template_code(template_of(fn));
+    uintptr_t address;
+
+    if (!jit_enabled(th) || th->nread_deadlines ||
+        atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+        return 0;
+    }
+    address = jit_landing(th, fn, (size_t)(th->pc - code));
+    if (!address) {
+        return 0;
+    }
+    execute(th, jit_site(th, code, 0)->compiled->code, address);
+    return 1;
+}
+
+/* An exit has left the frames above fp. Forget what they would return to. */
+void jit_return_to(struct thread *th, const value *fp)
+{
+    unsigned n;
+
+    for (n = 0; newest_return(th)->fp > fp; n++) {
+        if (n == JIT_DEPTH) {
+            newest_return(th)->fp = NULL;
+            return;
+        }
+        th->jit_head = (th->jit_head - (unsigned)sizeof(struct jit_return)) & RETURN_MASK;
     }
 }
 
