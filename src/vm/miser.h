@@ -870,6 +870,7 @@ unsigned class_widetag(unsigned class);
 int fixnum_arithmetic(unsigned op, value a, value b, value *result);
 /* Slots of an instance of NAME (including inherited layouts) with at
  * least NEED accessible slots, or NULL. Pass zero for a type test. */
+int structure_place(value name);
 value *structure_slots(value v, value name, size_t need);
 /* Collect an even COUNT of keyword arguments, returning the index of
  * the first unrecognized key, or COUNT if the arguments are valid. */
