@@ -15,6 +15,16 @@ consing a rest list."))
 
 (in-package #:miser-internal/numbers/arithmetic)
 
+(declaim (inline %factor %without-factor))
+
+(defun %factor (a b)
+  "Return the greatest common divisor of A and B, integers that are often 1."
+  (if (or (eql a 1) (eql b 1)) 1 (rep:i-gcd a b)))
+
+(defun %without-factor (a factor)
+  "Return A divided by its divisor FACTOR."
+  (if (eql factor 1) a (values (rep:i-divide a factor))))
+
 (defun %rational-op (op a b)
   "Add, subtract, multiply, or divide the rationals A and B. As in Knuth's
 TAOCP 4.5.1, the GCDs are taken of the factors before they are multiplied, so
@@ -23,25 +33,25 @@ the result is in lowest terms without the GCD of its large terms."
         (bn (numerator b)) (bd (denominator b)))
     (case op
       ((:add :subtract)
-       (let* ((g (rep:i-gcd ad bd))
-              (x (rep:i-divide ad g)) (y (rep:i-divide bd g))
+       (let* ((g (%factor ad bd))
+              (x (%without-factor ad g)) (y (%without-factor bd g))
               (left (rep:i* an y)) (right (rep:i* bn x))
               (sum (if (eq op ':add) (rep:i+ left right) (rep:i- left right))))
          (if (eql g 1)
              (rep:%make-reduced-ratio sum (rep:i* ad bd))
-             (let ((h (rep:i-gcd sum g)))
-               (rep:%make-reduced-ratio (rep:i-divide sum h)
-                                        (rep:i* x (rep:i-divide bd h)))))))
+             (let ((h (%factor sum g)))
+               (rep:%make-reduced-ratio (%without-factor sum h)
+                                        (rep:i* x (%without-factor bd h)))))))
       ((:multiply)
-       (let ((x (rep:i-gcd an bd)) (y (rep:i-gcd bn ad)))
-         (rep:%make-reduced-ratio (rep:i* (rep:i-divide an x) (rep:i-divide bn y))
-                                  (rep:i* (rep:i-divide ad y) (rep:i-divide bd x)))))
+       (let ((x (%factor an bd)) (y (%factor bn ad)))
+         (rep:%make-reduced-ratio (rep:i* (%without-factor an x) (%without-factor bn y))
+                                  (rep:i* (%without-factor ad y) (%without-factor bd x)))))
       (otherwise
        (when (eql bn 0)
          (error 'division-by-zero :operation '/ :operands (list a b)))
-       (let* ((x (rep:i-gcd an bn)) (y (rep:i-gcd ad bd))
-              (numerator (rep:i* (rep:i-divide an x) (rep:i-divide bd y)))
-              (denominator (rep:i* (rep:i-divide ad y) (rep:i-divide bn x))))
+       (let* ((x (%factor an bn)) (y (%factor ad bd))
+              (numerator (rep:i* (%without-factor an x) (%without-factor bd y)))
+              (denominator (rep:i* (%without-factor ad y) (%without-factor bn x))))
          (if (eql (rep:i-compare denominator 0) -1)
              (rep:%make-reduced-ratio (rep:i-negate numerator) (rep:i-negate denominator))
              (rep:%make-reduced-ratio numerator denominator)))))))
