@@ -453,6 +453,27 @@ MAKE-INSTANCE."
   (and (eq epoch *slot-epoch*) (eq wrapper (wrapper-of instance))
        (c-fast-slots (class-of (wrapper-class wrapper)))))
 
+;;; The class of an instance can lose slots while the instance is initialized,
+;;; through an initform or another thread. There is nothing to do for those.
+
+(defun %settled-p (instance name)
+  "True if the slot NAME of INSTANCE is bound, or its class no longer has it."
+  (let* ((wrapper (current-wrapper instance))
+         (class (wrapper-class wrapper))
+         (slot (%slot wrapper name)))
+    (cond ((null slot) t)
+          ((c-fast-slots (class-of class)) (bound-slot-p class instance slot))
+          (t (mop:slot-boundp-using-class class instance slot)))))
+
+(defun %settle (instance name value)
+  "Store VALUE in the slot NAME of INSTANCE unless its class no longer has it."
+  (let* ((wrapper (current-wrapper instance))
+         (class (wrapper-class wrapper))
+         (slot (%slot wrapper name)))
+    (cond ((null slot) nil)
+          ((c-fast-slots (class-of class)) (write-slot value class instance slot))
+          (t (setf (mop:slot-value-using-class class instance slot) value)))))
+
 (defun %finish-redefined (instance slots plan current value)
   (let* ((after (cdr (member current (wrapper-slots (constructor-wrapper plan)))))
          (mask (constructor-initarg-mask plan))
@@ -461,13 +482,12 @@ MAKE-INSTANCE."
                             (prog1 (and (logbitp loc mask) (svref slots loc))
                               (setf (svref slots loc) *unbound*))))
                         after)))
-    (setf (slot-value instance (s-name current)) value)
+    (%settle instance (s-name current) value)
     (mapc (lambda (s arg)
             (cond ((logbitp (s-location s) mask)
-                   (setf (slot-value instance (s-name s)) arg))
-                  ((and (s-initfunction s) (not (slot-boundp instance (s-name s))))
-                   (setf (slot-value instance (s-name s))
-                         (funcall (s-initfunction s))))))
+                   (%settle instance (s-name s) arg))
+                  ((and (s-initfunction s) (not (%settled-p instance (s-name s))))
+                   (%settle instance (s-name s) (funcall (s-initfunction s))))))
           after saved)
     instance))
 
@@ -557,11 +577,11 @@ name of CLASS, so methods for the class itself are still to be called."
                   (and init (or (eq names t) (member (s-name s) names))
                        (not (if (%direct-init-p instance wrapper epoch)
                                 (bound-slot-p class instance s)
-                                (slot-boundp instance (s-name s))))))
+                                (%settled-p instance (s-name s))))))
           (let ((value (if tail (second tail) (funcall init))))
             (if (%direct-init-p instance wrapper epoch)
                 (write-slot value class instance s)
-                (setf (slot-value instance (s-name s)) value)))))))
+                (%settle instance (s-name s) value)))))))
   instance)
 
 (defun change-standard (object class args)
