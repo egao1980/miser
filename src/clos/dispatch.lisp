@@ -1337,14 +1337,14 @@ one and MORE, checking them all. A cache hit HIT takes them directly."
            (%unspecialized-hit cell)))))
 
 (defun %tail-discriminator (gf min limit profile cell)
-  "Pass the required arguments and up to three keywords with their values, or as
+  "Pass the required arguments and up to four keywords with their values, or as
 many others, of which there may be LIMIT, directly on a cache hit."
   (let* ((pos1 (caar profile))
          (pos2 (caadr profile))
          (fast2 (and pos2 (eql pos1 0))))
     (declare (fixnum limit))
     (macrolet ((tail-body (req lookup-form)
-                 (let ((all '(k1 v1 k2 v2 k3 v3)))
+                 (let ((all '(k1 v1 k2 v2 k3 v3 k4 v4)))
                    (labels ((pass (n)
                               `(funcall (car hit) ,@req (cddr context) (cadr context) context
                                         ,@(subseq all 0 n)))
@@ -1352,9 +1352,10 @@ many others, of which there may be LIMIT, directly on a cache hit."
                               (loop :for (k) :on all :by #'cddr :repeat (floor n 2)
                                     :collect `(%valid-key-p ,k keys)))
                             (branch (n)
-                              `(if ,(if (evenp n)
-                                        `(if keys (and ,@(valid n)) (<= ,n limit))
-                                        `(and (null keys) (<= ,n limit)))
+                              `(if (let ((keys (cadr hit)))
+                                     ,(if (evenp n)
+                                          `(if keys (and ,@(valid n)) (<= ,n limit))
+                                          `(and (null keys) (<= ,n limit))))
                                    ,(pass n)
                                    (slow))))
                      `(lambda (,@req &optional ,@(mapcar (lambda (p) `(,p +missing-arg+)) all)
@@ -1366,17 +1367,21 @@ many others, of which there may be LIMIT, directly on a cache hit."
                               (macrolet ((slow () '(go slow)))
                                 (when (consp hit)
                                   (return-from call
-                                    (let ((keys (cadr hit)) (context (cddr hit)))
+                                    (let ((context (cddr hit)))
                                       (cond ((eq k1 +missing-arg+) ,(pass 0))
                                             ,@(loop :for p :in (cdr all) :for n :from 1
                                                     :collect `((eq ,p +missing-arg+) ,(branch n)))
                                             ((null more) ,(branch (length all)))
-                                            ((if keys
-                                                 (and ,@(valid (length all)) (%valid-tail-p more keys))
-                                                 (eql limit most-positive-fixnum))
+                                            ((let ((keys (cadr hit)))
+                                               (if keys
+                                                   (and ,@(valid (length all)) (%valid-tail-p more keys))
+                                                   (eql limit most-positive-fixnum)))
                                              (apply (car hit) ,@req (cddr context) (cadr context) context
                                                     ,@all more))
                                             (t (slow)))))))
+                              ;; Other effective methods take a list.
+                              (when (and hit (eq k1 +missing-arg+))
+                                (return-from call (funcall hit (list ,@req))))
                               slow
                               (return-from call
                                 (%tail-slow gf cell limit hit (list ,@req) (list ,@all) more)))))))))

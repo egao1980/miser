@@ -3424,8 +3424,12 @@ static void emit_move_arguments(struct sljit_compiler *c, unsigned count)
 {
     unsigned i;
 
-    if (count <= 8) {
-        for (i = 0; i < count; i++) {
+    if (count <= 16) {
+        for (i = 0; i + 1 < count; i += 2) {
+            sljit_emit_mem(c, SLJIT_MOV, SLJIT_REG_PAIR(A, X), WORD(HEADER, i));
+            sljit_emit_mem(c, SLJIT_MOV | SLJIT_MEM_STORE, SLJIT_REG_PAIR(A, X), SLOT(i));
+        }
+        if (i < count) {
             sljit_emit_op1(c, SLJIT_MOV, SLOT(i), WORD(HEADER, i));
         }
     } else {
@@ -3440,6 +3444,21 @@ static void emit_move_arguments(struct sljit_compiler *c, unsigned count)
     }
 }
 
+/* Store REG in the slots from I to END, two at a time, which takes two
+ * registers: X becomes the other one. */
+static void emit_fill(struct sljit_compiler *c, unsigned i, unsigned end, int reg)
+{
+    if (i + 1 < end) {
+        sljit_emit_op1(c, SLJIT_MOV, X, 0, reg, 0);
+    }
+    for (; i + 1 < end; i += 2) {
+        sljit_emit_mem(c, SLJIT_MOV | SLJIT_MEM_STORE, SLJIT_REG_PAIR(reg, X), SLOT(i));
+    }
+    if (i < end) {
+        sljit_emit_op1(c, SLJIT_MOV, SLOT(i), reg, 0);
+    }
+}
+
 /* A direct call with just positional arguments enters here, with them in
  * place or, for a tail call, at the address in HEADER. The site in B says
  * how many of the last OPTIONAL there are; the rest get DEFAULTS. A call that
@@ -3449,7 +3468,7 @@ static void emit_entries(struct builder *b, const struct native_code *block,
 {
     struct sljit_compiler *c = b->c;
     struct sljit_label *loop;
-    struct sljit_jump *missing[MAX_OPTIONAL], *supplied, *full = NULL;
+    struct sljit_jump *missing[MAX_OPTIONAL], *supplied, *supplied_too, *full = NULL;
     unsigned required = block->arity, optional = block->optional;
     unsigned i, arity = required + optional, end = (unsigned)b->frame;
     unsigned keys = block->key_bytes / WORD_BYTES;
@@ -3464,15 +3483,45 @@ static void emit_entries(struct builder *b, const struct native_code *block,
     emit_move_arguments(c, arity);
     b->entry = sljit_emit_label(c);
     if (optional) {
+        /* Mostly they are all the same: load that value just once. */
+        int reg = HEADER, same = optional > 1;
+
+        for (i = 1; i < optional; i++) {
+            same &= defaults[i] == defaults[0];
+        }
+        if (same && defaults[0] == vm.nil) {
+            reg = NIL_REG;
+        } else if (same) {
+            sljit_emit_op1(c, SLJIT_MOV, reg, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&defaults[0]);
+        }
         sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, SITE(count));
         for (i = 0; i < optional; i++) {
             missing[i] = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, required + i);
         }
         supplied = sljit_emit_jump(c, SLJIT_JUMP);
-        for (i = 0; i < optional; i++) {
-            sljit_set_label(missing[i], sljit_emit_label(c));
-            sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&defaults[i]);
-            sljit_emit_op1(c, SLJIT_MOV, SLOT(required + i), X, 0);
+        if (same) {
+            struct sljit_label *even[MAX_OPTIONAL + 1];
+
+            /* Two at a time to the last. An odd number starts with one more. */
+            for (i = optional % 2; i < optional; i += 2) {
+                even[i] = sljit_emit_label(c);
+                sljit_set_label(missing[i], even[i]);
+                emit_fill(c, required + i, required + i + 2, reg);
+            }
+            even[optional] = sljit_emit_label(c);
+            supplied_too = sljit_emit_jump(c, SLJIT_JUMP);
+            for (i = 1 - optional % 2; i < optional; i += 2) {
+                sljit_set_label(missing[i], sljit_emit_label(c));
+                emit_fill(c, required + i, required + i + 1, reg);
+                jump_to(c, even[i + 1]);
+            }
+            sljit_set_label(supplied_too, sljit_emit_label(c));
+        } else {
+            for (i = 0; i < optional; i++) {
+                sljit_set_label(missing[i], sljit_emit_label(c));
+                sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&defaults[i]);
+                sljit_emit_op1(c, SLJIT_MOV, SLOT(required + i), X, 0);
+            }
         }
         sljit_set_label(supplied, sljit_emit_label(c));
     }
@@ -3490,7 +3539,11 @@ static void emit_entries(struct builder *b, const struct native_code *block,
     if (full) {
         sljit_set_label(full, sljit_emit_label(c));
     }
-    for (; i < end && (end - i <= 12 || (end - i) % 4); i++) {
+    if (end - i <= 24) {
+        emit_fill(c, i, end, NIL_REG);
+        i = end;
+    }
+    for (; i < end && (end - i) % 4; i++) {
         sljit_emit_op1(c, SLJIT_MOV, SLOT(i), NIL_REG, 0);
     }
     if (i < end) {
@@ -3498,9 +3551,10 @@ static void emit_entries(struct builder *b, const struct native_code *block,
 
         sljit_emit_op2(c, SLJIT_ADD, A, 0, FP, 0, SLJIT_IMM, (sljit_sw)i * WORD_BYTES);
         sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_IMM, rest / 4);
+        sljit_emit_op1(c, SLJIT_MOV, X, 0, NIL_REG, 0);
         loop = sljit_emit_label(c);
-        for (i = 0; i < 4; i++) {
-            sljit_emit_op1(c, SLJIT_MOV, WORD(A, i), NIL_REG, 0);
+        for (i = 0; i < 4; i += 2) {
+            sljit_emit_mem(c, SLJIT_MOV | SLJIT_MEM_STORE, SLJIT_REG_PAIR(NIL_REG, X), WORD(A, i));
         }
         sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, 4 * WORD_BYTES);
         sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_Z, B, 0, B, 0, SLJIT_IMM, 1);
