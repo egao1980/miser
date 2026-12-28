@@ -1480,11 +1480,29 @@ many others, of which there may be LIMIT, directly on a cache hit."
                    (unless (and (>= n min) (or (not max) (<= n max))) (count-error args)))
                  (%dispatch-or-hit gf profile cell args)))))))
 
+(defglobal *native-dispatch* (vector *unbound* *built-in-wrappers*)
+  "What native code needs to know to find methods in a cache, the same for all.")
+
+(defun %dispatch-code (gf)
+  "Return a number that tells native code how calls of GF find a method in its cache:
+the position of the argument whose class is the key, or 7, plus 8 times the number of
+required arguments, plus 64 if entries hold keywords, plus 128 if they can be slot
+locations of readers. Return NIL if it can't do that."
+  (let* ((profile (g-profile gf)) (min (length (g-indices gf)))
+         (tailp (not (= min (length (g-lambda-list gf))))))
+    (when (and (null (cdr profile)) (null (cdar profile))
+               (direct-method-arity-p min tailp)
+               (some #'direct-entry (g-methods gf)))
+      (+ (or (caar profile) 7) (* 8 min) (if tailp 64 0) (if (and (= min 1) profile (not tailp)) 128 0)))))
+
 (defun discriminator (gf)
   "Build the standard discriminator and remember it for constructor eligibility."
   (let ((function (%discriminator gf))
+        (code (%dispatch-code gf))
         (entry (assoc gf *constructor-generics*)))
     (when entry (setf (second entry) function))
+    ;; Native call sites find this through FUNCTION.
+    (when code (setf (cdr (g-cache gf)) (list* function code *native-dispatch*)))
     function))
 
 (defun warm-dispatch (gf)

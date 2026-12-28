@@ -116,12 +116,35 @@ struct native_code {
  * do, and a single pointer cannot be torn. */
 struct call_site {
     _Atomic(struct native_code *) target;   /* the first direct callee */
+    _Atomic(struct method_site *) methods;  /* for calls of a generic function */
     const value *function;      /* the word that holds a global function */
     uintptr_t resume;           /* return address, or 0 for a tail call */
     uint32_t first;             /* the first argument, in bytes from FP */
     uint32_t count;
     uint32_t pc, return_pc;     /* bytecode offsets, the second a fixnum */
     int resumable;              /* whether to come back after interpreting */
+};
+
+/* How a call site finds the methods of the generic function that it calls,
+ * without calling the discriminating function. It looks in the generic
+ * function's cache on every call, and jumps to the method that it finds as to
+ * any function, from a site of its own that passes three arguments more. So
+ * nothing here needs to be changed when a class or a method is. Lisp values
+ * are weak, and nothing but the target changes once other threads can see it. */
+struct method_site {
+    struct call_site site;      /* first, for a pointer to either */
+    struct call_site *base;
+    value generic, function;    /* the discriminating function that it had */
+    const value *cell;          /* whose first word is the cache */
+    value unbound;              /* the marker of an unbound slot */
+    const value *builtins;      /* the wrappers of built-in classes, by type code */
+    uint32_t argument;          /* the one to dispatch on, in bytes from FP */
+    uint32_t added;             /* where to add arguments, in bytes from FP */
+    uint32_t keys;              /* whether entries have a list of keywords */
+    uint32_t reader;            /* whether an entry can be a slot location */
+    uint32_t refills;
+    int stale;
+    struct method_site *next;
 };
 
 /* Neither is a Lisp value: tagged pointers at address zero. */
@@ -399,6 +422,7 @@ struct vm {
     int jit_enabled;            /* changed only with the world stopped */
     int jit_log;
     struct native_code **jit;
+    _Atomic(struct method_site *) method_sites;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;
     /* The code for calls and returns, shared by all blocks. */
     struct {
