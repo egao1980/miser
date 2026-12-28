@@ -898,7 +898,7 @@ cannot be written.")
 address, which is stable until the image is saved or relocated.")
     (string-from-bytes (object start end)
      "Return a new string whose UTF-8 encoding is bytes START to END of the u8-vector or
-string OBJECT, which must be valid WTF-8.")
+string OBJECT, which must be valid WTF-8. END can be NIL for the end of a string.")
     (make-weak-vector (length weakness)
      "Return a new weak vector of LENGTH elements, all NIL, of the weakness kind WEAKNESS,
 one of the WEAKNESS- constants.")
@@ -1233,9 +1233,6 @@ open socket.")
      "Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative
 fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be
 rebased.")
-    (char-offset (string index)
-     "Return the byte offset of character INDEX of the simple STRING, or its length in bytes if it
-has no more than INDEX characters. The offset found last is remembered.")
     (gc-setting (which value)
      "Return the least number of bytes to allocate between collections if WHICH is 0, or that
 number as a percentage of the live bytes, 0 if automatic, if WHICH is 1. Unless VALUE is NIL,
@@ -1250,10 +1247,10 @@ order if MAP is 3.")
     (filled-string (length character)
                    "Return a new simple string of LENGTH characters, each CHARACTER.")
     (same-string-p (a b) "Return T if the simple strings A and B have the same characters, or NIL.")
-    (add-characters (bytes fill string start end)
-                    "Copy the encodings of characters START to END, or to the last if END is NIL, of the simple
-STRING to the u8-vector BYTES from FILL, and return the index after them; or if they do not fit,
-return minus the number of bytes they take.")
+    (encode-string (target target-start string start end)
+                   "Copy the UTF-8 encoding of characters START to END, or to the last if END is NIL, of the simple
+STRING to the u8-vector TARGET from TARGET-START, and return the index after it; or if it does not
+fit, return minus the number of bytes it takes.")
     (compare-strings (a a-start a-end b b-start b-end folded)
                      "Compare characters A-START to A-END of the simple string A with characters B-START to B-END of
 the simple string B, or their uppercase counterparts if FOLDED is true; NIL as the end stands

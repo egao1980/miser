@@ -733,7 +733,7 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_MAPPED_STRING:
     case MISER_PRIM_FILLED_STRING:
     case MISER_PRIM_SAME_STRING_P:
-    case MISER_PRIM_ADD_CHARACTERS:
+    case MISER_PRIM_ENCODE_STRING:
     case MISER_PRIM_COMPARE_STRINGS:
     case MISER_PRIM_FOLDED_HASH:
     case MISER_PRIM_COUNT_CHARACTERS:
@@ -750,7 +750,6 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_PROBE_TABLE:
     case MISER_PRIM_CONCATENATED_STRING:
     case MISER_PRIM_STRING_FROM_ELEMENTS:
-    case MISER_PRIM_CHAR_OFFSET:
         return 1;
     default:
         return float_primitive(prim) || number_primitive(prim);
@@ -814,7 +813,7 @@ static int string_room(struct thread *th, unsigned prim, const value *args)
     }
 DIRECT_PRIMITIVE(replace_bytes)
 DIRECT_PRIMITIVE(compare_bytes)
-DIRECT_PRIMITIVE(add_characters)
+DIRECT_PRIMITIVE(encode_string)
 DIRECT_PRIMITIVE(compare_strings)
 DIRECT_PRIMITIVE(hash_name)
 DIRECT_PRIMITIVE(count_characters)
@@ -836,7 +835,7 @@ static sljit_sw direct_primitive(unsigned prim)
     switch (prim) {
     case MISER_PRIM_REPLACE_BYTES: return SLJIT_FUNC_ADDR(native_replace_bytes);
     case MISER_PRIM_COMPARE_BYTES: return SLJIT_FUNC_ADDR(native_compare_bytes);
-    case MISER_PRIM_ADD_CHARACTERS: return SLJIT_FUNC_ADDR(native_add_characters);
+    case MISER_PRIM_ENCODE_STRING: return SLJIT_FUNC_ADDR(native_encode_string);
     case MISER_PRIM_COMPARE_STRINGS: return SLJIT_FUNC_ADDR(native_compare_strings);
     case MISER_PRIM_NAME_HASH: return SLJIT_FUNC_ADDR(native_hash_name);
     case MISER_PRIM_COUNT_CHARACTERS: return SLJIT_FUNC_ADDR(native_count_characters);

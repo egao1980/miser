@@ -4,7 +4,7 @@
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-name #:layout-slots #:layout-print-function
                 #:layout-print-object #:slot-description-name #:slot-description-index)
-  (:import-from #:miser-internal/kernel/strings #:decode-char #:ensure-simple-string #:non-simple-string-p)
+  (:import-from #:miser-internal/kernel/strings #:ensure-simple-string #:non-simple-string-p)
   (:import-from #:miser-ext #:package-local-nicknames)
   (:import-from #:miser-internal/format/digits #:float-text #:unsigned-digits)
   (:export

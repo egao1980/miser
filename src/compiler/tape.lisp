@@ -103,11 +103,7 @@ encodes finite floats."
 (defun utf-8-encode (string)
   "Return the UTF-8 bytes of STRING, with surrogates encoded as other code points."
   #-miser-xc-host
-  (let* ((string (%simple-string string))
-         (count (prim:%byte-length string)))
-    ;; Miser's strings are UTF-8, so the bytes are copied as they are.
-    (prim:%primitive 'replace-bytes (make-array count :element-type '(unsigned-byte 8)) 0
-                     string 0 count))
+  (miser-internal/kernel/strings:string-octets (%simple-string string) 0 (length string))
   #+miser-xc-host
   (let ((count 0))
     (dotimes (index (length string))
@@ -263,14 +259,6 @@ rest is the sign of the last byte's bit 6."
 
 (defun %text (string)
   "Write STRING as a varint byte length and its UTF-8 bytes."
-  #-miser-xc-host
-  (let* ((string (%simple-string string))
-         (count (prim:%byte-length string)))
-    (%uint count)
-    (%reserve count)
-    (prim:%primitive 'replace-bytes *output* *output-length* string 0 count)
-    (setq *output-length* (+ *output-length* count)))
-  #+miser-xc-host
   (%octets (utf-8-encode string)))
 
 (defun %instance-p (object)

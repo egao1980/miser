@@ -79,7 +79,7 @@ and return no values. The format of what is printed may change."
 ;;;; Reporting without the printer
 
 (defun %write-raw (string)
-  (%write-bytes 2 string 0 (%byte-length string)))
+  (%write-bytes 2 string 0 nil))
 
 (defun %write-raw-name (name)
   "Write NAME, a symbol or a list such as (SETF FOO), on file descriptor 2 by

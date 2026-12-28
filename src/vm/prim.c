@@ -205,14 +205,6 @@ size_t string_view_offset(struct thread *th, value s, const struct string_view *
     return at;
 }
 
-size_t string_offset(struct thread *th, value s, size_t i)
-{
-    struct string_view view;
-
-    string_snapshot(s, &view);
-    return string_view_offset(th, s, &view, i);
-}
-
 void string_remember_layout(struct thread *th, value s, value layout, size_t i, size_t offset)
 {
     struct string_position *cache = th->string_cache;
@@ -976,8 +968,8 @@ static int unchanged(value object, const struct string_view *view)
     return !is_type(object, MISER_WIDETAG_STRING) || string_unchanged(object, view);
 }
 
-/* ADD-CHARACTERS: (bytes fill string start end). */
-int add_characters(struct thread *th, value *args, value *result)
+/* ENCODE-STRING: (target target-start string start end). */
+int encode_string(struct thread *th, value *args, value *result)
 {
     struct string_view view;
     const unsigned char *from;
@@ -2720,15 +2712,6 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_ADDRESS:
         *result = make_fixnum((int64_t)(args[0] >> 3));
         return PRIM_OK;
-    case MISER_PRIM_CHAR_OFFSET:
-        if (!is_type(args[0], MISER_WIDETAG_STRING)) {
-            return prim_type_error(th, args[0], MISER_CLASS_SIMPLE_STRING);
-        }
-        if (!is_fixnum(args[1]) || word_less(args[1], 0)) {
-            return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
-        }
-        *result = make_fixnum((int64_t)string_offset(th, args[0], (size_t)fixnum_value(args[1])));
-        return PRIM_OK;
     case MISER_PRIM_STRING_FROM_BYTES:
         return string_from_bytes(th, args, result);
     case MISER_PRIM_SUBSTRING:
@@ -2748,8 +2731,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         }
         *result = same_string(args[0], args[1]) ? vm.t : vm.nil;
         return PRIM_OK;
-    case MISER_PRIM_ADD_CHARACTERS:
-        return add_characters(th, args, result);
+    case MISER_PRIM_ENCODE_STRING:
+        return encode_string(th, args, result);
     case MISER_PRIM_COMPARE_STRINGS:
         return compare_strings(th, args, result);
     case MISER_PRIM_FOLDED_HASH:

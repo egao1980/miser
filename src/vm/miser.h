@@ -1164,7 +1164,7 @@ int same_string(value a, value b);
 /* The primitives on bytes that native code calls directly. */
 int replace_bytes(struct thread *th, value *args, value *result);
 int compare_bytes(struct thread *th, value *args, value *result);
-int add_characters(struct thread *th, value *args, value *result);
+int encode_string(struct thread *th, value *args, value *result);
 int compare_strings(struct thread *th, value *args, value *result);
 uint32_t name_hash(const unsigned char *bytes, size_t length);
 int hash_name(struct thread *th, value *args, value *result);
@@ -1183,7 +1183,6 @@ uint32_t utf8_decode_bounded(const unsigned char *s, size_t avail);
 /* The byte offset and the code of character i of a string, which must
  * exist. */
 size_t string_view_offset(struct thread *th, value s, const struct string_view *view, size_t i);
-size_t string_offset(struct thread *th, value s, size_t i);
 uint32_t string_char(struct thread *th, value s, size_t i);
 /* Remember that character i of the string s starts at byte offset, as
  * after a store into s. */

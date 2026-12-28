@@ -4,7 +4,7 @@
   (:import-from #:miser-internal/kernel/early-macros #:parse-body)
   (:import-from #:miser-internal/kernel/strings
                 #:make-builder #:builder-add-char #:builder-add-string #:builder-add-bytes #:builder-length
-                #:builder-string #:decode-char #:char-offset #:ensure-simple-string)
+                #:builder-string #:ensure-simple-string)
   (:import-from #:miser-internal/kernel/widetags #:+widetag-array-header+ #:+widetag-standard-instance+
                 #:+widetag-funcallable-instance+)
   (:import-from #:miser-internal/reader/reader #:whitespace-char-p)
@@ -128,19 +128,16 @@ NIL if it has none."
   character)
 
 (defun %write-string (string start end stream)
-  "Write the characters of the simple STRING whose UTF-8 encodings are bytes
-START to END to the output STREAM."
+  "Write characters START to END of the simple STRING to the output STREAM."
   (cond ((string-output-stream-p stream)
-         (builder-add-bytes (string-output-builder stream) string start end))
+         (builder-add-string (string-output-builder stream) string start end))
         ((file-stream-p stream)
          (fd-write-string stream string start end)
          (fd-after-output stream))
         ((fill-pointer-output-stream-p stream)
-         (do ((offset start))
-             ((>= offset end))
-           (multiple-value-bind (character next) (decode-char string offset)
-             (fill-pointer-write-char stream character)
-             (setq offset next))))
+         (do ((i start (+ i 1)))
+             ((>= i end))
+           (fill-pointer-write-char stream (schar string i))))
         ((synonym-stream-p stream)
          (%write-string string start end (symbol-value (synonym-stream-symbol stream))))
         ((two-way-stream-p stream)
@@ -151,9 +148,7 @@ START to END to the output STREAM."
          (dolist (target (broadcast-stream-streams stream))
            (%write-string string start end target)))
         ((%typep stream ':structure) (error 'type-error :datum stream :expected-type 'stream))
-        (t (let ((index (character-count string 0 start)))
-             (%call-gray 2 stream string index
-                         (+ index (character-count string start end)))))))
+        (t (%call-gray 2 stream string start end))))
 
 (defun %finish (stream finish)
   "Write the buffered output of STREAM; for a Gray stream, with
@@ -177,16 +172,11 @@ STREAM-FINISH-OUTPUT if FINISH, or else STREAM-FORCE-OUTPUT."
   (let ((simple (cond ((simple-string-p string) string)
                       (t (ensure-simple-string string))))
         (stream (output-designator stream)))
-    (cond ((string-output-stream-p stream)
-           (let ((builder (string-output-builder stream)))
-             (unless (and (eql start 0) (null end))
-               (checked-end (%header-info simple) start end))
-             (builder-add-string builder simple start end)))
-          ((and (eql start 0) (null end))
-           (%write-string simple 0 (%byte-length simple) stream))
-          (t (let ((end (checked-end (%header-info simple) start end)))
-               (%write-string simple (char-offset simple start) (char-offset simple end)
-                              stream))))
+    (let ((end (cond ((and (eql start 0) (null end)) (%header-info simple))
+                     (t (checked-end (%header-info simple) start end)))))
+      (cond ((string-output-stream-p stream)
+             (builder-add-string (string-output-builder stream) simple start end))
+            (t (%write-string simple start end stream))))
     string))
 
 (defun write-line (string &optional stream &key (start 0) end)

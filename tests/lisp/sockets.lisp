@@ -567,7 +567,25 @@ if that is not an open socket.\"
           (check (sock:address-equal raddr \"127.0.0.1\"))
           (check (plusp rport))
           (check (= (aref recv 0) (char-code #\\p)))
-          (check (= (aref recv 3) (char-code #\\g)))))))"))
+          (check (= (aref recv 3) (char-code #\\g))))
+        ;; Send a string while another thread changes its byte length.
+        (let* ((cell (vector (make-string 28 :initial-element #\\a) t))
+               (writer (th:make-thread
+                        (lambda ()
+                          (loop :while (svref cell 1)
+                                :do (let ((s (make-string 28 :initial-element #\\a)))
+                                      (setf (svref cell 0) s
+                                            (schar s 25) (code-char 233)
+                                            (schar s 26) (code-char 233)
+                                            (schar s 25) #\\a)))))))
+          (unwind-protect
+               (check (loop :repeat 20000
+                            :always (handler-case
+                                        (<= 28 (sock:socket-send client (svref cell 0)) 30)
+                                      (sock:socket-error () t)
+                                      (type-error () nil))))
+            (setf (svref cell 1) nil)
+            (th:join-thread writer))))))" :threads t))
 
 (deftest socket-wait-and-errors
   (%eval-socket-forms "

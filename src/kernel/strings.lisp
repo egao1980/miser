@@ -11,8 +11,7 @@
    #:builder-bytes
    #:builder-add-integer
    #:string-from-list
-   #:char-offset
-   #:decode-char
+   #:string-octets
    #:ensure-simple-string
    #:non-simple-string-p
    #:simple-string=
@@ -20,8 +19,10 @@
    #:digits-value)
   (:documentation
    "Strings (chapter 16 of the standard) other than the sequence and array
-functions. A string holds UTF-8; these functions work on its bytes where they
-can, since UTF-8 preserves the order of code points.
+functions. A string holds UTF-8. Another thread can store a character with a
+longer or shorter encoding in it at any time, which moves the bytes after it, so
+these functions refer to characters by their indices, which never change, and
+leave the bytes to the VM's primitives.
 
 A builder accumulates the UTF-8 encoding of characters in a byte vector, and
 BUILDER-STRING makes a string of them; strings are built this way rather than
@@ -30,29 +31,6 @@ character by character."))
 (in-package #:miser-internal/kernel/strings)
 
 ;;;; UTF-8
-
-(defun char-offset (string index)
-  "Return the byte offset of character INDEX of the simple STRING."
-  (cond ((= (%byte-length string) (%header-info string)) index)
-        (t (%primitive 'char-offset string index))))
-
-(defun %sequence-length (byte)
-  "Return the length of the UTF-8 sequence that starts with BYTE."
-  (cond ((< byte #x80) 1)
-        ((< byte #xE0) 2)
-        ((< byte #xF0) 3)
-        (t 4)))
-
-(defun decode-char (string offset)
-  "Return the character whose encoding starts at byte OFFSET of STRING, and the
-offset after it."
-  (let ((byte (%byte-ref string offset)))
-    (cond ((< byte #x80) (values (code-char byte) (+ offset 1)))
-          (t (let* ((length (%sequence-length byte))
-                    (code (logand byte (ash #x7F (- length)))))
-               (dotimes (i (- length 1))
-                 (setq code (logior (ash code 6) (logand (%byte-ref string (+ offset i 1)) #x3F))))
-               (values (code-char code) (+ offset length)))))))
 
 ;;;; Builders
 
@@ -120,13 +98,27 @@ be a whole number of UTF-8 encodings."
     character))
 
 (defun builder-add-string (builder string &optional (start 0) end)
-  "Add characters START to END of the simple STRING to BUILDER."
+  "Add characters START to END of the simple STRING to BUILDER, and return STRING."
   (loop
-    (let ((fill (%primitive 'add-characters (car builder) (cdr builder) string start end)))
+    (let ((fill (%primitive 'encode-string (car builder) (cdr builder) string start end)))
       (when (>= fill 0)
         (rplacd builder fill)
         (return string))
       (%builder-room builder (- fill)))))
+
+(defun string-octets (string start end)
+  "Return a new u8-vector of the UTF-8 encoding of characters START to END of the
+simple STRING."
+  (let* ((octets (%allocate-vector ':u8-vector (- end start)))
+         (fill (%primitive 'encode-string octets 0 string start end)))
+    ;; Another thread can change the size of the encoding before each try.
+    (loop until (>= fill 0)
+          do (setq octets (%allocate-vector ':u8-vector (- fill))
+                   fill (%primitive 'encode-string octets 0 string start end)))
+    (cond ((= fill (%header-info octets)) octets)
+          (t (let ((result (%allocate-vector ':u8-vector fill)))
+               (%primitive 'replace-vector result 0 octets 0 fill)
+               result)))))
 
 (defun builder-string (builder)
   "Return a new string of the characters in BUILDER."
@@ -295,13 +287,11 @@ END replaced by the results of FUNCTION on them."
   (let* ((string (ensure-simple-string designator))
          (length (%header-info string))
          (end (%check-bounds string start end))
-         (builder (make-builder (+ (%byte-length string) 1)))
-         (offset 0))
+         (builder (make-builder (+ (%byte-length string) 1))))
     (dotimes (i length (builder-string builder))
-      (multiple-value-bind (character next) (decode-char string offset)
+      (let ((character (schar string i)))
         (builder-add-char builder (cond ((and (<= start i) (< i end)) (funcall function character))
-                                        (t character)))
-        (setq offset next)))))
+                                        (t character)))))))
 
 (defun %change-case (map designator start end)
   "Return a copy of the string DESIGNATOR designates with the characters from START
@@ -330,12 +320,9 @@ to END changed as MAP says to the primitive MAPPED-STRING."
   "Store characters START to END of NEW in the string STRING, and return STRING."
   (unless (stringp string)
     (error 'type-error :datum string :expected-type 'string))
-  (let ((offset (char-offset new start)))
-    (do ((i start (+ i 1)))
-        ((>= i end) string)
-      (multiple-value-bind (character next) (decode-char new offset)
-        (setf (char string i) character)
-        (setq offset next)))))
+  (do ((i start (+ i 1)))
+      ((>= i end) string)
+    (setf (char string i) (schar new i))))
 
 (defun nstring-upcase (string &key (start 0) end)
   "Like STRING-UPCASE, destructively."
