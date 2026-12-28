@@ -366,10 +366,16 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
 (defun %object-text (object escape-p colon-p)
   ;; ~A prints as PRINC does, binding *PRINT-READABLY* to false; ~S prints as
   ;; PRIN1 does, under the caller's *PRINT-READABLY*.
-  (let ((*print-escape* escape-p)
-        (*print-readably* (and escape-p *print-readably*)))
-    (cond ((and colon-p (null object)) "()")
-          (t (with-output-to-string (stream)
+  (cond ((and colon-p (null object)) "()")
+        ;; These print as they are, so callers must not change the text.
+        ((and (not escape-p) (not *print-pretty*) (not *print-circle*)
+              (cond ((stringp object) object)
+                    ((and object (symbolp object) *readtable* (eq *print-case* ':upcase)
+                          (eq (readtable-case *readtable*) ':upcase))
+                     (symbol-name object)))))
+        (t (let ((*print-escape* escape-p)
+                 (*print-readably* (and escape-p *print-readably*)))
+             (with-output-to-string (stream)
                #+miser-no-pretty-printer (write object :stream stream)
                #-miser-no-pretty-printer (pp:write-object object stream))))))
 
