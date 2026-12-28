@@ -2051,7 +2051,7 @@ int test_jit_cache(void)
     CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
     unit = vm.jit_code_bytes - unit;
     {
-        size_t min_bytes = JIT_MIN_BYTES * (unit > 4096 ? unit / 4096 : 1);
+        size_t min_bytes = vm.jit_min_bytes * (unit > 4096 ? unit / 4096 : 1);
 
         while (vm.jit_code_bytes + 3 * unit < min_bytes) {
             CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
@@ -2108,7 +2108,7 @@ int test_jit_cache(void)
     }
     I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
     I(LD_RETURN, 0);
-    span = (int)((JIT_MIN_BYTES * (unit > 4096 ? unit / 4096 : 1)) / unit) + 32;
+    span = (int)((vm.jit_min_bytes * (unit > 4096 ? unit / 4096 : 1)) / unit) + 32;
     evictions = vm.jit_evictions;
     entries = vm.jit_compilations;
     for (i = 0; i < span; i++) {
@@ -3654,6 +3654,49 @@ static value line_function(int n, int opcode)
 
 /* A new function can have the address of a dead one that a site called.
  * It must run its own code, and count its own arguments. */
+/* The settings of a program that is no test: native code calls a function a
+ * few times before that is compiled, and more than the small cache of the
+ * other tests stays. */
+int test_jit_settings(void)
+{
+    struct assembler a;
+    int i;
+    value caller, first, f;
+    uint64_t evictions;
+
+    boot(1 << 20);
+    vm.jit_callee_threshold = JIT_CALLEE_THRESHOLD;
+    vm.jit_min_bytes = JIT_MIN_BYTES;
+    caller = countdown();
+    first = line_function(1, LDA_T);
+    CHECK_RESULT(call(caller, 2, FIX(4 * JIT_THRESHOLD), first), vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, caller, 0, 0, 0) == vm.t);
+    f = line_function(1, LDA_T);
+    CHECK_RESULT(call(caller, 2, FIX(JIT_CALLEE_THRESHOLD / 2), f), vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.nil);
+    CHECK_RESULT(call(caller, 2, FIX(4 * JIT_CALLEE_THRESHOLD), f), vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.t);
+    evictions = vm.jit_evictions;
+    while (vm.jit_code_bytes < (size_t)1024 * 1024) {
+        asm_begin(&a);
+        I(ENTRY_EXACT, 1); I(LDA, 0);
+        for (i = 0; i < 64; i++) {
+            I(ADD_FIXNUM, 0);
+        }
+        I(LDA_T); I(RETURN);
+        f = asm_end(&a, 1);
+        /* The interpreter makes the first call, and counts from there. */
+        CHECK_RESULT(call(caller, 2, FIX(JIT_THRESHOLD), f), vm.t);
+        CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.t);
+    }
+    collect();
+    collect();
+    CHECK(vm.jit_evictions == evictions);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, first, 0, 0, 0) == vm.t);
+    end();
+    return 0;
+}
+
 int test_jit_dead_callee(void)
 {
     value caller, saved, dead, f = 0;

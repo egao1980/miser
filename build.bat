@@ -147,12 +147,12 @@ if /i "%2"=="ansi-test" (
   exit /b !errorlevel!
 )
 if /i "%2"=="test" (
-  %CC% %FLAGS% /DJIT_CALLEE_THRESHOLD=0 /DJIT_MIN_BYTES=786432 /Fobuild\ /Fe:build\miser-test.exe %LIB_SRC% %TEST_SRC% %LIBS% %LINKFLAGS% || exit /b 1
+  %CC% %FLAGS% /Fobuild\ /Fe:build\miser-test.exe %LIB_SRC% %TEST_SRC% %LIBS% %LINKFLAGS% || exit /b 1
   build\miser-vm.exe --version || exit /b 1
   build\miser-test.exe || exit /b 1
 )
 if /i "%2"=="bench" (
-  %CC% %FLAGS% /DJIT_CALLEE_THRESHOLD=0 /DJIT_MIN_BYTES=786432 /Fobuild\ /Fe:build\miser-test.exe %LIB_SRC% %TEST_SRC% %LIBS% %LINKFLAGS% || exit /b 1
+  %CC% %FLAGS% /Fobuild\ /Fe:build\miser-test.exe %LIB_SRC% %TEST_SRC% %LIBS% %LINKFLAGS% || exit /b 1
   build\miser-test.exe bench || exit /b 1
 )
 set WORLD=

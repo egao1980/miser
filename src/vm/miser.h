@@ -164,19 +164,13 @@ struct method_site {
 
 #define JIT_CALLEES 2048
 #define JIT_SETS 1024
-#ifndef JIT_MIN_BYTES
 #define JIT_MIN_BYTES ((size_t)4 * 1024 * 1024)
-#endif
 #define JIT_MAX_BYTES ((size_t)16 * 1024 * 1024)
 #define JIT_MAX_BLOCKS 8192
 #ifndef JIT_THRESHOLD
 #define JIT_THRESHOLD 128
 #endif
-/* Calls from native code before a function gets it too, or 0 to compile it
- * at the first one. */
-#ifndef JIT_CALLEE_THRESHOLD
 #define JIT_CALLEE_THRESHOLD 8
-#endif
 #define JIT_REUSE_BYTES 128
 #define JIT_DEPTH 64
 
@@ -446,6 +440,10 @@ struct vm {
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
     int jit_log;
+    /* Calls from native code before a function gets it too, or 0 to compile
+     * it at the first one. The C tests choose their own values. */
+    unsigned jit_callee_threshold;
+    size_t jit_min_bytes;
     struct native_code **jit;
     _Atomic(struct method_site *) method_sites;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;

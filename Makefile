@@ -147,11 +147,8 @@ build/miser-profile-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/vm-config | bui
 build/miser-dispatch-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/vm-config | build
 	$(CC) $(STRICT) $(CFLAGS) -DMISER_PROFILE_DISPATCH -o $@ $(VM_SRC) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
 
-# The C tests count on native code at the first call from native code, and
-# fill a small cache.
-TEST_JIT := -DJIT_CALLEE_THRESHOLD=0 -DJIT_MIN_BYTES=786432
 build/miser-test: $(LIB_SRC) $(VM_HDR) $(TEST_SRC) $(TEST_HDR) build/vm-config $(JIT_OBJ) | build
-	$(CC) $(STRICT) $(CFLAGS) $(JIT_FLAGS) $(TEST_JIT) -o $@ $(LIB_SRC) $(TEST_SRC) $(JIT_OBJ) $(LDFLAGS) $(LIBS)
+	$(CC) $(STRICT) $(CFLAGS) $(JIT_FLAGS) -o $@ $(LIB_SRC) $(TEST_SRC) $(JIT_OBJ) $(LDFLAGS) $(LIBS)
 
 test: build/miser-vm build/miser-test
 	./build/miser-vm --version

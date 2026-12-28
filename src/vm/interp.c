@@ -160,6 +160,8 @@ void vm_init(void)
         jit = os_getenv("MISER_JIT_LOG");
         vm.jit_log = jit && strcmp(jit, "0") != 0;
         free(jit);
+        vm.jit_callee_threshold = JIT_CALLEE_THRESHOLD;
+        vm.jit_min_bytes = JIT_MIN_BYTES;
     }
 #endif
     vm.argv = os_arguments(&vm.argc, 0);

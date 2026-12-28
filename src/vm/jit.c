@@ -5016,7 +5016,7 @@ static void free_block(struct native_code *block)
 
 static size_t jit_byte_limit_for(size_t heap)
 {
-    size_t min = JIT_MIN_BYTES, max = JIT_MAX_BYTES;
+    size_t min = vm.jit_min_bytes, max = JIT_MAX_BYTES;
     size_t share = heap / 16;
 
 #if defined(SLJIT_WX_EXECUTABLE_ALLOCATOR) && SLJIT_WX_EXECUTABLE_ALLOCATOR
@@ -5319,8 +5319,8 @@ static struct native_code *find_or_compile(struct thread *at_poll, struct jit_si
         /* Count the calls from native code too: the forms that a program
          * loads run once. Don't evict anything for a body the emitter
          * cannot handle. */
-        if (!at_poll && (JIT_CALLEE_THRESHOLD || jit_crowded(limit)) && site->pc != pc) {
-            countdown = jit_crowded(limit) ? JIT_THRESHOLD : JIT_CALLEE_THRESHOLD;
+        if (!at_poll && (vm.jit_callee_threshold || jit_crowded(limit)) && site->pc != pc) {
+            countdown = jit_crowded(limit) ? JIT_THRESHOLD : vm.jit_callee_threshold;
         } else if (full && (!at_poll || vm.stopping)) {
             countdown = site->pc == pc && site->countdown == 1 ? 1 : JIT_THRESHOLD;
         } else if (compile(tp, pc, bytes, sample, &fresh)) {

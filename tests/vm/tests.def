@@ -24,6 +24,7 @@ TEST(test_word_map)
 #ifdef MISER_JIT
 TEST(test_jit_reduction)
 TEST(test_jit_cache)
+TEST(test_jit_settings)
 TEST(test_jit_exits)
 TEST(test_jit_back_edge)
 TEST(test_jit_calls)
