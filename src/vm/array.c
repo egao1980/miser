@@ -563,6 +563,15 @@ int fill_vector(struct thread *th, value *args, value *result)
         return is_character(x) ? string_fill(th, v, start, end, character_code(x))
                                : element_error(th, x, v);
     }
+    if (status == PRIM_OK && start < end && is_type(v, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        value *p = obj(v) + 1;
+
+        for (i = start; i < end; i++) {
+            word_store(&p[i], x);
+        }
+        mark_cards(p + start, end - start);
+        return status;
+    }
     for (i = start; status == PRIM_OK && i < end; i++) {
         status = data_set(th, v, i, x);
     }
@@ -587,8 +596,28 @@ static int replacement_range(struct thread *th, const value *args, size_t *to, s
 
 enum { SHORT_COPY = 128 };
 
-/* Only matching numeric formats and inline ASCII strings can be moved
- * as raw bytes. Tagged elements need a write barrier. */
+/* Move the elements of a simple vector word by word, since other threads can
+ * read them, and then do for them all what a write barrier does. */
+static void move_values(value target, size_t to, value source, size_t start, size_t count)
+{
+    value *t = obj(target) + 1 + to, *s = obj(source) + 1 + start;
+    size_t i;
+
+    if (target == source && to > start) {
+        for (i = count; i-- > 0;) {
+            word_store(&t[i], word_load(&s[i]));
+        }
+    } else {
+        for (i = 0; i < count; i++) {
+            word_store(&t[i], word_load(&s[i]));
+        }
+    }
+    if (count) {
+        mark_cards(t, count);
+    }
+}
+
+/* Only matching formats can be moved without a look at each element. */
 static int move_elements(value target, size_t to, value source, size_t start, size_t count)
 {
     unsigned w = widetag_of(target);
@@ -636,6 +665,9 @@ static int move_elements(value target, size_t to, value source, size_t start, si
         }
         unlock_string_pair(target, source);
         return ok;
+    } else if (w == MISER_WIDETAG_SIMPLE_VECTOR) {
+        move_values(target, to, source, start, count);
+        return 1;
     } else {
         return 0;
     }

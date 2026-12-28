@@ -101,6 +101,20 @@ as REPLACE does, and return NEW-SUBSEQUENCE."
 (defun replace (sequence-1 sequence-2 &key (start1 0) end1 (start2 0) end2)
   "Copy elements of SEQUENCE-2 from START2 to END2 into SEQUENCE-1 from START1 to
 END1, as many as fit, and return SEQUENCE-1."
+  (when (and (data-vector-p sequence-1) (data-vector-p sequence-2)
+             (%typep start1 ':fixnum) (%typep start2 ':fixnum)
+             (or (null end1) (%typep end1 ':fixnum))
+             (or (null end2) (%typep end2 ':fixnum)))
+    (let* ((length1 (%header-info sequence-1))
+           (length2 (%header-info sequence-2))
+           (limit1 (or end1 length1))
+           (limit2 (or end2 length2)))
+      ;; What isn't in order goes on to the checks that signal errors.
+      (when (and (<= 0 start1 limit1 length1) (<= 0 start2 limit2 length2))
+        (let ((count (min (- limit1 start1) (- limit2 start2))))
+          (when (plusp count)
+            (%primitive 'replace-vector sequence-1 start1 sequence-2 start2 (+ start2 count)))
+          (return-from replace sequence-1)))))
   (let* ((end1 (sequence-bounds sequence-1 start1 end1))
          (end2 (sequence-bounds sequence-2 start2 end2))
          (count (min (- end1 start1) (- end2 start2))))

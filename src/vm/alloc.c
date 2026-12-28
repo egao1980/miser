@@ -441,6 +441,14 @@ value alloc_object(struct thread *th, unsigned widetag, uint64_t info)
     if (!words || !(p = alloc_raw(th, words, header))) {
         return 0;
     }
+    if (widetag == MISER_WIDETAG_SIMPLE_VECTOR) {
+        value nil = vm.nil;
+
+        for (i = 1; i < words; i++) {
+            p[i] = nil;
+        }
+        return tag_pointer(p, MISER_OBJECT_LOWTAG);
+    }
     memset(p + 1, 0, (words - 1) * WORD_BYTES);
     object_shape(p, &s);
     for (i = 1; i < s.words && i < 32; i++) {
