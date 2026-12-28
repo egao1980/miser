@@ -40,32 +40,35 @@ stream it was read from and the file position there, if it has one."
 ;;;; Readtables
 
 (defun %make-ascii-table (value)
-  "Return a vector of VALUE for each ASCII character, not shared."
-  (let ((table (make-array 129 :initial-element value)))
-    (setf (svref table 128) nil)
-    table))
+  "Return a vector of VALUE for each ASCII character. It never changes, since
+several readtables and threads can use it."
+  (make-array 128 :initial-element value))
 
-(defun %share (table)
-  "Return TABLE, of %MAKE-ASCII-TABLE, for use in one more place. It never changes again."
-  (unless (svref table 128)
-    (setf (svref table 128) t))
-  table)
-
-(defun %own (table)
-  "Return TABLE if it can be changed, or else a copy that can."
-  (cond ((svref table 128)
-         (let ((copy (copy-seq table)))
-           (setf (svref copy 128) nil)
-           copy))
-        (t table)))
+(defmacro %change-table ((accessor object &rest arguments) index code value)
+  "Make VALUE the element for CODE of the table in the given place of OBJECT, its
+word INDEX, by putting a changed copy there. If another thread puts one there in
+the meantime, change that one."
+  (let ((table (gensym "TABLE")) (copy (gensym "COPY")))
+    `(loop
+       (let ((,table (,accessor ,object ,@arguments)))
+         (when (eq (svref ,table ,code) ,value)
+           (return))
+         (let ((,copy (copy-seq ,table)))
+           (setf (svref ,copy ,code) ,value)
+           #+miser-xc-host (progn ,index (setf (,accessor ,object ,@arguments) ,copy))
+           #-miser-xc-host (when (eq (miser-internal/kernel/primitives:%primitive
+                                      'compare-and-swap ,object ,index ,table ,copy)
+                                     ,table)
+                             (return)))))))
 
 (defstruct (readtable (:constructor %make-readtable) (:copier nil) (:predicate readtablep))
   "Character syntax types, reader macro functions, and dispatch tables. A copy of
-a readtable shares the vectors, which %OWN copies before the first change, since
-programs copy readtables often and rarely change them."
-  ;; The syntax types of the ASCII characters, by code, and the mark of %SHARE.
+a readtable shares the vectors, which never change: %CHANGE-TABLE makes new ones,
+since programs copy readtables often and rarely change them."
+  ;; The syntax types of the ASCII characters, by code. Keep this slot first,
+  ;; and the next one second, for %SET-SYNTAX.
   (syntax (%make-ascii-table ':constituent) :type simple-vector)
-  ;; The reader macro functions of the ASCII characters, by code, or NIL, and the mark.
+  ;; The reader macro functions of the ASCII characters, by code, or NIL.
   (macros (%make-ascii-table nil) :type simple-vector)
   ;; The syntax types and reader macro functions of other characters that
   ;; have them, as a hash table from a character to (syntax . function), or
@@ -136,12 +139,9 @@ them in readtables.")
 reader macro function."
   (let ((code (char-code char)))
     (cond ((< code 128)
-           (let ((syntax (%own (readtable-syntax readtable)))
-                 (macros (%own (readtable-macros readtable))))
-             (setf (svref syntax code) type
-                   (svref macros code) function
-                   (readtable-syntax readtable) syntax
-                   (readtable-macros readtable) macros)))
+           ;; The first two slots, after the header and the layout.
+           (%change-table (readtable-syntax readtable) 2 code type)
+           (%change-table (readtable-macros readtable) 3 code function))
           (t (unless (readtable-others readtable)
                (setf (readtable-others readtable) (make-hash-table)))
              (setf (gethash char (readtable-others readtable)) (cons type function))))))
@@ -151,31 +151,29 @@ reader macro function."
     (maphash (lambda (key value) (setf (gethash key copy) value)) table)
     copy))
 
-;;; A dispatch table is a cons of a vector of the functions of the ASCII
+;;; A dispatch table is a vector of a vector of the functions of the ASCII
 ;;; sub-characters, by code, and a hash table of the functions of the others
 ;;; or NIL. Sub-characters are upcased.
 
 (defun %make-dispatch-table ()
-  (cons (%make-ascii-table nil) nil))
+  (vector (%make-ascii-table nil) nil))
 
 (defun %copy-dispatch-table (table)
-  (cons (%share (car table)) (and (cdr table) (%copy-table (cdr table)))))
+  (vector (svref table 0) (and (svref table 1) (%copy-table (svref table 1)))))
 
 (defun %dispatch-function (table sub-char)
-  (let ((code (char-code (char-upcase sub-char))))
-    (%standard-macro (cond ((< code 128) (svref (car table) code))
-                           ((cdr table) (values (gethash (char-upcase sub-char) (cdr table))))
+  (let ((code (char-code (char-upcase sub-char)))
+        (others (svref table 1)))
+    (%standard-macro (cond ((< code 128) (svref (svref table 0) code))
+                           (others (values (gethash (char-upcase sub-char) others)))
                            (t nil)))))
 
 (defun %set-dispatch-function (table sub-char function)
   (let ((code (char-code (char-upcase sub-char))))
-    (cond ((< code 128)
-           (let ((ascii (%own (car table))))
-             (setf (svref ascii code) function
-                   (car table) ascii)))
-          (t (unless (cdr table)
-               (setf (cdr table) (make-hash-table)))
-             (setf (gethash (char-upcase sub-char) (cdr table)) function)))))
+    (cond ((< code 128) (%change-table (svref table 0) 1 code function))
+          (t (unless (svref table 1)
+               (setf (svref table 1) (make-hash-table)))
+             (setf (gethash (char-upcase sub-char) (svref table 1)) function)))))
 
 (defun %copy-dispatch-entry (entry)
   (cons (car entry) (%copy-dispatch-table (cdr entry))))
@@ -184,8 +182,8 @@ reader macro function."
   "Copy the readtable FROM, or the standard readtable if FROM is NIL, into TO or
 a new readtable, and return the copy."
   (let* ((from (or from *standard-readtable*))
-         (syntax (%share (readtable-syntax from)))
-         (macros (%share (readtable-macros from)))
+         (syntax (readtable-syntax from))
+         (macros (readtable-macros from))
          (others (and (readtable-others from) (%copy-table (readtable-others from))))
          (dispatch (mapcar '%copy-dispatch-entry (readtable-dispatch from)))
          (mode (readtable-mode from)))
@@ -269,8 +267,8 @@ non-terminating."
 (defun %dispatch-alist (table)
   "Return an alist of (SUB-CHAR . FUNCTION) entries for dispatch TABLE."
   (let ((entries '())
-        (ascii (car table))
-        (others (cdr table)))
+        (ascii (svref table 0))
+        (others (svref table 1)))
     (dotimes (code 128)
       (let ((fn (%standard-macro (svref ascii code))))
         (when fn
