@@ -10,46 +10,43 @@ contagion; rational quotients and their rounding are exact."))
 
 (in-package #:miser-internal/numbers/real)
 
-(defmacro %with-fixnum-division ((q r number divisor) form otherwise)
-  "Evaluate FORM with Q and R bound to the truncated quotient and remainder of
-two fixnums, and OTHERWISE for a zero divisor or any other numbers."
-  `(cond ((and (prim:%typep ,number ':fixnum) (prim:%typep ,divisor ':fixnum)
-               (not (eql ,divisor 0)))
-          (let ((,q (prim:%quotient ,number ,divisor))
-                (,r (rem ,number ,divisor)))
-            ,form))
-         (t ,otherwise)))
+(defmacro with-truncated-quotient ((q r operation) &body body)
+  "Return the values of BODY with Q and R bound to the truncated quotient and the
+remainder of NUMBER and DIVISOR if they are fixnums, or else those of the general
+OPERATION, which also signals the error for a zero divisor."
+  `(cond ((and (prim:%typep number ':fixnum) (prim:%typep divisor ':fixnum)
+               (not (eql divisor 0)))
+          (let ((,q (prim:%quotient number divisor))
+                (,r (rem number divisor)))
+            ,@body))
+         (t (ar:quotient-remainder ',operation number divisor))))
 
 (defun floor (number &optional (divisor 1))
   "Return the quotient rounded down and NUMBER minus quotient times DIVISOR."
-  (%with-fixnum-division (q r number divisor)
-                         (cond ((or (eql r 0) (eq (< r 0) (< divisor 0))) (values q r))
-                               (t (values (- q 1) (+ r divisor))))
-                         (ar:quotient-remainder 'floor number divisor)))
+  (with-truncated-quotient (q r floor)
+    (cond ((or (eql r 0) (eq (< r 0) (< divisor 0))) (values q r))
+          (t (values (- q 1) (+ r divisor))))))
 
 (defun ceiling (number &optional (divisor 1))
   "Return the quotient rounded up and NUMBER minus quotient times DIVISOR."
-  (%with-fixnum-division (q r number divisor)
-                         (cond ((or (eql r 0) (not (eq (< r 0) (< divisor 0)))) (values q r))
-                               (t (values (+ q 1) (- r divisor))))
-                         (ar:quotient-remainder 'ceiling number divisor)))
+  (with-truncated-quotient (q r ceiling)
+    (cond ((or (eql r 0) (not (eq (< r 0) (< divisor 0)))) (values q r))
+          (t (values (+ q 1) (- r divisor))))))
 
 (defun truncate (number &optional (divisor 1))
   "Return the quotient rounded toward zero and its remainder."
-  (%with-fixnum-division (q r number divisor)
-                         (values q r)
-                         (ar:quotient-remainder 'truncate number divisor)))
+  (with-truncated-quotient (q r truncate)
+    (values q r)))
 
 (defun round (number &optional (divisor 1))
   "Return the nearest integer quotient, ties to even, and its remainder."
-  (%with-fixnum-division (q r number divisor)
-                         ;; Compare R with the rest of DIVISOR: twice R may not be a fixnum.
-                         (let* ((below (if (< r 0) (- r) r))
-                                (above (- (if (< divisor 0) (- divisor) divisor) below)))
-                           (cond ((or (< below above) (and (eql below above) (not (oddp q)))) (values q r))
-                                 ((eq (< r 0) (< divisor 0)) (values (+ q 1) (- r divisor)))
-                                 (t (values (- q 1) (+ r divisor)))))
-                         (ar:quotient-remainder 'round number divisor)))
+  (with-truncated-quotient (q r round)
+    ;; Compare R with the rest of DIVISOR: twice R may not be a fixnum.
+    (let* ((below (abs r))
+           (above (- (abs divisor) below)))
+      (cond ((or (< below above) (and (= below above) (evenp q))) (values q r))
+            ((eq (< r 0) (< divisor 0)) (values (+ q 1) (- r divisor)))
+            (t (values (- q 1) (+ r divisor)))))))
 
 (defun %floating-quotient (operation number divisor)
   (ar:quotient-remainder operation number divisor t))
