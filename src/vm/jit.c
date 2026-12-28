@@ -689,10 +689,12 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_COMPARE_STRINGS:
     case MISER_PRIM_FOLDED_HASH:
     case MISER_PRIM_COUNT_CHARACTERS:
+    case MISER_PRIM_READS_AS_WRITTEN:
     case MISER_PRIM_SEARCH_STRING:
     case MISER_PRIM_FIND_IN_TABLE:
     case MISER_PRIM_FIND_IN_PACKAGES:
     case MISER_PRIM_PROBE_STRING:
+    case MISER_PRIM_FIXNUM_DIGITS:
     case MISER_PRIM_CONCATENATED_STRING:
     case MISER_PRIM_STRING_FROM_ELEMENTS:
     case MISER_PRIM_CHAR_OFFSET:
@@ -735,6 +737,8 @@ static int string_room(struct thread *th, unsigned prim, const value *args)
     case MISER_PRIM_STRING_FROM_ELEMENTS:
         return is_fixnum(args[1]) && args[1] <= make_fixnum(512) &&
                room_for_string(th, 4 * (uint64_t)fixnum_value(args[1]));
+    case MISER_PRIM_FIXNUM_DIGITS:
+        return room_for_string(th, 72);
     case MISER_PRIM_CONCATENATED_STRING:
         for (tail = args[0]; is_cons(tail); tail = word_load(&obj(tail)[1])) {
             value string = word_load(&obj(tail)[0]);
@@ -808,7 +812,7 @@ static int SLJIT_FUNC native_primitive(struct thread *th, unsigned prim, value *
 {
     if ((prim == MISER_PRIM_STRING_FROM_BYTES || prim == MISER_PRIM_SUBSTRING ||
          prim == MISER_PRIM_MAPPED_STRING || prim == MISER_PRIM_FILLED_STRING || prim == MISER_PRIM_CONCATENATED_STRING ||
-         prim == MISER_PRIM_STRING_FROM_ELEMENTS) && !string_room(th, prim, args)) {
+         prim == MISER_PRIM_FIXNUM_DIGITS || prim == MISER_PRIM_STRING_FROM_ELEMENTS) && !string_room(th, prim, args)) {
         return 0;
     }
     if (prim == MISER_PRIM_REPLACE_VECTOR) {

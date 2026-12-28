@@ -9,19 +9,23 @@
   (:documentation
    "FORMAT and FORMATTER, with the directives of CLHS section 22.3.
 
-Dynamic controls are interpreted from temporary parsed lists. FORMATTER
-and compiler macros parse literal controls once, compiling common directives
-to calls and retaining read-only nodes for the rest. There is no global cache.
+A compiler macro turns FORMAT with a literal control into direct calls that
+write to the stream, if it knows which argument each directive takes or
+takes them from a list in order. Other literal controls, and FORMATTER, are
+parsed once and run with the argument cursor in special variables. Controls
+known only at run time are interpreted from parsed lists, the most recent of
+which are kept in a small table.
 Directive nodes are (character parameters colon-p atsign-p). Extended
 FORMAT adds a fifth field for a user directive's name or a group's
 (segments separators closing-directive), and dynamically scoped argument
-cursors for recursive controls. Both versions use the same field writers
+cursors for recursive controls. All versions use the same field writers
 and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
 
 (in-package #:miser-internal/format/format)
 
 (defvar *stream*)
-(defvar *column*)
+(defvar *column* nil
+  "The column of *STREAM*, or NIL if the stream itself can tell.")
 (defvar *arguments*)
 (defvar *control*)
 (defvar *position*)
@@ -149,13 +153,81 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
                  :do (incf *position*))
            (push (subseq *control* start *position*) nodes)))))))
 
+(defun %constant-text (node)
+  "Return the text that the directive NODE always writes, or NIL."
+  (let* ((parameters (second node))
+         (count (or (first parameters) 1)))
+    (case (first node)
+      ((#\% #\~ #\|)
+       (when (and (null (cdr parameters)) (integerp count) (<= 0 count 80))
+         (make-string count :initial-element (case (first node)
+                                               ((#\%) #\Newline)
+                                               ((#\|) #\Page)
+                                               (otherwise #\~)))))
+      ((#\Newline) (if (fourth node) (string #\Newline) ""))
+      (otherwise nil))))
+
+(defun %merge-text (nodes)
+  "Return NODES with adjacent constant text as one string. Leave the segments
+of ~< alone: where a directive stands matters there."
+  (let ((result '()))
+    (dolist (node nodes)
+      (let ((text (if (stringp node) node (%constant-text node))))
+        (cond ((null text)
+               #-miser-no-extended-format
+               (when (find (first node) "([{")
+                 (let ((data (fifth node)))
+                   (setq node (list (first node) (second node) (third node) (fourth node)
+                                    (cons (mapcar '%merge-text (first data)) (cdr data))))))
+               (push node result))
+              ((stringp (car result))
+               (rplaca result (concatenate 'string (car result) text)))
+              (t (push text result)))))
+    ;; An empty body of ~{ means something else, so keep one node.
+    (or (remove-if (lambda (node) (and (stringp node) (zerop (length node)))) (nreverse result))
+        (and nodes (list "")))))
+
 (defun %parse (control)
   (let* ((*control* control) (*position* 0)
          (nodes (%parse-sequence)))
     #-miser-no-extended-format
     (when (= (logand (%validate-sequence nodes nil) 3) 3)
       (error "A line-prefix justification cannot be mixed with pretty directives."))
-    nodes))
+    (%merge-text nodes)))
+
+(defun %constant-parameters-p (node)
+  (not (or (member ':argument (second node)) (member ':remaining (second node)))))
+
+(defun %in-order-p (nodes)
+  "True if every directive of NODES takes the next argument or none, and needs
+nothing else that an earlier one left, so that %WRITE-NODES can run them."
+  (dolist (node nodes t)
+    (unless (or (stringp node)
+                (and (find (first node) "ASDBOXCFEG$R&P")
+                     (%constant-parameters-p node)
+                     (not (and (char= (first node) #\P) (third node)))))
+      (return nil))))
+
+(defvar *parsed-controls* (make-array 64 :initial-element nil)
+  "The control strings parsed last, at the index their hash gives: NIL or a list
+of a copy of the string, whether %WRITE-NODES can run it, and its nodes. The
+lists are never modified.")
+
+(defun %parsed (control)
+  "Return the list of whether %WRITE-NODES can run the string CONTROL, and its nodes."
+  (flet ((parsed ()
+           (let ((nodes (%parse control)))
+             (cons (%in-order-p nodes) nodes))))
+    (cond ((> (length control) 1000) (parsed))
+          (t (let* ((index (logand (sxhash control) 63))
+                    (entry (svref *parsed-controls* index)))
+               ;; The caller may have changed CONTROL, so compare the characters.
+               (cond ((and entry (string= (car entry) control)) (cdr entry))
+                     (t (let ((entry (cons (copy-seq control) (parsed))))
+                          #-miser-xc-host
+                          (miser-internal/kernel/primitives:%primitive 'memory-barrier)
+                          (setf (svref *parsed-controls* index) entry)
+                          (cdr entry)))))))))
 
 (defun %parameter-types (character)
   (case character
@@ -228,37 +300,72 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
 
 (defun %emit (string)
   (write-string string *stream*)
-  (setq *column* (columns:column-after-string *column* string)))
+  (when *column*
+    (setq *column* (columns:column-after-string *column* string))))
 
 (defun %repeat-character (character count)
-  (dotimes (i (max 0 count))
-    (%emit (string character))))
+  (when (plusp count)
+    (%emit (make-string count :initial-element character))))
 
 (declaim (inline %stream-column))
 (defun %stream-column (stream)
   #+miser-no-pretty-printer (miser-internal/streams/streams:stream-column stream)
   #-miser-no-pretty-printer (pp:stream-column stream))
 
+(defun %start-column (stream)
+  "Return the value of *COLUMN* for writing to STREAM: NIL if the stream keeps its
+column when anything is written to it."
+  (cond #-miser-xc-host
+        ((and (miser-internal/streams/string:string-output-stream-p stream)
+              #-miser-no-pretty-printer (null pp:*contexts*))
+         nil)
+        (t (or (%stream-column stream) 0))))
+
+(defun %column ()
+  (or *column* (%stream-column *stream*) 0))
+
+(declaim (inline %take-stream %finish-stream %expose-stream))
+
+(defun %take-stream ()
+  #+miser-xc-host (make-string-output-stream)
+  #-miser-xc-host (miser-internal/streams/string:take-string-stream))
+
+(defun %finish-stream (stream)
+  #+miser-xc-host (get-output-stream-string stream)
+  #-miser-xc-host (miser-internal/streams/string:finish-string-stream stream))
+
+(defun %expose-stream (stream)
+  #+miser-xc-host (declare (ignore stream))
+  #-miser-xc-host (miser-internal/streams/string:expose-string-stream stream))
+
 #-miser-no-extended-format
 (defun %call-with-output (function)
+  (%expose-stream *stream*)
   #+miser-no-pretty-printer
   (cond ((%stream-column *stream*)
          (unwind-protect (funcall function *stream*)
-           (setq *column* (or (%stream-column *stream*) *column*))))
+           (when *column*
+             (setq *column* (or (%stream-column *stream*) *column*)))))
         (t
          ;; A Gray stream need not report a column. Nested FORMAT calls
          ;; must see the outer column before the callback writes anything.
          (let ((buffer (make-string-output-stream)))
-           (setf (miser-internal/streams/base:%stream-column buffer) *column*)
+           (setf (miser-internal/streams/base:%stream-column buffer) (%column))
            (unwind-protect (funcall function buffer)
              (%emit (get-output-stream-string buffer))))))
   #-miser-no-pretty-printer
   (pp:call-with-output-column
-   *stream* *column*
+   *stream* (%column)
    (lambda (stream)
      (unwind-protect (funcall function stream)
-       (let ((column (pp:stream-column stream)))
-         (when column (setq *column* column)))))))
+       (when *column*
+         (let ((column (pp:stream-column stream)))
+           (when column (setq *column* column))))))))
+
+(defun %no-argument (arguments)
+  "Signal the error for ARGUMENTS, an atom where a directive needs an argument."
+  (endp arguments)
+  (error "Not enough arguments for FORMAT."))
 
 (defun %argument ()
   #-(or miser-no-extended-format miser-no-pretty-printer)
@@ -291,21 +398,35 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
        (when *logical-state*
          (pp:block-consumed *logical-state* tail (+ *logical-base-index* index)))))))
 
+(defun %parameter-p (value type)
+  "True if VALUE is of TYPE, one of those that %PARAMETER-TYPES returns."
+  (case type
+    ((character) (characterp value))
+    ((integer) (integerp value))
+    ((real) (realp value))
+    ((t) t)
+    (otherwise (and (integerp value)
+                    (>= value (second type))
+                    (or (eq (third type) '*) (<= value (third type)))))))
+
 (defun %parameters (node)
-  (let ((parameters
-          (mapcar (lambda (parameter)
-                    (case parameter
-                      ((:argument) (%argument))
-                      ((:remaining) (length *arguments*))
-                      (otherwise parameter)))
-                  (second node)))
-        (types (%parameter-types (first node))))
-    (unless (eq types ':user)
-      (loop :for value :in parameters
-            :for type :in types
-            :do (unless (or (null value) (typep value type))
-                  (error 'type-error :datum value :expected-type type))))
-    parameters))
+  (when (second node)
+    (let ((parameters
+            (if (%constant-parameters-p node)
+                (second node)
+                (mapcar (lambda (parameter)
+                          (case parameter
+                            ((:argument) (%argument))
+                            ((:remaining) (length *arguments*))
+                            (otherwise parameter)))
+                        (second node))))
+          (types (%parameter-types (first node))))
+      (unless (eq types ':user)
+        (loop :for value :in parameters
+              :for type :in types
+              :do (unless (or (null value) (%parameter-p value type))
+                    (error 'type-error :datum value :expected-type type))))
+      parameters)))
 
 (defun %p (parameters index default)
   (let ((value (nth index parameters)))
@@ -341,11 +462,11 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
 
 #-miser-no-extended-format
 (defun %capture (nodes)
-  (let* ((stream (make-string-output-stream))
+  (let* ((stream (%take-stream))
          (*stream* stream)
-         (*column* 0))
+         (*column* (%start-column stream)))
     (%execute nodes)
-    (get-output-stream-string stream)))
+    (%finish-stream stream)))
 
 (defun %field-padding (length mincol colinc minpad)
   (unless (and (integerp colinc) (plusp colinc))
@@ -367,40 +488,50 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
   ;; ~A prints as PRINC does, binding *PRINT-READABLY* to false; ~S prints as
   ;; PRIN1 does, under the caller's *PRINT-READABLY*.
   (cond ((and colon-p (null object)) "()")
-        ;; These print as they are, so callers must not change the text.
-        ((and (not escape-p) (not *print-pretty*) (not *print-circle*)
-              (cond ((stringp object) object)
-                    #-miser-xc-host
-                    ((and object (symbolp object) *readtable* (eq *print-case* ':upcase)
-                          (eq (readtable-case *readtable*) ':upcase))
-                     (symbol-name object)))))
+        ;; Callers must not change the text, which can be OBJECT itself.
+        (#+miser-xc-host (and (not escape-p) (stringp object)
+                              (not *print-pretty*) (not *print-circle*)
+                              object)
+         #-miser-xc-host (if escape-p
+                             (miser-internal/kernel/printer:readable-text object)
+                             (miser-internal/kernel/printer:plain-text object)))
         (t (let ((*print-escape* escape-p)
-                 (*print-readably* (and escape-p *print-readably*)))
-             (with-output-to-string (stream)
-               #+miser-no-pretty-printer (write object :stream stream)
-               #-miser-no-pretty-printer (pp:write-object object stream))))))
+                 (*print-readably* (and escape-p *print-readably*))
+                 (stream (%take-stream)))
+             ;; Printing these runs no code that could keep the stream.
+             (unless (and (not *print-pretty*)
+                          (or (numberp object) (symbolp object) (stringp object)
+                              (characterp object)))
+               (%expose-stream stream))
+             #+miser-no-pretty-printer (write object :stream stream)
+             #-miser-no-pretty-printer (pp:write-object object stream)
+             (%finish-stream stream)))))
 
 ;;;; Integers and English numbers
 
 (defun %integer-text (object base colon-p atsign-p comma interval)
-  (let ((*print-base* base) (*print-radix* nil)
-        (*print-escape* nil) (*print-readably* nil))
-    (cond
-      ((not (integerp object)) (%object-text object nil nil))
-      ((not (or (minusp object) atsign-p colon-p))
-       (digits:unsigned-digits object base))
-      (t
-       (let* ((digits (digits:unsigned-digits (abs object) base))
-              (length (length digits))
-              (stream (make-string-output-stream)))
-         (when (or (minusp object) atsign-p)
-           (write-char (if (minusp object) #\- #\+) stream))
-         (dotimes (index length)
-           (write-char (char digits index) stream)
-           (when (and colon-p (< index (1- length))
-                      (zerop (mod (- length index 1) interval)))
-             (write-char comma stream)))
-         (get-output-stream-string stream))))))
+  (cond
+    ((not (integerp object))
+     (let ((*print-base* base) (*print-radix* nil)
+           (*print-escape* nil) (*print-readably* nil))
+       (%object-text object nil nil)))
+    ((not (or (minusp object) atsign-p colon-p))
+     (digits:unsigned-digits object base))
+    #-miser-xc-host
+    ((and (not (or atsign-p colon-p)) (typep object 'fixnum))
+     (miser-internal/kernel/primitives:%primitive 'fixnum-digits object base))
+    (t
+     (let* ((digits (digits:unsigned-digits (abs object) base))
+            (length (length digits))
+            (stream (%take-stream)))
+       (when (or (minusp object) atsign-p)
+         (write-char (if (minusp object) #\- #\+) stream))
+       (dotimes (index length)
+         (write-char (char digits index) stream)
+         (when (and colon-p (< index (1- length))
+                    (zerop (mod (- length index 1) interval)))
+           (write-char comma stream)))
+       (%finish-stream stream)))))
 
 (defun %integer (object base parameters colon-p atsign-p)
   (let ((text (%integer-text object base colon-p atsign-p
@@ -689,7 +820,7 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
 ;;;; Recursive control
 
 (defun %interpret (control)
-  (cond ((stringp control) (%execute (%parse control)))
+  (cond ((stringp control) (%execute (cdr (%parsed control))))
         ((functionp control)
          (%consume-remaining
           #+miser-no-extended-format (apply control *stream* *arguments*)
@@ -775,23 +906,25 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
             (t (null (if colon-p *outer-arguments* *arguments*))))))
     (when exit-p (throw (if colon-p *iteration-exit* *escape*) nil))))
 
+(defun %cased-text (text colon-p atsign-p)
+  (let ((text (cond ((and colon-p atsign-p) (string-upcase text))
+                    (colon-p (string-capitalize text))
+                    (t (string-downcase text)))))
+    (when (and atsign-p (not colon-p))
+      (let ((first (position-if 'alphanumericp text)))
+        (when first
+          (setf (char text first) (char-upcase (char text first))))))
+    text))
+
 #-miser-no-extended-format
 (defun %case-conversion (node)
   (let* ((stream (make-string-output-stream))
          (destination *stream*))
     (unwind-protect
-         (let ((*stream* stream) (*column* *column*))
+         (let ((*stream* stream) (*column* (%column)))
            (%execute (first (first (fifth node)))))
-      (let* ((text (get-output-stream-string stream))
-             (text (cond ((and (third node) (fourth node)) (string-upcase text))
-                         ((third node) (string-capitalize text))
-                         (t (string-downcase text))))
-             (*stream* destination))
-        (when (and (fourth node) (not (third node)))
-          (let ((first (position-if 'alphanumericp text)))
-            (when first
-              (setf (char text first) (char-upcase (char text first))))))
-        (%emit text)))))
+      (let ((*stream* destination))
+        (%emit (%cased-text (get-output-stream-string stream) (third node) (fourth node)))))))
 
 ;;;; Layout and logical blocks
 
@@ -824,7 +957,7 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
            (width (+ mincol (* colinc (max 0 (ceiling (- required mincol) colinc)))))
            (padding (- width total))
            (padchar (%p parameters 3 #\Space))
-           (column (or (%stream-column *stream*) *column*)))
+           (column (%column)))
       (when (and prefix-p (> (+ column width (%p prefix-parameters 0 0))
                                   (%p prefix-parameters 1
                                       (or (columns:stream-line-length *stream*) 72))))
@@ -910,7 +1043,7 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
     #-miser-no-pretty-printer
     (when (or colon-p (pp:pretty-stream-p *stream*))
       (return-from %tab (pp:pprint-tab kind column increment *stream*)))
-    (%repeat-character #\Space (columns:tab-width kind column increment *column* 0))))
+    (%repeat-character #\Space (columns:tab-width kind column increment (%column) 0))))
 
 #-miser-no-extended-format
 (defun %user-function (name)
@@ -964,7 +1097,7 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
        (let ((count (%p parameters 0 1)))
          (when (plusp count)
            (fresh-line *stream*)
-           (setq *column* 0)
+           (when *column* (setq *column* 0))
            (%repeat-character #\Newline (1- count)))))
       ((#\|) (%repeat-character #\Page (%p parameters 0 1)))
       ((#\~) (%repeat-character #\~ (%p parameters 0 1)))
@@ -1040,7 +1173,7 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
 
 (defun %call-with-format (stream arguments function)
   (let ((*stream* stream)
-        (*column* (or (%stream-column stream) 0)))
+        (*column* (%start-column stream)))
     #+miser-no-extended-format
     (let ((*arguments* arguments))
       (funcall function)
@@ -1051,26 +1184,96 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
           (*outer-arguments* nil))
       (%call-with-arguments arguments function))))
 
+(defun %write-directive (stream node &optional (argument nil argument-p))
+  "Write the directive NODE, whose parameters are constant and which takes
+ARGUMENT if there is one, to STREAM."
+  (let* ((*stream* stream)
+         ;; Only these look at the column, or let other code do so.
+         (*column* (and (find (first node) "T/W") (%start-column stream)))
+         (*arguments* (and argument-p (list argument))))
+    #+miser-no-extended-format (%execute-directive node)
+    #-miser-no-extended-format
+    (let ((*argument-index* 0)
+          (*logical-state* nil))
+      (%execute-directive node))
+    nil))
+
+(defun %join (&rest strings)
+  "Return a new string of the characters of STRINGS, the pieces of FORMAT's text."
+  (declare (dynamic-extent strings))
+  (apply 'concatenate 'string strings))
+
+(defun %write-aesthetic (object stream)
+  (write-string (%object-text object nil nil) stream))
+
+(defun %write-standard (object stream)
+  (write-string (%object-text object t nil) stream))
+
+(defun %write-integer (object stream base)
+  (write-string (%integer-text object base nil nil nil nil) stream))
+
+(defun %write-character (object stream)
+  (cond ((characterp object) (write-char object stream))
+        (t (write-string (string object) stream))))
+
+(defun %write-nodes (stream nodes arguments)
+  "Write NODES, for which %IN-ORDER-P is true, with ARGUMENTS to STREAM."
+  (dolist (node nodes)
+    (cond ((stringp node) (write-string node stream))
+          ((char= (first node) #\&)
+           (if (second node) (%write-directive stream node) (fresh-line stream)))
+          (t (when (atom arguments) (%no-argument arguments))
+             (let ((argument (pop arguments)))
+               (if (or (second node) (third node) (fourth node))
+                   (%write-directive stream node argument)
+                   (case (first node)
+                     ((#\A) (%write-aesthetic argument stream))
+                     ((#\S) (%write-standard argument stream))
+                     ((#\D) (%write-integer argument stream 10))
+                     ((#\X) (%write-integer argument stream 16))
+                     ((#\B) (%write-integer argument stream 2))
+                     ((#\O) (%write-integer argument stream 8))
+                     ((#\C) (%write-character argument stream))
+                     (otherwise (%write-directive stream node argument)))))))))
+
 (defun %format (stream control arguments &optional formatter-p)
   (cond (formatter-p (apply control stream arguments))
+        ((stringp control)
+         (let ((parsed (%parsed control)))
+           (cond ((car parsed) (%write-nodes stream (cdr parsed) arguments))
+                 (t (%call-with-format stream arguments
+                                       (lambda () (%execute (cdr parsed))))))))
         (t (%call-with-format stream arguments (lambda () (%interpret control))))))
 
+(defun %open-destination (destination)
+  "Return the stream to write to for DESTINATION, the first argument of FORMAT."
+  (cond ((null destination) (%take-stream))
+        ((eq destination t) *standard-output*)
+        ((stringp destination)
+         (unless (array-has-fill-pointer-p destination)
+           (error "A FORMAT string destination must have a fill pointer."))
+         ;; The stream starts at the column where the string's contents end.
+         #-miser-xc-host
+         (miser-internal/streams/string:%make-fill-pointer-output-stream destination))
+        (t destination)))
+
+(defun %close-destination (destination stream)
+  "Return the value of FORMAT to DESTINATION, for which STREAM was opened."
+  (cond ((null destination) (%finish-stream stream))
+        (t (when (stringp destination) (close stream))
+           nil)))
+
 (defun %format-destination (destination control arguments &optional formatter-p)
-  (cond
-    ((null destination)
-     (with-output-to-string (stream)
-       (%format stream control arguments formatter-p)))
-    ((stringp destination)
-     (unless (array-has-fill-pointer-p destination)
-       (error "A FORMAT string destination must have a fill pointer."))
-     ;; The stream starts at the column where the string's contents end.
-     (with-output-to-string (stream destination)
-       (%format stream control arguments formatter-p))
-     nil)
-    (t
-     (%format (if (eq destination t) *standard-output* destination)
-              control arguments formatter-p)
-     nil)))
+  #+miser-xc-host
+  (when (stringp destination)
+    (return-from %format-destination
+      (with-output-to-string (stream destination)
+        (%format stream control arguments formatter-p)
+        nil)))
+  (let ((stream (%open-destination destination)))
+    (when formatter-p (%expose-stream stream))
+    (%format stream control arguments formatter-p)
+    (%close-destination destination stream)))
 
 (defun #+miser-xc-host format #-miser-xc-host cl:format (destination control &rest arguments)
   "Format CONTROL with ARGUMENTS, writing to DESTINATION as in CL:FORMAT.
@@ -1103,12 +1306,272 @@ fill pointer is extended, and a stream is written directly."
     `(lambda (stream &rest arguments)
        (values (%call-with-format stream arguments (lambda () ,@forms))))))
 
+;;;; Direct calls
+
+;;; While %DIRECT makes the calls for a control: the variables that hold the
+;;; arguments; the index of the next one, or NIL if it differs from call to
+;;; call, or :DEAD where control doesn't arrive; the variable that holds the list
+;;; that the arguments come from instead, or NIL; the block that ~^ leaves, or
+;;; NIL if it can't; and whether anything was written before.
+(defvar *variables* '())
+
+(defvar *index* 0)
+
+(defvar *list* nil)
+
+(defvar *exit* nil)
+
+(defvar *written-p* nil)
+
+(defun %indirect ()
+  "Give up making direct calls."
+  (throw 'indirect nil))
+
+(defun %direct-argument ()
+  "Return a form for the next argument."
+  (cond (*list* `(progn (if (atom ,*list*) (%no-argument ,*list*)) (pop ,*list*)))
+        ((not (integerp *index*)) (%indirect))
+        ((< *index* (length *variables*))
+         (prog1 (nth *index* *variables*) (incf *index*)))
+        (t (setq *index* ':dead)
+           '(%no-argument nil))))
+
+(defun %direct-branches (branches stream)
+  "Return the lists of forms for BRANCHES, lists of nodes one of which runs. An
+integer in place of a branch is one that only sets the index."
+  (let* ((index *index*)
+         (ends '())
+         (forms (mapcar (lambda (branch)
+                          (setq *index* (if (integerp branch) branch index))
+                          (prog1 (if (integerp branch) '() (%direct branch stream))
+                            (unless (eq *index* ':dead)
+                              (setq ends (adjoin *index* ends)))))
+                        branches)))
+    (setq *index* (cond (*list* index)
+                        ((null ends) ':dead)
+                        ((cdr ends) nil)
+                        (t (car ends))))
+    forms))
+
+(defun %direct-conditional (node stream)
+  (let* ((parameters (second node))
+         (colon-p (third node))
+         (atsign-p (fourth node))
+         (segments (first (fifth node)))
+         (separators (second (fifth node)))
+         (default-p (and separators (third (car (last separators)))))
+         (count (if default-p (1- (length segments)) (length segments))))
+    (cond
+      ((and colon-p atsign-p) (%indirect))
+      ((and parameters (or colon-p atsign-p)) (%indirect))
+      (parameters
+       (unless (and (equal parameters '(:remaining)) (not *list*) (integerp *index*))
+         (%indirect))
+       (let ((index (- (length *variables*) *index*)))
+         `(progn ,@(%direct (cond ((< index count) (nth index segments))
+                                  (default-p (car (last segments))))
+                            stream))))
+      (colon-p
+       (let* ((test (%direct-argument))
+              (forms (%direct-branches (list (second segments) (first segments)) stream)))
+         `(if ,test (progn ,@(first forms)) (progn ,@(second forms)))))
+      ((and atsign-p *list*)
+       `(if (progn (if (atom ,*list*) (%no-argument ,*list*)) (car ,*list*))
+            (progn ,@(first (%direct-branches (list (first segments)) stream)))
+            (pop ,*list*)))
+      (atsign-p
+       (let* ((start *index*)
+              (test (%direct-argument)))
+         (cond ((eq *index* ':dead) test)
+               (t (setq *index* start)
+                  `(if ,test
+                       (progn ,@(first (%direct-branches (list (first segments) (1+ start))
+                                                         stream))))))))
+      (t
+       (let* ((key (%direct-argument))
+              (branches (append (if default-p (butlast segments) segments)
+                                (list (and default-p (car (last segments))))))
+              (forms (%direct-branches branches stream))
+              (index -1))
+         `(case ,key
+            ,@(mapcar (lambda (forms) `((,(incf index)) ,@(or forms '(nil))))
+                      (butlast forms))
+            (t ,@(car (last forms)))))))))
+
+(defun %direct-iteration (node stream)
+  (let* ((body (first (first (fifth node))))
+         (colon-p (third node))
+         (atsign-p (fourth node))
+         (list (gensym "LIST"))
+         (exit (gensym "EXIT"))
+         (arguments (cond ((not atsign-p) (%direct-argument))
+                          (*list* *list*)
+                          ((integerp *index*)
+                           `(list ,@(nthcdr (shiftf *index* (length *variables*))
+                                            *variables*)))
+                          (t (%indirect)))))
+    ;; An empty body takes the control from the arguments, and ~:} runs once
+    ;; without any.
+    (when (or (null body) (second node) (third (third (fifth node))))
+      (%indirect))
+    (flet ((body (list exit)
+             (let ((*list* list) (*exit* exit) (*index* 0) (*written-p* t))
+               (%direct body stream))))
+      `(let ((,list ,arguments))
+         ,(cond (colon-p
+                 (let ((sublist (gensym "SUBLIST")))
+                   `(loop
+                      (if (null ,list) (return))
+                      (let ((,sublist (progn (if (atom ,list) (%no-argument ,list))
+                                        (pop ,list))))
+                        (block ,exit ,@(body sublist exit))))))
+                (t `(block ,exit
+                      (loop
+                        (if (null ,list) (return))
+                        ,@(body list exit)))))
+         ,@(and atsign-p *list* `((setq ,*list* nil)))))))
+
+(defun %direct-move (node)
+  "Return a form for the directive ~* NODE."
+  (let* ((count (first (second node)))
+         (colon-p (third node))
+         (atsign-p (fourth node)))
+    (cond (*list*
+           (when (or colon-p atsign-p) (%indirect))
+           `(progn ,@(loop :repeat (or count 1) :collect (%direct-argument))))
+          ((not (integerp *index*)) (%indirect))
+          (t (let ((index (cond (atsign-p (or count 0))
+                                (colon-p (- *index* (or count 1)))
+                                (t (+ *index* (or count 1))))))
+               (unless (<= 0 index (length *variables*)) (%indirect))
+               (setq *index* index)
+               nil)))))
+
+(defun %direct-directive (node stream)
+  "Return a form that writes the directive NODE to the value of STREAM, a variable."
+  (let* ((character (first node))
+         (parameters (second node))
+         (colon-p (third node))
+         (atsign-p (fourth node))
+         (plain-p (not (or parameters colon-p atsign-p))))
+    (unless (or (char= character #\[) (%constant-parameters-p node))
+      (%indirect))
+    (when (and *written-p* (find character "TW/?"))
+      ;; They look at the column, which only the special variables keep for a
+      ;; stream that doesn't.
+      (%indirect))
+    (case character
+      ((#\A #\S #\D #\B #\O #\X #\C)
+       (let ((argument (%direct-argument)))
+         (cond ((not plain-p) `(%write-directive ,stream ',node ,argument))
+               (t (case character
+                    ((#\A) `(%write-aesthetic ,argument ,stream))
+                    ((#\S) `(%write-standard ,argument ,stream))
+                    ((#\C) `(%write-character ,argument ,stream))
+                    (otherwise
+                     `(%write-integer ,argument ,stream
+                                      ,(case character ((#\B) 2) ((#\O) 8) ((#\X) 16)
+                                         (otherwise 10)))))))))
+      ((#\F #\E #\G #\$ #\R #\W #\/)
+       `(%write-directive ,stream ',node ,(%direct-argument)))
+      ((#\&) (if parameters `(%write-directive ,stream ',node) `(fresh-line ,stream)))
+      ((#\% #\~ #\| #\T #\_ #\I) `(%write-directive ,stream ',node))
+      ((#\P)
+       (when colon-p
+         (unless (and (not *list*) (integerp *index*) (plusp *index*)) (%indirect))
+         (decf *index*))
+       `(write-string (if (eql ,(%direct-argument) 1)
+                          ,(if atsign-p "y" "")
+                          ,(if atsign-p "ies" "s"))
+                      ,stream))
+      ((#\*) (%direct-move node))
+      ((#\?)
+       (when atsign-p (%indirect))
+       (let ((control (%direct-argument)))
+         `(%format ,stream ,control ,(%direct-argument))))
+      ((#\^)
+       (when (or parameters colon-p atsign-p (null *exit*)) (%indirect))
+       (cond (*list* `(if (null ,*list*) (return-from ,*exit* nil)))
+             ((not (integerp *index*)) (%indirect))
+             ((= *index* (length *variables*))
+              (setq *index* ':dead)
+              `(return-from ,*exit* nil))))
+      ((#\()
+       (let ((inner (gensym "STREAM")))
+         ;; ~^ in the body still writes what is there, so it can't just leave.
+         `(write-string
+           (%cased-text (let ((,inner (%take-stream)))
+                          ,@(let ((*exit* nil))
+                              (%direct (first (first (fifth node))) inner))
+                          (%finish-stream ,inner))
+                        ,colon-p ,atsign-p)
+           ,stream)))
+      ((#\[) (%direct-conditional node stream))
+      ((#\{) (%direct-iteration node stream))
+      (otherwise (%indirect)))))
+
+(defun %direct (nodes stream)
+  "Return forms that write NODES to the value of STREAM, a variable."
+  (let ((forms '()))
+    (dolist (node nodes)
+      (when (eq *index* ':dead) (return))
+      (let ((form (cond ((stringp node)
+                         (and (plusp (length node)) `(write-string ,node ,stream)))
+                        (t (%direct-directive node stream)))))
+        (setq *written-p* t)
+        (when form (push form forms))))
+    (nreverse forms)))
+
+(defun %text-form (form stream)
+  "Return a form for the string that FORM, which %DIRECT made, writes to the value
+of STREAM, or NIL if there is none."
+  (case (first form)
+    ((write-string)
+     (and (eq (third form) stream) (second form)))
+    ((%write-aesthetic) `(%object-text ,(second form) nil nil))
+    ((%write-standard) `(%object-text ,(second form) t nil))
+    ((%write-integer) `(%integer-text ,(second form) ,(fourth form) nil nil nil nil))
+    (otherwise nil)))
+
+(defun %direct-expansion (destination nodes arguments)
+  "Return a form that does what FORMAT does with direct calls, or NIL if %DIRECT
+can't make them."
+  (catch 'indirect
+    (let* ((*variables* (mapcar (lambda (form) (declare (ignore form)) (gensym "ARGUMENT"))
+                                arguments))
+           (*index* 0)
+           (*list* nil)
+           (*exit* (gensym "EXIT"))
+           (*written-p* nil)
+           (stream (gensym "STREAM"))
+           (place (gensym "DESTINATION"))
+           (forms (%direct nodes stream))
+           (texts (and (null destination)
+                       (mapcar (lambda (form) (%text-form form stream)) forms)))
+           (bindings (mapcar 'list *variables* arguments)))
+      (cond
+        ((and (null destination) (not (member nil texts)))
+         `(let ,bindings
+            (declare (ignorable ,@*variables*))
+            ,(cond ((null texts) '(make-string 0))
+                   ((cdr texts) `(%join ,@texts))
+                   ((eq (first (first forms)) '%write-aesthetic)
+                    `(princ-to-string ,(second (first forms))))
+                   (t `(copy-seq ,(first texts))))))
+        (t
+         `(let ((,place ,destination) ,@bindings)
+            (declare (ignorable ,@*variables*))
+            (let ((,stream (%open-destination ,place)))
+              (block ,*exit* ,@forms)
+              (%close-destination ,place ,stream))))))))
+
 (defun %format-expansion (form arguments)
   (cond
     ((and (consp arguments) (consp (cdr arguments)) (stringp (second arguments)))
      (handler-case
-         `(%format-destination ,(first arguments) ,(%formatter (second arguments))
-                               (list ,@(cddr arguments)) t)
+         (or (%direct-expansion (first arguments) (%parse (second arguments)) (cddr arguments))
+             `(%format-destination ,(first arguments) ,(%formatter (second arguments))
+                                   (list ,@(cddr arguments)) t))
        (simple-error ()
          ;; Leave malformed controls to signal when FORMAT is executed.
          form)))

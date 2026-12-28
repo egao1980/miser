@@ -14,7 +14,7 @@
    #:copy-pprint-dispatch #:set-pprint-dispatch #:pprint-dispatch
    #:dispatch-table-p #:dispatch-table-entries
    #:call-with-logical-block #:block-check #:block-consumed #:block-pop
-   #:write-object #:%plain-write #:pretty-stream-p #:stream-column #:call-with-output-column)
+   #:write-object #:%plain-write #:pretty-stream-p #:stream-column #:call-with-output-column #:*contexts*)
   (:documentation
    "A buffered, portable pretty printer implementing CLHS 22.2.
 

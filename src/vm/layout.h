@@ -1202,9 +1202,13 @@
 #define MISER_PRIM_PROBE_STRING 195
 /* Return a new string of the characters of the list of simple strings STRINGS, or NIL if it holds anything else. */
 #define MISER_PRIM_CONCATENATED_STRING 196
+/* Return a new string of the digits of the fixnum INTEGER in BASE, from 2 to 36, with a minus sign if it is negative. */
+#define MISER_PRIM_FIXNUM_DIGITS 197
+/* Return true if STRING can be printed between double quotes as it is, if QUOTED is true; or else if it is an ASCII letter in uppercase and then only such letters, digits, and punctuation that the standard syntax reads as part of a symbol. */
+#define MISER_PRIM_READS_AS_WRITTEN 198
 /* Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is not a character. */
-#define MISER_PRIM_STRING_FROM_ELEMENTS 197
-#define MISER_PRIM_COUNT 198
+#define MISER_PRIM_STRING_FROM_ELEMENTS 199
+#define MISER_PRIM_COUNT 200
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1402,6 +1406,8 @@
 #define MISER_PRIM_FIND_IN_PACKAGES_ARGS 4
 #define MISER_PRIM_PROBE_STRING_ARGS 5
 #define MISER_PRIM_CONCATENATED_STRING_ARGS 1
+#define MISER_PRIM_FIXNUM_DIGITS_ARGS 2
+#define MISER_PRIM_READS_AS_WRITTEN_ARGS 2
 #define MISER_PRIM_STRING_FROM_ELEMENTS_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
@@ -1603,6 +1609,8 @@
     X(FIND_IN_PACKAGES, "find-in-packages", 4) \
     X(PROBE_STRING, "probe-string", 5) \
     X(CONCATENATED_STRING, "concatenated-string", 1) \
+    X(FIXNUM_DIGITS, "fixnum-digits", 2) \
+    X(READS_AS_WRITTEN, "reads-as-written", 2) \
     X(STRING_FROM_ELEMENTS, "string-from-elements", 2)
 
 /* Image roots. */

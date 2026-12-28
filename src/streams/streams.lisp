@@ -208,7 +208,9 @@ return STRING."
 true if it wrote one."
   (let ((stream (output-designator stream)))
     (cond ((not (%stream-structure-p stream)) (%call-gray 6 stream))
-          ((eql (stream-column stream) 0) nil)
+          ((cond ((string-output-stream-p stream) (string-line-start-p stream))
+                 (t (eql (stream-column stream) 0)))
+           nil)
           (t (%write-char #\Newline stream)
              t))))
 

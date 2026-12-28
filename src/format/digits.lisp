@@ -29,6 +29,10 @@ and return them."
   "Return the digits of a nonnegative INTEGER in BASE."
   (unless (<= 2 base 36)
     (error "Invalid FORMAT radix: ~S." base))
+  #-miser-xc-host
+  (when (miser-internal/kernel/primitives:%typep integer ':fixnum)
+    (return-from unsigned-digits
+      (miser-internal/kernel/primitives:%primitive 'fixnum-digits integer base)))
   (let ((characters '()))
     (when (> integer most-positive-fixnum)
       ;; Divide a bignum by the largest power of BASE that is a fixnum, and
@@ -117,6 +121,21 @@ NUMBER must be a binary single- or double-float."
           (t (multiple-value-bind (digits point) (float-digit-list number)
                (values (coerce digits 'string) point negative-p))))))
 
+(defun %scaled-float (float places)
+  "Return the magnitude of FLOAT, which is less than 10^18, times 10^PLACES, where
+PLACES isn't negative, rounded to an integer, ties to even."
+  (multiple-value-bind (significand exponent) (integer-decode-float float)
+    (let ((scaled (* significand (expt 10 places)))
+          (shift (- exponent)))
+      (cond ((<= shift 0) (ash scaled exponent))
+            ((> shift (1+ (integer-length scaled))) 0)
+            (t (let* ((quotient (ash scaled exponent))
+                      (rest (- scaled (ash quotient shift)))
+                      (half (ash 1 (1- shift))))
+                 (cond ((or (> rest half) (and (= rest half) (oddp quotient)))
+                        (1+ quotient))
+                       (t quotient))))))))
+
 (defun fixed-digits (number places)
   "Round finite real NUMBER to PLACES fractional decimal digits, ties to even.
 Return an unsigned digit string, its decimal point position, and a
@@ -127,10 +146,16 @@ rounds to the left of the decimal point. No floating-point scaling occurs."
     (error 'type-error :datum number :expected-type 'real))
   (unless (integerp places)
     (error 'type-error :datum places :expected-type 'integer))
-  (let* ((exact (abs (rational number)))
-         (power (expt 10 (abs places)))
-         (rounded (cond ((minusp places) (round (numerator exact)
-                                               (* (denominator exact) power)))
-                        (t (round (* (numerator exact) power) (denominator exact)))))
-         (digits (unsigned-digits rounded 10)))
+  (let ((digits
+          (unsigned-digits
+           (cond
+             ((and (floatp number) (>= places 0) (< -1f18 number 1f18))
+              (%scaled-float number places))
+             (t
+              (let ((exact (abs (rational number)))
+                    (power (expt 10 (abs places))))
+                (cond ((minusp places)
+                       (values (round (numerator exact) (* (denominator exact) power))))
+                      (t (values (round (* (numerator exact) power) (denominator exact))))))))
+           10)))
     (values digits (- (length digits) places) (negative-p number))))

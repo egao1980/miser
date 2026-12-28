@@ -19,7 +19,12 @@
    #:string-output-builder
    #:%output-builder
    #:fill-pointer-write-char
-   #:string-column)
+   #:string-column
+   #:take-string-stream
+   #:expose-string-stream
+   #:finish-string-stream
+   #:%make-fill-pointer-output-stream
+   #:string-line-start-p)
   (:documentation
    "String streams: input streams that read a string, output streams that
 accumulate the UTF-8 encoding of what is written to them, and the output
@@ -45,7 +50,9 @@ then, so that the next search stops there."))
                                  (:constructor %make-string-output-stream ())
                                  (:copier nil) (:conc-name %output-))
   (builder (make-builder))
-  (mark 0))
+  (mark 0)
+  ;; True if only its taker has the stream, which TAKE-STRING-STREAM returned.
+  (private nil))
 
 ;;; STRING is a simple string, and OFFSET and END are byte offsets into it: of
 ;;; the next character to read and of the end. BASE is the byte offset where
@@ -217,6 +224,14 @@ it holds. Only what was written since the column was last found is searched."
                      (%fill-pointer-mark stream) end))
              (%stream-column stream)))))
 
+(defun string-line-start-p (stream)
+  "True if the column of the string output STREAM is 0."
+  (let* ((builder (%output-builder stream))
+         (end (builder-length builder)))
+    (cond ((< (%output-mark stream) end)
+           (= (%byte-ref (builder-bytes builder) (- end 1)) (char-code #\Newline)))
+          (t (eql (%stream-column stream) 0)))))
+
 (defun make-string-output-stream (&key element-type)
   "Return a stream that accumulates the characters written to it."
   (declare (ignore element-type))
@@ -233,6 +248,38 @@ call, and clear them."
           (setf (%output-builder stream) (make-builder)))
       (setf (%output-mark stream) 0
             (%stream-column stream) 0))))
+
+(defvar *spare-string-stream* nil
+  "An empty string output stream that nothing uses, or NIL.")
+
+(defun take-string-stream ()
+  "Return an empty string output stream for a function that writes to it, calls
+EXPOSE-STRING-STREAM before other code can see it, and then calls
+FINISH-STRING-STREAM. A stream that is not finished, because of a nonlocal exit,
+is garbage."
+  (let* ((spare *spare-string-stream*)
+         (stream (cond ((and spare
+                             (eq (%primitive 'cas-symbol-value '*spare-string-stream* spare nil)
+                                 spare))
+                        spare)
+                       (t (%make-string-output-stream)))))
+    (setf (%output-private stream) t)
+    stream))
+
+(defun expose-string-stream (stream)
+  "Note that code which can keep STREAM, any stream, is about to see it."
+  (when (string-output-stream-p stream)
+    (setf (%output-private stream) nil)))
+
+(defun finish-string-stream (stream)
+  "Return the characters written to STREAM, which TAKE-STRING-STREAM returned, and
+keep it for the next use, or close it if other code has seen it."
+  (let ((string (get-output-stream-string stream)))
+    (cond ((%output-private stream)
+           (%primitive 'memory-barrier)
+           (setq *spare-string-stream* stream))
+          (t (setf (%stream-open-p stream) nil)))
+    string))
 
 (defun make-string-input-stream (string &optional (start 0) end)
   "Return a stream that reads the characters of STRING from START to END."

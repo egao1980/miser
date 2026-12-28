@@ -662,15 +662,24 @@ one. Each finalizer must run once, and only after its object is dropped."
                                (push (cons (format nil "WORK-~D" i)
                                            (intern (format nil "WORK-~D" i) package))
                                      syms)))))))
-           (loop :for k :from 0
+           (loop :with sent := (make-array 8 :initial-element (list t))
+                 :for k :from 0
                  :until (mt:compare-and-swap (car done) t t)
                  :while (mt:thread-alive-p worker)
-                 :do (let ((iname (format nil "INT-~D" k)))
+                 :do (let ((iname (format nil "INT-~D" k))
+                           (served (list nil)))
+                       ;; An interrupt can come while another runs, but no more than 8 at
+                       ;; once, or they would fill the worker's stack.
+                       (loop :until (or (car (svref sent (mod k 8)))
+                                        (not (mt:thread-alive-p worker)))
+                             :do (mt:thread-yield))
+                       (setf (svref sent (mod k 8)) served)
                        (ignore-errors
                          (mt:interrupt-thread worker
                                               (lambda ()
                                                 (intern iname package)
-                                                (push iname interrupt-names)))))
+                                                (push iname interrupt-names)
+                                                (setf (car served) t)))))
                      (mt:thread-yield))
            (let ((worker-syms (mt:join-thread worker)))
              (mt:compare-and-swap (car done) nil t)

@@ -14,6 +14,81 @@
 
 (defstruct pretty-box item)
 
+(defun %format-results (function)
+  "Return what FUNCTION, called with a destination, writes or returns for each kind."
+  (flet ((outcome (function)
+           (handler-case (funcall function)
+             (error () ':error))))
+    (list (outcome (lambda () (funcall function nil)))
+          (outcome (lambda ()
+                     (with-output-to-string (stream)
+                       (write-string "ab" stream)
+                       (funcall function stream))))
+          (outcome (lambda ()
+                     (let ((*standard-output* (make-string-output-stream)))
+                       (funcall function t)
+                       (get-output-stream-string *standard-output*))))
+          (outcome (lambda ()
+                     (let ((string (make-array 2 :element-type 'character :adjustable t
+                                                 :fill-pointer 1 :initial-element #\x)))
+                       (funcall function string)
+                       (copy-seq string)))))))
+
+(deftest format-compiled-as-interpreted
+  ;; FORMAT with a literal control makes direct calls; with APPLY it interprets.
+  (loop
+    :for (control . arguments)
+      :in '(("") ("abc~%~~") ("~a" "é") ("~a") ("~a" 1 2) ("~a ~s ~d ~x~%" foo :key 12 255)
+            ("~s~s~s" "q\"\\" |a b| nil) ("~:a~:s" nil nil) ("~d ~d" foo 1.5) ("~c~c" #\a "b")
+            ("~&x~&~&~2&") ("~5a|~5@a|~5,'0d|~,2f|~:d" a b 3 2.675d0 1234567)
+            ("~d item~:p, ~d fl~:@p" 1 2) ("~d item~:p" 1) ("~a~*~a~:*~a~@*~a" 1 2 3)
+            ("~a~3*" 1 2) ("~:[no~;yes ~a~]" t 1) ("~:[no~;yes ~a~]" nil 1) ("~:[a~;~a~]~a" t 1 2)
+            ("~@[<~a>~]~a" nil 1) ("~@[<~a>~]~a" 2 1) ("~@[~a~]") ("~[a~;b~:;c~]" 1)
+            ("~[a~;b~:;c~]" 7) ("~[a~;b~]" -1) ("~[a~;b~]" x)
+            ("~#[none~;~a~;~a and ~a~:;~a, ...~]" 1 2) ("~#[none~;~a~]")
+            ("~{~a~^, ~}" (1 2 3)) ("~{~a~^, ~}" ()) ("~{~a=~s~%~}" (a 1 b 2)) ("~{~a ~a~}" (1 2 3))
+            ("~{~a~}" (1 . 2)) ("~{~a~}" 5) ("~:{~a~^-~a;~}~a" ((1 2) (3) ()) 4)
+            ("~@{~a~^, ~}" 1 2 3) ("~a~@{~a~^, ~}" 1) ("~2{~a~}" (1 2 3)) ("~{~}" "~a" (1 2))
+            ("~{~@[~a~]~}" (1 nil 2)) ("~{~:[n~;y~]~}" (1 nil)) ("~a~^, ~a" 1) ("~a~^, ~a" 1 2)
+            ("~(ABC ~a~)~:(~a~)~@(~a~)~:@(~a~)" foo "some words" |x Y| "up") ("~(~a~^X~)" 1)
+            ("~?|~a" "~a-~a" (1 2) 3) ("x~?" "~a" ()) ("~va|" 5 a) ("~10t~a" 1) ("ab~5t~a" 1)
+            ("~r ~:r ~@r ~e ~$" 3 4 5 1.5d0 2) ("~w" "a") ("~<~a~;~a~>" 1 2) ("~a~
+               b" 1))
+    :do (dolist (printing '((nil nil 10 nil :upcase) (t nil 10 nil :upcase)
+                            (nil t 16 t :downcase) (nil nil 2 nil :capitalize)))
+          (let ((compiled (compile nil `(lambda (destination)
+                                          (format destination ,control
+                                                  ,@(mapcar (lambda (argument) `',argument)
+                                                            arguments))))))
+            (progv '(*print-pretty* *print-circle* *print-base* *print-radix* *print-case*) printing
+              (check (equal (%format-results compiled)
+                            (%format-results (lambda (destination)
+                                               (apply 'format destination control arguments))))))))))
+
+(deftest format-strings-are-the-callers
+  (let ((text (make-string 3 :initial-element #\a))
+        (control (copy-seq "<~a>")))
+    ;; The results are fresh, and a control may change between calls.
+    (check (not (eq (format nil "~a" text) text)))
+    (check (not (eq (princ-to-string text) text)))
+    (check (not (eq (format nil "~a" 'car) (symbol-name 'car))))
+    (check (not (eq (prin1-to-string 'car) (symbol-name 'car))))
+    (check (equal (format nil control 1) "<1>"))
+    (setf (char control 2) #\s
+          (char control 0) #\()
+    (check (equal (format nil control "a") "(\"a\">")))
+  ;; A printer that keeps its stream gets one that nothing uses again.
+  (let ((kept '()))
+    (labels ((keep (stream object colon-p atsign-p)
+               (declare (ignore object colon-p atsign-p))
+               (push stream kept)
+               (write-string "kept" stream)))
+      (setf (symbol-function 'keep-stream) #'keep)
+      (check (equal (format nil "~/miser-format-tests::keep-stream/~a" 1 2) "kept2"))
+      (check (equal (format nil "~a~a~&" 1 2) (format nil "12~%")))
+      (check (handler-case (progn (write-string "x" (first kept)) (not (search "x" (format nil "~a~&" 1))))
+               (error () t))))))
+
 (deftest format-numbers
   (check (string= (format nil "~R; ~:R; ~@R; ~:@R" 42 42 1994 4)
                   "forty-two; forty-second; MCMXCIV; IIII"))

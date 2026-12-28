@@ -710,6 +710,31 @@ static int substring(struct thread *th, value string, value start, value end, in
     return status;
 }
 
+/* FIXNUM-DIGITS: (integer base). */
+static int fixnum_digits(struct thread *th, value integer, value base, value *result)
+{
+    unsigned char digits[72], *p = digits + sizeof digits;
+    uint64_t n, radix;
+
+    if (!is_fixnum(integer) || !is_fixnum(base)) {
+        return prim_type_error(th, is_fixnum(integer) ? base : integer, MISER_CLASS_FIXNUM);
+    }
+    if (base < make_fixnum(2) || base > make_fixnum(36)) {
+        return prim_index_error(th, vm.nil, base, 37);
+    }
+    n = fixnum_value(integer) < 0 ? 0 - (uint64_t)fixnum_value(integer)
+                                  : (uint64_t)fixnum_value(integer);
+    radix = (uint64_t)fixnum_value(base);
+    do {
+        *--p = (unsigned char)"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[n % radix];
+        n /= radix;
+    } while (n);
+    if (fixnum_value(integer) < 0) {
+        *--p = '-';
+    }
+    return new_string(th, integer, p, (size_t)(digits + sizeof digits - p), 1, result);
+}
+
 /* CONCATENATED-STRING: (strings). */
 static int concatenated_string(struct thread *th, value strings, value *result)
 {
@@ -1172,6 +1197,36 @@ int count_characters(struct thread *th, value *args, value *result)
         count = count_encodings(bytes, length);
     } while (inline_string_moved(args[0], holder));
     *result = make_fixnum((int64_t)count);
+    return PRIM_OK;
+}
+
+/* READS-AS-WRITTEN: (string quoted). */
+static int reads_as_written(struct thread *th, value *args, value *result)
+{
+    struct string_view view;
+    const unsigned char *bytes;
+    size_t length, i;
+    int plain;
+
+    do {
+        int status = character_range(th, args[0], make_fixnum(0), vm.nil, &bytes, &length, &view);
+
+        if (status != PRIM_OK) {
+            return status;
+        }
+        if (args[1] != vm.nil) {
+            plain = !memchr(bytes, '"', length) && !memchr(bytes, '\\', length);
+        } else {
+            plain = length > 0 && bytes[0] >= 'A' && bytes[0] <= 'Z';
+            for (i = 1; plain && i < length; i++) {
+                unsigned char c = bytes[i];
+
+                plain = (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' ||
+                        (c && strchr("+*/%&=<>!?$_.^~@{}[]", c));
+            }
+        }
+    } while (!string_unchanged(args[0], &view));
+    *result = plain ? vm.t : vm.nil;
     return PRIM_OK;
 }
 
@@ -2431,6 +2486,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return folded_hash(th, args[0], result);
     case MISER_PRIM_COUNT_CHARACTERS:
         return count_characters(th, args, result);
+    case MISER_PRIM_READS_AS_WRITTEN:
+        return reads_as_written(th, args, result);
     case MISER_PRIM_SEARCH_STRING:
         return search_string(th, args, result);
     case MISER_PRIM_FIND_IN_TABLE:
@@ -2439,6 +2496,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return find_in_packages(th, args, result);
     case MISER_PRIM_PROBE_STRING:
         return probe_string(th, args, result);
+    case MISER_PRIM_FIXNUM_DIGITS:
+        return fixnum_digits(th, args[0], args[1], result);
     case MISER_PRIM_CONCATENATED_STRING:
         return concatenated_string(th, args[0], result);
     case MISER_PRIM_STRING_FROM_ELEMENTS:

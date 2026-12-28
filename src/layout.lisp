@@ -1267,6 +1267,13 @@ NIL if there is a key that is neither a string nor a symbol before that.")
     (concatenated-string (strings)
                          "Return a new string of the characters of the list of simple strings STRINGS, or NIL if it holds
 anything else.")
+    (fixnum-digits (integer base)
+                   "Return a new string of the digits of the fixnum INTEGER in BASE, from 2 to 36, with a minus
+sign if it is negative.")
+    (reads-as-written (string quoted)
+                      "Return true if STRING can be printed between double quotes as it is, if QUOTED is true;
+or else if it is an ASCII letter in uppercase and then only such letters, digits, and
+punctuation that the standard syntax reads as part of a symbol.")
     (string-from-elements (vector count)
                           "Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is
 not a character."))
