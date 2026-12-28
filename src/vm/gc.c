@@ -859,6 +859,7 @@ static void clear_marks(void)
 
                 memset(b->lines, 0, sizeof b->lines);
                 memset(b->marks, 0, sizeof b->marks);
+                b->cleared = 1;
             }
         }
     }
@@ -932,6 +933,8 @@ static void sweep(size_t warm, int trim)
     size_t page = os_page_size();
     int poison = vm.heap.stress || vm.heap.fixed_threshold;
 
+    struct block *last[2] = {0, 0};
+
     vm.heap.partial[BLOCK_OBJECTS] = vm.heap.partial[BLOCK_CONSES] = 0;
     vm.heap.warm_blocks = 0;
     while (*link) {
@@ -957,13 +960,25 @@ static void sweep(size_t warm, int trim)
             for (j = FIRST_LINE; j < LINES_PER_BLOCK; j++) {
                 free_lines += !b->lines[j];
             }
+            b->free_lines = (unsigned short)free_lines;
             if (free_lines == LINES_PER_BLOCK - FIRST_LINE) {
                 release_block(c, i, page, warm, poison);
                 continue;
             }
+            /* The emptiest blocks come first, and those with hardly any
+             * room are not worth a visit. */
             if (free_lines) {
-                b->next = vm.heap.partial[b->kind];
-                vm.heap.partial[b->kind] = b;
+                if (free_lines >= LINES_PER_BLOCK / 4 || !vm.heap.partial[b->kind]) {
+                    b->next = vm.heap.partial[b->kind];
+                    vm.heap.partial[b->kind] = b;
+                    if (!b->next) {
+                        last[b->kind] = b;
+                    }
+                } else if (free_lines >= LINES_PER_BLOCK / 8) {
+                    b->next = 0;
+                    last[b->kind]->next = b;
+                    last[b->kind] = b;
+                }
                 if (trim || poison) {
                     release_pages(b, page, trim, poison);
                 }
@@ -1286,6 +1301,9 @@ static void collect(struct thread *th, int trim)
     size_t threshold = vm.heap.threshold, warm;
     int died, trim_pages;
 
+    for (t = vm.threads; t; t = t->next) {
+        heap_reset_regions(t);
+    }
     if (vm.heap.verify) {
         verify_cards();
     }

@@ -76,6 +76,7 @@ struct region {
     uintptr_t limit;
     struct block *block;
     unsigned line;    /* the next line of block to look at for a hole */
+    struct block *more;           /* further blocks that the thread has taken */
 };
 
 #define THREAD_HANDLES 1024
@@ -246,6 +247,8 @@ struct block {
     struct block *next;           /* in a list of blocks with free lines */
     unsigned char kind;
     unsigned char released;       /* pages decommitted since last used */
+    unsigned char cleared;        /* whether the marks are valid */
+    unsigned short free_lines;    /* when a thread took it, or the last sweep saw it */
     unsigned char lines[LINES_PER_BLOCK];        /* line marks */
     uint64_t marks[GRANULES_PER_BLOCK / 64];     /* a mark bit per word */
 };
