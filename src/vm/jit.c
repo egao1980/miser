@@ -4597,7 +4597,7 @@ static int choose_homes(const struct builder *b, struct float_loop *l)
         int kind = float_instruction_kind(op), stored = stored_slot(op, p);
 
         if (kind && !float_read(op)) {
-            for (i = 0; i <= (op == MISER_OP_LD_ADD_F64 || op == MISER_OP_LD_ADD_F32); i++) {
+            for (i = 0; i < (op == MISER_OP_LD_ADD_F64 || op == MISER_OP_LD_ADD_F32 ? 2u : 1u); i++) {
                 if (p[i] < 256) {
                     slots[p[i]].uses++;
                     slots[p[i]].kind = (unsigned char)kind;
@@ -4987,7 +4987,7 @@ static int spill_floats_at(struct builder *b, unsigned pc)
     sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, ACC, 0);
     for (i = 0; i < l->n; i++) {
         if (l->written >> i & 1) {
-            sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, B, 0, SLJIT_IMM, 1 << i);
+            sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, B, 0, SLJIT_IMM, (sljit_sw)1 << i);
             skip = sljit_emit_jump(c, SLJIT_ZERO);
             pack_float(c, FLOAT_HOME(i), l->kind[i]);
             sljit_emit_op1(c, SLJIT_MOV, SLOT(l->slot[i]), ACC, 0);
