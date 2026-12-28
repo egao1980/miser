@@ -167,7 +167,11 @@ the result is in lowest terms without the GCD of its large terms."
 
 (defun divide2 (a b)
   "Divide two numbers, retaining exact rational results."
-  (cond ((or (and (prim:%typep a ':double-float) (prim:%typep b ':double-float))
+  (cond ((and (prim:%typep a ':fixnum) (prim:%typep b ':fixnum))
+         (cond ((eql b 1) a)
+               (t (or (prim:%primitive 'divide-rationals a b)
+                      (%binary ':divide a b)))))
+        ((or (and (prim:%typep a ':double-float) (prim:%typep b ':double-float))
              (and (prim:%typep a ':single-float) (prim:%typep b ':single-float)))
          (prim:%primitive 'float-divide a b))
         ((and (prim:%typep a ':double-float) (prim:%typep b ':fixnum))
@@ -475,6 +479,27 @@ as an integer, or as a float of FLOAT's format if FLOATING; and the remainder."
                   (t q))
             r)))
 
+(defun %rational-quotient-remainder (operation number divisor)
+  "Return the quotient of the rational NUMBER by the nonzero rational DIVISOR,
+rounded as OPERATION says, and the remainder."
+  (let ((dn (denominator number)))
+    (cond ((integerp divisor)
+           ;; The remainder by one has the denominator of NUMBER, in lowest terms.
+           (let ((unit (eql divisor 1)))
+             (multiple-value-bind (q r)
+                 (%integer-quotient-remainder operation (numerator number)
+                                              (if unit dn (rep:i* divisor dn)))
+               (values q (cond ((or (eql r 0) (eql dn 1)) r)
+                               (unit (rep:%make-reduced-ratio r dn))
+                               (t (divide2 r dn)))))))
+          (t
+           ;; NUMBER / DIVISOR is A / B, and the remainder that of A by B, scaled.
+           (let ((dd (denominator divisor)))
+             (multiple-value-bind (q r)
+                 (%integer-quotient-remainder operation (rep:i* (numerator number) dd)
+                                              (rep:i* (numerator divisor) dn))
+               (values q (if (eql r 0) 0 (divide2 r (rep:i* dn dd))))))))))
+
 (defun quotient-remainder (operation number divisor &optional floating)
   "Round NUMBER/DIVISOR exactly, optionally returning a float quotient.
 Convert a float remainder only after computing the exact rational result."
@@ -489,32 +514,25 @@ Convert a float remainder only after computing the exact rational result."
   (rep:check-real divisor)
   (when (zerop divisor)
     (error 'division-by-zero :operation operation :operands (list number divisor)))
+  (when (and (rationalp number) (rationalp divisor) (not floating))
+    (return-from quotient-remainder
+      (%rational-quotient-remainder operation number divisor)))
   (let* ((format (rep:float-format (rep:kind number) (rep:kind divisor)))
          (a (rational number))
-         (b (rational divisor))
-         (ratio (divide2 a b)))
-    (multiple-value-bind (q r) (rep:i-divide (numerator ratio) (denominator ratio))
-      (case operation
-        ((floor) (when (minusp r) (setq q (rep:i- q 1))))
-        ((ceiling) (when (plusp r) (setq q (rep:i+ q 1))))
-        ((round)
-         (let ((comparison (rep:i-compare (rep:i-ash (rep:i-abs r) 1)
-                                          (denominator ratio))))
-           (when (or (eql comparison 1) (and (eql comparison 0) (oddp q)))
-             (setq q (rep:i+ q (if (minusp r) -1 1)))))))
-      (let ((remainder (subtract2 a (multiply2 q b))))
-        (when floating
-          (let ((result-format (or format 2)))
-            (setq q (rep:to-float q result-format))
-            (when (eql (rep:float-category q) 0)
-              (setq q (float-sign
-                       (%float-op ':multiply (%signed-unit number result-format)
-                                  (%signed-unit divisor result-format) result-format)
-                       q)))))
-        (values q
-                (if format
-                    (rep:to-float (if (zerop number) number remainder) format)
-                    remainder))))))
+         (b (rational divisor)))
+    (multiple-value-bind (q remainder) (%rational-quotient-remainder operation a b)
+      (when floating
+        (let ((result-format (or format 2)))
+          (setq q (rep:to-float q result-format))
+          (when (eql (rep:float-category q) 0)
+            (setq q (float-sign
+                     (%float-op ':multiply (%signed-unit number result-format)
+                                (%signed-unit divisor result-format) result-format)
+                     q)))))
+      (values q
+              (if format
+                  (rep:to-float (if (zerop number) number remainder) format)
+                  remainder)))))
 
 (defun generic-arithmetic (operation a b)
   "Handle the VM's arithmetic opcodes without reexecuting the trapping instruction."
@@ -537,7 +555,8 @@ Convert a float remainder only after computing the exact rational result."
 (mark-specialization #'generic-arithmetic
                      '#(#.(miser-internal/layout:opcode 'miser-internal/layout::logand)
                         #.(miser-internal/layout:opcode 'miser-internal/layout::logior)
-                        #.(miser-internal/layout:opcode 'miser-internal/layout::logxor)))
+                        #.(miser-internal/layout:opcode 'miser-internal/layout::logxor)
+                        #.(miser-internal/layout:opcode 'miser-internal/layout::ash)))
 
 (traps:set-trap-handler 'generic-add 'add2)
 (traps:set-trap-handler 'generic-sub 'subtract2)

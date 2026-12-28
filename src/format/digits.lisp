@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/format/digits
   (:use #:cl)
-  (:export #:float-digit-list #:shortest-digits #:fixed-digits #:unsigned-digits #:negative-p)
+  (:export #:float-text #:shortest-digits #:fixed-digits #:unsigned-digits #:negative-p)
   (:documentation
    "Exact decimal digit generation shared by FORMAT and the Lisp printer.
 
@@ -15,47 +15,56 @@ cached powers of ten, and no calls to the host's floating-point printing."))
 
 (in-package #:miser-internal/format/digits)
 
-(defun %fixnum-digits (integer base characters)
-  "Push the digits of the nonnegative fixnum INTEGER in BASE onto CHARACTERS,
-and return them."
-  (loop
-    (multiple-value-bind (quotient remainder) (floor integer base)
-      (push (digit-char remainder base) characters)
-      (setq integer quotient))
-    (when (zerop integer)
-      (return characters))))
+#-miser-xc-host
+(defun %long-digits (integer base)
+  "Return the digits of a nonnegative INTEGER in BASE, splitting it in halves by
+powers of BASE down to integers that INTEGER-DIGITS converts."
+  (let* ((width (floor 3840 (integer-length (1- base))))
+         (powers (list (expt base width)))
+         (texts '()))
+    ;; The square of the last power is greater than INTEGER.
+    (loop
+      (let ((power (car powers)))
+        (when (> (* 2 (integer-length power)) (1+ (integer-length integer)))
+          (return))
+        (push (* power power) powers)))
+    (labels ((walk (integer powers padded)
+               (cond ((null powers)
+                      (let ((text (miser-internal/kernel/primitives:%primitive 'integer-digits integer base)))
+                        (when (and padded (< (length text) width))
+                          (push (make-string (- width (length text)) :initial-element #\0) texts))
+                        (push text texts)))
+                     (t (multiple-value-bind (high low) (truncate integer (car powers))
+                          (cond ((or padded (plusp high))
+                                 (walk high (cdr powers) padded)
+                                 (walk low (cdr powers) t))
+                                (t (walk low (cdr powers) nil))))))))
+      (walk integer powers nil))
+    (miser-internal/kernel/primitives:%primitive 'concatenated-string (nreverse texts))))
 
 (defun unsigned-digits (integer base)
   "Return the digits of a nonnegative INTEGER in BASE."
   (unless (<= 2 base 36)
     (error "Invalid FORMAT radix: ~S." base))
   #-miser-xc-host
-  (when (miser-internal/kernel/primitives:%typep integer ':fixnum)
-    (return-from unsigned-digits
-      (miser-internal/kernel/primitives:%primitive 'fixnum-digits integer base)))
+  (or (miser-internal/kernel/primitives:%primitive 'integer-digits integer base)
+      (%long-digits integer base))
+  #+miser-xc-host
   (let ((characters '()))
-    (when (> integer most-positive-fixnum)
-      ;; Divide a bignum by the largest power of BASE that is a fixnum, and
-      ;; take the digits of each fixnum remainder, padded to the power.
-      (let ((width 1) (chunk base))
-        (loop
-          (when (> (* chunk base) most-positive-fixnum)
-            (return))
-          (setq chunk (* chunk base) width (+ width 1)))
-        (loop
-          (when (<= integer most-positive-fixnum)
-            (return))
-          (multiple-value-bind (quotient remainder) (floor integer chunk)
-            (let ((digits (%fixnum-digits remainder base '())))
-              (dotimes (i (- width (length digits)))
-                (push #\0 digits))
-              (setq characters (append digits characters)))
-            (setq integer quotient)))))
-    (coerce (%fixnum-digits integer base characters) 'string)))
+    (loop
+      (multiple-value-bind (quotient remainder) (floor integer base)
+        (push (digit-char remainder base) characters)
+        (setq integer quotient))
+      (when (zerop integer)
+        (return (coerce characters 'string))))))
 
 (defun negative-p (number)
   "True if NUMBER is negative, including a floating-point negative zero."
-  (cond ((floatp number) (minusp (float-sign number)))
+  (cond ((floatp number)
+         #-miser-xc-host
+         (not (eql 0 (logand 8 (miser-internal/kernel/primitives:%primitive 'float-classify number))))
+         #+miser-xc-host
+         (minusp (float-sign number)))
         (t (minusp number))))
 
 (defun float-digit-list (float)
@@ -108,6 +117,16 @@ digit on a tie."
               (when (or low high)
                 (return (values (nreverse digits) k))))))))))
 
+(defun float-text (float)
+  "Return the string of the shortest decimal digits of a finite nonzero FLOAT's
+magnitude and the position of its decimal point."
+  #-miser-xc-host
+  (let ((pair (miser-internal/kernel/primitives:%primitive 'float-decimal float)))
+    (values (car pair) (cdr pair)))
+  #+miser-xc-host
+  (multiple-value-bind (digits point) (float-digit-list float)
+    (values (coerce digits 'string) point)))
+
 (defun shortest-digits (number)
   "Return the shortest round-tripping decimal representation of finite NUMBER.
 The three values are an unsigned digit string, the decimal point's
@@ -118,8 +137,8 @@ NUMBER must be a binary single- or double-float."
     (error 'type-error :datum number :expected-type 'float))
   (let ((negative-p (negative-p number)))
     (cond ((zerop number) (values "0" 1 negative-p))
-          (t (multiple-value-bind (digits point) (float-digit-list number)
-               (values (coerce digits 'string) point negative-p))))))
+          (t (multiple-value-bind (digits point) (float-text number)
+               (values digits point negative-p))))))
 
 (defun %scaled-float (float places)
   "Return the magnitude of FLOAT, which is less than 10^18, times 10^PLACES, where
@@ -147,15 +166,19 @@ rounds to the left of the decimal point. No floating-point scaling occurs."
   (unless (integerp places)
     (error 'type-error :datum places :expected-type 'integer))
   (let ((digits
-          (unsigned-digits
-           (cond
-             ((and (floatp number) (>= places 0) (< -1f18 number 1f18))
-              (%scaled-float number places))
-             (t
-              (let ((exact (abs (rational number)))
-                    (power (expt 10 (abs places))))
-                (cond ((minusp places)
-                       (values (round (numerator exact) (* (denominator exact) power))))
-                      (t (values (round (* (numerator exact) power) (denominator exact))))))))
-           10)))
+          (or
+           #-miser-xc-host
+           (and (floatp number) (>= places 0)
+                (miser-internal/kernel/primitives:%primitive 'float-fixed number places))
+           (unsigned-digits
+            (cond
+              ((and (floatp number) (>= places 0) (< -1f18 number 1f18))
+               (%scaled-float number places))
+              (t
+               (let ((exact (abs (rational number)))
+                     (power (expt 10 (abs places))))
+                 (cond ((minusp places)
+                        (values (round (numerator exact) (* (denominator exact) power))))
+                       (t (values (round (* (numerator exact) power) (denominator exact))))))))
+            10))))
     (values digits (- (length digits) places) (negative-p number))))

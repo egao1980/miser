@@ -1889,7 +1889,7 @@ int test_word_map(void)
     asm_begin(&a);
     I(ENTRY_EXACT, 3); I(CALL_PRIM, MISER_PRIM_INTEGER_LOGXOR, 1, 2); I(RETURN);
     handler = asm_end(&a, 3);
-    ops = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3));
+    ops = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 4));
     obj(ops)[3] = FIX(MISER_OP_LOGXOR);
     obj(handler)[MISER_TEMPLATE_FLAGS] = ops;
     defun(name, handler);

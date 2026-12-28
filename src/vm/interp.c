@@ -799,8 +799,8 @@ int word_handler(struct thread *th, unsigned op)
         return 0;
     }
     if (logical) {
-        ops = specialization(handler, 3);
-        index = op == MISER_OP_LOGAND ? 0 : op == MISER_OP_LOGIOR ? 1 : 2;
+        ops = specialization(handler, 4);
+        index = op == MISER_OP_LOGAND ? 0 : op == MISER_OP_LOGIOR ? 1 : op == MISER_OP_LOGXOR ? 2 : 3;
         return ops && word_load(&ops[index]) == make_fixnum(op);
     }
     path = arithmetic_path(handler, available, &operation, &kinds);
@@ -2727,8 +2727,9 @@ static int run(struct thread *th, value fn)
                     goto known_result;
                 }
             }
-            if (is_type(acc, MISER_WIDETAG_RATIO) &&
-                rational_arithmetic(th, MISER_OP_SUB, make_fixnum(0), acc, &th->acc)) {
+            if (is_type(acc, MISER_WIDETAG_RATIO)
+                    ? rational_arithmetic(th, MISER_OP_SUB, make_fixnum(0), acc, &th->acc)
+                    : integer_arithmetic(th, MISER_OP_SUB, make_fixnum(0), acc, &th->acc)) {
                 acc = th->acc;
                 continue;
             }
@@ -2973,6 +2974,13 @@ static int run(struct thread *th, value fn)
         integer_binary:
             if (((a | b) & 3) == 0 && fixnum_arithmetic(op, a, b, &arithmetic_result)) {
                 acc = arithmetic_result;
+                continue;
+            }
+            if (op != MISER_OP_QUOTIENT && op != MISER_OP_REMAINDER && word_handler(th, op) &&
+                integer_arithmetic(th, op, a, b, &th->acc)) {
+                acc = th->acc;
+                th->mv_count = 1;
+                RESUME_NATIVE();
                 continue;
             }
             th->trap_args[0] = make_fixnum(op);

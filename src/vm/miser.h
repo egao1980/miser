@@ -1082,6 +1082,11 @@ int prim_index_error(struct thread *th, value object, value index, uint64_t limi
 int prim_check_range(struct thread *th, value object, value start, value end, size_t n);
 int prim_numeric_error(struct thread *th, int trap, unsigned prim, value a, value b);
 /* Numeric dispatchers are called through prim_call, which roots their arguments. */
+int integer_length(struct thread *th, value *args, value *result);
+int integer_logcount(struct thread *th, value *args, value *result);
+int digits_end(struct thread *th, value *args, value *result);
+int number_room(struct thread *th, unsigned prim, const value *args);
+int digit_prim(struct thread *th, unsigned prim, value *args, value *result);
 int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
 int float_prim(struct thread *th, unsigned prim, value *args, value *result);
 /* A float or a fixnum in the exact integer range of a double. */
@@ -1090,6 +1095,7 @@ int comparison_double(value v, double *d);
  * when either operand is a real or complex float. Return zero to run the
  * actual handler. This neither collects nor calls Lisp. */
 int number_dispatch(struct thread *th, unsigned trap, value a, value b, value *result);
+int integer_arithmetic(struct thread *th, unsigned op, value a, value b, value *result);
 int rational_order(value a, value b, int *order);
 int rational_arithmetic(struct thread *th, unsigned op, value a, value b, value *result);
 /* Make the integer x, a fixnum or a bignum, in *result; return PRIM_OK or

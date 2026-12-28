@@ -15,7 +15,9 @@
    #:decode-char
    #:ensure-simple-string
    #:non-simple-string-p
-   #:simple-string=)
+   #:simple-string=
+   #:digits-end
+   #:digits-value)
   (:documentation
    "Strings (chapter 16 of the standard) other than the sequence and array
 functions. A string holds UTF-8; these functions work on its bytes where they
@@ -389,6 +391,47 @@ to END changed as MAP says to the primitive MAPPED-STRING."
 
 ;;;; Parsing
 
+(defun digits-end (string start end radix)
+  "Return the index of the first character of the simple STRING from START on that
+is not a digit in RADIX, or END."
+  (or (%primitive 'digits-end string start end radix)
+      (do ((index start (+ index 1)))
+          ((or (>= index end) (not (digit-char-p (schar string index) radix))) index))))
+
+(defun %long-digits-value (string start end radix)
+  "The same for a long run of digits, which is split in halves."
+  (let ((powers '()))
+    (labels ((power (count)
+               (cdr (or (assoc count powers)
+                        (car (push (cons count
+                                         (cond ((<= count 1024) (expt radix count))
+                                               (t (let ((root (power (ash count -1)))) (* root root)))))
+                                   powers)))))
+             (value (start end)
+               (cond ((<= (- end start) 1024)
+                      (or (%primitive 'digits-integer string start end radix)
+                          ;; The string has other characters elsewhere.
+                          (let ((value 0))
+                            (do ((index start (+ index 1)))
+                                ((>= index end) value)
+                              (setq value (+ (* value radix)
+                                             (digit-char-p (schar string index) radix)))))))
+                     (t (let ((count 1024))
+                          (loop
+                            (when (>= (* 2 count) (- end start))
+                              (return))
+                            (setq count (* 2 count)))
+                          (+ (* (value start (- end count)) (power count))
+                             (value (- end count) end)))))))
+      (value start end))))
+
+(defun digits-value (string start end radix)
+  "Return the integer that the characters of the simple STRING from START to END,
+all digits in RADIX, denote."
+  (or (and (<= (- end start) 1024)
+           (%primitive 'digits-integer string start end radix))
+      (%long-digits-value string start end radix)))
+
 (defun parse-integer (string &key (start 0) end (radix 10) junk-allowed)
   "Parse an integer in RADIX from STRING between START and END, skipping
 whitespace around it. Return the integer, or NIL if JUNK-ALLOWED and there is
@@ -396,9 +439,8 @@ none, and the index where parsing stopped."
   (let* ((string (ensure-simple-string string))
          (end (or end (%header-info string)))
          (index start)
-         (sign 1)
-         (value 0)
-         (digits nil))
+         (negative nil)
+         (value nil))
     (flet ((whitespace-p (character)
              (member character '(#\Space #\Tab #\Newline #\Return #\Page))))
       (loop
@@ -407,21 +449,30 @@ none, and the index where parsing stopped."
         (setq index (+ index 1)))
       (when (< index end)
         (case (schar string index)
-          ((#\-) (setq sign -1 index (+ index 1)))
+          ((#\-) (setq negative t index (+ index 1)))
           ((#\+) (setq index (+ index 1)))
           (otherwise nil)))
-      (loop
-        (let ((weight (and (< index end) (digit-char-p (schar string index) radix))))
-          (unless weight
-            (return))
-          (setq value (+ (* value radix) weight)
-                digits t
-                index (+ index 1))))
+      (cond ((<= (- end index) 8)
+             ;; So few digits take less time than two calls.
+             (loop
+               (let ((weight (and (< index end)
+                                  (let* ((character (schar string index))
+                                         (weight (- (char-code character) 48)))
+                                    (cond ((and (<= 0 weight 9) (< weight radix)) weight)
+                                          (t (digit-char-p character radix)))))))
+                 (unless weight
+                   (return))
+                 (setq value (+ (* (or value 0) radix) weight)
+                       index (+ index 1)))))
+            (t (let ((stop (digits-end string index end radix)))
+                 (when (< index stop)
+                   (setq value (digits-value string index stop radix) index stop)))))
       (unless junk-allowed
         (loop
           (unless (and (< index end) (whitespace-p (schar string index)))
             (return))
           (setq index (+ index 1))))
-      (cond ((and digits (or junk-allowed (= index end))) (values (* sign value) index))
+      (cond ((and value (or junk-allowed (= index end)))
+             (values (cond (negative (- value)) (t value)) index))
             (junk-allowed (values nil index))
             (t (error 'parse-error))))))

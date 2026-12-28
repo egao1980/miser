@@ -1220,8 +1220,8 @@
 #define MISER_PRIM_PROBE_STRING 195
 /* Return a new string of the characters of the list of simple strings STRINGS, or NIL if it holds anything else. */
 #define MISER_PRIM_CONCATENATED_STRING 196
-/* Return a new string of the digits of the fixnum INTEGER in BASE, from 2 to 36, with a minus sign if it is negative. */
-#define MISER_PRIM_FIXNUM_DIGITS 197
+/* Return a new string of the digits of INTEGER in BASE, from 2 to 36, with a minus sign if it is negative; or NIL if it is longer than 3840 bits and BASE is not a power of two. */
+#define MISER_PRIM_INTEGER_DIGITS 197
 /* Return true if STRING can be printed between double quotes as it is, if QUOTED is true; or else if it is an ASCII letter in uppercase and then only such letters, digits, and punctuation that the standard syntax reads as part of a symbol. */
 #define MISER_PRIM_READS_AS_WRITTEN 198
 /* Return the rational A / B if A, B and it are rationals with fixnum parts, or else NIL. B can be zero, and A and B any objects. */
@@ -1234,7 +1234,25 @@
 #define MISER_PRIM_STRING_FROM_ELEMENTS 202
 /* Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell. */
 #define MISER_PRIM_PROBE_TABLE 203
-#define MISER_PRIM_COUNT 204
+/* Return the index of the first character of the simple string STRING from START on that is not a digit in BASE, or END; or NIL if STRING is not ASCII. */
+#define MISER_PRIM_DIGITS_END 204
+/* Return the integer that the characters of the simple string STRING from START to END, digits in BASE, denote; or NIL if STRING is not ASCII or there is another character. The time is quadratic. */
+#define MISER_PRIM_DIGITS_INTEGER 205
+/* Return a hash of INTEGER of 28 bits, which for a fixnum is its low bits. */
+#define MISER_PRIM_INTEGER_HASH 206
+/* Return the SIZE bits of INTEGER from POSITION on, both nonnegative fixnums, as CL:LDB does. */
+#define MISER_PRIM_INTEGER_FIELD 207
+/* Return a cons of the string of the fewest decimal digits that read back as the magnitude of FLOAT, which is finite and not zero, and the position of the decimal point in it. */
+#define MISER_PRIM_FLOAT_DECIMAL 208
+/* Return the double-float, or if SINGLE-P is true the single-float, nearest to INTEGER times ten to the SCALE; or NIL if that is zero or infinite, or if INTEGER is negative or has over 256 bits. */
+#define MISER_PRIM_DECIMAL_FLOAT 209
+/* Return the double-float, or if SINGLE-P is true the single-float, nearest to the quotient of the integers NUMERATOR and DENOMINATOR; or NIL if that is zero or infinite, or if one is over 1536 bits. */
+#define MISER_PRIM_RATIO_FLOAT 210
+/* Return the exact rational value of FLOAT, which is finite. */
+#define MISER_PRIM_FLOAT_RATIONAL 211
+/* Return the string of the decimal digits of the magnitude of the finite FLOAT times ten to the PLACES, a nonnegative fixnum, rounded to an integer, ties to even; or NIL if that takes long integers. */
+#define MISER_PRIM_FLOAT_FIXED 212
+#define MISER_PRIM_COUNT 213
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1432,13 +1450,22 @@
 #define MISER_PRIM_FIND_SYMBOL_ARGS 4
 #define MISER_PRIM_PROBE_STRING_ARGS 5
 #define MISER_PRIM_CONCATENATED_STRING_ARGS 1
-#define MISER_PRIM_FIXNUM_DIGITS_ARGS 2
+#define MISER_PRIM_INTEGER_DIGITS_ARGS 2
 #define MISER_PRIM_READS_AS_WRITTEN_ARGS 2
 #define MISER_PRIM_DIVIDE_RATIONALS_ARGS 2
 #define MISER_PRIM_SYMBOL_STATUS_ARGS 0
 #define MISER_PRIM_FIND_NAMED_ARGS 4
 #define MISER_PRIM_STRING_FROM_ELEMENTS_ARGS 2
 #define MISER_PRIM_PROBE_TABLE_ARGS 3
+#define MISER_PRIM_DIGITS_END_ARGS 4
+#define MISER_PRIM_DIGITS_INTEGER_ARGS 4
+#define MISER_PRIM_INTEGER_HASH_ARGS 1
+#define MISER_PRIM_INTEGER_FIELD_ARGS 3
+#define MISER_PRIM_FLOAT_DECIMAL_ARGS 1
+#define MISER_PRIM_DECIMAL_FLOAT_ARGS 3
+#define MISER_PRIM_RATIO_FLOAT_ARGS 3
+#define MISER_PRIM_FLOAT_RATIONAL_ARGS 1
+#define MISER_PRIM_FLOAT_FIXED_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1639,13 +1666,22 @@
     X(FIND_SYMBOL, "find-symbol", 4) \
     X(PROBE_STRING, "probe-string", 5) \
     X(CONCATENATED_STRING, "concatenated-string", 1) \
-    X(FIXNUM_DIGITS, "fixnum-digits", 2) \
+    X(INTEGER_DIGITS, "integer-digits", 2) \
     X(READS_AS_WRITTEN, "reads-as-written", 2) \
     X(DIVIDE_RATIONALS, "divide-rationals", 2) \
     X(SYMBOL_STATUS, "symbol-status", 0) \
     X(FIND_NAMED, "find-named", 4) \
     X(STRING_FROM_ELEMENTS, "string-from-elements", 2) \
-    X(PROBE_TABLE, "probe-table", 3)
+    X(PROBE_TABLE, "probe-table", 3) \
+    X(DIGITS_END, "digits-end", 4) \
+    X(DIGITS_INTEGER, "digits-integer", 4) \
+    X(INTEGER_HASH, "integer-hash", 1) \
+    X(INTEGER_FIELD, "integer-field", 3) \
+    X(FLOAT_DECIMAL, "float-decimal", 1) \
+    X(DECIMAL_FLOAT, "decimal-float", 3) \
+    X(RATIO_FLOAT, "ratio-float", 3) \
+    X(FLOAT_RATIONAL, "float-rational", 1) \
+    X(FLOAT_FIXED, "float-fixed", 2)
 
 /* Image roots. */
 /* The symbol NIL. */

@@ -262,12 +262,12 @@ includes, and itself.")
     (hash-table-size-slot 5 "The slot of a hash table that holds the number of entries of its index.")
     (hash-table-index-slot 11 "The slot of a hash table that holds its index.")
     (hash-table-epoch-slot 13
-     "The slot of a hash table that holds the relocation counter its index is good for.")
+                           "The slot of a hash table that holds the relocation counter its index is good for.")
     (hash-table-address-slot 14
-     "The slot of a hash table that is true if its index depends on addresses.")
+                             "The slot of a hash table that is true if its index depends on addresses.")
     (hash-table-lock-slot 15 "The slot of a hash table that holds its lock, or NIL.")
     (hash-table-probe-slot 16
-     "The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL,
+                           "The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL,
 3 with EQUAL, or 0 if only Lisp code can."))
   "Named integer constants, in order, as (name value docstring).")
 
@@ -1281,9 +1281,9 @@ NIL if there is a key that is neither a string nor a symbol before that.")
     (concatenated-string (strings)
                          "Return a new string of the characters of the list of simple strings STRINGS, or NIL if it holds
 anything else.")
-    (fixnum-digits (integer base)
-                   "Return a new string of the digits of the fixnum INTEGER in BASE, from 2 to 36, with a minus
-sign if it is negative.")
+    (integer-digits (integer base)
+                    "Return a new string of the digits of INTEGER in BASE, from 2 to 36, with a minus sign if it is
+negative; or NIL if it is longer than 3840 bits and BASE is not a power of two.")
     (reads-as-written (string quoted)
                       "Return true if STRING can be printed between double quotes as it is, if QUOTED is true;
 or else if it is an ASCII letter in uppercase and then only such letters, digits, and
@@ -1303,7 +1303,31 @@ the number of pairs, a power of two, and ends at NIL.")
 not a character.")
     (probe-table (table vector key)
                  "Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative
-fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell."))
+fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell.")
+    (digits-end (string start end base)
+                "Return the index of the first character of the simple string STRING from START on that is not a
+digit in BASE, or END; or NIL if STRING is not ASCII.")
+    (digits-integer (string start end base)
+                    "Return the integer that the characters of the simple string STRING from START to END, digits in
+BASE, denote; or NIL if STRING is not ASCII or there is another character. The time is quadratic.")
+    (integer-hash (integer)
+                  "Return a hash of INTEGER of 28 bits, which for a fixnum is its low bits.")
+    (integer-field (integer size position)
+                   "Return the SIZE bits of INTEGER from POSITION on, both nonnegative fixnums, as CL:LDB does.")
+    (float-decimal (float)
+                   "Return a cons of the string of the fewest decimal digits that read back as the magnitude of FLOAT,
+which is finite and not zero, and the position of the decimal point in it.")
+    (decimal-float (integer scale single-p)
+                   "Return the double-float, or if SINGLE-P is true the single-float, nearest to INTEGER times ten to
+the SCALE; or NIL if that is zero or infinite, or if INTEGER is negative or has over 256 bits.")
+    (ratio-float (numerator denominator single-p)
+                 "Return the double-float, or if SINGLE-P is true the single-float, nearest to the quotient of the
+integers NUMERATOR and DENOMINATOR; or NIL if that is zero or infinite, or if one is over 1536 bits.")
+    (float-rational (float)
+                    "Return the exact rational value of FLOAT, which is finite.")
+    (float-fixed (float places)
+                 "Return the string of the decimal digits of the magnitude of the finite FLOAT times ten to the
+PLACES, a nonnegative fixnum, rounded to an integer, ties to even; or NIL if that takes long integers."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

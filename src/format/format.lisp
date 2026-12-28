@@ -519,7 +519,7 @@ column when anything is written to it."
      (digits:unsigned-digits object base))
     #-miser-xc-host
     ((and (not (or atsign-p colon-p)) (typep object 'fixnum))
-     (miser-internal/kernel/primitives:%primitive 'fixnum-digits object base))
+     (miser-internal/kernel/primitives:%primitive 'integer-digits object base))
     (t
      (let* ((digits (digits:unsigned-digits (abs object) base))
             (length (length digits))
@@ -636,17 +636,26 @@ column when anything is written to it."
 ;;;; Floating-point output
 
 (defun %decimal (digits point places &optional (minimum-integer 1))
-  (let ((stream (make-string-output-stream))
-        (length (length digits)))
-    (dotimes (i (max 0 (- minimum-integer (max point 0))))
-      (write-char #\0 stream))
-    (dotimes (i (max point 0))
-      (write-char (if (< i length) (char digits i) #\0) stream))
-    (write-char #\. stream)
-    (dotimes (i places)
-      (let ((index (+ point i)))
-        (write-char (if (<= 0 index (1- length)) (char digits index) #\0) stream)))
-    (get-output-stream-string stream)))
+  "Return the text of DIGITS with the decimal point at POINT and PLACES digits
+after it, with zeros where there are no digits."
+  (let* ((length (length digits))
+         (whole (max point 0))
+         ;; The first PLACES digits of the fraction end here in DIGITS.
+         (end (max 0 (+ point places))))
+    (flet ((zeros (count)
+             (cond ((<= count 0) "")
+                   (t (make-string count :initial-element #\0))))
+           (part (start end)
+             (cond ((< start (min end length)) (subseq digits start (min end length)))
+                   (t ""))))
+      (concatenate 'string
+                   (zeros (- minimum-integer whole))
+                   (part 0 whole)
+                   (zeros (- whole length))
+                   "."
+                   (zeros (min places (- point)))
+                   (part whole end)
+                   (zeros (min places (- end (max whole length))))))))
 
 (defun %sign (number atsign-p)
   (cond ((digits:negative-p number) "-")

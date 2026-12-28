@@ -658,6 +658,19 @@ static int SLJIT_FUNC native_word_handler(struct thread *th, unsigned op, value 
     return word_handler(th, op);
 }
 
+/* LOGAND, LOGIOR, LOGXOR, or ASH of the register that the high bits of code
+ * number and b, unless both are fixnums that native code could do. */
+static int SLJIT_FUNC native_integer(struct thread *th, unsigned code, value b, value *fp)
+{
+    unsigned op = code & 255;
+
+    if (!native_word_handler(th, op, fp) || !integer_arithmetic(th, op, fp[code >> 8], b, &th->acc)) {
+        return 0;
+    }
+    th->mv_count = 1;
+    return 1;
+}
+
 /* These primitives allocate at most one boxed double or complex. With
  * this much room alloc_raw cannot take its slow path. */
 static int float_primitive(unsigned prim)
@@ -666,6 +679,37 @@ static int float_primitive(unsigned prim)
            (prim >= MISER_PRIM_FLOAT_ADD && prim <= MISER_PRIM_FLOAT_CLASSIFY) ||
            prim == MISER_PRIM_COMPLEX_PART || prim == MISER_PRIM_FLOAT_COMPLEX ||
            prim == MISER_PRIM_DIVIDE_RATIONALS;
+}
+
+/* Those for which number_room answers. */
+static int number_primitive(unsigned prim)
+{
+    switch (prim) {
+    case MISER_PRIM_INTEGER_ADD:
+    case MISER_PRIM_INTEGER_SUBTRACT:
+    case MISER_PRIM_INTEGER_MULTIPLY:
+    case MISER_PRIM_INTEGER_TRUNCATE:
+    case MISER_PRIM_INTEGER_GCD:
+    case MISER_PRIM_INTEGER_NEGATE:
+    case MISER_PRIM_INTEGER_COMPARE:
+    case MISER_PRIM_INTEGER_LOGAND:
+    case MISER_PRIM_INTEGER_LOGIOR:
+    case MISER_PRIM_INTEGER_LOGXOR:
+    case MISER_PRIM_INTEGER_LOGNOT:
+    case MISER_PRIM_INTEGER_ASH:
+    case MISER_PRIM_INTEGER_DIGITS:
+    case MISER_PRIM_INTEGER_HASH:
+    case MISER_PRIM_INTEGER_FIELD:
+    case MISER_PRIM_DIGITS_INTEGER:
+    case MISER_PRIM_FLOAT_DECIMAL:
+    case MISER_PRIM_DECIMAL_FLOAT:
+    case MISER_PRIM_RATIO_FLOAT:
+    case MISER_PRIM_FLOAT_RATIONAL:
+    case MISER_PRIM_FLOAT_FIXED:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static int supported_primitive(unsigned prim)
@@ -693,6 +737,9 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_COMPARE_STRINGS:
     case MISER_PRIM_FOLDED_HASH:
     case MISER_PRIM_COUNT_CHARACTERS:
+    case MISER_PRIM_INTEGER_LENGTH:
+    case MISER_PRIM_INTEGER_LOGCOUNT:
+    case MISER_PRIM_DIGITS_END:
     case MISER_PRIM_READS_AS_WRITTEN:
     case MISER_PRIM_SEARCH_STRING:
     case MISER_PRIM_FIND_IN_TABLE:
@@ -701,25 +748,12 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_FIND_NAMED:
     case MISER_PRIM_PROBE_STRING:
     case MISER_PRIM_PROBE_TABLE:
-    case MISER_PRIM_FIXNUM_DIGITS:
     case MISER_PRIM_CONCATENATED_STRING:
     case MISER_PRIM_STRING_FROM_ELEMENTS:
     case MISER_PRIM_CHAR_OFFSET:
-    case MISER_PRIM_INTEGER_ADD:
-    case MISER_PRIM_INTEGER_SUBTRACT:
-    case MISER_PRIM_INTEGER_MULTIPLY:
-    case MISER_PRIM_INTEGER_NEGATE:
-    case MISER_PRIM_INTEGER_COMPARE:
-    case MISER_PRIM_INTEGER_LOGAND:
-    case MISER_PRIM_INTEGER_LOGIOR:
-    case MISER_PRIM_INTEGER_LOGXOR:
-    case MISER_PRIM_INTEGER_LOGNOT:
-    case MISER_PRIM_INTEGER_ASH:
-    case MISER_PRIM_INTEGER_LENGTH:
-    case MISER_PRIM_INTEGER_LOGCOUNT:
         return 1;
     default:
-        return float_primitive(prim);
+        return float_primitive(prim) || number_primitive(prim);
     }
 }
 
@@ -748,8 +782,6 @@ static int string_room(struct thread *th, unsigned prim, const value *args)
     case MISER_PRIM_STRING_FROM_ELEMENTS:
         return is_fixnum(args[1]) && args[1] <= make_fixnum(512) &&
                room_for_string(th, 4 * (uint64_t)fixnum_value(args[1]));
-    case MISER_PRIM_FIXNUM_DIGITS:
-        return room_for_string(th, 72);
     case MISER_PRIM_CONCATENATED_STRING:
         for (tail = args[0]; is_cons(tail); tail = word_load(&obj(tail)[1])) {
             value string = word_load(&obj(tail)[0]);
@@ -786,6 +818,9 @@ DIRECT_PRIMITIVE(add_characters)
 DIRECT_PRIMITIVE(compare_strings)
 DIRECT_PRIMITIVE(hash_name)
 DIRECT_PRIMITIVE(count_characters)
+DIRECT_PRIMITIVE(integer_length)
+DIRECT_PRIMITIVE(integer_logcount)
+DIRECT_PRIMITIVE(digits_end)
 DIRECT_PRIMITIVE(search_string)
 DIRECT_PRIMITIVE(find_in_table)
 DIRECT_PRIMITIVE(find_symbol)
@@ -805,6 +840,9 @@ static sljit_sw direct_primitive(unsigned prim)
     case MISER_PRIM_COMPARE_STRINGS: return SLJIT_FUNC_ADDR(native_compare_strings);
     case MISER_PRIM_NAME_HASH: return SLJIT_FUNC_ADDR(native_hash_name);
     case MISER_PRIM_COUNT_CHARACTERS: return SLJIT_FUNC_ADDR(native_count_characters);
+    case MISER_PRIM_INTEGER_LENGTH: return SLJIT_FUNC_ADDR(native_integer_length);
+    case MISER_PRIM_INTEGER_LOGCOUNT: return SLJIT_FUNC_ADDR(native_integer_logcount);
+    case MISER_PRIM_DIGITS_END: return SLJIT_FUNC_ADDR(native_digits_end);
     case MISER_PRIM_SEARCH_STRING: return SLJIT_FUNC_ADDR(native_search_string);
     case MISER_PRIM_FIND_IN_TABLE: return SLJIT_FUNC_ADDR(native_find_in_table);
     case MISER_PRIM_FIND_SYMBOL: return SLJIT_FUNC_ADDR(native_find_symbol);
@@ -827,41 +865,29 @@ static int SLJIT_FUNC native_primitive(struct thread *th, unsigned prim, value *
 {
     if ((prim == MISER_PRIM_STRING_FROM_BYTES || prim == MISER_PRIM_SUBSTRING ||
          prim == MISER_PRIM_MAPPED_STRING || prim == MISER_PRIM_FILLED_STRING || prim == MISER_PRIM_CONCATENATED_STRING ||
-         prim == MISER_PRIM_FIXNUM_DIGITS || prim == MISER_PRIM_STRING_FROM_ELEMENTS) && !string_room(th, prim, args)) {
+         prim == MISER_PRIM_STRING_FROM_ELEMENTS) && !string_room(th, prim, args)) {
         return 0;
     }
     if (prim == MISER_PRIM_REPLACE_VECTOR) {
         return jit_replace_vector(th, args);
     }
-    /* The integer primitives can allocate bignums even though the
-     * bytecode fast paths for these same operations never do. */
-    if (prim == MISER_PRIM_INTEGER_NEGATE || prim == MISER_PRIM_INTEGER_LOGNOT) {
-        if (th->nhandles > THREAD_HANDLES - 1 || !is_fixnum(args[0])) {
-            return 0;
-        }
-        if (prim == MISER_PRIM_INTEGER_LOGNOT) {
-            th->acc = ~args[0] & ~(value)MISER_FIXNUM_TAG_MASK;
-            return 1;
-        }
-        if (args[0] != make_fixnum(MISER_MOST_NEGATIVE_FIXNUM)) {
-            th->acc = 0 - args[0];
-            return 1;
-        }
-        return room_to_box(th) && prim_call(th, prim, args, &th->acc) == PRIM_OK;
+    if (prim == MISER_PRIM_INTEGER_LOGNOT && is_fixnum(args[0])) {
+        th->acc = ~args[0] & ~(value)MISER_FIXNUM_TAG_MASK;
+        return 1;
     }
-    if (prim == MISER_PRIM_INTEGER_ADD || prim == MISER_PRIM_INTEGER_SUBTRACT ||
-        prim == MISER_PRIM_INTEGER_MULTIPLY) {
-        return is_fixnum(args[0] | args[1]) && room_to_box(th) &&
-               prim_call(th, prim, args, &th->acc) == PRIM_OK;
-    }
-    if (prim == MISER_PRIM_INTEGER_ASH ||
-        (prim >= MISER_PRIM_INTEGER_LOGAND && prim <= MISER_PRIM_INTEGER_LOGXOR)) {
+    if ((prim == MISER_PRIM_INTEGER_ASH ||
+         (prim >= MISER_PRIM_INTEGER_LOGAND && prim <= MISER_PRIM_INTEGER_LOGXOR)) &&
+        is_fixnum(args[0] | args[1])) {
         unsigned op = prim == MISER_PRIM_INTEGER_ASH ? MISER_OP_ASH
                       : prim == MISER_PRIM_INTEGER_LOGAND ? MISER_OP_LOGAND
                       : prim == MISER_PRIM_INTEGER_LOGIOR ? MISER_OP_LOGIOR : MISER_OP_LOGXOR;
 
-        return th->nhandles <= THREAD_HANDLES - 2 && is_fixnum(args[0] | args[1]) &&
-               fixnum_arithmetic(op, args[0], args[1], &th->acc);
+        if (fixnum_arithmetic(op, args[0], args[1], &th->acc)) {
+            return 1;
+        }
+    }
+    if (number_primitive(prim) && !number_room(th, prim, args)) {
+        return 0;
     }
     return (!float_primitive(prim) || room_to_box(th)) &&
            prim_call(th, prim, args, &th->acc) == PRIM_OK;
@@ -2230,11 +2256,34 @@ static void emit_lisp_call(struct builder *b, unsigned op, const unsigned *p, co
     }
 }
 
+/* Return the jump taken on overflow, with ACC unchanged. */
+static struct sljit_jump *overflow_arithmetic(struct builder *b, int op, int rhs, sljit_sw arg)
+{
+    struct sljit_jump *overflow;
+
+    sljit_emit_op2(b->c, op | SLJIT_SET_OVERFLOW, TMP, 0, A, 0, rhs, arg);
+    overflow = sljit_emit_jump(b->c, SLJIT_OVERFLOW);
+    sljit_emit_op1(b->c, SLJIT_MOV, ACC, 0, TMP, 0);
+    return overflow;
+}
+
 static void checked_arithmetic(struct builder *b, int op, int rhs, sljit_sw arg)
 {
-    sljit_emit_op2(b->c, op | SLJIT_SET_OVERFLOW, TMP, 0, A, 0, rhs, arg);
-    guard(b, sljit_emit_jump(b->c, SLJIT_OVERFLOW));
-    sljit_emit_op1(b->c, SLJIT_MOV, ACC, 0, TMP, 0);
+    guard(b, overflow_arithmetic(b, op, rhs, arg));
+}
+
+/* Call native_integer for the operands in the slot and ACC. */
+static void emit_integer(struct builder *b, unsigned op, unsigned slot)
+{
+    struct sljit_compiler *c = b->c;
+
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, (sljit_sw)(op | slot << 8));
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, ACC, 0);
+    sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, FP, 0);
+    CALL(c, SLJIT_ARGS4(32, P, 32, W, P), native_integer);
+    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
 }
 
 /* Invert flonum_encode. The rotated exponent bits that the tag replaced
@@ -2313,7 +2362,7 @@ static int float_op(unsigned op)
     return op == MISER_OP_SUB ? SLJIT_SUB_F64 : op == MISER_OP_MUL ? SLJIT_MUL_F64 : SLJIT_ADD_F64;
 }
 
-static void float_arithmetic(struct builder *b, int op)
+static void float_arithmetic(struct builder *b, int op, struct sljit_jump *overflow)
 {
     struct sljit_compiler *c = b->c;
     struct sljit_jump *other, *done, *generic, *mixed, *single_done;
@@ -2346,6 +2395,7 @@ static void float_arithmetic(struct builder *b, int op)
     sljit_set_label(other, sljit_emit_label(c));
     sljit_set_label(generic, sljit_emit_label(c));
     sljit_set_label(mixed, sljit_emit_label(c));
+    sljit_set_label(overflow, sljit_emit_label(c));
     emit_call(b, 0);
     sljit_set_label(done, sljit_emit_label(c));
     sljit_set_label(single_done, sljit_emit_label(c));
@@ -2357,17 +2407,20 @@ static void float_arithmetic(struct builder *b, int op)
 static void shift_fixnum(struct builder *b, unsigned slot)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *right, *done;
+    struct sljit_jump *right, *done, *miss[3], *shifted;
+    struct sljit_label *slow;
+    size_t i;
 
     sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(slot));
     sljit_emit_op2(c, SLJIT_OR, TMP, 0, A, 0, ACC, 0);
-    check_fixnum(b, TMP);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
+    miss[0] = sljit_emit_jump(c, SLJIT_NOT_ZERO);
     sljit_emit_op2(c, SLJIT_ASHR, B, 0, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
     right = sljit_emit_cmp(c, SLJIT_SIG_LESS, B, 0, SLJIT_IMM, 0);
-    guard(b, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, SLJIT_IMM, 64));
+    miss[1] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, SLJIT_IMM, 64);
     sljit_emit_op2(c, SLJIT_SHL, TMP, 0, A, 0, B, 0);
     sljit_emit_op2(c, SLJIT_ASHR, HEADER, 0, TMP, 0, B, 0);
-    guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, A, 0));
+    miss[2] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, A, 0);
     sljit_emit_op1(c, SLJIT_MOV, ACC, 0, TMP, 0);
     done = sljit_emit_jump(c, SLJIT_JUMP);
 
@@ -2377,13 +2430,27 @@ static void shift_fixnum(struct builder *b, unsigned slot)
     sljit_emit_select(c, SLJIT_GREATER, B, SLJIT_IMM, 63, B);
     sljit_emit_op2(c, SLJIT_ASHR, A, 0, A, 0, B, 0);
     sljit_emit_op2(c, SLJIT_AND, ACC, 0, A, 0, SLJIT_IMM, ~MISER_FIXNUM_TAG_MASK);
+    if (b->carry) {
+        for (i = 0; i < 3; i++) {
+            guard(b, miss[i]);
+        }
+        sljit_set_label(done, sljit_emit_label(c));
+        return;
+    }
+    shifted = sljit_emit_jump(c, SLJIT_JUMP);
+    slow = sljit_emit_label(c);
+    for (i = 0; i < 3; i++) {
+        sljit_set_label(miss[i], slow);
+    }
+    emit_integer(b, MISER_OP_ASH, slot);
     sljit_set_label(done, sljit_emit_label(c));
+    sljit_set_label(shifted, sljit_emit_label(c));
 }
 
-static void binary(struct builder *b, unsigned op)
+static void binary(struct builder *b, unsigned op, unsigned slot)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *other, *done;
+    struct sljit_jump *other, *done, *overflow = NULL;
 
     sljit_emit_op2(c, SLJIT_OR, TMP, 0, A, 0, B, 0);
     sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
@@ -2393,26 +2460,25 @@ static void binary(struct builder *b, unsigned op)
     case MISER_OP_ADD_FX:
     case MISER_OP_LD_ADD:
     case MISER_OP_ADD:
-        checked_arithmetic(b, SLJIT_ADD, B, 0);
+        overflow = overflow_arithmetic(b, SLJIT_ADD, B, 0);
         break;
     case MISER_OP_SUB_FX:
     case MISER_OP_SUB:
-        checked_arithmetic(b, SLJIT_SUB, B, 0);
+        overflow = overflow_arithmetic(b, SLJIT_SUB, B, 0);
         break;
     case MISER_OP_MUL_FX:
     case MISER_OP_MUL:
         /* Untag just one factor: signed word overflow is then exactly
          * fixnum overflow. */
         sljit_emit_op2(c, SLJIT_ASHR, A, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
-        checked_arithmetic(b, SLJIT_MUL, B, 0);
+        overflow = overflow_arithmetic(b, SLJIT_MUL, B, 0);
         break;
     case MISER_OP_LOGAND:
     case MISER_OP_LOGIOR:
     case MISER_OP_LOGXOR:
-        guard(b, other);
         sljit_emit_op2(c, op == MISER_OP_LOGAND ? SLJIT_AND
                           : op == MISER_OP_LOGIOR ? SLJIT_OR : SLJIT_XOR, ACC, 0, A, 0, B, 0);
-        return;
+        break;
     case MISER_OP_LD_LESS:
     case MISER_OP_LESS:
         compare(c, SLJIT_SIG_LESS);
@@ -2435,12 +2501,17 @@ static void binary(struct builder *b, unsigned op)
      * helper that could clobber the loop-carried floating register. */
     if (b->carry || (op >= MISER_OP_ADD_FX && op <= MISER_OP_LD_ADD_FX)) {
         guard(b, other);
+        if (overflow) {
+            guard(b, overflow);
+        }
         return;
     }
     done = sljit_emit_jump(c, SLJIT_JUMP);
     sljit_set_label(other, sljit_emit_label(c));
     if (op == MISER_OP_ADD || op == MISER_OP_LD_ADD || op == MISER_OP_SUB || op == MISER_OP_MUL) {
-        float_arithmetic(b, float_op(op));
+        float_arithmetic(b, float_op(op), overflow);
+    } else if (op == MISER_OP_LOGAND || op == MISER_OP_LOGIOR || op == MISER_OP_LOGXOR) {
+        emit_integer(b, op, slot);
     } else {
         sljit_emit_op1(c, SLJIT_MOV32, TMP, 0, SLJIT_IMM, op);
         CALL(c, SLJIT_ARGS3(W, W, W, 32), number_compare);
@@ -3958,7 +4029,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         } else if (op == MISER_OP_AREF1 || op == MISER_OP_LD_AREF1 || op == MISER_OP_SVREF) {
             vector_read(b, p[0], op == MISER_OP_SVREF);
         } else {
-            binary(b, op);
+            binary(b, op, p[0]);
         }
         break;
     case MISER_OP_SET_SVREF:

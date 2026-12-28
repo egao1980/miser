@@ -87,7 +87,9 @@ is a cons of nonnegative size and position; empty fields never allocate masks.")
 (defun logbitp (index integer)
   "Test bit INDEX, including sign-extension bits."
   (%nonnegative index)
-  (not (eql (logand (ash integer (- index)) 1) 0)))
+  (not (eql 0 (cond ((and (prim:%typep index ':fixnum) (not (prim:%typep integer ':fixnum)))
+                     (prim:%primitive 'integer-field integer 1 index))
+                    (t (logand (ash integer (- index)) 1))))))
 
 (defun boole (operation a b)
   "Apply one of the sixteen BOOLE bitwise operations to integers A and B."
@@ -126,10 +128,12 @@ is a cons of nonnegative size and position; empty fields never allocate masks.")
   "Extract an unsigned byte from INTEGER."
   (rep:check-integer integer)
   (multiple-value-bind (size position) (%byte bytespec)
-    (let ((shifted (ash integer (- position))))
-      (cond ((eql size 0) 0)
-            ((and (not (minusp shifted)) (>= size (integer-length shifted))) shifted)
-            (t (logand shifted (1- (ash 1 size))))))))
+    (cond ((and (prim:%typep size ':fixnum) (prim:%typep position ':fixnum))
+           (prim:%primitive 'integer-field integer size position))
+          (t (let ((shifted (ash integer (- position))))
+               (cond ((eql size 0) 0)
+                     ((and (not (minusp shifted)) (>= size (integer-length shifted))) shifted)
+                     (t (logand shifted (1- (ash 1 size))))))))))
 
 (defun ldb-test (bytespec integer)
   "Test a byte without constructing an unbounded mask for a negative integer."
