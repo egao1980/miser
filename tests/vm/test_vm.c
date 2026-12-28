@@ -684,11 +684,11 @@ int test_young_collections(void)
     }
     collect_young();
     CHECK(vm.heap.live == live);
-    store(all, vm.nil);
+    *all = vm.nil;
     collect_young();
     CHECK(vm.heap.live == live);
     CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == old);
-    store(large, vm.nil);
+    *large = vm.nil;
     collect();
     CHECK(vm.heap.live < live / 4);
     CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == MISER_UNBOUND_MARKER);

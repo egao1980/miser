@@ -395,10 +395,11 @@ static inline unsigned highest_bit(uint64_t bits)
 
 /* One byte for each line of memory, by address: a store marks it, whatever
  * it stores into. Lines 4 GB apart share a byte. No line holds both old
- * and young objects, so stores that initialize objects cost nothing later. */
+ * and young objects, so stores that initialize objects cost nothing later.
+ * The table is reserved, and committed where there is memory: see add_cards. */
 #define CARD_TABLE_BITS (sizeof(void *) < 8 ? 20 : 25)
 #define LINE_SHIFT 7
-extern atomic_uchar card_table[(size_t)1 << CARD_TABLE_BITS];
+extern atomic_uchar *card_table;
 
 static inline size_t card_index(const void *p)
 {
@@ -809,6 +810,10 @@ size_t layout_words(unsigned widetag, uint64_t info);
 uint64_t layout_bytes(unsigned widetag, uint64_t info);
 void gc_collect(struct thread *th);
 
+/* Commit the cards of the memory at base: the image, the heap, or a thread's
+ * values of special variables. mark_card needs them. Return 0, or -1 if the
+ * system has no memory. The first call must come before there are threads. */
+int add_cards(const void *base, size_t bytes);
 /* Forget the stores into the memory at base. */
 void clear_cards(const char *base, size_t bytes);
 void gc_set_policy(size_t minimum, unsigned percent);

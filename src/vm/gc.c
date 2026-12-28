@@ -439,7 +439,32 @@ static int scan_card(size_t card)
     return refs;
 }
 
-atomic_uchar card_table[(size_t)1 << CARD_TABLE_BITS] = {0};
+atomic_uchar *card_table;
+
+#define CARD_PART ((size_t)64 * 1024)    /* cards committed at once: 8 MB of memory */
+_Static_assert(CARD_PART % 8 == 0, "scan_old reads 8 cards at once");
+
+int add_cards(const void *base, size_t bytes)
+{
+    static atomic_uchar committed[((size_t)1 << 25) / CARD_PART];
+    size_t size = (size_t)1 << CARD_TABLE_BITS;
+    size_t i = card_index(base) / CARD_PART;
+    size_t n = (card_index(base) % CARD_PART + (bytes >> LINE_SHIFT)) / CARD_PART + 1;
+
+    if (!card_table && !(card_table = os_reserve(size, os_page_size()))) {
+        return -1;
+    }
+    n = n < size / CARD_PART ? n : size / CARD_PART;
+    for (; n > 0; n--, i = (i + 1) % (size / CARD_PART)) {
+        if (!atomic_load(&committed[i])) {
+            if (os_commit((void *)(card_table + i * CARD_PART), CARD_PART) != 0) {
+                return -1;
+            }
+            atomic_store(&committed[i], 1);
+        }
+    }
+    return 0;
+}
 
 static int stored(const void *p)
 {

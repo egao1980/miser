@@ -852,7 +852,14 @@ the empty slot for it."
   (%check-table table)
   (let* ((vector (%slot table vector))
          (word (%primitive 'probe-table table vector key)))
-    (cond ((null word) (%gethash key table default))
+    (cond ((null word)
+           (cond ((and (consp key) (eq (%slot table probe) 3) (not (%must-lock-p table)))
+                  ;; A list in an EQUAL table, which only Lisp code can find.
+                  (let* ((vector (%prepare table))
+                         (word (and vector (%find table vector key (%equal-hash key 4)))))
+                    (cond (word (values (%object-ref-x vector (+ word 1)) t))
+                          (t (values default nil)))))
+                 (t (%gethash key table default))))
           ((< word 0) (values default nil))
           (t (values (%object-ref-x vector (+ word 1)) t)))))
 
