@@ -903,6 +903,9 @@ static int filled_string(struct thread *th, value length, value character, value
     if (!is_character(character)) {
         return prim_type_error(th, character, MISER_CLASS_CHARACTER);
     }
+    if ((uint64_t)fixnum_value(length) > SIZE_MAX / 8) {
+        return prim_heap_error(th, SIZE_MAX);
+    }
     n = (size_t)fixnum_value(length);
     k = (size_t)(utf8_encode(character_code(character), encoding) - encoding);
     if (k == 1 || !n) {
@@ -914,9 +917,6 @@ static int filled_string(struct thread *th, value length, value character, value
             memset(obj(*result) + 1, encoding[0], n);
         }
         return PRIM_OK;
-    }
-    if (n > MISER_MOST_POSITIVE_FIXNUM / 8) {
-        return prim_heap_error(th, MISER_MOST_POSITIVE_FIXNUM);
     }
     p = alloc_raw(th, 3 + (n * k + 8) / 8, make_header(MISER_WIDETAG_STRING, 0, n));
     if (!p) {

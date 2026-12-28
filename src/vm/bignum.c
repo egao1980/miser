@@ -1028,7 +1028,7 @@ static int multiply(struct thread *th, const struct integer *a, const struct int
     int negative = a->sign != b->sign;
     uint64_t local[2 * SMALL_DIGITS + 2], *copies = local, *work = NULL, space;
     const uint64_t *x, *y;
-    size_t nx, ny;
+    size_t nx, ny = 0;
     struct draft r;
     int status;
 

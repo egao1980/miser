@@ -1,6 +1,9 @@
 /* test_os.c -- The primitives for files, time, the environment,
  * processes, and sockets. */
 
+/* Under -std=c11, glibc and musl declare symlink and realpath only for this. */
+#define _GNU_SOURCE
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
