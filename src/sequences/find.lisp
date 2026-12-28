@@ -131,7 +131,11 @@ EQL and CHAR= agree, so the scan needs no predicate closure or indirect calls."
 whose key satisfies the test against ITEM, or NIL."
   (cond ((and (listp sequence) (null from-end) (eql start 0) (null end) (null test-not))
          (cond ((null sequence) nil)
-               ((or (eq test 'eq) (eq test #'eq)) (%find-list-eq item sequence key))
+               ((or (eq test 'eq) (eq test #'eq)
+                    ;; For a symbol or a fixnum, EQUAL is the same.
+                    (and (or (symbolp item) (%typep item ':fixnum))
+                         (or (eq test #'equal) (eq test 'equal))))
+                (%find-list-eq item sequence key))
                ((or (null test) (eq test 'eql) (eq test #'eql)) (%find-list-eql item sequence key))
                (t (%find-list-test item sequence key test))))
         (t (values (%find-item item sequence from-end test test-not start end key)))))

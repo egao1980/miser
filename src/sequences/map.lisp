@@ -144,10 +144,22 @@ index, or NIL."
   "True if PREDICATE is false of the elements of the sequences at some index."
   (not (%some predicate first-sequence more-sequences t)))
 
+(defun %reduce-list (function value tail)
+  "Combine VALUE with the elements of the list TAIL from the left."
+  (loop
+    (when (null tail)
+      (return value))
+    (setq value (funcall function value (car tail))
+          tail (cdr tail))))
+
 (defun reduce (function sequence &key key from-end (start 0) end
                                       (initial-value nil initial-value-p))
   "Combine the keys of the elements of SEQUENCE from START to END with FUNCTION, from
 the left, or from the right if FROM-END, starting with INITIAL-VALUE if given."
+  (when (and (consp sequence) (null key) (not from-end) (eql start 0) (null end))
+    (return-from reduce
+      (cond (initial-value-p (%reduce-list function initial-value sequence))
+            (t (%reduce-list function (car sequence) (cdr sequence))))))
   (let ((value initial-value)
         (empty (not initial-value-p)))
     (flet ((combine (element)
