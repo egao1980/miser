@@ -540,6 +540,9 @@ static void scan_old(void)
                 uint64_t dirty, lines;
 
                 memcpy(&dirty, (const void *)(cards + k), 8);
+                if (!dirty) {
+                    continue;
+                }
                 memcpy(&lines, b->lines + k, 8);
                 for (dirty &= lines; dirty; dirty &= dirty - 1) {
                     gc.dirty++;
