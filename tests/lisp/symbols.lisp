@@ -613,6 +613,23 @@
       (delete-package a)
       (delete-package *package*))))
 
+(deftest tokens-read-as-short-integers
+  ;; The reader makes integers of few digits and names that end with a sign
+  ;; without a string for the token.
+  (flet ((in (base text)
+           (let ((*read-base* base))
+             (read-from-string text))))
+    (check (equal (in 10 "(0 7 -7 +5 007 12. -12. 99999999999999999 -123456789012345678)")
+                  (list 0 7 -7 5 7 12 -12 (1- (expt 10 17)) (- 123456789012345678))))
+    (check (equal (in 2 "(10 -101 2. 12)") (list 2 -5 2 (intern "12"))))
+    (check (equal (in 16 "(10 1a -ff 10.)") '(16 26 -255 10)))
+    (check (eql (in 36 "99999999999999999") (parse-integer "99999999999999999" :radix 36)))
+    (check (equal (in 10 "(+ - 1+ 1- cl:+ keyword::+ :- 1/2 1.5)")
+                  (list '+ '- '1+ '1- '+ ':+ ':- 1/2 1.5)))
+    (check (equal (in 10 "(#\\7 #x10 \\7 |7| 7\\ )")
+                  (list #\7 16 (intern "7") (intern "7") (intern "7 "))))
+    (check (null (let ((*read-suppress* t)) (read-from-string "12"))))))
+
 (defun intern-unreferenced (&rest packages)
   (dolist (package packages)
     (intern "GONE" package))

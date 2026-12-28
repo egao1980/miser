@@ -530,13 +530,34 @@ standard): Backspace, Tab, Newline, Linefeed, Page, Return, Space, or Rubout."
           ((< code 128) char)
           (t (char-upcase char)))))
 
-(defun %collect-token (stream char escape-first-p &optional symbol-p)
+#-miser-xc-host
+(defun %short-integer (buffer fill base)
+  "Return the integer that the first FILL bytes of BUFFER denote in BASE if they
+are at most 17 of the digits 0 to 9 after an optional sign, or NIL."
+  (let* ((first (miser-internal/kernel/primitives:%byte-ref buffer 0))
+         (index (cond ((or (= first 43) (= first 45)) 1)
+                      (t 0)))
+         (value 0))
+    (when (and (< index fill) (<= fill 18))
+      (loop
+        (let ((weight (- (miser-internal/kernel/primitives:%byte-ref buffer index) 48)))
+          (unless (and (<= 0 weight) (< weight 10) (< weight base))
+            (return nil))
+          (setq value (+ (* value base) weight)
+                index (+ index 1))
+          (when (= index fill)
+            (return (cond ((= first 45) (- value))
+                          (t value)))))))))
+
+(defun %collect-token (stream char escape-first-p &optional kind)
   "Collect a token that starts with CHAR, which is escaped if ESCAPE-FIRST-P.
 Return the token, with the readtable case applied to its unescaped
 characters, a bit vector of its escaped characters or NIL if none is, and
 whether any character was escaped. A terminating macro character that ends
 the token is left unread, and so is a whitespace character if
-*PRESERVE-WHITESPACE*."
+*PRESERVE-WHITESPACE*. KIND is :SYMBOL or :ANY for a token to be read as an
+object, which :SYMBOL says is no number: the token may then be that symbol or
+short integer already."
   (let* ((syntax (readtable-syntax *readtable*))
          (mode (readtable-mode *readtable*))
          (reused *token-buffer*)
@@ -630,15 +651,19 @@ the token is left unread, and so is a whitespace character if
           (setq length (+ length 1))))
       (setq char (read-char stream nil nil t)))
     (multiple-value-bind (symbol found)
-        #+miser-xc-host (values symbol-p nil)
+        #+miser-xc-host (values kind nil)
       #-miser-xc-host
-      (cond ((and symbol-p
-                  (<= colons 2)
-                  (not any-escape-p)
-                  (not *read-suppress*)
-                  (not (eq mode ':invert)))
-             (miser-internal/kernel/packages:find-token-symbol buffer fill colon colons))
-            (t (values nil nil)))
+      (let* ((plain-p (and kind (not any-escape-p) (not *read-suppress*)))
+             (integer (and plain-p (eq kind ':any) (= colons 0)
+                           (%short-integer buffer fill *read-base*))))
+        (cond (integer (values integer t))
+              ;; No number ends with a sign.
+              ((and plain-p (<= colons 2) (not (eq mode ':invert))
+                    (or (eq kind ':symbol)
+                        (member (miser-internal/kernel/primitives:%byte-ref buffer (- fill 1))
+                                '(43 45))))
+               (miser-internal/kernel/packages:find-token-symbol buffer fill colon colons))
+              (t (values nil nil))))
       (let ((token (cond (found symbol)
                          (*read-suppress* nil)
                          (t (let ((raw #+miser-xc-host (subseq buffer 0 length)
@@ -662,8 +687,9 @@ number nor a token of dots."
 
 (defun %read-token (stream char)
   (multiple-value-bind (token escaped any-escape-p)
-      (%collect-token stream char nil (%symbol-start-p char))
-    (cond ((symbolp token) token)       ; as it is, or NIL for *READ-SUPPRESS*
+      (%collect-token stream char nil (cond ((%symbol-start-p char) ':symbol)
+                                            (t ':any)))
+    (cond ((or (symbolp token) (numberp token)) token)       ; as it is, or NIL for *READ-SUPPRESS*
           ((and (not any-escape-p) (%parse-number stream token *read-base*)))
           ((and (not any-escape-p)
                 (char= (char token 0) #\.)
