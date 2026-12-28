@@ -5232,7 +5232,8 @@ static int finds(const char *program, const char *image, char format)
 
 static int card_dirty(value *slot)
 {
-    return atomic_load(&vm.image.cards[((char *)slot - vm.image.base) >> CARD_SHIFT]) != 0;
+    return atomic_load(&vm.image.cards[((char *)slot - vm.image.base) >> CARD_SHIFT]) != 0 ||
+           atomic_load(&card_table[card_index(slot)]) != 0;
 }
 
 #define BAD_FILE "miser-test-bad.mir"

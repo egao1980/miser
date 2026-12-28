@@ -139,6 +139,7 @@ void vm_init(void)
     char *factor = os_getenv("MISER_GC_FACTOR");
     char *verify = os_getenv("MISER_GC_VERIFY");
     char *verbose = os_getenv("MISER_GC_VERBOSE");
+    char *young = os_getenv("MISER_GC_YOUNG");
 
 #ifdef MISER_PROFILE_DISPATCH
     if (!profiling) {
@@ -166,6 +167,7 @@ void vm_init(void)
     heap_init();
     vm.heap.stress = stress != 0;
     vm.heap.verify = verify != 0;
+    vm.heap.young_divisor = young ? (unsigned)strtoul(young, 0, 10) : 4;
     vm.heap.verbose = verbose != 0;
     if (threshold && strtoul(threshold, 0, 10) > 0) {
         vm.heap.threshold = vm.heap.fixed_threshold = (size_t)strtoul(threshold, 0, 10);

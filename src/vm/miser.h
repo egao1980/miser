@@ -293,7 +293,22 @@ struct heap {
      * 0, and check the write barrier at each collection. */
     size_t fixed_threshold;
     int verify;
+    size_t old_live;              /* bytes marked by the last collection of all objects */
+    size_t budget;                /* the heap's bytes at which all objects are due */
+    unsigned young_divisor;       /* young collections per threshold; 0 for none */
+    int young;                    /* whether the next collection is a young one */
+    unsigned long young_collections;
 };
+
+/* One byte for each card of memory, by address: a store marks it, whatever
+ * it stores into. Cards 512 MB apart share a byte. */
+#define CARD_TABLE_BITS 20
+extern atomic_uchar card_table[1 << CARD_TABLE_BITS];
+
+static inline size_t card_index(const void *p)
+{
+    return (uintptr_t)p >> CARD_SHIFT & ((1 << CARD_TABLE_BITS) - 1);
+}
 
 /* The loaded image. */
 struct image {
@@ -375,19 +390,16 @@ static inline size_t image_offset(const void *p)
     return (uintptr_t)p - (uintptr_t)vm.image.base;
 }
 
-/* The write barrier marks stores into the image so that the collector
- * can find pointers into the heap without reading clean image pages. */
+/* The write barrier: note each store of a word, so that a collection can
+ * find the pointers from the image, and from old objects to young ones. */
 static inline void mark_card(const value *slot)
 {
-    size_t offset = image_offset(slot);
-
-    if (offset < vm.image.span) {
 #ifdef MISER_PROFILE_IMAGE
+    if (image_offset(slot) < vm.image.span) {
         image_profile_write(slot);
-#endif
-        atomic_store_explicit(&vm.image.cards[offset >> CARD_SHIFT], 1,
-                              memory_order_relaxed);
     }
+#endif
+    atomic_store_explicit(&card_table[card_index(slot)], 1, memory_order_relaxed);
 }
 
 static inline void store(value *slot, value v)
