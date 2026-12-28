@@ -255,7 +255,10 @@ includes, and itself.")
     (wrapper-successor-slot 3
      "The slot of a CLOS wrapper that holds its replacement wrapper, or NIL.")
     (wrapper-hash-slot 4
-     "The slot of a CLOS wrapper that holds its dispatch hash fixnum."))
+     "The slot of a CLOS wrapper that holds its dispatch hash fixnum.")
+    (package-use-list-slot 2 "The slot of a package that holds the list of the packages it uses.")
+    (package-internal-slot 6 "The slot of a package that holds the table of its internal symbols.")
+    (package-external-slot 7 "The slot of a package that holds the table of its external symbols."))
   "Named integer constants, in order, as (name value docstring).")
 
 ;;;; Widetags and object layouts
@@ -1184,8 +1187,9 @@ NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS erro
 string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B
 at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. Here and in the other
 primitives that read bytes, NIL as the end stands for all bytes.")
-    (fnv1a-bytes (object start end)
-     "Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT.")
+    (name-hash (object start end)
+               "Return the 32-bit hash of bytes START to END of the string or u8-vector OBJECT, as the header of
+a symbol with that name holds it.")
     (clos-lookup-1 (cell builtins arg)
      "Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL.")
     (clos-lookup-2 (cell builtins arg1 arg2)
@@ -1257,9 +1261,9 @@ u8-vector, whose bytes stand for characters.")
     (find-in-table (table name hash)
                    "Return the symbol named by the simple string NAME, whose hash is HASH, in the symbol table
 TABLE of a package, or 0.")
-    (find-in-packages (packages word name hash)
-                      "Return the symbol that FIND-IN-TABLE finds first in the tables that word WORD of the
-structures PACKAGES, a list, holds, or 0.")
+    (find-symbol (package name start end)
+                 "Return the symbol accessible in PACKAGE whose name is bytes START to END of the string or
+u8-vector NAME, or 0. SYMBOL-STATUS returns where it was.")
     (probe-string (vector index mask slot key)
                   "Return the word of VECTOR, the pairs of an EQUAL hash table with the index INDEX, that holds
 the simple string KEY, searching from SLOT; or -1 minus the empty slot that ends the search; or
@@ -1277,6 +1281,13 @@ punctuation that the standard syntax reads as part of a symbol.")
     (divide-rationals (a b)
                       "Return the rational A / B if A, B and it are rationals with fixnum parts, or else NIL. B can be
 zero, and A and B any objects.")
+    (symbol-status ()
+                   "Return where the last FIND-SYMBOL of this thread found its symbol: 0 nowhere, 1 among the
+external symbols, 2 among the internal ones, or 3 in a package that the package uses.")
+    (find-named (table name start end)
+                "Return what the simple vector TABLE, pairs of a simple string and a value, holds for bytes START
+to END of the string or u8-vector NAME, or NIL. The search starts at the hash of the name, modulo
+the number of pairs, a power of two, and ends at NIL.")
     (string-from-elements (vector count)
                           "Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is
 not a character.")

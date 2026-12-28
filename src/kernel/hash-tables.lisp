@@ -831,7 +831,7 @@ the empty slot for it."
                    (t (values default nil)))))
           ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
            (let ((word (%string-probe vector (%slot table index) (- (%slot table size) 1) key
-                                      (logand (%primitive 'fnv1a-bytes key 0 nil)
+                                      (logand (%primitive 'name-hash key 0 nil)
                                               #xFFFFFFF))))
              (cond (word (values (%object-ref-x vector (+ word 1)) t))
                    (t (values default nil)))))
@@ -853,7 +853,7 @@ the empty slot for it."
                            value)
                      (t (%insert table key value hash address slot))))))
           ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
-           (let ((hash (logand (%primitive 'fnv1a-bytes key 0 nil) #xFFFFFFF)))
+           (let ((hash (logand (%primitive 'name-hash key 0 nil) #xFFFFFFF)))
              (multiple-value-bind (word slot)
                  (and vector (%string-probe vector (%slot table index) (- (%slot table size) 1) key hash))
                (cond (word (%object-set-x vector (+ word 1) value)

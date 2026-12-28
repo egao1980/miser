@@ -164,8 +164,18 @@ give back. Compiling the VM with `MISER_JIT_UNDO` makes a chosen way out
 the only one, and [generated calls](../tests/shapes/shapes.lisp) compare
 each with the interpreter.
 
-Calls with `eql` specializers, or with more than two arguments to
-dispatch on, go through the discriminating function, and so does `apply`.
+Native code cannot collect, so it has to make sure of room before it
+allocates, in the part of the heap where the object will go: objects of up
+to a line, longer ones and conses each have their own. What there is no
+room for is left to the interpreter. `make test-room` runs the Lisp tests
+with a VM that ends when native code takes room that it has not asked for,
+even if there happens to be enough.
+
+With `eql` specializers, step 3 is a call of C, which compares the argument
+with each of their objects and then looks in the cache. More than 32 of
+them at one argument, numbers that `eq` can't compare, more than two
+arguments to dispatch on, and `apply` go through the discriminating
+function.
 
 On an Apple M-series processor, in nanoseconds with the loop around the
 call, before and after: one method 13.8 and 5.8, where a call of an

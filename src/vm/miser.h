@@ -138,6 +138,8 @@ struct method_site {
     const value *cell;          /* whose first word is the cache */
     value unbound;              /* the marker of an unbound slot */
     const value *builtins;      /* the wrappers of built-in classes, by type code */
+    int by_eql;                 /* whether EQL specializers are among the keys */
+    value eqls[2];              /* (object specializer hash)*, for each argument, or NIL */
     uint32_t argument[2];       /* those to dispatch on, in bytes from FP */
     uint32_t added;             /* where to add arguments, in bytes from FP */
     uint32_t keys;              /* whether entries have a list of keywords */
@@ -158,7 +160,9 @@ struct method_site {
 #define JIT_MIN_BYTES ((size_t)768 * 1024)
 #define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
 #define JIT_MAX_BLOCKS 1024
+#ifndef JIT_THRESHOLD
 #define JIT_THRESHOLD 256
+#endif
 #define JIT_REUSE_BYTES 128
 #define JIT_DEPTH 64
 
@@ -199,6 +203,7 @@ struct thread {
     atomic_int pending;
     unsigned nread_deadlines;
     value *mv_buf;      /* values after the first */
+    uint64_t symbol_status; /* where the last FIND-SYMBOL found its symbol */
     value *bsp;         /* top of the binding stack */
     value *csp;         /* top of the control stack */
     /* The control stack entries that no exit can reach, which belong to
@@ -252,6 +257,10 @@ struct thread {
     struct jit_return jit_returns[JIT_DEPTH];
     unsigned jit_head;
     uint64_t jit_entries;
+#ifdef MISER_JIT_ROOM
+    int native;                 /* native code runs, so nothing may collect */
+    size_t room[3];             /* see use_room */
+#endif
 #endif
     /* The thread's values of special variables, by thread-local index,
      * with tls_words of them committed. */
@@ -646,6 +655,26 @@ void heap_init(void);
 void heap_free(void);
 value *alloc_slow(struct thread *th, size_t bytes);
 value *alloc_cons_slow(struct thread *th);
+#ifdef MISER_JIT_ROOM
+/* For tests: native code can't collect, so whatever it calls has to make sure
+ * of room before it allocates. With this defined, a call from native code
+ * starts with no room, and may take no more than alloc_room or object_room
+ * has said there is, for short objects, longer ones and conses, even if the
+ * region happens to have more. MISER_JIT_ROOM=N in the environment also makes
+ * every Nth answer be that there is none. */
+enum { ROOM_SHORT, ROOM_LONG, ROOM_CONS };
+void use_room(struct thread *th, int kind, size_t bytes);
+int find_room(struct thread *th, int kind, size_t bytes, int found);
+_Noreturn void no_room(struct thread *th, const char *what, size_t bytes);
+#define USE_ROOM(th, kind, bytes) use_room(th, kind, bytes)
+#define FOUND_ROOM(th, kind, bytes, found) find_room(th, kind, bytes, found)
+#define NOT_NATIVE(th, what) ((th)->native ? no_room(th, what, 0) : (void)0)
+#else
+#define USE_ROOM(th, kind, bytes) ((void)0)
+#define FOUND_ROOM(th, kind, bytes, found) (found)
+#define NOT_NATIVE(th, what) ((void)0)
+#endif
+
 /* Allocate words for an object with the header, which this marks as
  * large if it is; the other words are uninitialized. Return 0 if the
  * system has no memory. */
@@ -659,6 +688,7 @@ static inline value *alloc_raw(struct thread *th, size_t words, value header)
         return 0;
     }
     bytes = words * WORD_BYTES;
+    USE_ROOM(th, bytes > LINE_BYTES ? ROOM_LONG : ROOM_SHORT, bytes);
     if (bytes >= MISER_LARGE_OBJECT_BYTES) {
         object = alloc_slow(th, bytes);
         header |= HEADER_FLAG(MISER_FLAG_LARGE);
@@ -678,6 +708,7 @@ static inline value *try_alloc_cons(struct thread *th)
 {
     uintptr_t p = th->conses.ptr;
 
+    USE_ROOM(th, ROOM_CONS, 2 * WORD_BYTES);
     if (th->conses.limit - p < 2 * WORD_BYTES) {
         return NULL;
     }
@@ -702,6 +733,8 @@ value make_double(struct thread *th, double d);
 /* Make room for bytes in the region r of th, if that takes no collection.
  * Return whether there is room now. */
 int alloc_room(struct thread *th, struct region *r, size_t bytes);
+/* The same for an object of exactly that size that alloc_raw is to make. */
+int object_room(struct thread *th, size_t bytes);
 /* What a thread can still allocate from r before it takes another block. */
 size_t region_unused(const struct region *r);
 static inline int room_to_box(struct thread *th)
@@ -778,6 +811,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc);
 int jit_vector_ref(value v, value index, struct thread *th);
 int jit_vector_set(value v, value index, value x, struct thread *th);
 int jit_replace_vector(struct thread *th, const value *args);
+value find_by_eql(const struct method_site *m, const value *fp);
 
 /* Include the low bits: an entry and its loop can be two bytes apart. */
 static inline size_t jit_set_index(const unsigned char *pc)
@@ -869,6 +903,7 @@ unsigned class_widetag(unsigned class);
 int fixnum_arithmetic(unsigned op, value a, value b, value *result);
 /* Slots of an instance of NAME (including inherited layouts) with at
  * least NEED accessible slots, or NULL. Pass zero for a type test. */
+int structure_place(value name);
 value *structure_slots(value v, value name, size_t need);
 /* Collect an even COUNT of keyword arguments, returning the index of
  * the first unrecognized key, or COUNT if the arguments are valid. */
@@ -1036,6 +1071,9 @@ int prim_index_error(struct thread *th, value object, value index, uint64_t limi
 int prim_check_range(struct thread *th, value object, value start, value end, size_t n);
 int prim_numeric_error(struct thread *th, int trap, unsigned prim, value a, value b);
 /* Numeric dispatchers are called through prim_call, which roots their arguments. */
+int integer_length(struct thread *th, value *args, value *result);
+int integer_logcount(struct thread *th, value *args, value *result);
+int digits_end(struct thread *th, value *args, value *result);
 int number_room(struct thread *th, unsigned prim, const value *args);
 int digit_prim(struct thread *th, unsigned prim, value *args, value *result);
 int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
@@ -1112,11 +1150,13 @@ int replace_bytes(struct thread *th, value *args, value *result);
 int compare_bytes(struct thread *th, value *args, value *result);
 int add_characters(struct thread *th, value *args, value *result);
 int compare_strings(struct thread *th, value *args, value *result);
-int fnv1a_bytes(struct thread *th, value *args, value *result);
+uint32_t name_hash(const unsigned char *bytes, size_t length);
+int hash_name(struct thread *th, value *args, value *result);
 int count_characters(struct thread *th, value *args, value *result);
 int search_string(struct thread *th, value *args, value *result);
 int find_in_table(struct thread *th, value *args, value *result);
-int find_in_packages(struct thread *th, value *args, value *result);
+int find_symbol(struct thread *th, value *args, value *result);
+int find_named(struct thread *th, value *args, value *result);
 int probe_string(struct thread *th, value *args, value *result);
 /* The length of the UTF-8 sequence that starts with byte, and the code of
  * the character it encodes. */

@@ -530,7 +530,7 @@ standard): Backspace, Tab, Newline, Linefeed, Page, Return, Space, or Rubout."
           ((< code 128) char)
           (t (char-upcase char)))))
 
-(defun %collect-token (stream char escape-first-p)
+(defun %collect-token (stream char escape-first-p &optional symbol-p)
   "Collect a token that starts with CHAR, which is escaped if ESCAPE-FIRST-P.
 Return the token, with the readtable case applied to its unescaped
 characters, a bit vector of its escaped characters or NIL if none is, and
@@ -550,7 +550,10 @@ the token is left unread, and so is a whitespace character if
          (escaped nil)
          (any-escape-p escape-first-p)
          (multiple-p nil)
-         (first-escaped-p escape-first-p))
+         (first-escaped-p escape-first-p)
+         (colon 0)
+         (colons 0))
+    (declare (ignorable colon colons))
     ;; The buffer is not to be used again until this token is collected.
     (setq *token-buffer* nil)
     (loop
@@ -599,6 +602,11 @@ the token is left unread, and so is a whitespace character if
                                               (t char))))
           #-miser-xc-host
           (let ((code (char-code char)))
+            (when (= code 58)
+              ;; COLONS is 3 if the markers of a token are not one or two in a row.
+              (setq colons (cond ((= colons 0) (setq colon fill) 1)
+                                 ((and (= colons 1) (= fill (+ colon 1))) 2)
+                                 (t 3))))
             (cond ((and (< code #x80) (< fill size))
                    (miser-internal/kernel/primitives:%byte-set
                     buffer fill
@@ -621,20 +629,41 @@ the token is left unread, and so is a whitespace character if
             (setq escaped (%note-escape escaped length escape)))
           (setq length (+ length 1))))
       (setq char (read-char stream nil nil t)))
-    (let ((token (unless *read-suppress*
-                   (let ((raw #+miser-xc-host (subseq buffer 0 length)
-                              #-miser-xc-host
-                              (miser-internal/kernel/primitives:%primitive
-                               'string-from-bytes buffer 0 fill)))
-                     (cond ((eq mode ':invert) (%invert-case raw escaped))
-                           (t raw))))))
-      (when reused
-        (setq *token-buffer* #+miser-xc-host buffer #-miser-xc-host builder))
-      (values token escaped any-escape-p))))
+    (multiple-value-bind (symbol found)
+        #+miser-xc-host (values symbol-p nil)
+      #-miser-xc-host
+      (cond ((and symbol-p
+                  (<= colons 2)
+                  (not any-escape-p)
+                  (not *read-suppress*)
+                  (not (eq mode ':invert)))
+             (miser-internal/kernel/packages:find-token-symbol buffer fill colon colons))
+            (t (values nil nil)))
+      (let ((token (cond (found symbol)
+                         (*read-suppress* nil)
+                         (t (let ((raw #+miser-xc-host (subseq buffer 0 length)
+                                       #-miser-xc-host
+                                       (miser-internal/kernel/primitives:%primitive
+                                        'string-from-bytes buffer 0 fill)))
+                              (cond ((eq mode ':invert) (%invert-case raw escaped))
+                                    (t raw)))))))
+        (when reused
+          (setq *token-buffer* #+miser-xc-host buffer #-miser-xc-host builder))
+        (values token escaped any-escape-p)))))
+
+(defun %symbol-start-p (char)
+  "True if a token that starts with CHAR, unless it is escaped, can be neither a
+number nor a token of dots."
+  (let ((code (char-code char)))
+    (and (<= *read-base* 10)
+         (not (<= 48 code 57))
+         (not (member code '(43 45 46)))
+         (< code 128))))
 
 (defun %read-token (stream char)
-  (multiple-value-bind (token escaped any-escape-p) (%collect-token stream char nil)
-    (cond (*read-suppress* nil)
+  (multiple-value-bind (token escaped any-escape-p)
+      (%collect-token stream char nil (%symbol-start-p char))
+    (cond ((symbolp token) token)       ; as it is, or NIL for *READ-SUPPRESS*
           ((and (not any-escape-p) (%parse-number stream token *read-base*)))
           ((and (not any-escape-p)
                 (char= (char token 0) #\.)

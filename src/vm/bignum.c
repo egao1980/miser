@@ -167,15 +167,18 @@ static inline uint64_t subtract_words(uint64_t x, uint64_t y, uint64_t *borrow)
 #endif
 }
 
-/* Whether an integer of n digits or fewer can be made without a collection.
- * One that fits a line comes from the small region, whatever n is. */
+/* Whether one object of at most so many bytes can be made without a
+ * collection. A short one comes from another region than a long one. */
+static int room_up_to(struct thread *th, size_t bytes)
+{
+    return bytes <= LINE_BYTES ? alloc_room(th, &th->small, bytes)
+                               : alloc_room(th, &th->small, LINE_BYTES) && object_room(th, bytes);
+}
+
+/* The same for an integer of n digits or fewer. */
 static int room_for_digits(struct thread *th, size_t n)
 {
-    size_t bytes = (n + 1) * WORD_BYTES;
-
-    return alloc_room(th, &th->small, bytes < LINE_BYTES ? bytes : LINE_BYTES) &&
-           (bytes <= LINE_BYTES || alloc_room(th, &th->small, bytes) ||
-            alloc_room(th, &th->medium, bytes));
+    return room_up_to(th, (n + 1) * WORD_BYTES);
 }
 
 /* The digits that the signed integer of n digits needs. */
@@ -1997,15 +2000,10 @@ static inline unsigned digit_weight(unsigned c)
     return c - '0' < 10 ? c - '0' : (c | 32) - 'a' < 26 ? (c | 32) - 'a' + 10 : 255;
 }
 
-/* DIGITS-END and DIGITS-INTEGER: (string start end base). */
-static int read_digits(struct thread *th, unsigned prim, value *args, value *result)
+static int check_digits(struct thread *th, const value *args)
 {
-    struct string_view view;
-    struct draft r;
-    size_t i, from, to, n, len = 0;
-    unsigned base, width, shift;
-    int status;
     value string = args[0];
+    int status;
 
     if (!is_type(string, MISER_WIDETAG_STRING)) {
         return prim_type_error(th, string, MISER_CLASS_SIMPLE_STRING);
@@ -2018,21 +2016,53 @@ static int read_digits(struct thread *th, unsigned prim, value *args, value *res
     if (!is_fixnum(args[3]) || args[3] < make_fixnum(2) || args[3] > make_fixnum(36)) {
         return prim_index_error(th, vm.nil, args[3], 37);
     }
+    return PRIM_OK;
+}
+
+/* DIGITS-END: (string start end base). */
+int digits_end(struct thread *th, value *args, value *result)
+{
+    struct string_view view;
+    size_t i, to;
+    unsigned base;
+    int status = check_digits(th, args);
+
+    if (status != PRIM_OK) {
+        return status;
+    }
+    base = (unsigned)fixnum_value(args[3]);
+    to = (size_t)fixnum_value(args[2]);
+    string_snapshot(args[0], &view);
+    i = (size_t)fixnum_value(args[1]);
+    *result = vm.nil;
+    if (view.ascii) {
+        while (i < to && digit_weight(view.bytes[i]) < base) {
+            i++;
+        }
+        if (!inline_string_moved(args[0], args[0])) {
+            *result = make_fixnum((int64_t)i);
+        }
+    }
+    return PRIM_OK;
+}
+
+/* DIGITS-INTEGER: (string start end base). */
+static int digits_integer(struct thread *th, value *args, value *result)
+{
+    struct string_view view;
+    struct draft r;
+    size_t i, from, to, n, len = 0;
+    unsigned base, width, shift;
+    int status = check_digits(th, args);
+    value string = args[0];
+
+    if (status != PRIM_OK) {
+        return status;
+    }
     base = (unsigned)fixnum_value(args[3]);
     from = (size_t)fixnum_value(args[1]);
     to = (size_t)fixnum_value(args[2]);
     *result = vm.nil;
-    if (prim == MISER_PRIM_DIGITS_END) {
-        string_snapshot(string, &view);
-        if (view.ascii) {
-            for (i = from; i < to && digit_weight(view.bytes[i]) < base; i++) {
-            }
-            if (!inline_string_moved(string, string)) {
-                *result = make_fixnum((int64_t)i);
-            }
-        }
-        return PRIM_OK;
-    }
     shift = base & (base - 1) ? 0 : trailing_zeros(base);
     n = (to - from) / 64 * word_length(base - 1) + (to - from) % 64 * word_length(base - 1) / 64 + 2;
     status = begin_result(th, &r, n);
@@ -2595,29 +2625,19 @@ static int float_fixed(struct thread *th, value v, value places, value *result)
     return integer_digits(th, &a, 10, result);
 }
 
-/* Whether v is a float below 2^64. */
-static int fixed_is_short(value v)
-{
-    uint64_t sig;
-    int exponent, negative;
-
-    return unpack_float(v, &sig, &exponent, &negative) == 1 && exponent < 11;
-}
-
 /* Whether the primitive on numbers can run in native code, which allows no
  * collection: it allocates nothing, or there is room for the most that it can
  * allocate for these arguments. Wrong arguments are for the primitive. */
 int number_room(struct thread *th, unsigned prim, const value *args)
 {
     struct integer a, b;
+    uint64_t sig;
     size_t n;
+    int exponent, negative;
 
     switch (prim) {
     case MISER_PRIM_INTEGER_COMPARE:
-    case MISER_PRIM_INTEGER_LENGTH:
-    case MISER_PRIM_INTEGER_LOGCOUNT:
     case MISER_PRIM_INTEGER_HASH:
-    case MISER_PRIM_DIGITS_END:
         return 1;
     case MISER_PRIM_RATIO_FLOAT:
     case MISER_PRIM_DECIMAL_FLOAT:
@@ -2627,12 +2647,18 @@ int number_room(struct thread *th, unsigned prim, const value *args)
         return alloc_room(th, &th->small, 8 * WORD_BYTES) &&
                alloc_room(th, &th->conses, 2 * WORD_BYTES);
     case MISER_PRIM_FLOAT_RATIONAL:
-        /* A power of two up to 2^1074 and a ratio, or an integer. */
-        return alloc_room(th, &th->small, (19 + MISER_RATIO_FIXED_WORDS) * WORD_BYTES);
+        /* A power of two and a ratio, or an integer; each of them short. */
+        if (unpack_float(args[0], &sig, &exponent, &negative) != 1 || exponent > 700 ||
+            exponent < -800) {
+            return 0;
+        }
+        n = (size_t)(exponent < 0 ? -exponent : exponent) / 64 + 4;
+        return alloc_room(th, &th->small, (n + MISER_RATIO_FIXED_WORDS) * WORD_BYTES);
     case MISER_PRIM_FLOAT_FIXED:
-        /* Below 2^64 times 10^20. */
-        return is_fixnum(args[1]) && args[1] >= 0 && args[1] <= make_fixnum(20) &&
-               fixed_is_short(args[0]) && alloc_room(th, &th->small, 9 * WORD_BYTES);
+        /* Below 2^64 times 10^20, which has 40 digits. */
+        return is_fixnum(args[1]) && !word_less(args[1], 0) && args[1] <= make_fixnum(20) &&
+               unpack_float(args[0], &sig, &exponent, &negative) == 1 && exponent < 11 &&
+               alloc_room(th, &th->small, 9 * WORD_BYTES);
     case MISER_PRIM_DIGITS_INTEGER:
         /* No digit has more than six bits. */
         if (!is_fixnum(args[1] | args[2]) || word_less(args[2], args[1]) ||
@@ -2655,7 +2681,7 @@ int number_room(struct thread *th, unsigned prim, const value *args)
             return 0;
         }
         n = a.n * 64 / (word_length((uint64_t)fixnum_value(args[1])) - 1) + 2;
-        return alloc_room(th, &th->small, (3 + (n + 8) / 8) * WORD_BYTES);
+        return room_up_to(th, (3 + (n + 8) / 8) * WORD_BYTES);
     case MISER_PRIM_INTEGER_FIELD:
         if (!is_fixnum(args[1])) {
             return 0;
@@ -2678,8 +2704,9 @@ int number_room(struct thread *th, unsigned prim, const value *args)
         n = a.n + b.n + 1;
         break;
     case MISER_PRIM_INTEGER_TRUNCATE:
-        /* Two integers side by side, and a cons. */
-        return alloc_room(th, &th->small, (a.n + b.n + 4) * WORD_BYTES) &&
+        /* Two short integers side by side, and a cons. */
+        return a.n <= 14 && b.n <= 14 &&
+               alloc_room(th, &th->small, (a.n + b.n + 4) * WORD_BYTES) &&
                alloc_room(th, &th->conses, 2 * WORD_BYTES);
     case MISER_PRIM_INTEGER_ASH:
         if (!is_fixnum(args[1]) || fixnum_value(args[1]) > 64 * SMALL_DIGITS) {
@@ -2698,8 +2725,11 @@ int digit_prim(struct thread *th, unsigned prim, value *args, value *result)
 {
     struct integer a, b;
 
-    if (prim == MISER_PRIM_DIGITS_END || prim == MISER_PRIM_DIGITS_INTEGER) {
-        return read_digits(th, prim, args, result);
+    if (prim == MISER_PRIM_DIGITS_END) {
+        return digits_end(th, args, result);
+    }
+    if (prim == MISER_PRIM_DIGITS_INTEGER) {
+        return digits_integer(th, args, result);
     }
     if (prim == MISER_PRIM_FLOAT_DECIMAL) {
         return float_decimal(th, args[0], result);
@@ -2734,6 +2764,45 @@ int digit_prim(struct thread *th, unsigned prim, value *args, value *result)
     }
 }
 
+/* INTEGER-LENGTH: (integer). Native code calls this and the next directly. */
+int integer_length(struct thread *th, value *args, value *result)
+{
+    struct integer a;
+    size_t n;
+
+    if (!integer_view(args[0], &a)) {
+        return prim_type_error(th, args[0], MISER_CLASS_INTEGER);
+    }
+    n = a.n;
+    while (n && !(a.d[n - 1] ^ a.sign)) {
+        n--;
+    }
+    *result = make_fixnum(n ? (int64_t)(n - 1) * 64 + word_length(a.d[n - 1] ^ a.sign) : 0);
+    return PRIM_OK;
+}
+
+/* INTEGER-LOGCOUNT: (integer). */
+int integer_logcount(struct thread *th, value *args, value *result)
+{
+    struct integer a;
+    uint64_t count = 0;
+    size_t i;
+
+    if (!integer_view(args[0], &a)) {
+        return prim_type_error(th, args[0], MISER_CLASS_INTEGER);
+    }
+    for (i = 0; i < a.n; i++) {
+        uint64_t x = a.d[i] ^ a.sign;
+
+        x -= x >> 1 & UINT64_C(0x5555555555555555);
+        x = (x & UINT64_C(0x3333333333333333)) + (x >> 2 & UINT64_C(0x3333333333333333));
+        x = (x + (x >> 4)) & UINT64_C(0x0F0F0F0F0F0F0F0F);
+        count += x * UINT64_C(0x0101010101010101) >> 56;
+    }
+    *result = make_fixnum((int64_t)count);
+    return PRIM_OK;
+}
+
 int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
 {
     struct integer a, b;
@@ -2742,7 +2811,6 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
                  prim == MISER_PRIM_INTEGER_MULTIPLY || prim == MISER_PRIM_INTEGER_TRUNCATE ||
                  prim == MISER_PRIM_INTEGER_COMPARE || prim == MISER_PRIM_INTEGER_GCD ||
                  (prim >= MISER_PRIM_INTEGER_LOGAND && prim <= MISER_PRIM_INTEGER_LOGXOR);
-    size_t i;
 
     if (prim == MISER_PRIM_FLOAT_TO_INTEGER || prim == MISER_PRIM_FLOAT_DECODE) {
         return from_float(th, prim, av, result);
@@ -2815,29 +2883,10 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
             return PRIM_OK;
         }
         return shift_by(th, &a, args[1], result);
-    case MISER_PRIM_INTEGER_LENGTH: {
-        size_t n = a.n;
-
-        while (n && !(a.d[n - 1] ^ a.sign)) {
-            n--;
-        }
-        *result = make_fixnum(n ? (int64_t)(n - 1) * 64 + word_length(a.d[n - 1] ^ a.sign) : 0);
-        return PRIM_OK;
-    }
-    case MISER_PRIM_INTEGER_LOGCOUNT: {
-        uint64_t count = 0;
-
-        for (i = 0; i < a.n; i++) {
-            uint64_t x = a.d[i] ^ a.sign;
-
-            x -= x >> 1 & UINT64_C(0x5555555555555555);
-            x = (x & UINT64_C(0x3333333333333333)) + (x >> 2 & UINT64_C(0x3333333333333333));
-            x = (x + (x >> 4)) & UINT64_C(0x0F0F0F0F0F0F0F0F);
-            count += x * UINT64_C(0x0101010101010101) >> 56;
-        }
-        *result = make_fixnum((int64_t)count);
-        return PRIM_OK;
-    }
+    case MISER_PRIM_INTEGER_LENGTH:
+        return integer_length(th, args, result);
+    case MISER_PRIM_INTEGER_LOGCOUNT:
+        return integer_logcount(th, args, result);
     case MISER_PRIM_INTEGER_TO_DOUBLE:
     case MISER_PRIM_INTEGER_TO_SINGLE: {
         int single = prim == MISER_PRIM_INTEGER_TO_SINGLE, overflow;

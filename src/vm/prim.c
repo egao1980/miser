@@ -1246,15 +1246,46 @@ int search_string(struct thread *th, value *args, value *result)
     return PRIM_OK;
 }
 
-/* The symbol named by the simple string name, whose hash is hash, in a symbol
- * table, or the fixnum 0. src/kernel/packages.lisp describes both kinds of
- * tables; other threads can add symbols to one that is read. */
-static value table_symbol(value table, value name, uint32_t hash)
+/* The 32-bit FNV-1a hash. tape.lisp has the same for the build host. */
+uint32_t name_hash(const unsigned char *bytes, size_t length)
 {
-    size_t length = header_length(obj(table)[0]);
-    int packed = !(length & 1);
-    uint32_t size = (uint32_t)(packed ? length : length - 1), i, probes;
+    uint32_t hash = 2166136261u;
+    size_t i;
 
+    for (i = 0; i < length; i++) {
+        hash = (hash ^ bytes[i]) * 16777619u;
+    }
+    return hash;
+}
+
+/* Whether length bytes are the encoding of the simple string s. */
+static int has_bytes(value s, const unsigned char *bytes, size_t length)
+{
+    struct string_view view;
+    int same;
+
+    do {
+        string_snapshot(s, &view);
+        same = view.length == length && !memcmp(view.bytes, bytes, length);
+    } while (!string_unchanged(s, &view));
+    return same;
+}
+
+/* The symbol whose name has these bytes, with that hash, in a symbol table, or
+ * the fixnum 0. src/kernel/packages.lisp describes both kinds of tables; other
+ * threads can add symbols to one that is read. */
+static value table_symbol(value table, const unsigned char *bytes, size_t n, uint32_t hash)
+{
+    size_t length;
+    int packed;
+    uint32_t size, i, probes;
+
+    if (!is_type(table, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        return make_fixnum(0);
+    }
+    length = header_length(obj(table)[0]);
+    packed = !(length & 1);
+    size = (uint32_t)(packed ? length : length - 1);
     if (!size) {
         return make_fixnum(0);
     }
@@ -1267,9 +1298,9 @@ static value table_symbol(value table, value name, uint32_t hash)
         }
         if (is_type(symbol, MISER_WIDETAG_SYMBOL) &&
             (uint32_t)header_info(word_load(obj(symbol))) == hash) {
-            value other = word_load(&obj(symbol)[MISER_SYMBOL_NAME]);
+            value name = word_load(&obj(symbol)[MISER_SYMBOL_NAME]);
 
-            if (is_type(other, MISER_WIDETAG_STRING) && same_string(name, other)) {
+            if (is_type(name, MISER_WIDETAG_STRING) && has_bytes(name, bytes, n)) {
                 return symbol;
             }
         }
@@ -1278,9 +1309,31 @@ static value table_symbol(value table, value name, uint32_t hash)
     return make_fixnum(0);
 }
 
+/* The bytes of a name, all of the simple string object if start is 0 and end
+ * NIL. The caller tests unchanged(object, view) when it is done with them. */
+static int name_range(struct thread *th, value object, value start, value end,
+                      const unsigned char **bytes, size_t *length, struct string_view *view)
+{
+    unsigned char *from;
+    int status;
+
+    if (start == make_fixnum(0) && end == vm.nil && is_type(object, MISER_WIDETAG_STRING)) {
+        string_snapshot(object, view);
+        *bytes = view->bytes;
+        *length = view->length;
+        return PRIM_OK;
+    }
+    view->index_slot = 0;
+    status = byte_range(th, object, start, end, 0, &from, length, &view->holder);
+    *bytes = from;
+    return status;
+}
+
 /* FIND-IN-TABLE: (table name hash). */
 int find_in_table(struct thread *th, value *args, value *result)
 {
+    struct string_view view;
+
     if (!is_type(args[0], MISER_WIDETAG_SIMPLE_VECTOR)) {
         return prim_type_error(th, args[0], MISER_CLASS_SIMPLE_VECTOR);
     }
@@ -1290,35 +1343,103 @@ int find_in_table(struct thread *th, value *args, value *result)
     if (!is_fixnum(args[2])) {
         return prim_type_error(th, args[2], MISER_CLASS_FIXNUM);
     }
-    *result = table_symbol(args[0], args[1], (uint32_t)fixnum_value(args[2]));
+    do {
+        string_snapshot(args[1], &view);
+        *result = table_symbol(args[0], view.bytes, view.length, (uint32_t)fixnum_value(args[2]));
+    } while (!string_unchanged(args[1], &view));
     return PRIM_OK;
 }
 
-/* FIND-IN-PACKAGES: (packages word name hash). */
-int find_in_packages(struct thread *th, value *args, value *result)
+/* The words of a package that hold these slots. */
+enum {
+    PACKAGE_USE_LIST = MISER_PACKAGE_USE_LIST_SLOT + 2,
+    PACKAGE_INTERNAL = MISER_PACKAGE_INTERNAL_SLOT + 2,
+    PACKAGE_EXTERNAL = MISER_PACKAGE_EXTERNAL_SLOT + 2
+};
+
+/* FIND-SYMBOL: (package name start end). SYMBOL-STATUS returns where it was:
+ * 0 nowhere, 1 external, 2 internal, 3 inherited. */
+int find_symbol(struct thread *th, value *args, value *result)
 {
-    value tail;
+    value package = args[0], none = make_fixnum(0), symbol, tail;
+    const unsigned char *bytes;
+    struct string_view view;
+    unsigned where;
+    size_t length;
+    uint32_t hash;
+    int status;
 
-    if (!is_type(args[2], MISER_WIDETAG_STRING)) {
-        return prim_type_error(th, args[2], MISER_CLASS_SIMPLE_STRING);
+    if (!is_type(package, MISER_WIDETAG_STRUCTURE_INSTANCE) ||
+        header_info(word_load(obj(package))) + 1 < PACKAGE_EXTERNAL) {
+        return prim_type_error(th, package, MISER_CLASS_FIXNUM);
     }
-    if (!is_fixnum(args[1] | args[3])) {
-        return prim_type_error(th, args[is_fixnum(args[1]) ? 3 : 1], MISER_CLASS_FIXNUM);
-    }
-    *result = make_fixnum(0);
-    for (tail = args[0]; is_cons(tail) && *result == make_fixnum(0);
-         tail = word_load_acquire(&obj(tail)[1])) {
-        value package = word_load_acquire(&obj(tail)[0]), table;
+    /* The caller has read the count of finished updates, and reads that of
+     * started ones next. */
+    atomic_thread_fence(memory_order_acquire);
+    do {
+        status = name_range(th, args[1], args[2], args[3], &bytes, &length, &view);
+        if (status != PRIM_OK) {
+            return status;
+        }
+        hash = name_hash(bytes, length);
+        where = 1;
+        symbol = table_symbol(word_load_acquire(&obj(package)[PACKAGE_EXTERNAL]),
+                              bytes, length, hash);
+        if (symbol == none) {
+            where = 2;
+            symbol = table_symbol(word_load_acquire(&obj(package)[PACKAGE_INTERNAL]),
+                                  bytes, length, hash);
+        }
+        if (symbol == none) {
+            where = 3;
+            tail = word_load_acquire(&obj(package)[PACKAGE_USE_LIST]);
+            for (; symbol == none && is_cons(tail); tail = word_load_acquire(&obj(tail)[1])) {
+                value used = word_load_acquire(&obj(tail)[0]);
 
-        if (!is_type(package, MISER_WIDETAG_STRUCTURE_INSTANCE) ||
-            (uint64_t)fixnum_value(args[1]) > header_info(word_load(obj(package))) + 1) {
-            return prim_type_error(th, package, MISER_CLASS_FIXNUM);
+                symbol = table_symbol(word_load_acquire(&obj(used)[PACKAGE_EXTERNAL]),
+                                      bytes, length, hash);
+            }
         }
-        table = word_load_acquire(&obj(package)[fixnum_value(args[1])]);
-        if (is_type(table, MISER_WIDETAG_SIMPLE_VECTOR)) {
-            *result = table_symbol(table, args[2], (uint32_t)fixnum_value(args[3]));
-        }
+    } while (!unchanged(args[1], &view));
+    atomic_thread_fence(memory_order_acquire);
+    th->symbol_status = symbol == none ? 0 : where;
+    *result = symbol;
+    return PRIM_OK;
+}
+
+/* FIND-NAMED: (table name start end). */
+int find_named(struct thread *th, value *args, value *result)
+{
+    const unsigned char *bytes;
+    struct string_view view;
+    size_t length, mask, i, probes;
+    value table = args[0];
+    int status;
+
+    if (!is_type(table, MISER_WIDETAG_SIMPLE_VECTOR) || header_length(obj(table)[0]) < 2) {
+        return prim_type_error(th, table, MISER_CLASS_SIMPLE_VECTOR);
     }
+    mask = header_length(obj(table)[0]) / 2 - 1;
+    atomic_thread_fence(memory_order_acquire);
+    do {
+        status = name_range(th, args[1], args[2], args[3], &bytes, &length, &view);
+        if (status != PRIM_OK) {
+            return status;
+        }
+        *result = vm.nil;
+        i = name_hash(bytes, length) & mask;
+        for (probes = 0; probes <= mask; probes++, i = (i + 1) & mask) {
+            value name = word_load_acquire(&obj(table)[1 + 2 * i]);
+
+            if (!is_type(name, MISER_WIDETAG_STRING)) {
+                break;
+            }
+            if (has_bytes(name, bytes, length)) {
+                *result = word_load(&obj(table)[2 + 2 * i]);
+                break;
+            }
+        }
+    } while (!unchanged(args[1], &view));
     return PRIM_OK;
 }
 
@@ -1372,34 +1493,21 @@ int probe_string(struct thread *th, value *args, value *result)
     }
 }
 
-/* FNV1A-BYTES: (object start end). */
-int fnv1a_bytes(struct thread *th, value *args, value *result)
+/* NAME-HASH: (object start end). */
+int hash_name(struct thread *th, value *args, value *result)
 {
+    const unsigned char *bytes;
     struct string_view view;
-    unsigned char *bytes;
-    size_t length, i;
-    uint32_t hash;
+    size_t length;
     int status;
 
     do {
-        if (is_type(args[0], MISER_WIDETAG_STRING) && args[1] == make_fixnum(0) &&
-            args[2] == vm.nil) {
-            string_snapshot(args[0], &view);
-            bytes = (unsigned char *)view.bytes;
-            length = view.length;
-        } else {
-            view.index_slot = 0;
-            status = byte_range(th, args[0], args[1], args[2], 0, &bytes, &length, &view.holder);
-            if (status != PRIM_OK) {
-                return status;
-            }
+        status = name_range(th, args[0], args[1], args[2], &bytes, &length, &view);
+        if (status != PRIM_OK) {
+            return status;
         }
-        hash = 2166136261u;
-        for (i = 0; i < length; i++) {
-            hash = (hash ^ bytes[i]) * 16777619u;
-        }
+        *result = make_fixnum((int64_t)name_hash(bytes, length));
     } while (!unchanged(args[0], &view));
-    *result = make_fixnum((int64_t)hash);
     return PRIM_OK;
 }
 
@@ -1468,6 +1576,71 @@ static value clos_current_wrapper(value v, value builtins)
     }
     return w;
 }
+
+#ifdef MISER_JIT
+/* The key of the argument v in a cache, and its hash: the EQL specializer that
+ * it matches, or else its wrapper, or 0 if that is for the discriminating
+ * function. */
+static value native_key(value v, value eqls, value builtins, uint64_t *hash)
+{
+    value key;
+
+    if (eqls != vm.nil) {
+        const value *p = obj(eqls) + 1, *end = p + header_length(p[-1]);
+
+        for (; p < end; p += 3) {
+            if (p[0] == v) {
+                *hash = (uint64_t)fixnum_value(p[2]);
+                return p[1];
+            }
+        }
+    }
+    key = clos_current_wrapper(v, builtins);
+    if (key == vm.nil) {
+        return 0;
+    }
+    v = word_load(&obj(key)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT]);
+    *hash = (uint64_t)fixnum_value(v);
+    return is_fixnum(v) ? key : 0;
+}
+
+/* The entry in the cache for a call from the frame fp, or 0. The keys are as
+ * %CURRENT-KEY finds them, and the place is as for %PROBE. */
+value find_by_eql(const struct method_site *m, const value *fp)
+{
+    value cache = word_load_acquire(m->cell), key[2] = {0, 0}, builtins = tag_pointer((value *)(uintptr_t)(m->builtins - 1), MISER_OBJECT_LOWTAG);
+    uint64_t hash = 0, further = 0;
+    size_t n = m->argument[1] == UINT32_MAX ? 1 : 2, i, start, mask;
+
+    if (!is_cons(cache) && !is_type(cache, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        key[i] = native_key(fp[m->argument[i] / WORD_BYTES], m->eqls[i], builtins, i ? &further : &hash);
+        if (!key[i]) {
+            return 0;
+        }
+    }
+    if (is_cons(cache)) {
+        value keys = car(cache);
+
+        return car(keys) == key[0] && (n < 2 || car(cdr(keys)) == key[1]) ? cache : 0;
+    }
+    mask = header_length(word_load(obj(cache))) - 1;
+    start = (size_t)(hash ^ 7 * further) & mask;
+    for (i = 0; i <= mask; i++) {
+        value entry = word_load(&obj(cache)[1 + ((start + i) & mask)]);
+
+        if (entry == vm.nil) {
+            return 0;
+        }
+        if (car(car(entry)) == key[0] && (n < 2 || car(cdr(car(entry))) == key[1])) {
+            return entry;
+        }
+    }
+    return 0;
+}
+#endif
 
 /* CLOS-LOOKUP-1: (cell builtins arg). Return the cached target on a hit,
  * vm.t when the cache is populated but ARG needs the Lisp wrapper path
@@ -2310,8 +2483,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return replace_bytes(th, args, result);
     case MISER_PRIM_COMPARE_BYTES:
         return compare_bytes(th, args, result);
-    case MISER_PRIM_FNV1A_BYTES:
-        return fnv1a_bytes(th, args, result);
+    case MISER_PRIM_NAME_HASH:
+        return hash_name(th, args, result);
     case MISER_PRIM_CLOS_LOOKUP_1:
         return clos_lookup_1(args, result);
     case MISER_PRIM_CLOS_LOOKUP_2:
@@ -2475,8 +2648,13 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return search_string(th, args, result);
     case MISER_PRIM_FIND_IN_TABLE:
         return find_in_table(th, args, result);
-    case MISER_PRIM_FIND_IN_PACKAGES:
-        return find_in_packages(th, args, result);
+    case MISER_PRIM_FIND_SYMBOL:
+        return find_symbol(th, args, result);
+    case MISER_PRIM_SYMBOL_STATUS:
+        *result = make_fixnum((int64_t)th->symbol_status);
+        return PRIM_OK;
+    case MISER_PRIM_FIND_NAMED:
+        return find_named(th, args, result);
     case MISER_PRIM_PROBE_STRING:
         return probe_string(th, args, result);
     case MISER_PRIM_DIVIDE_RATIONALS:

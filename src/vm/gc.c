@@ -1414,6 +1414,7 @@ static void collect(struct thread *th, int trim)
 
 void gc_collect(struct thread *th)
 {
+    NOT_NATIVE(th, "collection");
     collect(th, 0);
 }
 
@@ -1421,6 +1422,7 @@ void gc_collect_all(struct thread *th, int full)
 {
     size_t words = vm.image.span / WORD_BYTES;
 
+    NOT_NATIVE(th, "collection");
     world_lock();
     stop_world(th);
     /* Without memory for the bitmap, the collection is an ordinary one. */

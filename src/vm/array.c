@@ -681,6 +681,21 @@ int jit_replace_vector(struct thread *th, const value *args)
 {
     size_t to, start, end;
 
+    if (is_type(args[0], MISER_WIDETAG_SIMPLE_VECTOR) &&
+        is_type(args[2], MISER_WIDETAG_SIMPLE_VECTOR) && is_fixnum(args[1] | args[3] | args[4])) {
+        uint64_t count = (uint64_t)fixnum_value(args[4]) - (uint64_t)fixnum_value(args[3]);
+        uint64_t room = header_length(obj(args[0])[0]), length = header_length(obj(args[2])[0]);
+
+        /* Negative numbers are large ones here. What is wrong is left to
+         * the checks below, which know the error. */
+        to = (size_t)fixnum_value(args[1]);
+        start = (size_t)fixnum_value(args[3]);
+        if (start <= length && count <= length - start && to <= room && count <= room - to) {
+            move_values(args[0], to, args[2], start, (size_t)count);
+            th->acc = args[0];
+            return 1;
+        }
+    }
     if (replacement_range(th, args, &to, &start, &end) != PRIM_OK ||
         !move_elements(args[0], to, args[2], start, end - start)) {
         return 0;

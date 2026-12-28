@@ -1416,15 +1416,29 @@ many others, of which there may be LIMIT, directly on a cache hit."
                (lookup-2 (a1 a2)
                  `(let ((h (prim:%primitive 'clos-lookup-2 cell *built-in-wrappers* ,a1 ,a2)))
                     (if (eq h t) (%fixed-lookup-2 gf cell ,a1 ,a2) h))))
-      (ecase min
-        ((1) (if pos1
-                 (tail-body (x) (lookup-1 x))
-                 (tail-body (x) (%lookup-other gf cell nil nil x nil nil))))
-        ((2) (cond (fast2 (tail-body (x y) (lookup-2 x y)))
-                   ((and (eql pos1 0) (null pos2)) (tail-body (x y) (lookup-1 x)))
-                   (t (tail-body (x y) (%lookup-other gf cell pos1 pos2 x y nil)))))
-        ((3) (tail-body (x y z)
-                        (%lookup-other gf cell pos1 pos2 x y z)))))))
+      (if (or (cdar profile) (cdadr profile))
+          (let ((eqls1 (cdar profile)) (desc2 (cadr profile)))
+            (macrolet ((lookup (&rest req)
+                         (flet ((pick (position)
+                                  `(case ,position
+                                     ((0) ,(first req))
+                                     ((1) ,(second req))
+                                     (otherwise ,(third req)))))
+                           `(%eql-lookup gf cell ,(pick 'pos1) eqls1
+                                         (and desc2 ,(pick 'pos2)) desc2))))
+              (ecase min
+                ((1) (tail-body (x) (lookup x)))
+                ((2) (tail-body (x y) (lookup x y)))
+                ((3) (tail-body (x y z) (lookup x y z))))))
+          (ecase min
+            ((1) (if pos1
+                     (tail-body (x) (lookup-1 x))
+                     (tail-body (x) (%lookup-other gf cell nil nil x nil nil))))
+            ((2) (cond (fast2 (tail-body (x y) (lookup-2 x y)))
+                       ((and (eql pos1 0) (null pos2)) (tail-body (x y) (lookup-1 x)))
+                       (t (tail-body (x y) (%lookup-other gf cell pos1 pos2 x y nil)))))
+            ((3) (tail-body (x y z)
+                            (%lookup-other gf cell pos1 pos2 x y z))))))))
 
 (defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
@@ -1448,7 +1462,7 @@ many others, of which there may be LIMIT, directly on a cache hit."
              (cond (1-key-p (%fixed-discriminator gf min profile cell))
                    (2-key-p (%fixed-discriminator-2 gf min profile cell))
                    (t (%eql-discriminator gf min profile cell))))
-            ((and directp (not eqlp) (direct-method-arity-p min t) (not (eql min max)))
+            ((and directp (direct-method-arity-p min t) (not (eql min max)))
              (%tail-discriminator gf min (if restp most-positive-fixnum opt) profile cell))
             ;; With one required argument only the first position can contribute a key.
             ((and (= min 1) (or (null max) (= max 1)))
@@ -1483,31 +1497,56 @@ many others, of which there may be LIMIT, directly on a cache hit."
 (defglobal *native-dispatch* (vector *unbound* *built-in-wrappers*)
   "What native code needs to know to find methods in a cache, the same for all.")
 
+(defun %native-eqls (eqls)
+  "Return what native code needs to find the key of an argument among the specializers
+EQLS, a vector of each one's object, the specializer, and its hash; NIL if there are
+none, or T if comparing them takes more than EQ, or there are too many to try each."
+  (cond ((null eqls) nil)
+        ((or (nthcdr 32 eqls)
+             (some (lambda (s) (and (numberp (e-object s))
+                                    (not (prim:%typep (e-object s) ':fixnum))))
+                   eqls))
+         t)
+        (t (coerce (mapcan (lambda (s) (list (e-object s) s (%key-hash s))) eqls)
+                   'simple-vector))))
+
 (defun %dispatch-code (gf)
   "Return a number that tells native code how calls of GF find a method in its cache,
-or NIL if it can't do that. From the lowest bits: the positions of the two arguments
-whose classes are the keys, 3 bits each, or 7 for none; the number of required arguments,
+or NIL if it can't do that, and the vectors of %NATIVE-EQLS for the two arguments.
+From the lowest bits: the positions of the two arguments whose classes or EQL
+specializers are the keys, 3 bits each, or 7 for none; the number of required arguments,
 3 bits; whether entries hold keywords; whether they can be slot locations of readers, or
 of writers; and how many further arguments there can be."
   (let* ((profile (g-profile gf)) (ll (g-lambda-list gf)) (min (length (g-indices gf)))
-         (tailp (not (= min (length ll)))))
-    (when (and (null (cddr profile)) (null (cdar profile)) (null (cdadr profile))
+         (tailp (not (= min (length ll))))
+         (eqls1 (and (null (cddr profile)) (%native-eqls (cdar profile))))
+         (eqls2 (and (null (cddr profile)) (%native-eqls (cdadr profile))))
+         (eqlp (or eqls1 eqls2)))
+    (when (and (null (cddr profile)) (not (eq eqls1 t)) (not (eq eqls2 t))
                (direct-method-arity-p min tailp)
                (some #'direct-entry (g-methods gf)))
-      (logior (or (caar profile) 7) (ash (or (caadr profile) 7) 3) (ash min 6)
-              (if tailp 512 0)
-              (if (and (= min 1) profile (not tailp)) 1024 0)
-              (if (and (= min 2) (eql (caar profile) 1) (not tailp)) 2048 0)
-              (ash (cond ((%restp ll) 255) (t (length (section-parameters ll '&optional)))) 12)))))
+      (values (logior (or (caar profile) 7) (ash (or (caadr profile) 7) 3) (ash min 6)
+                      (if tailp 512 0)
+                      (if (and (= min 1) profile (not tailp) (not eqlp)) 1024 0)
+                      (if (and (= min 2) (eql (caar profile) 1) (not tailp) (not eqlp)) 2048 0)
+                      (ash (cond ((%restp ll) 255)
+                                 (t (length (section-parameters ll '&optional))))
+                           12))
+              eqls1 eqls2))))
 
 (defun discriminator (gf)
   "Build the standard discriminator and remember it for constructor eligibility."
   (let ((function (%discriminator gf))
-        (code (%dispatch-code gf))
         (entry (assoc gf *constructor-generics*)))
     (when entry (setf (second entry) function))
     ;; Native call sites find this through FUNCTION.
-    (when code (setf (cdr (g-cache gf)) (list* function code *native-dispatch*)))
+    (multiple-value-bind (code eqls1 eqls2) (%dispatch-code gf)
+      (setf (cdr (g-cache gf))
+            (and code
+                 (list* function code
+                        (if (or eqls1 eqls2)
+                            (vector *unbound* *built-in-wrappers* eqls1 eqls2)
+                            *native-dispatch*)))))
     function))
 
 (defun warm-dispatch (gf)

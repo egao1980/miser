@@ -503,19 +503,20 @@ rounded as OPERATION says, and the remainder."
 (defun quotient-remainder (operation number divisor &optional floating)
   "Round NUMBER/DIVISOR exactly, optionally returning a float quotient.
 Convert a float remainder only after computing the exact rational result."
-  (when (and (rationalp number) (rationalp divisor) (not floating))
+  (when (and (integerp number) (integerp divisor) (not floating))
     (when (eql divisor 0)
       (error 'division-by-zero :operation operation :operands (list number divisor)))
     (return-from quotient-remainder
-      (cond ((and (integerp number) (integerp divisor))
-             (%integer-quotient-remainder operation number divisor))
-            (t (%rational-quotient-remainder operation number divisor)))))
+      (%integer-quotient-remainder operation number divisor)))
   (when (and (eql divisor 1) (floatp number) (< (rep:float-category number) 3))
     (return-from quotient-remainder (%float-quotient operation number floating)))
   (rep:check-real number)
   (rep:check-real divisor)
   (when (zerop divisor)
     (error 'division-by-zero :operation operation :operands (list number divisor)))
+  (when (and (rationalp number) (rationalp divisor) (not floating))
+    (return-from quotient-remainder
+      (%rational-quotient-remainder operation number divisor)))
   (let* ((format (rep:float-format (rep:kind number) (rep:kind divisor)))
          (a (rational number))
          (b (rational divisor)))

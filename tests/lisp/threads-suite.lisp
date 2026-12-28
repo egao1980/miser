@@ -692,6 +692,55 @@ one. Each finalizer must run once, and only after its object is dropped."
                (check (find-symbol fname package)))))
       (delete-package package))))
 
+(defun %check-package-changes ()
+  ;; Packages are renamed, made, and deleted, and a symbol exported and
+  ;; unexported, while other threads look them up. One of them sees the old or
+  ;; the new state.
+  (let* ((moved (make-package "MISER-TEST-MOVED" :use '()))
+         (kept (make-package "MISER-TEST-KEPT" :use '()))
+         (symbol (intern "MOVING" kept))
+         (user (make-package "MISER-TEST-USER" :use (list kept)))
+         (wrong '())
+         (done nil))
+    (flet ((change (index)
+             (dotimes (i 300)
+               (cond ((eql index 0)
+                      (rename-package moved "MISER-TEST-MOVED-2")
+                      (unless (and (null (find-package "MISER-TEST-MOVED"))
+                                   (eq (find-package "MISER-TEST-MOVED-2") moved))
+                        (push ':renamed wrong))
+                      (rename-package moved "MISER-TEST-MOVED")
+                      (delete-package (make-package "MISER-TEST-SHORT" :use '()))
+                      (when (find-package "MISER-TEST-SHORT")
+                        (push ':deleted wrong)))
+                     (t
+                      (export symbol kept)
+                      (unless (eq (nth-value 1 (find-symbol "MOVING" user)) ':inherited)
+                        (push ':exported wrong))
+                      (unexport symbol kept)
+                      (when (find-symbol "MOVING" user)
+                        (push ':unexported wrong))))))
+           (look ()
+             (loop :until done
+                   :do (unless (and (eq (find-package "MISER-TEST-KEPT") kept)
+                                    (eq (find-package (copy-seq "MISER-TEST-KEPT")) kept)
+                                    (member (find-package "MISER-TEST-MOVED") (list nil moved))
+                                    (eq (find-symbol "MOVING" kept) symbol)
+                                    (member (find-symbol "MOVING" user) (list nil symbol)))
+                         (push ':looked wrong)))))
+      (unwind-protect
+           (let ((changers 2)
+                 (mutex (mt:make-mutex)))
+             (%in-parallel 4 (lambda (index)
+                               (cond ((< index 2)
+                                      (unwind-protect (change index)
+                                        (mt:with-mutex (mutex)
+                                          (when (eql (decf changers) 0)
+                                            (setq done t)))))
+                                     (t (look)))))
+             (check (equal wrong '())))
+        (mapc 'delete-package (list user kept moved))))))
+
 (defun run-thread-suite ()
   ;; Suppression is local to this thread and survives a nested unwind.
   (let ((enabled (miser-jit:jit-enabled-p)))
@@ -765,6 +814,7 @@ one. Each finalizer must run once, and only after its object is dropped."
     (check (= (gethash 'count table) 4000)))
 
   (%check-package-concurrency)
+  (%check-package-changes)
 
   ;; interrupt-causes
   (let ((log '())

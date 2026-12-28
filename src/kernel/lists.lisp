@@ -96,15 +96,18 @@ definitions here serve FUNCALL and APPLY."))
 
 (defun list-length (list)
   "Return the length of LIST, or NIL if it is circular."
+  ;; CDR signals the error that ENDP would, at less cost.
   (do ((n 0 (+ n 2))
-       (fast list (cdr (cdr fast)))
+       (fast list)
        (slow list (cdr slow)))
       (nil)
-    (when (endp fast)
+    (when (null fast)
       (return n))
-    (when (endp (cdr fast))
-      (return (+ n 1)))
-    (when (and (eq fast slow) (> n 0))
+    (let ((next (cdr fast)))
+      (when (null next)
+        (return (+ n 1)))
+      (setq fast (cdr next)))
+    (when (and (eq fast (cdr slow)) (consp fast))
       (return nil))))
 
 (defun %check-count (count)
@@ -114,9 +117,13 @@ definitions here serve FUNCALL and APPLY."))
 
 (defun nthcdr (n list)
   "Return the tail of LIST after N conses."
-  (%check-count n)
-  (dotimes (i n list)
-    (setq list (cdr list))))
+  (cond ((and (%typep n ':fixnum) (>= n 0))
+         (do ((left n (- left 1)))
+             ((eq left 0) list)
+           (setq list (cdr list))))
+        (t (%check-count n)
+           (dotimes (i n list)
+             (setq list (cdr list))))))
 
 (defun nth (n list)
   "Return element N of LIST."
@@ -131,32 +138,37 @@ definitions here serve FUNCALL and APPLY."))
 
 (defun last (list &optional (n 1))
   "Return the last N conses of LIST."
-  (%check-count n)
-  (let ((tail list))
-    (dotimes (i n)
-      (when (atom tail)
-        (return-from last list))
-      (setq tail (cdr tail)))
-    (loop
-      (when (atom tail)
-        (return list))
-      (setq list (cdr list)
-            tail (cdr tail)))))
+  (cond ((and (eq n 1) (consp list))
+         (let ((tail (cdr list)))
+           (loop
+             (when (atom tail)
+               (return list))
+             (setq list tail
+                   tail (cdr tail)))))
+        (t (%check-count n)
+           (let ((tail list))
+             (dotimes (i n)
+               (when (atom tail)
+                 (return-from last list))
+               (setq tail (cdr tail)))
+             (loop
+               (when (atom tail)
+                 (return list))
+               (setq list (cdr list)
+                     tail (cdr tail)))))))
 
 (defun copy-list (list)
   "Return a copy of the conses of LIST."
   (cond ((atom list) list)
-        (t (let* ((result (cons (car list) nil))
+        (t (let* ((result (cons (car list) (cdr list)))
                   (tail result))
-             (setq list (cdr list))
              (loop
+               (setq list (cdr list))
                (when (atom list)
-                 (rplacd tail list)
                  (return result))
-               (let ((cons (cons (car list) nil)))
+               (let ((cons (cons (car list) (cdr list))))
                  (rplacd tail cons)
-                 (setq tail cons
-                       list (cdr list))))))))
+                 (setq tail cons)))))))
 
 (defun revappend (list tail)
   "Return the elements of LIST in reverse order followed by TAIL."
@@ -166,8 +178,9 @@ definitions here serve FUNCALL and APPLY."))
 (defun nreconc (list tail)
   "Return the elements of LIST, destructively reversed, followed by TAIL."
   (loop
-    (when (endp list)
+    (when (null list)
       (return tail))
+    ;; CDR checks that it is a list.
     (let ((next (cdr list)))
       (rplacd list tail)
       (setq tail list
@@ -255,7 +268,17 @@ definitions here serve FUNCALL and APPLY."))
 (defun copy-tree (tree)
   "Return a copy of the conses of TREE."
   (cond ((atom tree) tree)
-        (t (cons (copy-tree (car tree)) (copy-tree (cdr tree))))))
+        (t (flet ((copy (part) (cond ((atom part) part) (t (copy-tree part)))))
+             (declare (inline copy))
+             (let* ((result (cons (copy (car tree)) (cdr tree)))
+                    (tail result))
+               (loop
+                 (setq tree (cdr tree))
+                 (when (atom tree)
+                   (return result))
+                 (let ((cons (cons (copy (car tree)) (cdr tree))))
+                   (rplacd tail cons)
+                   (setq tail cons))))))))
 
 (defun list-remove-if (predicate list)
   "Return a list of the elements of the proper LIST that do not satisfy
@@ -287,10 +310,14 @@ satisfy TEST-NOT, or are EQL if both are NIL."
 (defmacro %scan-by-test (scan item element key test test-not)
   "Choose once, for a whole list, how to compare ITEM with the form ELEMENT as
 KEY, TEST, and TEST-NOT ask. The local macro SCAN makes the loop of each choice
-from the form that compares, which calls no function for EQL and EQ."
+from the form that compares, which calls no function for EQL and EQ. For a symbol
+or a fixnum, EQUAL is the same as EQ."
   `(cond ((or ,key ,test-not) (,scan (satisfies-test-p ,item ,element ,key ,test ,test-not)))
          ((or (null ,test) (eq ,test 'eql) (eq ,test #'eql)) (,scan (eql ,item ,element)))
-         ((or (eq ,test 'eq) (eq ,test #'eq)) (,scan (eq ,item ,element)))
+         ((or (eq ,test 'eq) (eq ,test #'eq)
+              (and (or (symbolp ,item) (%typep ,item ':fixnum))
+                   (or (eq ,test #'equal) (eq ,test 'equal))))
+          (,scan (eq ,item ,element)))
          (t (,scan (funcall ,test ,item ,element)))))
 
 (defun member (item list &key key test test-not)
@@ -367,10 +394,12 @@ from the form that compares, which calls no function for EQL and EQ."
           data (cdr data))))
 
 (defun %member-p (item list key test test-not)
-  (do ((tail list (cdr tail)))
-      ((endp tail) nil)
-    (when (satisfies-test-p (%key key item) (car tail) key test test-not)
-      (return t))))
+  (let ((item (%key key item)))
+    (macrolet ((scan (match)
+                 `(do ((tail list (cdr tail)))
+                      ((null tail) nil)
+                    (when ,match (return t)))))
+      (%scan-by-test scan item (car tail) key test test-not))))
 
 (defun adjoin (item list &key key test test-not)
   "Return LIST with ITEM added in front unless it is already a member."
@@ -579,9 +608,12 @@ or else the values as %ACCUMULATE builds them."
 (defun mapcar (function list &rest lists)
   "Return a list of the results of FUNCTION on successive elements of the lists."
   (cond ((null lists)
-         (let ((result '()))
-           (%dolist (element list (nreconc result nil))
-             (push (funcall function element) result))))
+         (let* ((head (list nil))
+                (end head))
+           (%dolist (element list (cdr head))
+             (let ((cell (list (funcall function element))))
+               (rplacd end cell)
+               (setq end cell)))))
         (t (%map function (cons list lists) ':list))))
 
 (defun mapc (function list &rest lists)

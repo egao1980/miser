@@ -12,7 +12,8 @@ is the fill pointer."
   (cond ((listp sequence)
          (let ((length 0))
            (do ((tail sequence (cdr tail)))
-               ((endp tail) length)
+               ((null tail) length)
+             ;; CDR checks that TAIL is a list.
              (setq length (1+ length)))))
         ((vectorp sequence) (vector-length sequence))
         (t (sequence-error sequence))))

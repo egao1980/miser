@@ -1448,6 +1448,27 @@ unsigned switch_index(value key, value selector, unsigned count)
     return count;
 }
 
+/* Where the structures that include the one with a name keep its layout among
+ * those they inherit from, as last seen: a hint for native code, which checks
+ * the name. */
+static struct {
+    _Atomic value name;
+    _Atomic unsigned place;
+} included[256];
+
+static unsigned included_index(value name)
+{
+    return (unsigned)(name >> 4 ^ name >> 12) & 255;
+}
+
+int structure_place(value name)
+{
+    unsigned i = included_index(name);
+
+    return atomic_load_explicit(&included[i].name, memory_order_relaxed) == name
+           ? (int)atomic_load_explicit(&included[i].place, memory_order_relaxed) : -1;
+}
+
 /* A type test needs no slots, even for an obsolete layout. For an
  * access, both the instance and its current layout must allow it. */
 value *structure_slots(value v, value name, size_t need)
@@ -1473,6 +1494,12 @@ value *structure_slots(value v, value name, size_t need)
         }
         if (i == n) {
             return NULL;
+        }
+        if (structure_place(name) < 0) {
+            unsigned at = included_index(name);
+
+            atomic_store_explicit(&included[at].place, (unsigned)i, memory_order_relaxed);
+            atomic_store_explicit(&included[at].name, name, memory_order_relaxed);
         }
     }
     if (need) {
@@ -1627,7 +1654,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         info = (uint64_t)fixnum_value(acc);
         words = layout_words(pc[1], info);
         if (!words || words >= MISER_LARGE_OBJECT_BYTES / WORD_BYTES ||
-            !alloc_room(th, &th->small, words * WORD_BYTES)) {
+            !object_room(th, words * WORD_BYTES)) {
             return 0;
         }
         v = alloc_object(th, pc[1], info);
