@@ -19,6 +19,7 @@ $env:MISER_GC_THRESHOLD = 4000000   # once more with a small heap
 | `readtables` | threads change copies of one readtable | `R ... bad 0` |
 | `storm` | threads store new objects into old ones | `storm (...)`, no `BAD` |
 | `packages` | lookups while packages change | `bad 0` |
+| `slotrace` | threads read and write a slot while the class of the object changes | `slotrace: ... bad 0`; errors in the thread counts are fine |
 
 Known, and older than this branch: `No slot S1 in MK for SLOT-BOUNDP` (any
 slot number) in `instances`. Count it and run again; anything else is new.
