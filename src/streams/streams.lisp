@@ -673,12 +673,19 @@ after the last element stored."
                   (let ((index (and data (fd-read-bytes file data (+ start offset)
                                                         (+ end offset)))))
                     (and index (- index offset))))))
-          (t (let ((binary (%binary-transfer-p stream sequence t))
-                   ;; Bounds are checked above, but reading can change a fill pointer.
-                   (check-fill (and (vectorp sequence) (array-has-fill-pointer-p sequence)))
-                   (tail (and (listp sequence) (nthcdr start sequence))))
+          (t (let* ((binary (%binary-transfer-p stream sequence t))
+                    (copy (and (> (- end start) 1) (not binary) (file-stream-p file)
+                               (simple-string-p sequence)))
+                    ;; Bounds are checked above, but reading can change a fill pointer.
+                    (check-fill (and (vectorp sequence) (array-has-fill-pointer-p sequence)))
+                    (tail (and (listp sequence) (nthcdr start sequence))))
                (do ((i start (+ i 1)))
                    ((>= i end) end)
+                 (when (and copy (> (- end i) 1))
+                   (let ((next (fd-read-characters file sequence i end)))
+                     (cond ((null next) (setq copy nil))
+                           ((>= next end) (return end))
+                           (t (setq i next)))))
                  (let ((element (cond (binary (read-byte stream nil nil))
                                       (t (read-char stream nil nil)))))
                    (unless element
