@@ -854,6 +854,10 @@ static int map_image(long fd, const char *path, uint64_t start)
     if (!im->cards || os_commit((void *)im->cards, im->cards_bytes) != 0) {
         return fail(path, "cannot allocate the card table");
     }
+    if (add_cards(im->base, im->span) != 0) {
+        return fail(path, "cannot allocate the card table");
+    }
+    clear_cards(im->base, im->span);
     delta = (uint64_t)(uintptr_t)im->base - base;
     /* A narrow VM must also check that object lengths fit its indices,
      * even for a world whose preferred address happens to be available. */

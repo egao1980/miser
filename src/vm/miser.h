@@ -21,6 +21,7 @@
 #define CARD_SHIFT 9
 
 _Static_assert(MISER_CARD_BYTES == 1 << CARD_SHIFT, "card size");
+_Static_assert(LINE_BYTES == 1 << 7, "line size");
 _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
 
 #define REGISTER_RESERVE ((size_t)64 * 1024)
@@ -253,6 +254,7 @@ struct large {
     struct large *next;
     size_t bytes;
     uint64_t mark;
+    uint64_t full_mark;           /* what verify_young compares MARK with */
 };
 
 _Static_assert(sizeof(struct large) % WORD_BYTES == 0, "large objects start on a word boundary");
@@ -276,9 +278,14 @@ struct heap {
      * 0, and check the write barrier at each collection. */
     size_t fixed_threshold;
     int verify;
+    size_t old_live;              /* bytes marked by the last collection of all objects */
+    unsigned young_divisor;       /* young collections per threshold; 0 for none */
+    int young;                    /* whether the next collection is a young one */
+    unsigned long young_collections;
 };
 
-/* The number of the lowest bit that is set in BITS, which is not 0. */
+/* The number of the lowest and of the highest bit that is set in BITS,
+ * which is not 0. */
 static inline unsigned lowest_bit(uint64_t bits)
 {
 #ifdef _MSC_VER
@@ -297,6 +304,39 @@ static inline unsigned lowest_bit(uint64_t bits)
 #else
     return (unsigned)__builtin_ctzll(bits);
 #endif
+}
+
+static inline unsigned highest_bit(uint64_t bits)
+{
+#ifdef _MSC_VER
+    unsigned long i;
+
+#ifdef _M_IX86
+    if (_BitScanReverse(&i, (unsigned long)(bits >> 32))) {
+        return i + 32;
+    }
+    _BitScanReverse(&i, (unsigned long)bits);
+    return i;
+#else
+    _BitScanReverse64(&i, bits);
+    return i;
+#endif
+#else
+    return 63 - (unsigned)__builtin_clzll(bits);
+#endif
+}
+
+/* One byte for each line of memory, by address: a store marks it, whatever
+ * it stores into. Lines 4 GB apart share a byte. No line holds both old
+ * and young objects, so stores that initialize objects cost nothing later.
+ * The table is reserved, and committed where there is memory: see add_cards. */
+#define CARD_TABLE_BITS (sizeof(void *) < 8 ? 20 : 25)
+#define LINE_SHIFT 7
+extern atomic_uchar *card_table;
+
+static inline size_t card_index(const void *p)
+{
+    return (uintptr_t)p >> LINE_SHIFT & (((size_t)1 << CARD_TABLE_BITS) - 1);
 }
 
 /* The loaded image. */
@@ -378,18 +418,20 @@ static inline size_t image_offset(const void *p)
     return (uintptr_t)p - (uintptr_t)vm.image.base;
 }
 
-/* The write barrier marks stores into the image so that the collector
- * can find pointers into the heap without reading clean image pages. */
+/* The write barrier: note each store of a word, so that a collection can
+ * find the pointers from the image, and from old objects to young ones. */
 static inline void mark_card(const value *slot)
 {
-    size_t offset = image_offset(slot);
-
-    if (offset < vm.image.span) {
 #ifdef MISER_PROFILE_IMAGE
+    if (image_offset(slot) < vm.image.span) {
         image_profile_write(slot);
+    }
 #endif
-        atomic_store_explicit(&vm.image.cards[offset >> CARD_SHIFT], 1,
-                              memory_order_relaxed);
+    atomic_uchar *card = &card_table[card_index(slot)];
+
+    /* Threads that store into the same objects would fight over it. */
+    if (!atomic_load_explicit(card, memory_order_relaxed)) {
+        atomic_store_explicit(card, 1, memory_order_relaxed);
     }
 }
 
@@ -632,6 +674,13 @@ size_t layout_words(unsigned widetag, uint64_t info);
  * is not valid. */
 uint64_t layout_bytes(unsigned widetag, uint64_t info);
 void gc_collect(struct thread *th);
+
+/* Commit the cards of the memory at base: the image, the heap, or a thread's
+ * values of special variables. mark_card needs them. Return 0, or -1 if the
+ * system has no memory. The first call must come before there are threads. */
+int add_cards(const void *base, size_t bytes);
+/* Forget the stores into the memory at base. */
+void clear_cards(const char *base, size_t bytes);
 /* The bytes of the heap that are committed: the blocks in use, less the
  * pages that a trim gave back, the unused blocks kept committed, and the
  * large objects. */

@@ -117,7 +117,10 @@ static struct chunk *new_chunk(void)
         return 0;
     }
     c->base = os_reserve(bytes, BLOCK_BYTES);
-    if (!c->base) {
+    if (!c->base || add_cards(c->base, bytes) != 0) {
+        if (c->base) {
+            os_release(c->base, bytes);
+        }
         free(c);
         return 0;
     }
@@ -290,7 +293,7 @@ static value *alloc_large(struct thread *th, size_t bytes)
     if (total < bytes || total > PTRDIFF_MAX || !(l = os_reserve(total, page))) {
         return 0;
     }
-    if (os_commit(l, total) != 0) {
+    if (os_commit(l, total) != 0 || add_cards(l, total) != 0) {
         os_release(l, total);
         return 0;
     }

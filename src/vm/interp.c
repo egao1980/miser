@@ -88,6 +88,7 @@ void vm_init(void)
     char *threshold = os_getenv("MISER_GC_THRESHOLD");
     char *verify = os_getenv("MISER_GC_VERIFY");
     char *verbose = os_getenv("MISER_GC_VERBOSE");
+    char *young = os_getenv("MISER_GC_YOUNG");
 
 #ifdef MISER_PROFILE_DISPATCH
     if (!profiling) {
@@ -112,6 +113,7 @@ void vm_init(void)
     heap_init();
     vm.heap.stress = stress != 0;
     vm.heap.verify = verify != 0;
+    vm.heap.young_divisor = young ? (unsigned)strtoul(young, 0, 10) : 2;
     vm.heap.verbose = verbose != 0;
     if (threshold && strtoul(threshold, 0, 10) > 0) {
         vm.heap.threshold = vm.heap.fixed_threshold = (size_t)strtoul(threshold, 0, 10);
@@ -120,6 +122,7 @@ void vm_init(void)
     free(threshold);
     free(verify);
     free(verbose);
+    free(young);
     if (threads_init() != 0) {
         vm_fatal("cannot make the locks for threads");
     }
@@ -271,7 +274,8 @@ static int tls_commit(struct thread *th, size_t words)
     if (th->tls_words >= words) {
         return 0;
     }
-    if (os_commit(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0) {
+    if (os_commit(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0 ||
+        add_cards(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0) {
         return -1;
     }
     for (i = th->tls_words; i < words; i++) {
