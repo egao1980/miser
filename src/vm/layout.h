@@ -1184,25 +1184,27 @@
 #define MISER_PRIM_FILLED_STRING 186
 /* Return T if the simple strings A and B have the same characters, or NIL. */
 #define MISER_PRIM_SAME_STRING_P 187
+/* Copy the encodings of characters START to END, or to the last if END is NIL, of the simple STRING to the u8-vector BYTES from FILL, and return the index after them; or if they do not fit, return minus the number of bytes they take. */
+#define MISER_PRIM_ADD_CHARACTERS 188
 /* Compare characters A-START to A-END of the simple string A with characters B-START to B-END of the simple string B, or their uppercase counterparts if FOLDED is true; NIL as the end stands for the length. Return 0 if they are the same, -(k + 1) if those of A are less and the k-th from A-START is the first that differs, or k + 1 if they are greater. */
-#define MISER_PRIM_COMPARE_STRINGS 188
+#define MISER_PRIM_COMPARE_STRINGS 189
 /* Return the hash for EQUALP of the simple STRING. */
-#define MISER_PRIM_FOLDED_HASH 189
+#define MISER_PRIM_FOLDED_HASH 190
 /* Return the number of characters whose encodings are bytes START to END of the string or u8-vector OBJECT. */
-#define MISER_PRIM_COUNT_CHARACTERS 190
+#define MISER_PRIM_COUNT_CHARACTERS 191
 /* Return the index, from B-START, of the first place in characters B-START to B-END of the simple string B with characters A-START to A-END of the simple string A, or of the last if FROM-END is true, or NIL if there is none. Compare uppercase counterparts if FOLDED is true. Either can be a u8-vector, whose bytes stand for characters. */
-#define MISER_PRIM_SEARCH_STRING 191
+#define MISER_PRIM_SEARCH_STRING 192
 /* Return the symbol named by the simple string NAME, whose hash is HASH, in the symbol table TABLE of a package, or 0. */
-#define MISER_PRIM_FIND_IN_TABLE 192
+#define MISER_PRIM_FIND_IN_TABLE 193
 /* Return the symbol that FIND-IN-TABLE finds first in the tables that word WORD of the structures PACKAGES, a list, holds, or 0. */
-#define MISER_PRIM_FIND_IN_PACKAGES 193
+#define MISER_PRIM_FIND_IN_PACKAGES 194
 /* Return the word of VECTOR, the pairs of an EQUAL hash table with the index INDEX, that holds the simple string KEY, searching from SLOT; or -1 minus the empty slot that ends the search; or NIL if there is a key that is neither a string nor a symbol before that. */
-#define MISER_PRIM_PROBE_STRING 194
+#define MISER_PRIM_PROBE_STRING 195
 /* Return a new string of the characters of the list of simple strings STRINGS, or NIL if it holds anything else. */
-#define MISER_PRIM_CONCATENATED_STRING 195
+#define MISER_PRIM_CONCATENATED_STRING 196
 /* Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is not a character. */
-#define MISER_PRIM_STRING_FROM_ELEMENTS 196
-#define MISER_PRIM_COUNT 197
+#define MISER_PRIM_STRING_FROM_ELEMENTS 197
+#define MISER_PRIM_COUNT 198
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1391,6 +1393,7 @@
 #define MISER_PRIM_MAPPED_STRING_ARGS 4
 #define MISER_PRIM_FILLED_STRING_ARGS 2
 #define MISER_PRIM_SAME_STRING_P_ARGS 2
+#define MISER_PRIM_ADD_CHARACTERS_ARGS 5
 #define MISER_PRIM_COMPARE_STRINGS_ARGS 7
 #define MISER_PRIM_FOLDED_HASH_ARGS 1
 #define MISER_PRIM_COUNT_CHARACTERS_ARGS 3
@@ -1591,6 +1594,7 @@
     X(MAPPED_STRING, "mapped-string", 4) \
     X(FILLED_STRING, "filled-string", 2) \
     X(SAME_STRING_P, "same-string-p", 2) \
+    X(ADD_CHARACTERS, "add-characters", 5) \
     X(COMPARE_STRINGS, "compare-strings", 7) \
     X(FOLDED_HASH, "folded-hash", 1) \
     X(COUNT_CHARACTERS, "count-characters", 3) \

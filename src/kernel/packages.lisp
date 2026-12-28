@@ -11,7 +11,8 @@
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
   (:import-from #:miser-internal/kernel/strings
                 #:make-builder #:builder-add-string #:builder-add-integer #:builder-string
-                #:ensure-simple-string)
+                #:ensure-simple-string
+                #:simple-string=)
   (:import-from #:miser-ext
                 #:simple-program-error #:make-weak-vector #:weak-vector-ref
                 #:package-local-nicknames #:add-package-local-nickname
@@ -426,14 +427,18 @@ deleting packages need not update it.")
 (defun %named-package (name)
   "Return the package whose name or nickname is NAME, ignoring local nicknames.
 Cold initialization finds packages before the cache exists."
-  (let* ((name (ensure-simple-string name))
+  (let* ((name (if (simple-string-p name) name (ensure-simple-string name)))
          (end (%transition-end))
          (cache (and (boundp '*package-cache*) *package-cache*))
          (index (logand (name-hash name) 255)))
     (%primitive 'memory-barrier)
     (let ((entry (and cache (svref cache index))))
-      (when (and entry (string= (car entry) name) (%named-p (cdr entry) name))
-        (return-from %named-package (cdr entry))))
+      (when (and entry (simple-string= (car entry) name))
+        (let* ((package (cdr entry))
+               (package-name (%package-name package)))
+          (when (or (and package-name (simple-string= package-name name))
+                    (%named-p package name))
+            (return-from %named-package package)))))
     (dolist (package (%all-packages))
       (when (%named-p package name)
         (when cache
@@ -461,7 +466,7 @@ Cold initialization finds packages before the cache exists."
   "Return the package that NAME, a package or a string designator, names,
 consulting the local nicknames of *PACKAGE* first, or NIL."
   (cond ((packagep name) name)
-        (t (let ((name (string name)))
+        (t (let ((name (if (simple-string-p name) name (string name))))
              (or (%local-nickname-target name)
                  (%named-package name))))))
 

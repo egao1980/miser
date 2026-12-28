@@ -976,6 +976,39 @@ static int unchanged(value object, const struct string_view *view)
     return !is_type(object, MISER_WIDETAG_STRING) || string_unchanged(object, view);
 }
 
+/* ADD-CHARACTERS: (bytes fill string start end). */
+int add_characters(struct thread *th, value *args, value *result)
+{
+    struct string_view view;
+    const unsigned char *from;
+    size_t fill, room, n;
+    int status;
+
+    if (!is_type(args[0], MISER_WIDETAG_U8_VECTOR)) {
+        return prim_type_error(th, args[0], MISER_CLASS_U8_VECTOR);
+    }
+    room = header_length(obj(args[0])[0]);
+    status = prim_check_range(th, args[0], args[1], make_fixnum((int64_t)room), room);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    if (!is_type(args[2], MISER_WIDETAG_STRING)) {
+        return prim_type_error(th, args[2], MISER_CLASS_SIMPLE_STRING);
+    }
+    fill = (size_t)fixnum_value(args[1]);
+    do {
+        status = character_range(th, args[2], args[3], args[4], &from, &n, &view);
+        if (status != PRIM_OK) {
+            return status;
+        }
+        if (n <= room - fill) {
+            memcpy((unsigned char *)(obj(args[0]) + 1) + fill, from, n);
+        }
+    } while (!string_unchanged(args[2], &view));
+    *result = make_fixnum(n <= room - fill ? (int64_t)(fill + n) : -(int64_t)n);
+    return PRIM_OK;
+}
+
 /* COMPARE-STRINGS: (a a-start a-end b b-start b-end folded). */
 int compare_strings(struct thread *th, value *args, value *result)
 {
@@ -2390,6 +2423,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         }
         *result = same_string(args[0], args[1]) ? vm.t : vm.nil;
         return PRIM_OK;
+    case MISER_PRIM_ADD_CHARACTERS:
+        return add_characters(th, args, result);
     case MISER_PRIM_COMPARE_STRINGS:
         return compare_strings(th, args, result);
     case MISER_PRIM_FOLDED_HASH:

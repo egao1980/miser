@@ -119,9 +119,12 @@ be a whole number of UTF-8 encodings."
 
 (defun builder-add-string (builder string &optional (start 0) end)
   "Add characters START to END of the simple STRING to BUILDER."
-  (builder-add-bytes builder string (char-offset string start)
-                     (cond (end (char-offset string end)) (t (%byte-length string))))
-  string)
+  (loop
+    (let ((fill (%primitive 'add-characters (car builder) (cdr builder) string start end)))
+      (when (>= fill 0)
+        (rplacd builder fill)
+        (return string))
+      (%builder-room builder (- fill)))))
 
 (defun builder-string (builder)
   "Return a new string of the characters in BUILDER."
@@ -218,11 +221,12 @@ must be a subtype of CHARACTER."
   "Compare the substrings, ignoring case if FOLD. Return a negative number, 0, or
 a positive number, and the index in STRING-1 of the first difference, or of the
 end of the shorter."
-  (let* ((string-1 (ensure-simple-string string-1))
-         (order (%primitive 'compare-strings string-1 start-1 end-1
-                            (ensure-simple-string string-2) start-2 end-2 fold)))
+  (let* ((string-1 (if (simple-string-p string-1) string-1 (ensure-simple-string string-1)))
+         (string-2 (if (simple-string-p string-2) string-2 (ensure-simple-string string-2)))
+         (order (%primitive 'compare-strings string-1 start-1 end-1 string-2 start-2 end-2 fold)))
     (values order (cond ((= order 0) (or end-1 (%header-info string-1)))
-                        (t (+ start-1 (abs order) -1))))))
+                        ((< order 0) (- start-1 order 1))
+                        (t (+ start-1 order -1))))))
 
 (declaim (inline simple-string=))
 (defun simple-string= (string-1 string-2)

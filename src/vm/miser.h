@@ -1093,6 +1093,7 @@ int same_string(value a, value b);
 /* The primitives on bytes that native code calls directly. */
 int replace_bytes(struct thread *th, value *args, value *result);
 int compare_bytes(struct thread *th, value *args, value *result);
+int add_characters(struct thread *th, value *args, value *result);
 int compare_strings(struct thread *th, value *args, value *result);
 int fnv1a_bytes(struct thread *th, value *args, value *result);
 int count_characters(struct thread *th, value *args, value *result);

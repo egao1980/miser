@@ -3,7 +3,7 @@
         #:miser-internal/streams/string #:miser-internal/streams/composite)
   (:import-from #:miser-internal/kernel/early-macros #:parse-body)
   (:import-from #:miser-internal/kernel/strings
-                #:make-builder #:builder-add-char #:builder-add-bytes #:builder-length
+                #:make-builder #:builder-add-char #:builder-add-string #:builder-add-bytes #:builder-length
                 #:builder-string #:decode-char #:char-offset #:ensure-simple-string)
   (:import-from #:miser-internal/kernel/widetags #:+widetag-array-header+ #:+widetag-standard-instance+
                 #:+widetag-funcallable-instance+)
@@ -177,7 +177,12 @@ STREAM-FINISH-OUTPUT if FINISH, or else STREAM-FORCE-OUTPUT."
   (let ((simple (cond ((simple-string-p string) string)
                       (t (ensure-simple-string string))))
         (stream (output-designator stream)))
-    (cond ((and (eql start 0) (null end))
+    (cond ((string-output-stream-p stream)
+           (let ((builder (string-output-builder stream)))
+             (unless (and (eql start 0) (null end))
+               (checked-end (%header-info simple) start end))
+             (builder-add-string builder simple start end)))
+          ((and (eql start 0) (null end))
            (%write-string simple 0 (%byte-length simple) stream))
           (t (let ((end (checked-end (%header-info simple) start end)))
                (%write-string simple (char-offset simple start) (char-offset simple end)

@@ -1236,6 +1236,10 @@ order if MAP is 3.")
     (filled-string (length character)
                    "Return a new simple string of LENGTH characters, each CHARACTER.")
     (same-string-p (a b) "Return T if the simple strings A and B have the same characters, or NIL.")
+    (add-characters (bytes fill string start end)
+                    "Copy the encodings of characters START to END, or to the last if END is NIL, of the simple
+STRING to the u8-vector BYTES from FILL, and return the index after them; or if they do not fit,
+return minus the number of bytes they take.")
     (compare-strings (a a-start a-end b b-start b-end folded)
                      "Compare characters A-START to A-END of the simple string A with characters B-START to B-END of
 the simple string B, or their uppercase counterparts if FOLDED is true; NIL as the end stands
