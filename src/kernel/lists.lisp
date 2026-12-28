@@ -96,18 +96,15 @@ definitions here serve FUNCALL and APPLY."))
 
 (defun list-length (list)
   "Return the length of LIST, or NIL if it is circular."
-  ;; CDR signals the error that ENDP would, at less cost.
   (do ((n 0 (+ n 2))
-       (fast list)
+       (fast list (cdr (cdr fast)))
        (slow list (cdr slow)))
       (nil)
-    (when (null fast)
+    (when (endp fast)
       (return n))
-    (let ((next (cdr fast)))
-      (when (null next)
-        (return (+ n 1)))
-      (setq fast (cdr next)))
-    (when (and (eq fast (cdr slow)) (consp fast))
+    (when (endp (cdr fast))
+      (return (+ n 1)))
+    (when (and (eq fast slow) (> n 0))
       (return nil))))
 
 (defun %check-count (count)
@@ -178,9 +175,8 @@ definitions here serve FUNCALL and APPLY."))
 (defun nreconc (list tail)
   "Return the elements of LIST, destructively reversed, followed by TAIL."
   (loop
-    (when (null list)
+    (when (endp list)
       (return tail))
-    ;; CDR checks that it is a list.
     (let ((next (cdr list)))
       (rplacd list tail)
       (setq tail list
