@@ -3345,6 +3345,27 @@ int test_jit_loads(void)
     return 0;
 }
 
+/* A stack that the system has no memory for is told from one that is full. */
+int test_stack_without_memory(void)
+{
+#ifndef __EMSCRIPTEN__
+    size_t bytes = (size_t)1 << 20, words = bytes / sizeof(value);
+    struct stack s;
+
+    memset(&s, 0, sizeof s);
+    s.base = s.committed = os_reserve(bytes, os_page_size());
+    CHECK(s.base != 0);
+    s.end = s.limit = s.base + words;
+    s.fast = s.committed;
+    CHECK(stack_reach(&s, s.base, 1) == STACK_OK && s.committed > s.base);
+    CHECK(stack_reach(&s, s.base, words + 1) == STACK_EXHAUSTED);
+    /* Nothing can be committed in a range that is not reserved. */
+    os_release(s.base, bytes);
+    CHECK(stack_reach(&s, s.base, words) == STACK_NO_MEMORY);
+#endif
+    return 0;
+}
+
 /* Direct and mutual recursion well past JIT_DEPTH must stay native all
  * the way to the base case, then unwind recent frames natively and
  * older frames through their Lisp return headers. */

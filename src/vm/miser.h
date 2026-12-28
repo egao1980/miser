@@ -984,10 +984,11 @@ struct thread *vm_current_thread(void);
 void vm_set_current_thread(struct thread *th);
 /* The function in the trap vector for the trap, or NIL. */
 value vm_trap_handler(unsigned trapno);
-enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED };
+enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED, STACK_NO_MEMORY };
 /* Make the count words of s from from usable, committing them. Return
  * STACK_OVERFLOW if they pass the limit, which opens the reserve
- * zone, or STACK_EXHAUSTED if they cannot be reached at all. */
+ * zone, STACK_EXHAUSTED if they cannot be reached at all, or
+ * STACK_NO_MEMORY if the system has no memory for them. */
 int stack_reach(struct stack *s, value *from, size_t count);
 /* Return the committed words of s well above top to the system. */
 void stack_trim(struct stack *s, value *top);

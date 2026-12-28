@@ -2812,6 +2812,40 @@ long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, in
 
 /* Threads. */
 
+/* A thread's system stack grows on demand, and Windows reports a page
+ * it has no memory for as a stack overflow. Say so before the process
+ * ends. The guarantee is what the report itself can use of the stack; it
+ * is committed for each thread. */
+#define STACK_GUARANTEE ((ULONG)16 * 1024)
+
+static void guarantee_stack(void)
+{
+    ULONG bytes = STACK_GUARANTEE;
+
+    SetThreadStackGuarantee(&bytes);
+}
+
+static LONG CALLBACK on_exception(EXCEPTION_POINTERS *e)
+{
+    static const char deep[] = "miser: fatal error: system stack overflow\n";
+    static const char memory[] = "miser: fatal error: no memory for a thread's system stack\n";
+    static volatile LONG reported;
+    MEMORY_BASIC_INFORMATION info;
+    DWORD n;
+    int room;
+
+    if (e->ExceptionRecord->ExceptionCode != EXCEPTION_STACK_OVERFLOW ||
+        InterlockedExchange(&reported, 1)) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    /* The stack is one reservation, which a deep recursion uses up. */
+    room = VirtualQuery(&info, &info, sizeof info) &&
+           (size_t)((char *)&info - (char *)info.AllocationBase) > 4 * (size_t)STACK_GUARANTEE;
+    WriteFile(GetStdHandle(STD_ERROR_HANDLE), room ? memory : deep,
+              (DWORD)(room ? sizeof memory : sizeof deep) - 1, &n, 0);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
 struct start {
     void (*run)(void *);
     void *arg;
@@ -2822,6 +2856,7 @@ static DWORD WINAPI start_thread(LPVOID p)
     struct start s = *(struct start *)p;
 
     free(p);
+    guarantee_stack();
     s.run(s.arg);
     return 0;
 }
@@ -3266,6 +3301,8 @@ void os_init(void)
     WSADATA data;
 
     kernel32 = GetModuleHandleW(L"kernel32.dll");
+    guarantee_stack();
+    AddVectoredExceptionHandler(0, on_exception);
     WSAStartup(MAKEWORD(2, 2), &data);
 }
 
