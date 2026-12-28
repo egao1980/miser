@@ -307,13 +307,13 @@ struct heap {
 /* One byte for each line of memory, by address: a store marks it, whatever
  * it stores into. Lines 4 GB apart share a byte. No line holds both old
  * and young objects, so stores that initialize objects cost nothing later. */
-#define CARD_TABLE_BITS 25
+#define CARD_TABLE_BITS (sizeof(void *) < 8 ? 20 : 25)
 #define LINE_SHIFT 7
-extern atomic_uchar card_table[1 << CARD_TABLE_BITS];
+extern atomic_uchar card_table[(size_t)1 << CARD_TABLE_BITS];
 
 static inline size_t card_index(const void *p)
 {
-    return (uintptr_t)p >> LINE_SHIFT & ((1 << CARD_TABLE_BITS) - 1);
+    return (uintptr_t)p >> LINE_SHIFT & (((size_t)1 << CARD_TABLE_BITS) - 1);
 }
 
 /* The loaded image. */
