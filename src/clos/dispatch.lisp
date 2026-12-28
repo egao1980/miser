@@ -384,14 +384,23 @@ of those that lost methods or dispatched on EQL specializers."
   (and (eq (class-of gf) (find-class 'standard-generic-function))
        (notany (lambda (s) (%applicable-p s gf)) *dispatch-overrides*)))
 
-(defun %kernel-call-p (gf &rest classes)
+(defun %kernel-call (gf &rest classes)
+  "Return true if calls of GF with instances of CLASSES call just an original kernel
+method and :AFTER methods, these in the order to call, and all the methods."
   ;; APPLICABLE-CLASSES returns no methods if an EQL match is uncertain.
   (let ((entry (assoc gf *constructor-generics*)))
-    (and entry (eq (second entry) (callable-function gf))
-         (%standard-protocol-p gf)
-         (eq (mc-name (g-combination gf)) 'standard)
-         (let ((methods (applicable-classes gf classes)))
-           (and methods (null (rest methods)) (member (first methods) (cdddr entry)))))))
+    (when (and entry (eq (second entry) (callable-function gf))
+               (%standard-protocol-p gf)
+               (eq (mc-name (g-combination gf)) 'standard))
+      (let* ((methods (applicable-classes gf classes))
+             (afters (remove-if-not (lambda (m) (equal (m-qualifiers m) '(:after))) methods))
+             (others (set-difference methods afters)))
+        (when (and others (null (rest others)) (member (first others) (cdddr entry)))
+          (values t (reverse afters) methods))))))
+
+(defun %kernel-call-p (gf &rest classes)
+  (multiple-value-bind (kernelp afters) (apply #'%kernel-call gf classes)
+    (and kernelp (null afters))))
 
 (defun standard-make-instance-p (class)
   "True if MAKE-INSTANCE of CLASS or its name calls only the original kernel methods."
@@ -401,14 +410,21 @@ of those that lost methods or dispatched on EQL specializers."
          (%kernel-call-p #'make-instance meta))))
 
 (defun standard-construction-p (class)
-  "True if constructing CLASS by name calls only the original kernel methods."
+  "Return :DIRECT if constructing CLASS by name calls only the original kernel methods
+and :AFTER methods of INITIALIZE-INSTANCE and SHARED-INITIALIZE, with the :AFTER
+methods and all methods of both, as %KERNEL-CALL returns them. Return :GENERAL if these
+two have other methods, or NIL if other functions do."
   (let ((meta (class-of class)))
-    (and (standard-make-instance-p class)
-         (c-fast-slots meta)
-         (%kernel-call-p #'mop:class-prototype meta)
-         (%kernel-call-p #'allocate-instance meta)
-         (%kernel-call-p #'initialize-instance class)
-         (%kernel-call-p #'shared-initialize class (find-class 'symbol)))))
+    (when (and (standard-make-instance-p class)
+               (c-fast-slots meta)
+               (%kernel-call-p #'mop:class-prototype meta)
+               (%kernel-call-p #'allocate-instance meta))
+      (multiple-value-bind (kernelp afters methods) (%kernel-call #'initialize-instance class)
+        (multiple-value-bind (shared-kernel-p shared-afters shared-methods)
+            (%kernel-call #'shared-initialize class (find-class 'symbol))
+          (if (and kernelp shared-kernel-p)
+              (values ':direct afters methods shared-afters shared-methods)
+              ':general))))))
 
 (defun %begin-invalidation (gf)
   "Stamp GF's cache cell and clear G-CACHE before changing its methods or interface."

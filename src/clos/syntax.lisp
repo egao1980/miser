@@ -11,6 +11,7 @@
            #:next-method-call #:install-method #:define-generic #:define-short
            #:define-long #:group-methods #:effective-arguments #:effective-option-form #:cached-slot-value
            #:cached-slot-boundp #:constant-initfunction #:start-instance #:finish-instance
+           #:plan-maker
            #:note-class #:set-class-source #:next-method-entry)
   (:documentation "The CLOS definition forms. All user initforms and method functions close over the definition environment."))
 
@@ -313,12 +314,14 @@ file (NOTE-CLASS)."
     `(let ,(loop :for var :in vars :for value :in (cdr args) :by #'cddr :collect `(,var ,value))
        (multiple-value-bind (,object ,slots ,locations ,plan)
            (start-instance ,class ',keys (load-time-value (list nil)) t)
-         (declare (ignorable ,slots ,locations))
+         (declare (ignorable ,locations))
          (cond (,object
                 ,@(loop :for var :in vars :for i :from 0
                         :collect `(setf (svref ,slots (svref ,locations ,i)) ,var))
                 (when ,plan (finish-instance ,object ,slots ,plan))
                 ,object)
+               ;; Without an object, this is the plan.
+               (,slots (funcall (plan-maker ,slots) ,@vars))
                (t (funcall 'make-instance ,class ,@(mapcan #'list key-forms vars))))))))
 
 (defun mop:extract-specializer-names (ll)
