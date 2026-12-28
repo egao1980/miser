@@ -439,7 +439,7 @@ static int scan_card(size_t card)
     return refs;
 }
 
-atomic_uchar card_table[(size_t)1 << CARD_TABLE_BITS];
+atomic_uchar card_table[(size_t)1 << CARD_TABLE_BITS] = {0};
 
 static int stored(const void *p)
 {
