@@ -77,7 +77,7 @@ the offset of its record there."))
 
 (defparameter *package-slots*
   '(name nicknames use-list used-by-list local-nicknames shadowing-symbols internal-symbols
-    external-symbols documentation source)
+    external-symbols documentation source nickname-table)
   "The slots of a package, after its layout.")
 
 (defstruct (gobject (:constructor %make-gobject (widetag info words flags)))
@@ -526,6 +526,8 @@ COMMON-LISP-USER, and :ALLOW-OTHER-KEYS, which is a root."
             (svref words 7) (%table (nreverse internal))
             (svref words 8) (%table (nreverse external))
             (svref words 9) (%cold-string-record (gpackage-documentation package))
+            (svref words 11)
+            *nil*
             (svref words 10) (let ((source (gpackage-source package)))
                                (cond (source (%cons (%cold-string-record (car source))
                                                     (%value (cdr source))))

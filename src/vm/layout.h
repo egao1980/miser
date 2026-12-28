@@ -275,6 +275,12 @@
 #define MISER_WRAPPER_SUCCESSOR_SLOT 3
 /* The slot of a CLOS wrapper that holds its dispatch hash fixnum. */
 #define MISER_WRAPPER_HASH_SLOT 4
+/* The slot of a package that holds the list of the packages it uses. */
+#define MISER_PACKAGE_USE_LIST_SLOT 2
+/* The slot of a package that holds the table of its internal symbols. */
+#define MISER_PACKAGE_INTERNAL_SLOT 6
+/* The slot of a package that holds the table of its external symbols. */
+#define MISER_PACKAGE_EXTERNAL_SLOT 7
 
 /* Widetags. */
 #define MISER_WIDETAG_SYMBOL 1
@@ -1140,8 +1146,8 @@
 #define MISER_PRIM_OS_TERM_READ 164
 /* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. Here and in the other primitives that read bytes, NIL as the end stands for all bytes. */
 #define MISER_PRIM_COMPARE_BYTES 165
-/* Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT. */
-#define MISER_PRIM_FNV1A_BYTES 166
+/* Return the 32-bit hash of bytes START to END of the string or u8-vector OBJECT, as the header of a symbol with that name holds it. */
+#define MISER_PRIM_NAME_HASH 166
 /* Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL. */
 #define MISER_PRIM_CLOS_LOOKUP_1 167
 /* Look up ARG1 and ARG2's current wrappers in the 2-key CLOS dispatch cache held in CELL; return the entry's value, T if either argument needs the Lisp wrapper fallback, or NIL. */
@@ -1196,8 +1202,8 @@
 #define MISER_PRIM_SEARCH_STRING 192
 /* Return the symbol named by the simple string NAME, whose hash is HASH, in the symbol table TABLE of a package, or 0. */
 #define MISER_PRIM_FIND_IN_TABLE 193
-/* Return the symbol that FIND-IN-TABLE finds first in the tables that word WORD of the structures PACKAGES, a list, holds, or 0. */
-#define MISER_PRIM_FIND_IN_PACKAGES 194
+/* Return the symbol accessible in PACKAGE whose name is bytes START to END of the string or u8-vector NAME, or 0. SYMBOL-STATUS returns where it was. */
+#define MISER_PRIM_FIND_SYMBOL 194
 /* Return the word of VECTOR, the pairs of an EQUAL hash table with the index INDEX, that holds the simple string KEY, searching from SLOT; or -1 minus the empty slot that ends the search; or NIL if there is a key that is neither a string nor a symbol before that. */
 #define MISER_PRIM_PROBE_STRING 195
 /* Return a new string of the characters of the list of simple strings STRINGS, or NIL if it holds anything else. */
@@ -1208,9 +1214,13 @@
 #define MISER_PRIM_READS_AS_WRITTEN 198
 /* Return the rational A / B if A, B and it are rationals with fixnum parts, or else NIL. B can be zero, and A and B any objects. */
 #define MISER_PRIM_DIVIDE_RATIONALS 199
+/* Return where the last FIND-SYMBOL of this thread found its symbol: 0 nowhere, 1 among the external symbols, 2 among the internal ones, or 3 in a package that the package uses. */
+#define MISER_PRIM_SYMBOL_STATUS 200
+/* Return what the simple vector TABLE, pairs of a simple string and a value, holds for bytes START to END of the string or u8-vector NAME, or NIL. The search starts at the hash of the name, modulo the number of pairs, a power of two, and ends at NIL. */
+#define MISER_PRIM_FIND_NAMED 201
 /* Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is not a character. */
-#define MISER_PRIM_STRING_FROM_ELEMENTS 200
-#define MISER_PRIM_COUNT 201
+#define MISER_PRIM_STRING_FROM_ELEMENTS 202
+#define MISER_PRIM_COUNT 203
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1377,7 +1387,7 @@
 #define MISER_PRIM_OS_TERM_SIZE_ARGS 0
 #define MISER_PRIM_OS_TERM_READ_ARGS 4
 #define MISER_PRIM_COMPARE_BYTES_ARGS 6
-#define MISER_PRIM_FNV1A_BYTES_ARGS 3
+#define MISER_PRIM_NAME_HASH_ARGS 3
 #define MISER_PRIM_CLOS_LOOKUP_1_ARGS 3
 #define MISER_PRIM_CLOS_LOOKUP_2_ARGS 4
 #define MISER_PRIM_OS_INSTALL_FILE_ARGS 2
@@ -1405,12 +1415,14 @@
 #define MISER_PRIM_COUNT_CHARACTERS_ARGS 3
 #define MISER_PRIM_SEARCH_STRING_ARGS 8
 #define MISER_PRIM_FIND_IN_TABLE_ARGS 3
-#define MISER_PRIM_FIND_IN_PACKAGES_ARGS 4
+#define MISER_PRIM_FIND_SYMBOL_ARGS 4
 #define MISER_PRIM_PROBE_STRING_ARGS 5
 #define MISER_PRIM_CONCATENATED_STRING_ARGS 1
 #define MISER_PRIM_FIXNUM_DIGITS_ARGS 2
 #define MISER_PRIM_READS_AS_WRITTEN_ARGS 2
 #define MISER_PRIM_DIVIDE_RATIONALS_ARGS 2
+#define MISER_PRIM_SYMBOL_STATUS_ARGS 0
+#define MISER_PRIM_FIND_NAMED_ARGS 4
 #define MISER_PRIM_STRING_FROM_ELEMENTS_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
@@ -1581,7 +1593,7 @@
     X(OS_TERM_SIZE, "os-term-size", 0) \
     X(OS_TERM_READ, "os-term-read", 4) \
     X(COMPARE_BYTES, "compare-bytes", 6) \
-    X(FNV1A_BYTES, "fnv1a-bytes", 3) \
+    X(NAME_HASH, "name-hash", 3) \
     X(CLOS_LOOKUP_1, "clos-lookup-1", 3) \
     X(CLOS_LOOKUP_2, "clos-lookup-2", 4) \
     X(OS_INSTALL_FILE, "os-install-file", 2) \
@@ -1609,12 +1621,14 @@
     X(COUNT_CHARACTERS, "count-characters", 3) \
     X(SEARCH_STRING, "search-string", 8) \
     X(FIND_IN_TABLE, "find-in-table", 3) \
-    X(FIND_IN_PACKAGES, "find-in-packages", 4) \
+    X(FIND_SYMBOL, "find-symbol", 4) \
     X(PROBE_STRING, "probe-string", 5) \
     X(CONCATENATED_STRING, "concatenated-string", 1) \
     X(FIXNUM_DIGITS, "fixnum-digits", 2) \
     X(READS_AS_WRITTEN, "reads-as-written", 2) \
     X(DIVIDE_RATIONALS, "divide-rationals", 2) \
+    X(SYMBOL_STATUS, "symbol-status", 0) \
+    X(FIND_NAMED, "find-named", 4) \
     X(STRING_FROM_ELEMENTS, "string-from-elements", 2)
 
 /* Image roots. */

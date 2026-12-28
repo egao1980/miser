@@ -678,7 +678,7 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_RELOCATION_COUNTER:
     case MISER_PRIM_REPLACE_VECTOR:
     case MISER_PRIM_COMPARE_BYTES:
-    case MISER_PRIM_FNV1A_BYTES:
+    case MISER_PRIM_NAME_HASH:
     case MISER_PRIM_REPLACE_BYTES:
     case MISER_PRIM_STRING_FROM_BYTES:
     case MISER_PRIM_SUBSTRING:
@@ -692,7 +692,9 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_READS_AS_WRITTEN:
     case MISER_PRIM_SEARCH_STRING:
     case MISER_PRIM_FIND_IN_TABLE:
-    case MISER_PRIM_FIND_IN_PACKAGES:
+    case MISER_PRIM_FIND_SYMBOL:
+    case MISER_PRIM_SYMBOL_STATUS:
+    case MISER_PRIM_FIND_NAMED:
     case MISER_PRIM_PROBE_STRING:
     case MISER_PRIM_FIXNUM_DIGITS:
     case MISER_PRIM_CONCATENATED_STRING:
@@ -773,11 +775,12 @@ DIRECT_PRIMITIVE(replace_bytes)
 DIRECT_PRIMITIVE(compare_bytes)
 DIRECT_PRIMITIVE(add_characters)
 DIRECT_PRIMITIVE(compare_strings)
-DIRECT_PRIMITIVE(fnv1a_bytes)
+DIRECT_PRIMITIVE(hash_name)
 DIRECT_PRIMITIVE(count_characters)
 DIRECT_PRIMITIVE(search_string)
 DIRECT_PRIMITIVE(find_in_table)
-DIRECT_PRIMITIVE(find_in_packages)
+DIRECT_PRIMITIVE(find_symbol)
+DIRECT_PRIMITIVE(find_named)
 DIRECT_PRIMITIVE(probe_string)
 #undef DIRECT_PRIMITIVE
 
@@ -790,11 +793,12 @@ static sljit_sw direct_primitive(unsigned prim)
     case MISER_PRIM_COMPARE_BYTES: return SLJIT_FUNC_ADDR(native_compare_bytes);
     case MISER_PRIM_ADD_CHARACTERS: return SLJIT_FUNC_ADDR(native_add_characters);
     case MISER_PRIM_COMPARE_STRINGS: return SLJIT_FUNC_ADDR(native_compare_strings);
-    case MISER_PRIM_FNV1A_BYTES: return SLJIT_FUNC_ADDR(native_fnv1a_bytes);
+    case MISER_PRIM_NAME_HASH: return SLJIT_FUNC_ADDR(native_hash_name);
     case MISER_PRIM_COUNT_CHARACTERS: return SLJIT_FUNC_ADDR(native_count_characters);
     case MISER_PRIM_SEARCH_STRING: return SLJIT_FUNC_ADDR(native_search_string);
     case MISER_PRIM_FIND_IN_TABLE: return SLJIT_FUNC_ADDR(native_find_in_table);
-    case MISER_PRIM_FIND_IN_PACKAGES: return SLJIT_FUNC_ADDR(native_find_in_packages);
+    case MISER_PRIM_FIND_SYMBOL: return SLJIT_FUNC_ADDR(native_find_symbol);
+    case MISER_PRIM_FIND_NAMED: return SLJIT_FUNC_ADDR(native_find_named);
     case MISER_PRIM_PROBE_STRING: return SLJIT_FUNC_ADDR(native_probe_string);
     default: return 0;
     }
@@ -3616,6 +3620,11 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
     case MISER_OP_CALL_PRIM:
         if (!supported_primitive(p[0]) || prim_arg_counts[p[0]] != p[2]) {
             return 0;
+        }
+        if (p[0] == MISER_PRIM_SYMBOL_STATUS) {
+            sljit_emit_op2(c, SLJIT_SHL, ACC, 0, FIELD(symbol_status), SLJIT_IMM,
+                           MISER_FIXNUM_TAG_BITS);
+            break;
         }
         if (p[0] == MISER_PRIM_SAME_STRING_P) {
             sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[1]));

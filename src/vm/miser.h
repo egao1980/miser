@@ -199,6 +199,7 @@ struct thread {
     atomic_int pending;
     unsigned nread_deadlines;
     value *mv_buf;      /* values after the first */
+    uint64_t symbol_status; /* where the last FIND-SYMBOL found its symbol */
     value *bsp;         /* top of the binding stack */
     value *csp;         /* top of the control stack */
     /* The control stack entries that no exit can reach, which belong to
@@ -1109,11 +1110,13 @@ int replace_bytes(struct thread *th, value *args, value *result);
 int compare_bytes(struct thread *th, value *args, value *result);
 int add_characters(struct thread *th, value *args, value *result);
 int compare_strings(struct thread *th, value *args, value *result);
-int fnv1a_bytes(struct thread *th, value *args, value *result);
+uint32_t name_hash(const unsigned char *bytes, size_t length);
+int hash_name(struct thread *th, value *args, value *result);
 int count_characters(struct thread *th, value *args, value *result);
 int search_string(struct thread *th, value *args, value *result);
 int find_in_table(struct thread *th, value *args, value *result);
-int find_in_packages(struct thread *th, value *args, value *result);
+int find_symbol(struct thread *th, value *args, value *result);
+int find_named(struct thread *th, value *args, value *result);
 int probe_string(struct thread *th, value *args, value *result);
 /* The length of the UTF-8 sequence that starts with byte, and the code of
  * the character it encodes. */
