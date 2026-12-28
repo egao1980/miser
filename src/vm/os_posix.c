@@ -1830,6 +1830,25 @@ void os_thread_yield(void)
     sched_yield();
 }
 
+long os_thread_at_exit(void (*run)(void *), void *arg)
+{
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static pthread_key_t key;
+    static int made;
+    int e = 0;
+
+    pthread_mutex_lock(&lock);
+    if (!made) {
+        e = pthread_key_create(&key, run);
+        made = e == 0;
+    }
+    if (e == 0) {
+        e = pthread_setspecific(key, arg);
+    }
+    pthread_mutex_unlock(&lock);
+    return -(long)e;
+}
+
 void *os_mutex_new(void)
 {
     pthread_mutex_t *m = malloc(sizeof *m);

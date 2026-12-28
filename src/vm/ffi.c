@@ -333,8 +333,36 @@ static int callback_argument(struct thread *th, unsigned i, value *x, void *data
     return load(th, c->cb->signature[1 + i], c->args[i], x);
 }
 
+/* The arguments of the FOREIGN-THREAD trap: the function, and then those of
+ * the callback. */
+static int foreign_thread_argument(struct thread *th, unsigned i, value *x, void *data)
+{
+    const struct call *c = data;
+
+    if (i == 0) {
+        world_lock();
+        *x = vm.callbacks[c->cb->root];
+        world_unlock();
+        return PRIM_OK;
+    }
+    return callback_argument(th, i - 1, x, data);
+}
+
+/* Say why a callback on a foreign thread returns zero, once: C can make many
+ * such calls. */
+static void report_refusal(const char *why)
+{
+    static atomic_flag reported = ATOMIC_FLAG_INIT;
+
+    if (!atomic_flag_test_and_set(&reported)) {
+        fprintf(stderr, "miser: a callback on a foreign thread returned zero: %s\n", why);
+    }
+}
+
 /* Enter Lisp from a foreign function that FOREIGN-CALL called on this
- * thread, which is therefore in the safe state with its registers saved. */
+ * thread, which is therefore in the safe state with its registers saved,
+ * or on a thread that C made. The latter calls the function through the
+ * FOREIGN-THREAD trap's handler, and returns zero if that has no value. */
 static void enter_callback(ffi_cif *cif, void *ret, void **args, void *data)
 {
     struct callback *cb = data;
@@ -346,25 +374,49 @@ static void enter_callback(ffi_cif *cif, void *ret, void **args, void *data)
     int64_t saved_os_errno = os_last_error(), saved_foreign_errno;
     int status;
 
-    if (!th || th->state != THREAD_SAFE) {
+    memset(&s, 0, sizeof s);
+    if (!th && !(th = thread_attach())) {
+        report_refusal("out of memory for the thread");
+        goto done;
+    }
+    if (th->state != THREAD_SAFE) {
         vm_fatal("a foreign function called Lisp outside a foreign call");
     }
     leave_safe(th);
     saved_foreign_errno = th->foreign_errno;
-    world_lock();
-    f = vm.callbacks[cb->root];
-    world_unlock();
     c.cb = cb;
     c.args = args;
-    status = vm_callback(th, f, cif->nargs, callback_argument, &c, &result);
+    if (th->foreign) {
+        f = vm_trap_handler(MISER_TRAP_FOREIGN_THREAD);
+        if (f == vm.nil) {
+            report_refusal("the world has no threads; load miser-thread");
+            enter_safe(th);
+            goto done;
+        }
+        status = vm_callback(th, f, 1 + cif->nargs, foreign_thread_argument, &c, &result);
+    } else {
+        world_lock();
+        f = vm.callbacks[cb->root];
+        world_unlock();
+        status = vm_callback(th, f, cif->nargs, callback_argument, &c, &result);
+    }
     if (status != VM_RETURNED) {
         /* EXIT, or a trap with no handler, ends the program. */
         os_exit(status);
     }
-    memset(&s, 0, sizeof s);
-    if (type != MISER_FOREIGN_TYPE_VOID && !store_value(type, s.bytes, result)) {
-        vm_fatal("a callback returned a value that is not of its foreign type");
+    if (type != MISER_FOREIGN_TYPE_VOID && !(th->foreign && th->mv_count == 0) &&
+        !store_value(type, s.bytes, result)) {
+        if (!th->foreign) {
+            vm_fatal("a callback returned a value that is not of its foreign type");
+        }
+        report_refusal("its value is not of its foreign type");
+        memset(&s, 0, sizeof s);
     }
+    th->mv_count = 1;
+    th->foreign_errno = saved_foreign_errno;
+    enter_safe(th);
+done:
+    /* The slot holds the bytes of the result, or zero. */
     if (type < MISER_FOREIGN_TYPE_FLOAT && cif->rtype->size < sizeof(ffi_arg)) {
         /* libffi returns small integers as a whole ffi_arg. */
         ffi_arg x = (ffi_arg)extended(type, &s);
@@ -373,8 +425,6 @@ static void enter_callback(ffi_cif *cif, void *ret, void **args, void *data)
     } else if (type != MISER_FOREIGN_TYPE_VOID) {
         memcpy(ret, s.bytes, cif->rtype->size);
     }
-    th->foreign_errno = saved_foreign_errno;
-    enter_safe(th);
     os_set_last_error(saved_os_errno);
 }
 

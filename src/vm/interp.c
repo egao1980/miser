@@ -574,6 +574,7 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
 
 int thread_init(struct thread *th, size_t stack_bytes)
 {
+    vm.stack_bytes = stack_bytes;
     return thread_setup(th, stack_bytes, THREAD_RUNNING);
 }
 
@@ -1932,6 +1933,16 @@ size_t collect_keywords(const value *args, size_t count, const value *keys, size
         }
     }
     return allow || allow_argument ? count : unknown;
+}
+
+value vm_trap_handler(unsigned trapno)
+{
+    value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
+
+    if (is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) && trapno < header_info(obj(vector)[0])) {
+        return word_load(&obj(vector)[1 + trapno]);
+    }
+    return vm.nil;
 }
 
 #define VM_SWITCH (-4)
@@ -3658,8 +3669,7 @@ static int run(struct thread *th, value fn)
          * trapping instruction. If the handler's frame would enter the
          * reserve zone, raise CONTROL-STACK-EXHAUSTED instead. Its
          * handler takes no arguments. */
-        value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
-        value handler = nil;
+        value handler = vm_trap_handler((unsigned)trapno);
         value *frame = th->sp;
         size_t i, n = trap_arg_counts[trapno];
 
@@ -3673,10 +3683,6 @@ static int run(struct thread *th, value fn)
                 th->mv_count = 1;
                 continue;
             }
-        }
-        if (is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) &&
-            (size_t)trapno < header_info(obj(vector)[0])) {
-            handler = word_load(&obj(vector)[1 + trapno]);
         }
         if (handler == nil || !(callee = callable(handler, &name)) ||
             (ctp = template_of(callee)) == undefined) {
@@ -3715,6 +3721,11 @@ static _Thread_local struct thread *current;
 struct thread *vm_current_thread(void)
 {
     return current;
+}
+
+void vm_set_current_thread(struct thread *th)
+{
+    current = th;
 }
 
 int vm_callback(struct thread *th, value f, unsigned nargs,
@@ -3767,7 +3778,6 @@ int vm_callback(struct thread *th, value f, unsigned nargs,
     th->fp = fp;
     th->pc = pc;
     th->nargs = n;
-    th->mv_count = 1;
     return status;
 }
 

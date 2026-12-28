@@ -5170,6 +5170,102 @@ int test_foreign_callbacks(void)
     end();
     return 0;
 }
+
+#ifndef MISER_NO_FFI
+struct caller {
+    int32_t (*callback)(int32_t);
+    int32_t from, sum;
+};
+
+static void call_back(void *arg)
+{
+    struct caller *c = arg;
+    int32_t i;
+
+    for (i = 0; i < 200; i++) {
+        c->sum += c->callback(c->from + i);
+    }
+}
+
+/* Have n system threads, which Lisp does not know, call the callback. */
+static int call_from_threads(struct caller *callers, int n)
+{
+    void *threads[4];
+    int i, started = 0;
+
+    enter_safe(th);
+    for (i = 0; i < n; i++) {
+        started += os_thread_start(call_back, &callers[i], &threads[i]) == 0;
+    }
+    for (i = 0; i < started; i++) {
+        os_thread_join(threads[i]);
+    }
+    leave_safe(th);
+    return started == n;
+}
+
+/* The function of a callback gets its arguments through the trap handler,
+ * which also hears of the end of each thread. */
+static int check_foreign_threads(void)
+{
+    struct assembler a;
+    struct caller callers[4];
+    value counts, handler, one, f, cb;
+    int i, ends;
+
+    counts = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 2));
+    obj(counts)[1] = obj(counts)[2] = FIX(0);
+    asm_begin(&a);
+    ends = asm_label(&a);
+    I(ENTRY, K(descriptor(1, 1, 0, 0, 0, 1, vm.nil)));
+    I(LDA_CONST, K(counts)); I(STA, 2); I(LDA_FIXNUM, 1); I(STA, 4);
+    I(LDA, 0); I(JUMP_IF_NIL, ends);
+    I(LDA_FIXNUM, 1); I(STA, 3); I(CALL_PRIM, MISER_PRIM_ATOMIC_ADD, 2, 3);
+    I(MOVE, 1, 9); I(TAIL_CALL, 0, 9, 1);
+    LABEL(ends);
+    I(LDA_FIXNUM, 2); I(STA, 3); I(CALL_PRIM, MISER_PRIM_ATOMIC_ADD, 2, 3); I(RETURN);
+    handler = keep(asm_end(&a, 10));
+    set_trap_handler(MISER_TRAP_FOREIGN_THREAD, handler);
+    /* (lambda (x) (car (cons (+ x 1) nil))) */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA, 0); I(ADD_FIXNUM, 1); I(STA, 1); I(LDA_NIL); I(CONS, 1); I(CAR); I(RETURN);
+    f = keep(asm_end(&a, 2));
+    one = foreign_types(2, MISER_FOREIGN_TYPE_S32, MISER_FOREIGN_TYPE_S32);
+    cb = keep(primitive(MISER_PRIM_FOREIGN_CALLBACK, f, one, 0, 0));
+    CHECK(is_type(cb, MISER_WIDETAG_FOREIGN_POINTER));
+    for (i = 0; i < 4; i++) {
+        callers[i].callback = (int32_t (*)(int32_t))(uintptr_t)obj(cb)[MISER_FOREIGN_POINTER_ADDRESS];
+        callers[i].from = 1000 * i;
+        callers[i].sum = 0;
+    }
+    vm.heap.stress = 1;
+    CHECK(call_from_threads(callers, 4));
+    vm.heap.stress = 0;
+    for (i = 0; i < 4; i++) {
+        CHECK(callers[i].sum == 200 * 1000 * i + 200 * 201 / 2);
+        callers[i].sum = 0;
+    }
+    CHECK(obj(counts)[1] == FIX(800) && obj(counts)[2] == FIX(4));
+    CHECK(vm.threads == th && !th->next && vm.running == 1);
+    /* Without a handler, C gets zero. */
+    set_trap_handler(MISER_TRAP_FOREIGN_THREAD, vm.nil);
+    CHECK(call_from_threads(callers, 1) && callers[0].sum == 0);
+    return 0;
+}
+#endif
+
+/* Threads that C made can call back too, while others collect. */
+int test_foreign_threads(void)
+{
+    boot(1 << 20);
+#ifndef MISER_NO_FFI
+    CHECK(check_foreign_threads() == 0);
+#endif
+    end();
+    return 0;
+}
+
 /* Images. */
 
 #define IMAGE_FILE "miser-test.mir"

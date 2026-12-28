@@ -225,6 +225,52 @@ static void thread_main(void *arg)
     world_unlock();
     context_free(&orphan);
     thread_release(th);
+    /* A joiner can free th now. A callback from C's thread-specific data
+     * finds a thread that Lisp no longer knows. */
+    vm_set_current_thread(0);
+}
+
+/* Threads that C makes. Their first callback attaches them, and they stay
+ * attached, in the safe state while outside Lisp, until they end. */
+
+/* Detach the thread, which is ending. Its handler of FOREIGN-THREAD hears
+ * of it as a call with NIL for the function. */
+static void thread_detach(void *arg)
+{
+    struct thread *th = arg;
+    value handler;
+
+    leave_safe(th);
+    handler = vm_trap_handler(MISER_TRAP_FOREIGN_THREAD);
+    if (handler != vm.nil) {
+        int status = vm_call(th, handler, 1, &vm.nil);
+
+        if (status != VM_RETURNED) {
+            os_exit(status);
+        }
+    }
+    enter_safe(th);
+    vm_set_current_thread(0);
+    thread_free(th);
+    free(th);
+}
+
+struct thread *thread_attach(void)
+{
+    struct thread *th = calloc(1, sizeof *th);
+
+    if (!th || thread_setup(th, vm.stack_bytes, THREAD_SAFE) != 0) {
+        free(th);
+        return 0;
+    }
+    th->foreign = 1;
+    if (os_thread_at_exit(thread_detach, th) != 0) {
+        thread_free(th);
+        free(th);
+        return 0;
+    }
+    vm_set_current_thread(th);
+    return th;
 }
 
 /* MAKE-THREAD: (function). */

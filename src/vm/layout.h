@@ -717,7 +717,9 @@
 #define MISER_TRAP_BIND_GLOBAL_VARIABLE 32
 /* Slow path for NEGATE. */
 #define MISER_TRAP_GENERIC_NEGATE 33
-#define MISER_TRAP_COUNT 34
+/* C called the callback of FUNCTION on a thread that it made. The call has the callback's arguments after FUNCTION; C gets its value, or zero if it has none. FUNCTION is NIL when such a thread ends. */
+#define MISER_TRAP_FOREIGN_THREAD 34
+#define MISER_TRAP_COUNT 35
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_TRAP_LIST(X) \
@@ -754,7 +756,8 @@
     X(STRUCTURE_TYPE_ERROR, "structure-type-error", 2) \
     X(TOO_MANY_ARGUMENTS, "too-many-arguments", 2) \
     X(BIND_GLOBAL_VARIABLE, "bind-global-variable", 1) \
-    X(GENERIC_NEGATE, "generic-negate", 1)
+    X(GENERIC_NEGATE, "generic-negate", 1) \
+    X(FOREIGN_THREAD, "foreign-thread", 1)
 
 /* Primitives. */
 /* Write bytes START to END of a string or u8-vector to descriptor FD. Return the number written. */
