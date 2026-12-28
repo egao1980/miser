@@ -165,7 +165,7 @@ static int is_float(value v)
 }
 
 #define APPLY_MAX_ARGS 64
-#define MAX_OPTIONAL 8
+#define MAX_OPTIONAL 12
 #define MAX_KEYS 32
 
 struct parameters {

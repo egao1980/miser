@@ -107,6 +107,9 @@
 (defgeneric tail-both (x &optional p &rest more)
   (:method ((x tail-b) &optional p &key q) (list p q)))
 
+(defgeneric tail-many (x &key a b c d e f)
+  (:method ((x tail-b) &key a b c d e f) (list a b c d e f)))
+
 (deftest arguments-after-the-required-ones
   (macrolet ((try (form) `(handler-case ,form (program-error () ':error))))
     (let ((b (make-instance 'tail-b)))
@@ -145,6 +148,24 @@
             (check (equal *tail-log*
                           '((:after (:z 1 :p 2 :any 4)) (:primary 2) (:before 2)
                             (:after (:p 1)) (:primary 1) (:before 1))))))))))
+
+(deftest every-number-of-keywords
+  ;; Up to five go directly, more in a list. The last one is wrong or lacks a value.
+  (let ((b (make-instance 'tail-b)) (names '(:a :b :c :d :e :f :a)))
+    (dotimes (i 300)
+      (dotimes (n 8)
+        (let* ((plist (loop :for k :in names :for v :from 1 :repeat n :collect k :collect v))
+               (expected (loop :for v :from 1 :to 6 :collect (and (<= v n) v))))
+          (check (equal expected (apply #'tail-many b plist)))
+          (check (equal (list ':a plist) (tail-rest-of plist)))
+          (dolist (wrong '((:zz 1) (:a) ("a" 1)))
+            (check (eq ':error (handler-case (apply #'tail-many b (append plist wrong))
+                                 (program-error () ':error)))))
+          (check (equal expected (apply #'tail-many b (append plist '(:zz 1 :allow-other-keys t))))))))
+    (check (equal '(1 2 3 4 5 nil) (tail-many b :a 1 :b 2 :c 3 :d 4 :e 5)))
+    (check (equal '(1 2 3 4 5 6) (tail-many b :f 6 :e 5 :d 4 :c 3 :b 2 :a 1)))))
+
+(defun tail-rest-of (list) (apply #'tail-rest (make-instance 'tail-a) list))
 
 (deftest properly-named-class-redefinition
   (dolist (new-name (list nil (gensym "RENAMED")))

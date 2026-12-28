@@ -1302,15 +1302,10 @@ dispatched positions, of which at least one has EQL specializers."
       ((null tail) t)
     (unless (and (cdr tail) (%valid-key-p (car tail) keys)) (return nil))))
 
-(defun %tail-slow (gf cell limit hit req k1 v1 k2 v2 more)
-  "Call GF on REQ and further arguments, up to the first missing one, checking
-them all. A cache hit HIT takes them directly."
-  (let* ((tail (cond (more (list* k1 v1 k2 v2 more))
-                     ((not (eq v2 +missing-arg+)) (list k1 v1 k2 v2))
-                     ((not (eq k2 +missing-arg+)) (list k1 v1 k2))
-                     ((not (eq v1 +missing-arg+)) (list k1 v1))
-                     ((not (eq k1 +missing-arg+)) (list k1))
-                     (t nil))))
+(defun %tail-slow (gf cell limit hit req first more)
+  "Call GF on REQ and further arguments, those in FIRST up to the first missing
+one and MORE, checking them all. A cache hit HIT takes them directly."
+  (let* ((tail (nconc (ldiff first (member +missing-arg+ first)) more)))
     (when (> (length tail) limit)
       (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                                    :format-arguments (list (g-name gf) (+ (length req) (length tail)))))
@@ -1342,54 +1337,49 @@ them all. A cache hit HIT takes them directly."
            (%unspecialized-hit cell)))))
 
 (defun %tail-discriminator (gf min limit profile cell)
-  "Pass the required and up to four more arguments, of which there may be LIMIT,
-directly on a cache hit."
+  "Pass the required arguments and up to five keywords with their values, or as
+many others, of which there may be LIMIT, directly on a cache hit."
   (let* ((pos1 (caar profile))
          (pos2 (caadr profile))
          (fast2 (and pos2 (eql pos1 0))))
     (declare (fixnum limit))
     (macrolet ((tail-body (req lookup-form)
-                 (flet ((pass (&rest more)
-                          `(funcall (car hit) ,@req (cddr context) (cadr context) context ,@more)))
-                   `(lambda (,@req &optional (k1 +missing-arg+) (v1 +missing-arg+)
-                                     (k2 +missing-arg+) (v2 +missing-arg+) &rest more)
-                      (declare (optimize (debug 1)))
-                      (let ((hit ,lookup-form))
-                        (or-slow
-                         (when (consp hit)
-                           (let ((keys (cadr hit)) (context (cddr hit)))
-                             (cond ((eq k1 +missing-arg+) ,(pass))
-                                   ((eq v1 +missing-arg+)
-                                    (if (and (null keys) (<= 1 limit)) ,(pass 'k1) (slow)))
-                                   ((eq k2 +missing-arg+)
-                                    (if (if keys (%valid-key-p k1 keys) (<= 2 limit))
-                                        ,(pass 'k1 'v1)
-                                        (slow)))
-                                   ((eq v2 +missing-arg+)
-                                    (if (and (null keys) (<= 3 limit)) ,(pass 'k1 'v1 'k2) (slow)))
-                                   (more
-                                    (if (if keys
-                                            (and (%valid-key-p k1 keys) (%valid-key-p k2 keys) (%valid-tail-p more keys))
-                                            (eql limit most-positive-fixnum))
-                                        (apply (car hit) ,@req (cddr context) (cadr context) context
-                                               k1 v1 k2 v2 more)
-                                        (slow)))
-                                   ((if keys
-                                        (and (%valid-key-p k1 keys) (%valid-key-p k2 keys))
-                                        (<= 4 limit))
-                                    ,(pass 'k1 'v1 'k2 'v2))
-                                   (t (slow)))))
-                         (%tail-slow gf cell limit hit (list ,@req) k1 v1 k2 v2 more))))))
-               ;; FORM returns the values of a call, unless it calls SLOW.
-               (or-slow (form slow)
-                 (destructuring-bind (when test body) form
-                   (declare (ignore when))
-                   `(block call
-                      (tagbody
-                        (macrolet ((slow () '(go slow)))
-                          (when ,test (return-from call ,body)))
-                        slow
-                        (return-from call ,slow)))))
+                 (let ((all '(k1 v1 k2 v2 k3 v3)))
+                   (labels ((pass (n)
+                              `(funcall (car hit) ,@req (cddr context) (cadr context) context
+                                        ,@(subseq all 0 n)))
+                            (valid (n)
+                              (loop :for (k) :on all :by #'cddr :repeat (floor n 2)
+                                    :collect `(%valid-key-p ,k keys)))
+                            (branch (n)
+                              `(if ,(if (evenp n)
+                                        `(if keys (and ,@(valid n)) (<= ,n limit))
+                                        `(and (null keys) (<= ,n limit)))
+                                   ,(pass n)
+                                   (slow))))
+                     `(lambda (,@req &optional ,@(mapcar (lambda (p) `(,p +missing-arg+)) all)
+                               &rest more)
+                        (declare (optimize (debug 1)))
+                        (let ((hit ,lookup-form))
+                          (block call
+                            (tagbody
+                              (macrolet ((slow () '(go slow)))
+                                (when (consp hit)
+                                  (return-from call
+                                    (let ((keys (cadr hit)) (context (cddr hit)))
+                                      (cond ((eq k1 +missing-arg+) ,(pass 0))
+                                            ,@(loop :for p :in (cdr all) :for n :from 1
+                                                    :collect `((eq ,p +missing-arg+) ,(branch n)))
+                                            ((null more) ,(branch (length all)))
+                                            ((if keys
+                                                 (and ,@(valid (length all)) (%valid-tail-p more keys))
+                                                 (eql limit most-positive-fixnum))
+                                             (apply (car hit) ,@req (cddr context) (cadr context) context
+                                                    ,@all more))
+                                            (t (slow)))))))
+                              slow
+                              (return-from call
+                                (%tail-slow gf cell limit hit (list ,@req) (list ,@all) more)))))))))
                (lookup-1 (arg)
                  `(let ((h (prim:%primitive 'clos-lookup-1 cell *built-in-wrappers* ,arg)))
                     (if (eq h t) (%fixed-lookup-1 gf cell ,arg) h)))
