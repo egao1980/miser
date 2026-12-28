@@ -1162,11 +1162,6 @@ or a negative error code.")
      "Wait up to TIMEOUT microseconds (NIL to wait indefinitely, 0 to poll) for raw terminal input into
 bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF,
 NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code.")
-    (compare-bytes (a a-start a-end b b-start b-end)
-     "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
-string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B
-at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. An end can be NIL for
-the end of a string.")
     (fnv1a-bytes (object start end)
      "Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT.
 END can be NIL for the end of a string.")
@@ -1203,14 +1198,19 @@ open socket.")
      "Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative
 fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be
 rebased.")
-    (compare-strings (a a-start a-end b b-start b-end)
-     "Compare characters A-START to A-END of the simple string A with characters B-START to B-END of
-the simple string B by their codes. Return 0 if they are the same, -(k + 1) if A is less at
-character k of the range, or k + 1 if it is greater. An end can be NIL for the end of a string.")
+    (compare-strings (a a-start a-end b b-start b-end fold)
+                     "Compare characters A-START to A-END of the simple string A with characters B-START to B-END of
+the simple string B by their codes, or if FOLD is true, by those of their uppercase counterparts.
+Return 0 if they are the same, -(k + 1) if A is less at character k of the range, or k + 1 if it is
+greater. An end can be NIL for the end of a string.")
     (encode-string (target target-start string start end)
      "Copy the UTF-8 encoding of characters START to END of the simple STRING to the u8-vector TARGET
 from TARGET-START, and return the index after it; or return minus the number of bytes it takes,
-if TARGET has no room for them. END can be NIL for the end of STRING."))
+if TARGET has no room for them. END can be NIL for the end of STRING.")
+    (search-string (a a-start a-end b b-start b-end from-end)
+                   "Return the index, from B-START, of the first characters of B-START to B-END of the simple
+string B that are characters A-START to A-END of the simple string A, or of the last if FROM-END is
+true, or NIL if there are none. An end can be NIL for the end of a string."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

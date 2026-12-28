@@ -87,9 +87,9 @@
   (check (not (equal "A" 'a))))
 
 (deftest string-primitives
-  (flet ((compare (a a-start a-end b b-start b-end)
+  (flet ((compare (a a-start a-end b b-start b-end &optional fold)
            (miser-internal/kernel/primitives:%primitive 'compare-strings
-                                                        a a-start a-end b b-start b-end))
+                                                        a a-start a-end b b-start b-end fold))
          (encode (target target-start string start end)
            (miser-internal/kernel/primitives:%primitive 'encode-string
                                                         target target-start string start end)))
@@ -107,6 +107,28 @@
                 2))
       (check (= (compare (concatenate 'string e han) 1 nil han 0 nil) 0))
       (check (= (compare (concatenate 'string e han) 0 1 (concatenate 'string e han) 0 nil) -2))
+      (check (= (compare "abcdefghiJ" 0 nil "ABCdefghij" 0 nil t) 0))
+      (check (= (compare "abcdefghi[" 0 nil "ABCdefghij" 0 nil t) 10))
+      (check (= (compare (concatenate 'string "a" e) 0 nil (concatenate 'string "A" e-grave) 0 nil t)
+                2))
+      (check (= (compare (concatenate 'string han e) 0 nil
+                         (concatenate 'string han (string-upcase e)) 0 nil t)
+                0))
+      ;; These have no uppercase counterparts in Latin-1.
+      (check (/= (compare (string (code-char #xF7)) 0 nil (string (code-char #xD7)) 0 nil t) 0))
+      (check (/= (compare (string (code-char #xFF)) 0 nil (string (code-char #xDF)) 0 nil t) 0))
+      (let ((s (concatenate 'string han "ab" e "ab")))
+        (check (= (search "ab" s) 1))
+        (check (= (search "ab" s :from-end t) 4))
+        (check (= (search e s :start2 2) 3))
+        (check (= (search "xab" s :start1 1 :start2 2) 4))
+        (check (null (search "ab" s :start2 2 :end2 5)))
+        (check (null (search e-grave s)))
+        (check (= (search "" s :start2 3) 3))
+        (check (= (search "" s :from-end t) 6))
+        (check (= (search "ab" (make-array 3 :element-type 'character :displaced-to s
+                                             :displaced-index-offset 3))
+                  1)))
       (check (= (encode bytes 1 (concatenate 'string "a" han "b") 1 nil) 5))
       (check (equalp bytes #(0 #xE4 #xB8 #xAD 98 0)))
       (check (= (encode bytes 4 han 0 nil) -3))

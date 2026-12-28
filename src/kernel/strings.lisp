@@ -13,7 +13,8 @@
    #:string-octets
    #:ensure-simple-string
    #:non-simple-string-p
-   #:simple-string=)
+   #:simple-string=
+   #:search-strings)
   (:documentation
    "Strings (chapter 16 of the standard) other than the sequence and array
 functions. A string holds UTF-8. Another thread can store a character with a
@@ -210,26 +211,16 @@ index in STRING-1 of the first difference, or of the end of the shorter."
   (let* ((string-1 (ensure-simple-string string-1))
          (string-2 (ensure-simple-string string-2))
          (end-1 (or end-1 (%header-info string-1)))
-         (end-2 (or end-2 (%header-info string-2))))
-    (cond ((not fold)
-           (let ((r (%primitive 'compare-strings string-1 start-1 end-1 string-2 start-2 end-2)))
-             (cond ((= r 0) (values 0 end-1))
-                   ((< r 0) (values -1 (- start-1 r 1)))
-                   (t (values 1 (+ start-1 r -1))))))
-          (t (do ((i start-1 (+ i 1))
-                  (j start-2 (+ j 1)))
-                 ((or (>= i end-1) (>= j end-2))
-                  (values (cond ((< i end-1) 1) ((< j end-2) -1) (t 0)) i))
-               (let ((a (char-code (char-upcase (schar string-1 i))))
-                     (b (char-code (char-upcase (schar string-2 j)))))
-                 (cond ((< a b) (return (values -1 i)))
-                       ((> a b) (return (values 1 i))))))))))
+         (r (%primitive 'compare-strings string-1 start-1 end-1 string-2 start-2 end-2 fold)))
+    (cond ((= r 0) (values 0 end-1))
+          ((< r 0) (values -1 (- start-1 r 1)))
+          (t (values 1 (+ start-1 r -1))))))
 
 (declaim (inline simple-string=))
 (defun simple-string= (string-1 string-2)
   "True if the simple strings STRING-1 and STRING-2 have the same characters."
   (and (= (%byte-length string-1) (%byte-length string-2))
-       (= (%primitive 'compare-bytes string-1 0 nil string-2 0 nil) 0)))
+       (= (%primitive 'compare-strings string-1 0 nil string-2 0 nil nil) 0)))
 
 (defun %equal-bytes-p (string-1 string-2 start-1 end-1 start-2 end-2)
   (cond ((and (simple-string-p string-1) (simple-string-p string-2)
@@ -237,7 +228,7 @@ index in STRING-1 of the first difference, or of the end of the shorter."
          (simple-string= string-1 string-2))
         (t (let ((string-1 (ensure-simple-string string-1))
                  (string-2 (ensure-simple-string string-2)))
-             (= (%primitive 'compare-strings string-1 start-1 end-1 string-2 start-2 end-2) 0)))))
+             (= (%primitive 'compare-strings string-1 start-1 end-1 string-2 start-2 end-2 nil) 0)))))
 
 (defun string= (string-1 string-2 &key (start1 0) end1 (start2 0) end2)
   "True if the substrings are the same."
@@ -247,14 +238,16 @@ index in STRING-1 of the first difference, or of the end of the shorter."
   "True if the substrings are the same, ignoring case."
   (cond ((and (simple-string-p string-1) (simple-string-p string-2)
               (eql start1 0) (null end1) (eql start2 0) (null end2))
-         (let ((length (%header-info string-1)))
-           (and (= length (%header-info string-2))
-                (dotimes (i length t)
-                  (let ((a (schar string-1 i))
-                        (b (schar string-2 i)))
-                    (unless (or (eql a b) (eql (char-upcase a) (char-upcase b)))
-                      (return nil)))))))
+         (and (= (%header-info string-1) (%header-info string-2))
+              (= (%primitive 'compare-strings string-1 0 nil string-2 0 nil t) 0)))
         (t (= 0 (%compare string-1 string-2 start1 end1 start2 end2 t)))))
+
+(defun search-strings (string-1 start-1 end-1 string-2 start-2 end-2 from-end)
+  "Return the index in the simple STRING-2 of the first characters from START-2 to
+END-2 that are characters START-1 to END-1 of the simple STRING-1, or of the last
+if FROM-END, or NIL if there are none."
+  (let ((index (%primitive 'search-string string-1 start-1 end-1 string-2 start-2 end-2 from-end)))
+    (and index (+ start-2 index))))
 
 (macrolet ((define-comparison (name predicate fold documentation)
              `(defun ,name (string-1 string-2 &key (start1 0) end1 (start2 0) end2)
@@ -263,7 +256,7 @@ index in STRING-1 of the first difference, or of the end of the shorter."
                    ((not fold)
                     `(cond ((and (simple-string-p string-1) (simple-string-p string-2)
                                  (eql start1 0) (null end1) (eql start2 0) (null end2))
-                            (let ((r (%primitive 'compare-strings string-1 0 nil string-2 0 nil)))
+                            (let ((r (%primitive 'compare-strings string-1 0 nil string-2 0 nil nil)))
                               (and (,predicate r 0)
                                    (cond ((= r 0) (%header-info string-1))
                                          (t (- (abs r) 1))))))
@@ -306,7 +299,8 @@ checked to bound a part of STRING."
 (defun %map-string (function designator start end)
   "Return a new string of the characters of DESIGNATOR, with those from START to
 END replaced by the results of FUNCTION on them."
-  (let* ((string (ensure-simple-string designator))
+  ;; Another thread can change the string meanwhile, so read a copy.
+  (let* ((string (%primitive 'string-from-bytes (ensure-simple-string designator) 0 nil))
          (length (%header-info string))
          (end (%check-bounds string start end))
          (builder (make-builder (+ (%byte-length string) 1))))

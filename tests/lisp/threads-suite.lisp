@@ -290,6 +290,47 @@ another number of characters."
       (format t "~&While strings changed, these failed: ~s~%" failures))
     (check (null failures))))
 
+(defun %check-string-functions-see-one-moment ()
+  "Call string functions on strings whose characters are all the same at any
+moment, while this thread changes them all at once. No function may see some
+characters of one moment and some of another."
+  (let ((failures '()))
+    (dolist (pair (list (cons #\a #\b) (cons (code-char 233) (code-char 232))))
+      (let* ((x (car pair))
+             (y (cdr pair))
+             (s (make-string 60 :initial-element x))
+             (all-x (make-string 60 :initial-element x))
+             (all-y (make-string 60 :initial-element y))
+             (half (concatenate 'string (subseq all-x 0 30) (subseq all-y 0 30)))
+             (hashes (list (sxhash all-x) (sxhash all-y))))
+        (flet ((uniform-p (string) (every (lambda (c) (char= c (char string 0))) string)))
+          (loop
+            :for (name function)
+              :in (list
+                   (list 'string= (lambda () (not (string= s half))))
+                   (list 'equal (lambda () (not (equal s half))))
+                   (list 'string-equal (lambda () (not (string-equal s half))))
+                   (list 'string<= (lambda () (not (eql (string<= s half) 60))))
+                   (list 'sxhash (lambda () (and (member (sxhash s) hashes) t)))
+                   (list 'search (lambda () (not (search half s :start1 29 :end1 31))))
+                   (list 'string-upcase (lambda () (uniform-p (string-upcase s))))
+                   (list 'copy-seq (lambda () (uniform-p (copy-seq s)))))
+            :do (setf (symbol-value '*publish-stop*) nil)
+                (let* ((function function)
+                       (reader (mt:make-thread
+                                (lambda ()
+                                  (loop :until *publish-stop* :always (funcall function))))))
+                  (unwind-protect
+                       (dotimes (round 50000)
+                         (fill s y)
+                         (fill s x))
+                    (setf (symbol-value '*publish-stop*) t))
+                  (unless (mt:join-thread reader)
+                    (push (list name x) failures)))))))
+    (unless (null failures)
+      (format t "~&These saw two moments of a string: ~s~%" failures))
+    (check (null failures))))
+
 (defun %snapshot (buffer depth)
   (miser-internal/kernel/primitives:%primitive 'thread-frames buffer depth))
 
@@ -1072,6 +1113,7 @@ another number of characters."
 
   (%check-object-publication)
   (%check-string-functions-while-strings-change)
+  (%check-string-functions-see-one-moment)
 
   #-miser-no-clos
   (%check-concurrent-clos))

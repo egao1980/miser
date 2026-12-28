@@ -916,6 +916,16 @@ static inline void string_write_end(value s)
     word_store(version, word_load(version) + 1);
 }
 
+/* One or two strings that a thread reads while others may change them, the
+ * versions of their mutexes, and how often it has tried. */
+struct string_reads {
+    value a, b, version_a, version_b;
+    unsigned tries;
+};
+
+void start_reading(struct string_reads *r);
+int finish_reading(struct string_reads *r);
+
 /* Bits 0..29 of a string's layout fixnum count same-width writes; bits 30..60
  * count character-boundary changes. Cached offsets depend only on the latter. */
 #define STRING_WRITE_BITS 30
@@ -1082,6 +1092,7 @@ int vector_set(struct thread *th, value v, value index, value x);
 int fill_vector(struct thread *th, value *args, value *result);
 int replace_vector(struct thread *th, value *args, value *result);
 int compare_strings(struct thread *th, value *args, value *result);
+int search_string(struct thread *th, value *args, value *result);
 int encode_string(struct thread *th, value *args, value *result);
 int bit_boole(struct thread *th, value *args, value *result);
 /* A new string of the n bytes of text from the system, such as a file
