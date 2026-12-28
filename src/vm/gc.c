@@ -702,6 +702,7 @@ static void clear_marks(void)
 
                 memset(b->lines, 0, sizeof b->lines);
                 memset(b->marks, 0, sizeof b->marks);
+                b->cleared = 1;
             }
         }
     }
@@ -792,6 +793,7 @@ static void sweep(int trim)
             for (j = FIRST_LINE; j < LINES_PER_BLOCK; j++) {
                 free_lines += !b->lines[j];
             }
+            b->free_lines = (unsigned short)free_lines;
             if (free_lines == LINES_PER_BLOCK - FIRST_LINE) {
                 release_block(c, i, page, poison);
                 continue;

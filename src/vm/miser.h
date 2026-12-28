@@ -3,6 +3,9 @@
 #ifndef MISER_MISER_H
 #define MISER_MISER_H
 
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
 #include <stdatomic.h>
 
 #include "value.h"
@@ -73,6 +76,7 @@ struct region {
     uintptr_t limit;
     struct block *block;
     unsigned line;    /* the next line of block to look at for a hole */
+    struct block *more;           /* further blocks that the thread has taken */
 };
 
 #define THREAD_HANDLES 1024
@@ -226,6 +230,8 @@ struct block {
     struct block *next;           /* in a list of blocks with free lines */
     unsigned char kind;
     unsigned char released;       /* pages decommitted since last used */
+    unsigned char cleared;        /* whether the marks are valid */
+    unsigned short free_lines;    /* when a thread took it, or the last sweep saw it */
     unsigned char lines[LINES_PER_BLOCK];        /* line marks */
     uint64_t marks[GRANULES_PER_BLOCK / 64];     /* a mark bit per word */
 };
@@ -271,6 +277,27 @@ struct heap {
     size_t fixed_threshold;
     int verify;
 };
+
+/* The number of the lowest bit that is set in BITS, which is not 0. */
+static inline unsigned lowest_bit(uint64_t bits)
+{
+#ifdef _MSC_VER
+    unsigned long i;
+
+#ifdef _M_IX86
+    if (_BitScanForward(&i, (unsigned long)bits)) {
+        return i;
+    }
+    _BitScanForward(&i, (unsigned long)(bits >> 32));
+    return i + 32;
+#else
+    _BitScanForward64(&i, bits);
+    return i;
+#endif
+#else
+    return (unsigned)__builtin_ctzll(bits);
+#endif
+}
 
 /* The loaded image. */
 struct image {
@@ -571,6 +598,8 @@ value make_cons(struct thread *th, value car, value cdr);
 value alloc_object(struct thread *th, unsigned widetag, uint64_t info);
 /* Return the double as a flonum or a new boxed double; 0 on failure. */
 value make_double(struct thread *th, double d);
+/* What a thread can still allocate from r before it takes another block. */
+size_t region_unused(const struct region *r);
 static inline int room_to_box(struct thread *th)
 {
     return th->small.limit - th->small.ptr >= MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES;

@@ -191,6 +191,7 @@ static void thread_main(void *arg)
         os_exit(status);
     }
     world_lock();
+    heap_reset_regions(th);
     th->state = THREAD_EXITED;
     vm.running--;
     os_cond_broadcast(vm.world_changed);
