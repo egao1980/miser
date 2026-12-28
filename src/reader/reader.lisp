@@ -39,13 +39,34 @@ stream it was read from and the file position there, if it has one."
 
 ;;;; Readtables
 
+(defun %make-ascii-table (value)
+  "Return a vector of VALUE for each ASCII character, not shared."
+  (let ((table (make-array 129 :initial-element value)))
+    (setf (svref table 128) nil)
+    table))
+
+(defun %share (table)
+  "Return TABLE, of %MAKE-ASCII-TABLE, for use in one more place. It never changes again."
+  (unless (svref table 128)
+    (setf (svref table 128) t))
+  table)
+
+(defun %own (table)
+  "Return TABLE if it can be changed, or else a copy that can."
+  (cond ((svref table 128)
+         (let ((copy (copy-seq table)))
+           (setf (svref copy 128) nil)
+           copy))
+        (t table)))
+
 (defstruct (readtable (:constructor %make-readtable) (:copier nil) (:predicate readtablep))
-  "Character syntax types, reader macro functions, and dispatch tables. Copying
-a readtable copies a few small vectors, since programs copy readtables often."
-  ;; The syntax types of the ASCII characters, by code.
-  (syntax (make-array 128 :initial-element ':constituent) :type simple-vector)
-  ;; The reader macro functions of the ASCII characters, by code, or NIL.
-  (macros (make-array 128 :initial-element nil) :type simple-vector)
+  "Character syntax types, reader macro functions, and dispatch tables. A copy of
+a readtable shares the vectors, which %OWN copies before the first change, since
+programs copy readtables often and rarely change them."
+  ;; The syntax types of the ASCII characters, by code, and the mark of %SHARE.
+  (syntax (%make-ascii-table ':constituent) :type simple-vector)
+  ;; The reader macro functions of the ASCII characters, by code, or NIL, and the mark.
+  (macros (%make-ascii-table nil) :type simple-vector)
   ;; The syntax types and reader macro functions of other characters that
   ;; have them, as a hash table from a character to (syntax . function), or
   ;; NIL if there are none.
@@ -115,8 +136,12 @@ them in readtables.")
 reader macro function."
   (let ((code (char-code char)))
     (cond ((< code 128)
-           (setf (svref (readtable-syntax readtable) code) type
-                 (svref (readtable-macros readtable) code) function))
+           (let ((syntax (%own (readtable-syntax readtable)))
+                 (macros (%own (readtable-macros readtable))))
+             (setf (svref syntax code) type
+                   (svref macros code) function
+                   (readtable-syntax readtable) syntax
+                   (readtable-macros readtable) macros)))
           (t (unless (readtable-others readtable)
                (setf (readtable-others readtable) (make-hash-table)))
              (setf (gethash char (readtable-others readtable)) (cons type function))))))
@@ -131,10 +156,10 @@ reader macro function."
 ;;; or NIL. Sub-characters are upcased.
 
 (defun %make-dispatch-table ()
-  (cons (make-array 128 :initial-element nil) nil))
+  (cons (%make-ascii-table nil) nil))
 
 (defun %copy-dispatch-table (table)
-  (cons (copy-seq (car table)) (and (cdr table) (%copy-table (cdr table)))))
+  (cons (%share (car table)) (and (cdr table) (%copy-table (cdr table)))))
 
 (defun %dispatch-function (table sub-char)
   (let ((code (char-code (char-upcase sub-char))))
@@ -144,7 +169,10 @@ reader macro function."
 
 (defun %set-dispatch-function (table sub-char function)
   (let ((code (char-code (char-upcase sub-char))))
-    (cond ((< code 128) (setf (svref (car table) code) function))
+    (cond ((< code 128)
+           (let ((ascii (%own (car table))))
+             (setf (svref ascii code) function
+                   (car table) ascii)))
           (t (unless (cdr table)
                (setf (cdr table) (make-hash-table)))
              (setf (gethash (char-upcase sub-char) (cdr table)) function)))))
@@ -155,14 +183,21 @@ reader macro function."
 (defun copy-readtable (&optional (from *readtable*) to)
   "Copy the readtable FROM, or the standard readtable if FROM is NIL, into TO or
 a new readtable, and return the copy."
-  (let ((from (or from *standard-readtable*))
-        (to (or to (%make-readtable))))
-    (setf (readtable-syntax to) (copy-seq (readtable-syntax from))
-          (readtable-macros to) (copy-seq (readtable-macros from))
-          (readtable-others to) (and (readtable-others from) (%copy-table (readtable-others from)))
-          (readtable-dispatch to) (mapcar '%copy-dispatch-entry (readtable-dispatch from))
-          (readtable-mode to) (readtable-mode from))
-    to))
+  (let* ((from (or from *standard-readtable*))
+         (syntax (%share (readtable-syntax from)))
+         (macros (%share (readtable-macros from)))
+         (others (and (readtable-others from) (%copy-table (readtable-others from))))
+         (dispatch (mapcar '%copy-dispatch-entry (readtable-dispatch from)))
+         (mode (readtable-mode from)))
+    (cond (to
+           (setf (readtable-syntax to) syntax
+                 (readtable-macros to) macros
+                 (readtable-others to) others
+                 (readtable-dispatch to) dispatch
+                 (readtable-mode to) mode)
+           to)
+          (t (%make-readtable :syntax syntax :macros macros :others others
+                              :dispatch dispatch :mode mode)))))
 
 (defun readtable-case (readtable)
   "Return the case sensitivity mode of READTABLE: :UPCASE, :DOWNCASE, :PRESERVE,
