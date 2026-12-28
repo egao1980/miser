@@ -909,6 +909,18 @@
       (shared-initialize object t)
       (check (= 42 (slot-value object 'value)))
       (check (not (slot-boundp object 'padding)))))
+  (deftest initform-removes-slots
+    (dolist (make (list (lambda () (make-instance 'shrinking :c 3))
+                        (lambda () (let ((name 'shrinking)) (make-instance name :c 3)))
+                        (lambda () (shared-initialize (allocate-instance (find-class 'shrinking)) t :c 3))))
+      (eval '(defclass shrinking ()
+              ((a :initform (progn (eval '(defclass shrinking () ((a) (d :initform 4)))) 1))
+               (b :initform 2)
+               (c :initarg :c))))
+      (let ((instance (funcall make)))
+        (check (equal (list (slot-value instance 'a) (slot-value instance 'd)) '(1 4)))
+        (check (not (slot-exists-p instance 'b)))
+        (check (not (slot-exists-p instance 'c))))))
 
   (deftest initargs-follow-initialization-methods
     ;; MAKE-INSTANCE accepts the keyword parameters of an INITIALIZE-INSTANCE
