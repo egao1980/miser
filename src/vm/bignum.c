@@ -1,33 +1,37 @@
 /* bignum.c -- Integer kernels: the classical arithmetic algorithms of
- * Knuth, TAOCP volume 2, sections 4.3.1, 4.3.3 and 4.5.2.
+ * Knuth, TAOCP volume 2, sections 4.3.1, 4.3.3 and 4.5.2, with division by
+ * a reciprocal (Moller and Granlund, "Improved division by invariant
+ * integers", 2011).
  *
- * Objects use signed base-2^64 digits. Unsigned base-2^32 working digits
- * suffice for ISO C11; the multiplier pairs them where a wide product is
- * available. Large balanced products use a bounded number-theoretic
- * transform. Scratch is local for small operands, otherwise allocated
- * only for the call.
+ * Objects use signed base-2^64 digits, and so do the kernels, on unsigned
+ * magnitudes. Large balanced products use a bounded number-theoretic
+ * transform. A result of few digits is made on the C stack, a longer one in
+ * its object. Scratch is local for small operands, otherwise allocated only
+ * for the call.
  */
 
 #include <stdlib.h>
 
 #include "miser.h"
 
-#if defined(__SIZEOF_INT128__) && UINTPTR_MAX == UINT64_MAX
-#define WIDE_PRODUCT
+/* MISER_NARROW_PRODUCT chooses the portable product, for tests. */
+#if defined(MISER_NARROW_PRODUCT)
+#elif defined(__SIZEOF_INT128__) && UINTPTR_MAX == UINT64_MAX
+#define INT128_PRODUCT
 #elif defined(_MSC_VER) && defined(_M_X64)
 #include <intrin.h>
-#define WIDE_PRODUCT
+#define UMUL128_PRODUCT
 #endif
 
 #define HEADER_DIGITS ((UINT64_C(1) << MISER_HEADER_INFO_BITS) - 1)
 #define MAX_DIGITS (HEADER_DIGITS < SIZE_MAX / WORD_BYTES ? HEADER_DIGITS : SIZE_MAX / WORD_BYTES - 1)
 
-/* Count 32-bit working digits, even when the inner loop pairs them. */
-#ifdef WIDE_PRODUCT
-#define KARATSUBA 80
-#else
-#define KARATSUBA 64
-#endif
+/* In digits: results made on the C stack; factors from which one Karatsuba
+ * step pays; those from which a product looks for a waiting collection. */
+#define SMALL_DIGITS 32
+#define KARATSUBA 32
+#define KARATSUBA_SQUARE 48
+#define POLL_DIGITS 512
 
 struct integer {
     const uint64_t *d;
@@ -59,13 +63,110 @@ static uint64_t digit(const struct integer *a, size_t i)
     return i < a->n ? a->d[i] : a->sign;
 }
 
-static unsigned word_length(uint64_t x)
+/* The leading zero bits of a nonzero word. */
+static inline unsigned leading_zeros(uint64_t x)
 {
-    unsigned n = 0;
+#if defined(__GNUC__)
+    return (unsigned)__builtin_clzll(x);
+#else
+    unsigned n = 0, step;
 
-    while (x) {
-        x >>= 1;
-        n++;
+    for (step = 32; step; step /= 2) {
+        if (!(x >> (64 - step))) {
+            n += step;
+            x <<= step;
+        }
+    }
+    return n;
+#endif
+}
+
+/* The trailing zero bits of a nonzero word. */
+static inline unsigned trailing_zeros(uint64_t x)
+{
+#if defined(__GNUC__)
+    return (unsigned)__builtin_ctzll(x);
+#else
+    return 63 - leading_zeros(x & (0 - x));
+#endif
+}
+
+static inline unsigned word_length(uint64_t x)
+{
+    return x ? 64 - leading_zeros(x) : 0;
+}
+
+/* The low word of x * y, and the high one in *high. */
+static inline uint64_t multiply_words(uint64_t x, uint64_t y, uint64_t *high)
+{
+#if defined(INT128_PRODUCT)
+    __uint128_t p = (__uint128_t)x * y;
+
+    *high = (uint64_t)(p >> 64);
+    return (uint64_t)p;
+#elif defined(UMUL128_PRODUCT)
+    return _umul128(x, y, high);
+#else
+    uint64_t xl = (uint32_t)x, xh = x >> 32, yl = (uint32_t)y, yh = y >> 32;
+    uint64_t low = xl * yl, a = xh * yl + (low >> 32), b = xl * yh + (uint32_t)a;
+
+    *high = xh * yh + (a >> 32) + (b >> 32);
+    return b << 32 | (uint32_t)low;
+#endif
+}
+
+/* The low word of x * y + z + *carry, and the high one in *carry. */
+static inline uint64_t multiply_add(uint64_t x, uint64_t y, uint64_t z, uint64_t *carry)
+{
+#if defined(INT128_PRODUCT)
+    __uint128_t p = (__uint128_t)x * y + z + *carry;
+
+    *carry = (uint64_t)(p >> 64);
+    return (uint64_t)p;
+#else
+    uint64_t high, low = multiply_words(x, y, &high);
+
+    low += z;
+    high += (uint64_t)(low < z);
+    low += *carry;
+    *carry = high + (uint64_t)(low < *carry);
+    return low;
+#endif
+}
+
+/* The sum of x, y, and *carry, which is 0 or 1. */
+static inline uint64_t add_words(uint64_t x, uint64_t y, uint64_t *carry)
+{
+    uint64_t s = x + y, t = s + *carry;
+
+    *carry = (uint64_t)(s < x) | (uint64_t)(t < s);
+    return t;
+}
+
+static inline uint64_t subtract_words(uint64_t x, uint64_t y, uint64_t *borrow)
+{
+    uint64_t s = x - y, t = s - *borrow;
+
+    *borrow = (uint64_t)(x < y) | (uint64_t)(s < t);
+    return t;
+}
+
+/* Whether an integer of n digits or fewer can be made without a collection.
+ * One that fits a line comes from the small region, whatever n is. */
+static int room_for_digits(struct thread *th, size_t n)
+{
+    size_t bytes = (n + 1) * WORD_BYTES;
+
+    return alloc_room(th, &th->small, bytes < LINE_BYTES ? bytes : LINE_BYTES) &&
+           (bytes <= LINE_BYTES || alloc_room(th, &th->small, bytes) ||
+            alloc_room(th, &th->medium, bytes));
+}
+
+/* The digits that the signed integer of n digits needs. */
+static inline size_t signed_length(const uint64_t *d, size_t n)
+{
+    while (n > 1 && d[n - 1] == (d[n - 2] & SIGN_BIT ? UINT64_MAX : 0)) {
+        n--;
     }
     return n;
 }
@@ -73,14 +174,13 @@ static unsigned word_length(uint64_t x)
 static int signed_result(struct thread *th, const uint64_t *d, size_t n, value *result)
 {
     value *p;
+    size_t i;
 
     if (!n) {
         *result = make_fixnum(0);
         return PRIM_OK;
     }
-    while (n > 1 && d[n - 1] == (d[n - 2] & SIGN_BIT ? UINT64_MAX : 0)) {
-        n--;
-    }
+    n = signed_length(d, n);
     if (n == 1) {
         int64_t x = to_signed(d[0]);
 
@@ -96,9 +196,63 @@ static int signed_result(struct thread *th, const uint64_t *d, size_t n, value *
     if (!p) {
         return prim_heap_error(th, (n + 1) * WORD_BYTES);
     }
-    memcpy(p + 1, d, n * sizeof *d);
+    if (n <= SMALL_DIGITS) {
+        for (i = 0; i < n; i++) {
+            p[i + 1] = d[i];
+        }
+    } else {
+        memcpy(p + 1, d, n * sizeof *d);
+    }
     *result = tag_pointer(p, MISER_OBJECT_LOWTAG);
     return PRIM_OK;
+}
+
+/* A signed result in the making, of at most n digits. */
+struct draft {
+    uint64_t *d;
+    size_t n;
+    value object;               /* that holds the digits, or 0 */
+    uint64_t local[SMALL_DIGITS + 1];
+};
+
+static int begin_result(struct thread *th, struct draft *r, size_t n)
+{
+    value *p;
+
+    r->n = n;
+    r->object = 0;
+    r->d = r->local;
+    if (n <= SMALL_DIGITS + 1) {
+        return PRIM_OK;
+    }
+    if (n > MAX_DIGITS) {
+        return prim_heap_error(th, SIZE_MAX);
+    }
+    p = alloc_raw(th, n + 1, make_header(MISER_WIDETAG_BIGNUM, 0, n));
+    if (!p) {
+        return prim_heap_error(th, (n + 1) * WORD_BYTES);
+    }
+    r->d = p + 1;
+    r->object = tag_pointer(p, MISER_OBJECT_LOWTAG);
+    return PRIM_OK;
+}
+
+/* The object is the result unless it has digits to spare. */
+static int end_result(struct thread *th, struct draft *r, value *result)
+{
+    int status;
+
+    if (!r->object) {
+        return signed_result(th, r->d, r->n, result);
+    }
+    if (signed_length(r->d, r->n) == r->n) {
+        *result = r->object;
+        return PRIM_OK;
+    }
+    handle_push(th, r->object);
+    status = signed_result(th, r->d, r->n, result);
+    handle_pop(th, 1);
+    return status;
 }
 
 static int unsigned_result(struct thread *th, uint64_t x, value *result)
@@ -141,79 +295,131 @@ static int compare(const struct integer *a, const struct integer *b)
 static int add(struct thread *th, const struct integer *a, const struct integer *b,
                int subtract, value *result)
 {
-    size_t n = (a->n > b->n ? a->n : b->n) + 1, i;
-    uint64_t local[8] = {0}, *d = n <= 8 ? local : malloc(n * sizeof *d);
-    uint64_t carry = (uint64_t)subtract, mask = subtract ? UINT64_MAX : 0;
+    const struct integer *t = a;
+    uint64_t carry = (uint64_t)subtract, am = 0, bm = subtract ? UINT64_MAX : 0, sign, top;
+    struct draft r;
+    size_t i, n;
     int status;
 
-    if (!d) {
-        return prim_heap_error(th, n * sizeof *d);
+    /* The masks go with the operands: a is the longer one from here on. */
+    if (a->n < b->n) {
+        a = b;
+        b = t;
+        am = bm;
+        bm = 0;
     }
-    for (i = 0; i < n; i++) {
-        uint64_t x = digit(a, i), y = digit(b, i) ^ mask;
-        uint64_t s = x + y, t = s + carry;
+    n = a->n;
+    status = begin_result(th, &r, n);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    for (i = 0; i < b->n; i++) {
+        r.d[i] = add_words(a->d[i] ^ am, b->d[i] ^ bm, &carry);
+    }
+    sign = b->sign ^ bm;
+    /* Copy the rest once the carry can go no further. */
+    for (; i < n && carry != (sign & 1); i++) {
+        r.d[i] = add_words(a->d[i] ^ am, sign, &carry);
+    }
+    if (am) {
+        for (; i < n; i++) {
+            r.d[i] = ~a->d[i];
+        }
+    } else {
+        for (; i < n; i++) {
+            r.d[i] = a->d[i];
+        }
+    }
+    top = (a->sign ^ am) + sign + carry;
+    if (top != (r.d[n - 1] & SIGN_BIT ? UINT64_MAX : 0)) {
+        /* One digit more than either operand. */
+        uint64_t *from = r.d;
+        value *p;
 
-        carry = (uint64_t)(s < x || t < s);
-        d[i] = t;
+        if (n <= SMALL_DIGITS) {
+            r.d[n] = top;
+            return signed_result(th, r.d, n + 1, result);
+        }
+        if (n >= MAX_DIGITS) {
+            return prim_heap_error(th, SIZE_MAX);
+        }
+        if (r.object) {
+            handle_push(th, r.object);
+        }
+        p = alloc_raw(th, n + 2, make_header(MISER_WIDETAG_BIGNUM, 0, n + 1));
+        if (r.object) {
+            handle_pop(th, 1);
+        }
+        if (!p) {
+            return prim_heap_error(th, (n + 2) * WORD_BYTES);
+        }
+        memcpy(p + 1, from, n * sizeof *from);
+        p[n + 1] = top;
+        *result = tag_pointer(p, MISER_OBJECT_LOWTAG);
+        return PRIM_OK;
     }
-    status = signed_result(th, d, n, result);
-    if (d != local) {
-        free(d);
-    }
-    return status;
+    return end_result(th, &r, result);
 }
 
-static int logical(struct thread *th, unsigned prim, const struct integer *a,
+#define LOGICAL(OP)                                                       \
+    for (i = 0; i < b->n; i++) {                                          \
+        r.d[i] = a->d[i] OP b->d[i];                                      \
+    }                                                                     \
+    for (; i < n; i++) {                                                  \
+        r.d[i] = a->d[i] OP b->sign;                                      \
+    }                                                                     \
+    break
+
+/* op is the code of an instruction, or 0 for the complement of a. */
+static int logical(struct thread *th, unsigned op, const struct integer *a,
                    const struct integer *b, value *result)
 {
-    size_t n = a->n > b->n ? a->n : b->n, i;
-    uint64_t local[8] = {0}, *d = n <= 8 ? local : malloc(n * sizeof *d);
+    struct draft r;
+    size_t i, n;
     int status;
 
-    if (!d) {
-        return prim_heap_error(th, n * sizeof *d);
-    }
-    d[0] = 0;
-    for (i = 0; i < n; i++) {
-        uint64_t x = digit(a, i), y = digit(b, i);
+    if (a->n < b->n) {
+        const struct integer *t = a;
 
-        d[i] = prim == MISER_PRIM_INTEGER_LOGAND ? x & y
-                   : prim == MISER_PRIM_INTEGER_LOGIOR ? x | y
-                   : prim == MISER_PRIM_INTEGER_LOGXOR ? x ^ y : ~x;
+        a = b;
+        b = t;
     }
-    status = signed_result(th, d, n, result);
-    if (d != local) {
-        free(d);
+    /* The rest of the longer one does not matter to a nonnegative mask. */
+    n = op == MISER_OP_LOGAND && !b->sign ? b->n : a->n;
+    status = begin_result(th, &r, n);
+    if (status != PRIM_OK) {
+        return status;
     }
-    return status;
+    switch (op) {
+    case MISER_OP_LOGAND:
+        LOGICAL(&);
+    case MISER_OP_LOGIOR:
+        LOGICAL(|);
+    case MISER_OP_LOGXOR:
+        LOGICAL(^);
+    default:
+        for (i = 0; i < n; i++) {
+            r.d[i] = ~a->d[i];
+        }
+    }
+    return end_result(th, &r, result);
 }
 
-static int shift(struct thread *th, const struct integer *a, value count, value *result)
+#undef LOGICAL
+
+/* Shift by a fixnum of bits, to the left if it is positive. */
+static int shift(struct thread *th, const struct integer *a, int64_t bits, value *result)
 {
-    struct integer c;
-    int64_t bits;
-    uint64_t distance;
+    uint64_t distance = (uint64_t)(bits < 0 ? -bits : bits);
     size_t whole, n, i;
-    unsigned part;
-    uint64_t local[8] = {0}, *d;
+    unsigned part = (unsigned)(distance % 64);
+    struct draft r;
     int status;
 
-    if (!integer_view(count, &c)) {
-        return prim_type_error(th, count, MISER_CLASS_INTEGER);
-    }
     if (a->n == 1 && a->d[0] == 0) {
         *result = make_fixnum(0);
         return PRIM_OK;
     }
-    if (!is_fixnum(count)) {
-        if (!c.sign) {
-            return prim_heap_error(th, SIZE_MAX);
-        }
-        *result = make_fixnum(a->sign ? -1 : 0);
-        return PRIM_OK;
-    }
-    bits = fixnum_value(count);
-    distance = (uint64_t)(bits < 0 ? -bits : bits);
     if (bits < 0 && distance / 64 >= a->n) {
         *result = make_fixnum(a->sign ? -1 : 0);
         return PRIM_OK;
@@ -222,33 +428,57 @@ static int shift(struct thread *th, const struct integer *a, value count, value 
         return prim_heap_error(th, SIZE_MAX);
     }
     whole = (size_t)(distance / 64);
-    part = (unsigned)(distance % 64);
-    n = bits < 0 ? a->n - whole : a->n + whole + 1;
-    d = n <= 8 ? local : malloc(n * sizeof *d);
-    if (!d) {
-        return prim_heap_error(th, n * sizeof *d);
+    n = bits < 0 ? a->n - whole : a->n + whole;
+    /* Whether the sign and the bits shifted out of the top digit need one more. */
+    if (bits >= 0 && part && to_signed(a->d[a->n - 1] << part) >> part != to_signed(a->d[a->n - 1])) {
+        n++;
     }
-    for (i = 0; i < n; i++) {
-        if (bits < 0) {
-            d[i] = digit(a, i + whole) >> part;
-            if (part) {
-                d[i] |= digit(a, i + whole + 1) << (64 - part);
-            }
-        } else {
-            d[i] = i < whole ? 0 : digit(a, i - whole) << part;
-            if (part && i > whole) {
-                d[i] |= digit(a, i - whole - 1) >> (64 - part);
-            }
+    status = begin_result(th, &r, n);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    if (bits < 0) {
+        const uint64_t *d = a->d + whole;
+
+        for (i = 0; i + 1 < n; i++) {
+            r.d[i] = part ? d[i] >> part | d[i + 1] << (64 - part) : d[i];
+        }
+        r.d[i] = (uint64_t)(to_signed(d[i]) >> part);
+    } else {
+        for (i = 0; i < whole; i++) {
+            r.d[i] = 0;
+        }
+        r.d[i++] = a->d[0] << part;
+        for (; i < whole + a->n; i++) {
+            r.d[i] = part ? a->d[i - whole] << part | a->d[i - whole - 1] >> (64 - part)
+                          : a->d[i - whole];
+        }
+        if (i < n) {
+            r.d[i] = (uint64_t)(to_signed(a->d[a->n - 1]) >> (64 - part));
         }
     }
-    status = signed_result(th, d, n, result);
-    if (d != local) {
-        free(d);
-    }
-    return status;
+    return end_result(th, &r, result);
 }
 
-static size_t trim32(const uint32_t *a, size_t n)
+/* ASH with any integer for a count. */
+static int shift_by(struct thread *th, const struct integer *a, value count, value *result)
+{
+    struct integer c;
+
+    if (!integer_view(count, &c)) {
+        return prim_type_error(th, count, MISER_CLASS_INTEGER);
+    }
+    if (!is_fixnum(count)) {
+        if (!c.sign && !(a->n == 1 && a->d[0] == 0)) {
+            return prim_heap_error(th, SIZE_MAX);
+        }
+        *result = make_fixnum(a->sign ? -1 : 0);
+        return PRIM_OK;
+    }
+    return shift(th, a, fixnum_value(count), result);
+}
+
+static inline size_t trim(const uint64_t *a, size_t n)
 {
     while (n && !a[n - 1]) {
         n--;
@@ -276,204 +506,310 @@ static uint64_t magnitude_digit(const struct integer *a, size_t first, size_t i)
     return !a->sign ? a->d[i] : i < first ? 0 : ~a->d[i] + (uint64_t)(i == first);
 }
 
-static size_t magnitude32(const struct integer *a, uint32_t *d)
+/* Set d to the two's complement of a. */
+static void negate(uint64_t *d, const uint64_t *a, size_t n)
 {
     size_t i;
-    uint64_t carry = a->sign & 1;
 
-    for (i = 0; i < a->n; i++) {
-        uint64_t x = (a->d[i] ^ a->sign) + carry;
-
-        carry = carry && x == 0;
-        d[2 * i] = (uint32_t)x;
-        d[2 * i + 1] = (uint32_t)(x >> 32);
+    for (i = 0; i < n && !a[i]; i++) {
+        d[i] = 0;
     }
-    return trim32(d, 2 * a->n);
+    if (i < n) {
+        d[i] = 0 - a[i];
+        i++;
+    }
+    for (; i < n; i++) {
+        d[i] = ~a[i];
+    }
 }
 
-static uint64_t pair32(const uint32_t *d)
+/* Copy the magnitude of a to d and return its length. */
+static size_t copy_magnitude(const struct integer *a, uint64_t *d)
 {
-    return d[0] | (uint64_t)d[1] << 32;
+    if (a->sign) {
+        negate(d, a->d, a->n);
+    } else {
+        memcpy(d, a->d, a->n * sizeof *d);
+    }
+    return trim(d, a->n);
 }
 
-static uint64_t packed_word(const uint32_t *d, size_t n, size_t i)
+/* The digits of the magnitude of a, copied to d only if a is negative. */
+static const uint64_t *magnitude_of(const struct integer *a, uint64_t *d, size_t *n)
 {
-    return 2 * i + 1 < n ? pair32(d + 2 * i) : d[2 * i];
+    if (a->sign) {
+        *n = copy_magnitude(a, d);
+        return d;
+    }
+    *n = trim(a->d, a->n);
+    return a->d;
 }
 
-static int magnitude_result(struct thread *th, const uint32_t *d, size_t n,
+/* d is not the object of a draft: this can collect. */
+static int magnitude_result(struct thread *th, const uint64_t *d, size_t n,
                             int negative, value *result)
 {
-    size_t words, i, extra;
-    uint64_t top, lower = 0, carry = (uint64_t)negative;
-    value *p;
+    struct draft r;
+    size_t extra;
+    int status;
 
-    n = trim32(d, n);
+    n = trim(d, n);
     if (!n) {
         *result = make_fixnum(0);
         return PRIM_OK;
     }
-    words = (n + 1) / 2;
-    top = packed_word(d, n, words - 1);
-    if (words == 1) {
-        uint64_t small[2] = {negative ? 0 - top : top, negative ? UINT64_MAX : 0};
-
-        return signed_result(th, small, 2, result);
+    extra = (size_t)(d[n - 1] >> 63);
+    if (negative && d[n - 1] == SIGN_BIT && !trim(d, n - 1)) {
+        extra = 0;
     }
-    for (i = 0; negative && i + 1 < words; i++) {
-        lower |= packed_word(d, n, i);
+    status = begin_result(th, &r, n + extra);
+    if (status != PRIM_OK) {
+        return status;
     }
-    extra = negative ? (size_t)(top > SIGN_BIT || (top == SIGN_BIT && lower))
-                     : (size_t)((top & SIGN_BIT) != 0);
-    if (words + extra > MAX_DIGITS) {
-        return prim_heap_error(th, SIZE_MAX);
-    }
-    p = alloc_raw(th, words + extra + 1,
-                  make_header(MISER_WIDETAG_BIGNUM, 0, words + extra));
-    if (!p) {
-        return prim_heap_error(th, (words + extra + 1) * WORD_BYTES);
-    }
-    for (i = 0; i < words; i++) {
-        uint64_t x = packed_word(d, n, i);
-
-        p[i + 1] = negative ? ~x + carry : x;
-        carry = carry && p[i + 1] == 0;
+    if (negative) {
+        negate(r.d, d, n);
+    } else {
+        memcpy(r.d, d, n * sizeof *d);
     }
     if (extra) {
-        p[words + 1] = negative ? UINT64_MAX : 0;
+        r.d[n] = negative ? UINT64_MAX : 0;
     }
-    *result = tag_pointer(p, MISER_OBJECT_LOWTAG);
-    return PRIM_OK;
+    return end_result(th, &r, result);
 }
 
-static size_t sum32(uint32_t *r, const uint32_t *a, size_t na,
-                    const uint32_t *b, size_t nb)
+/* r = a * x; return the carry. */
+static uint64_t multiply_row(uint64_t *r, const uint64_t *a, size_t n, uint64_t x)
 {
-    size_t i, n = na > nb ? na : nb;
     uint64_t carry = 0;
+    size_t i;
 
     for (i = 0; i < n; i++) {
-        uint64_t s = (i < na ? (uint64_t)a[i] : 0) + (i < nb ? b[i] : 0) + carry;
-
-        r[i] = (uint32_t)s;
-        carry = s >> 32;
+        r[i] = multiply_add(a[i], x, 0, &carry);
     }
-    r[n] = (uint32_t)carry;
-    return n + (size_t)(carry != 0);
+    return carry;
 }
 
-static void subtract32(uint32_t *a, size_t na, const uint32_t *b, size_t nb)
+/* r += a * x; return the carry. */
+static uint64_t add_row(uint64_t *r, const uint64_t *a, size_t n, uint64_t x)
+{
+    uint64_t carry = 0;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        r[i] = multiply_add(a[i], x, r[i], &carry);
+    }
+    return carry;
+}
+
+/* r -= a * x; return what is left to subtract from the next digit. */
+static uint64_t subtract_row(uint64_t *r, const uint64_t *a, size_t n, uint64_t x)
+{
+    uint64_t carry = 0;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        uint64_t low = multiply_add(a[i], x, 0, &carry), old = r[i];
+
+        r[i] = old - low;
+        carry += (uint64_t)(old < low);
+    }
+    return carry;
+}
+
+/* r = a + b, na >= nb; return the carry. */
+static uint64_t sum(uint64_t *r, const uint64_t *a, size_t na, const uint64_t *b, size_t nb)
+{
+    uint64_t carry = 0;
+    size_t i;
+
+    for (i = 0; i < nb; i++) {
+        r[i] = add_words(a[i], b[i], &carry);
+    }
+    for (; i < na; i++) {
+        r[i] = add_words(a[i], 0, &carry);
+    }
+    return carry;
+}
+
+/* r = a - b, na >= nb; return the borrow. */
+static uint64_t difference(uint64_t *r, const uint64_t *a, size_t na, const uint64_t *b, size_t nb)
+{
+    uint64_t borrow = 0;
+    size_t i;
+
+    for (i = 0; i < nb; i++) {
+        r[i] = subtract_words(a[i], b[i], &borrow);
+    }
+    for (; i < na; i++) {
+        r[i] = subtract_words(a[i], 0, &borrow);
+    }
+    return borrow;
+}
+
+/* r = |a - b|, na >= nb; return whether a < b. */
+static int distance(uint64_t *r, const uint64_t *a, size_t na, const uint64_t *b, size_t nb)
+{
+    size_t i = na;
+    int less = 0;
+
+    while (i > 0) {
+        uint64_t x = a[i - 1], y = i <= nb ? b[i - 1] : 0;
+
+        if (x != y) {
+            less = x < y;
+            break;
+        }
+        i--;
+    }
+    if (less) {
+        /* The digits of a beyond b are zero then. */
+        difference(r, b, nb, a, nb);
+        memset(r + nb, 0, (na - nb) * sizeof *r);
+    } else {
+        difference(r, a, na, b, nb);
+    }
+    return less;
+}
+
+static void multiply_basic(uint64_t *r, const uint64_t *a, size_t na, const uint64_t *b, size_t nb)
 {
     size_t i;
-    uint64_t borrow = 0;
 
-    for (i = 0; i < na; i++) {
-        uint64_t x = a[i], y = (i < nb ? (uint64_t)b[i] : 0) + borrow;
-
-        a[i] = (uint32_t)(x - y);
-        borrow = (uint64_t)(x < y);
+    r[na] = multiply_row(r, a, na, b[0]);
+    for (i = 1; i < nb; i++) {
+        r[na + i] = add_row(r + i, a, na, b[i]);
     }
 }
 
-static uint64_t multiply_space(uint64_t n)
+/* Each product of two different digits once, twice their sum, the squares. */
+static void square_basic(uint64_t *r, const uint64_t *a, size_t n)
 {
-    uint64_t words = 0;
+    uint64_t carry = 0, bit = 0;
+    size_t i;
 
-    while (n >= KARATSUBA) {
-        n = (n + 1) / 2 + 1;
-        words += 4 * n;
+    r[0] = 0;
+    if (n > 1) {
+        r[n] = multiply_row(r + 1, a + 1, n - 1, a[0]);
+        for (i = 1; i + 1 < n; i++) {
+            r[n + i] = add_row(r + 2 * i + 1, a + i + 1, n - i - 1, a[i]);
+        }
     }
-    return words;
+    r[2 * n - 1] = 0;
+    for (i = 0; i < n; i++) {
+        uint64_t high, low = multiply_words(a[i], a[i], &high);
+        uint64_t x = r[2 * i], y = r[2 * i + 1];
+
+        r[2 * i] = add_words(x << 1 | bit, low, &carry);
+        r[2 * i + 1] = add_words(y << 1 | x >> 63, high, &carry);
+        bit = y >> 63;
+    }
 }
 
-static void add_row32(uint32_t *r, const uint32_t *b, size_t n, uint32_t x)
+/* The scratch that multiply_equal needs. */
+static uint64_t equal_scratch(uint64_t n)
 {
-    uint64_t carry = 0;
-    size_t j;
-
-    for (j = 0; j < n; j++) {
-        uint64_t p = (uint64_t)x * b[j] + r[j] + carry;
-
-        r[j] = (uint32_t)p;
-        carry = p >> 32;
-    }
-    r[n] = (uint32_t)carry;
+    return 3 * n + 256;
 }
 
-#ifdef WIDE_PRODUCT
-/* A Karatsuba split need not be word-aligned. Pair digits without casting
- * the arrays to uint64_t pointers. */
-static void add_row64(uint32_t *r, const uint32_t *b, size_t n, uint64_t x)
+/* r = a * b, both of n digits, after Karatsuba, with the product of the
+ * differences of the halves, which have no more digits than the halves. */
+static void multiply_equal(struct thread *th, uint64_t *r, const uint64_t *a, const uint64_t *b,
+                           size_t n, uint64_t *work)
 {
-    uint64_t carry = 0;
-    size_t j;
+    size_t low = n - n / 2, high = n / 2;
+    uint64_t *middle = work, *both = work + 2 * low, carry;
+    int sign;
 
-    for (j = 0; j < n; j += 2) {
-        uint64_t y = pair32(b + j), z = pair32(r + j);
-#ifdef __SIZEOF_INT128__
-        __uint128_t p = (__uint128_t)x * y + z + carry;
-
-        z = (uint64_t)p;
-        carry = (uint64_t)(p >> 64);
-#else
-        uint64_t high, low = _umul128(x, y, &high);
-        uint64_t sum = low + z;
-
-        z = sum + carry;
-        carry = high + (sum < low) + (z < sum);
-#endif
-        r[j] = (uint32_t)z;
-        r[j + 1] = (uint32_t)(z >> 32);
+    if (a == b ? n < KARATSUBA_SQUARE : n < KARATSUBA) {
+        if (a == b) {
+            square_basic(r, a, n);
+        } else {
+            multiply_basic(r, a, n, b, n);
+        }
+        return;
     }
-    r[n] = (uint32_t)carry;
-    r[n + 1] = (uint32_t)(carry >> 32);
-}
-#endif
-
-static void multiply32(uint32_t *r, const uint32_t *a, size_t na,
-                       const uint32_t *b, size_t nb, uint32_t *work)
-{
-    size_t i, n = na > nb ? na : nb;
-
-    if (na < KARATSUBA || nb < KARATSUBA || n / 2 >= (na < nb ? na : nb)) {
-        memset(r, 0, (na + nb) * sizeof *r);
-        if (nb == 1) {
-            add_row32(r, a, na, b[0]);
-            return;
-        }
-        i = 0;
-#ifdef WIDE_PRODUCT
-        /* Multiply the even parts, then the odd column and row, if any. */
-        for (; i + 1 < na; i += 2) {
-            add_row64(r + i, b, nb - nb % 2, pair32(a + i));
-        }
-        if (nb % 2) {
-            add_row32(r + nb - 1, a, i, b[nb - 1]);
-        }
-#endif
-        for (; i < na; i++) {
-            add_row32(r + i, b, nb, a[i]);
-        }
+    if (n >= POLL_DIGITS && atomic_load_explicit(&th->pending, memory_order_relaxed) & PENDING_STOP) {
+        safepoint_stop(th);
+    }
+    sign = distance(r, a, low, a + low, high);
+    if (a == b) {
+        sign = 1;
+        multiply_equal(th, middle, r, r, low, both);
     } else {
-        size_t k = n / 2, cap = (n + 1) / 2 + 1;
-        uint32_t *sa = work, *sb = sa + cap, *middle = sb + cap;
-        uint32_t *next = middle + 2 * cap;
-        size_t ns, nt, nm;
+        sign ^= !distance(r + low, b, low, b + low, high);
+        multiply_equal(th, middle, r, r + low, low, both);
+    }
+    multiply_equal(th, r, a, b, low, both);
+    multiply_equal(th, r + 2 * low, a + low, b + low, high, both);
+    /* The middle is the sum of the outer products, less or plus the other. */
+    carry = sum(both, r, 2 * low, r + 2 * low, 2 * high);
+    if (sign) {
+        carry -= difference(middle, both, 2 * low, middle, 2 * low);
+    } else {
+        carry += sum(middle, both, 2 * low, middle, 2 * low);
+    }
+    carry += sum(r + low, r + low, 2 * low, middle, 2 * low);
+    for (low *= 3; carry; low++) {
+        r[low] += carry;
+        carry = (uint64_t)(r[low] < carry);
+    }
+}
+
+/* The scratch that multiply_digits needs, na >= nb. */
+static uint64_t multiply_scratch(uint64_t nb)
+{
+    return nb < KARATSUBA ? 0 : equal_scratch(nb) + 2 * nb;
+}
+
+/* r = a * b, na >= nb > 0. Cut the longer one in pieces as long as b. */
+static void multiply_digits(struct thread *th, uint64_t *r, const uint64_t *a, size_t na,
+                            const uint64_t *b, size_t nb, uint64_t *work)
+{
+    uint64_t *piece = work, *next = work + 2 * nb;
+    size_t i;
+
+    if (nb < KARATSUBA) {
+        if (a == b && na == nb && nb > 2) {
+            square_basic(r, a, na);
+        } else {
+            multiply_basic(r, a, na, b, nb);
+        }
+        return;
+    }
+    multiply_equal(th, r, a, b, nb, next);
+    for (i = nb; na - i >= nb; i += nb) {
+        uint64_t carry;
+
+        multiply_equal(th, piece, a + i, b, nb, next);
+        carry = sum(r + i, piece, nb, r + i, nb);
+        memcpy(r + i + nb, piece + nb, nb * sizeof *r);
+        for (piece = r + i + nb; carry; piece++) {
+            carry = (uint64_t)(++*piece == 0);
+        }
+        piece = work;
+    }
+    if (i < na) {
+        size_t rest = na - i, j;
         uint64_t carry = 0;
 
-        multiply32(r, a, k, b, k, next);
-        multiply32(r + 2 * k, a + k, na - k, b + k, nb - k, next);
-        ns = sum32(sa, a, k, a + k, na - k);
-        nt = sum32(sb, b, k, b + k, nb - k);
-        nm = ns + nt;
-        multiply32(middle, sa, ns, sb, nt, next);
-        subtract32(middle, nm, r, 2 * k);
-        subtract32(middle, nm, r + 2 * k, na + nb - 2 * k);
-        for (i = k; i < na + nb; i++) {
-            uint64_t s = (uint64_t)r[i] + (i - k < nm ? middle[i - k] : 0) + carry;
+        /* Rows of b, if the rest is short, or else the same way round again. */
+        if (rest < KARATSUBA) {
+            multiply_basic(piece, b, nb, a + i, rest);
+        } else {
+            uint64_t *more = malloc((size_t)multiply_scratch(rest) * sizeof *more);
 
-            r[i] = (uint32_t)s;
-            carry = s >> 32;
+            if (more) {
+                multiply_digits(th, piece, b, nb, a + i, rest, more);
+                free(more);
+            } else {
+                multiply_basic(piece, b, nb, a + i, rest);
+            }
+        }
+        for (j = 0; j < nb; j++) {
+            r[i + j] = add_words(r[i + j], piece[j], &carry);
+        }
+        for (; j < nb + rest; j++) {
+            r[i + j] = add_words(piece[j], 0, &carry);
         }
     }
 }
@@ -635,7 +971,16 @@ static int ntt_product(struct thread *th, const struct integer *a, const struct 
             buffered -= 32;
         }
     }
-    status = magnitude_result(th, y, nr, a->sign != b->sign, result);
+    /* Pair the 32-bit digits in place. */
+    if (nr % 2) {
+        y[nr++] = 0;
+    }
+    for (i = 0; i < nr; i += 2) {
+        uint64_t word = y[i] | (uint64_t)y[i + 1] << 32;
+
+        memcpy(y + i, &word, sizeof word);
+    }
+    status = magnitude_result(th, (const uint64_t *)(const void *)y, nr / 2, a->sign != b->sign, result);
     free(x);
     return status;
 }
@@ -643,11 +988,23 @@ static int ntt_product(struct thread *th, const struct integer *a, const struct 
 static int multiply(struct thread *th, const struct integer *a, const struct integer *b,
                     value *result)
 {
-    size_t na = 2 * a->n, nb = 2 * b->n;
-    uint64_t space;
-    uint32_t local[64], *work, *x, *y, *r;
+    int negative = a->sign != b->sign;
+    uint64_t local[2 * SMALL_DIGITS + 2], *copies = local, *work = NULL, space;
+    const uint64_t *x, *y;
+    size_t nx, ny;
+    struct draft r;
     int status;
 
+    if (a->n == 1 && b->n == 1) {
+        uint64_t p[2];
+
+        p[0] = multiply_words((a->d[0] ^ a->sign) - a->sign, (b->d[0] ^ b->sign) - b->sign, &p[1]);
+        if (negative) {
+            p[1] = ~p[1] + (uint64_t)(p[0] == 0);
+            p[0] = 0 - p[0];
+        }
+        return signed_result(th, p, 2, result);
+    }
     if ((a->n == 1 && !a->d[0]) || (b->n == 1 && !b->d[0])) {
         *result = make_fixnum(0);
         return PRIM_OK;
@@ -665,135 +1022,290 @@ static int multiply(struct thread *th, const struct integer *a, const struct int
             }
         }
     }
-    space = 2 * ((uint64_t)na + nb) + multiply_space(na > nb ? na : nb);
-    if (a->n + b->n + 1 > MAX_DIGITS || space > SIZE_MAX / sizeof *work) {
-        return prim_heap_error(th, space * sizeof *work);
+    if (a->n < b->n) {
+        const struct integer *t = a;
+
+        a = b;
+        b = t;
     }
-    work = space <= 64 ? local : malloc((size_t)space * sizeof *work);
-    if (!work) {
-        return prim_heap_error(th, space * sizeof *work);
+    /* Copies of negative factors first, then what Karatsuba needs. */
+    space = (a->sign ? a->n : 0) + (b->sign ? b->n : 0);
+    if (space > sizeof local / sizeof *local || b->n >= KARATSUBA) {
+        space += multiply_scratch(b->n);
+        if (space > SIZE_MAX / sizeof *work) {
+            return prim_heap_error(th, SIZE_MAX);
+        }
+        work = copies = malloc((size_t)(space ? space : 1) * sizeof *work);
+        if (!work) {
+            return prim_heap_error(th, space * sizeof *work);
+        }
     }
-    x = work;
-    y = x + na;
-    r = y + nb;
-    na = magnitude32(a, x);
-    nb = magnitude32(b, y);
-    multiply32(r, x, na, y, nb, r + na + nb);
-    status = magnitude_result(th, r, na + nb, a->sign != b->sign, result);
-    if (work != local) {
-        free(work);
+    x = magnitude_of(a, copies, &nx);
+    copies += a->sign ? a->n : 0;
+    y = a->d == b->d && a->n == b->n ? x : magnitude_of(b, copies, &ny);
+    if (y == x) {
+        ny = nx;
+    } else {
+        copies += b->sign ? b->n : 0;
     }
+    if (nx < ny) {
+        const uint64_t *t = x;
+        size_t n = nx;
+
+        x = y;
+        nx = ny;
+        y = t;
+        ny = n;
+    }
+    /* One more digit for the sign if the product can fill the others. */
+    status = begin_result(th, &r, nx + ny + (size_t)(leading_zeros(x[nx - 1]) +
+                                                     leading_zeros(y[ny - 1]) < 2));
+    if (status == PRIM_OK) {
+        r.d[r.n - 1] = 0;
+        if (r.object) {
+            /* The product may stop for a collection. */
+            handle_push(th, r.object);
+        }
+        multiply_digits(th, r.d, x, nx, y, ny, copies);
+        if (r.object) {
+            handle_pop(th, 1);
+        }
+        if (negative) {
+            negate(r.d, r.d, r.n);
+        }
+        status = end_result(th, &r, result);
+    }
+    free(work);
     return status;
 }
 
-/* Algorithm D, including its trial-quotient correction and add-back.
- * u has an extra high working digit; the remainder replaces its low nv digits. */
-static void divide32(uint32_t *u, size_t nu, uint32_t *v, size_t nv, uint32_t *q)
+/* The quotient of high and low, two digits, by the divisor, which is greater
+ * than high and has its top bit set, and the remainder: Algorithm D with
+ * half digits. Only for reciprocals and other divisions by a new divisor. */
+static uint64_t divide_words(uint64_t high, uint64_t low, uint64_t divisor, uint64_t *remainder)
 {
-    const uint64_t base = UINT64_C(1) << 32;
-    size_t i, j;
-    unsigned s = 32 - word_length(v[nv - 1]);
-    uint32_t carry = 0;
+    const uint64_t half = UINT64_C(1) << 32;
+    uint64_t dh = divisor >> 32, dl = (uint32_t)divisor, q = 0;
+    int i;
 
-    if (nv == 1) {
-        uint64_t rem = 0;
+    for (i = 0; i < 2; i++) {
+        uint64_t next = low >> 32, trial = high / dh, rest = high - trial * dh;
 
-        for (i = nu; i > 0; i--) {
-            uint64_t x = rem << 32 | u[i - 1];
-
-            q[i - 1] = (uint32_t)(x / v[0]);
-            rem = x % v[0];
-        }
-        u[0] = (uint32_t)rem;
-        return;
-    }
-    for (i = 0; s && i < nv; i++) {
-        uint32_t x = v[i];
-
-        v[i] = x << s | carry;
-        carry = x >> (32 - s);
-    }
-    carry = 0;
-    for (i = 0; s && i < nu; i++) {
-        uint32_t x = u[i];
-
-        u[i] = x << s | carry;
-        carry = x >> (32 - s);
-    }
-    u[nu] = carry;
-    for (j = nu - nv + 1; j > 0; j--) {
-        size_t at = j - 1;
-        uint64_t x = (uint64_t)u[at + nv] << 32 | u[at + nv - 1];
-        uint64_t trial, rem, high = 0, borrow = 0, sub;
-        uint32_t old;
-
-        if (u[at + nv] == v[nv - 1]) {
-            trial = base - 1;
-            rem = (uint64_t)u[at + nv - 1] + v[nv - 1];
-        } else {
-            trial = x / v[nv - 1];
-            rem = x % v[nv - 1];
-        }
-        while (rem < base && trial * v[nv - 2] > (rem << 32 | u[at + nv - 2])) {
+        while (trial >= half || trial * dl > (rest << 32 | next)) {
             trial--;
-            rem += v[nv - 1];
-        }
-        for (i = 0; i < nv; i++) {
-            uint64_t p = trial * v[i] + high;
-
-            high = p >> 32;
-            sub = (uint32_t)p + borrow;
-            old = u[at + i];
-            u[at + i] = (uint32_t)((uint64_t)old - sub);
-            borrow = (uint64_t)((uint64_t)old < sub);
-        }
-        old = u[at + nv];
-        sub = high + borrow;
-        u[at + nv] = (uint32_t)((uint64_t)old - sub);
-        if ((uint64_t)old < sub) {
-            uint64_t c = 0;
-
-            trial--;
-            for (i = 0; i < nv; i++) {
-                uint64_t sum = (uint64_t)u[at + i] + v[i] + c;
-
-                u[at + i] = (uint32_t)sum;
-                c = sum >> 32;
+            rest += dh;
+            if (rest >= half) {
+                break;
             }
-            u[at + nv] += (uint32_t)c;
         }
-        q[at] = (uint32_t)trial;
+        high = (high << 32 | next) - trial * divisor;
+        low <<= 32;
+        q = q << 32 | (uint32_t)trial;
     }
-    for (i = 0; s && i < nv; i++) {
-        u[i] = u[i] >> s | (i + 1 < nv ? u[i + 1] << (32 - s) : 0);
+    *remainder = high;
+    return q;
+}
+
+/* The reciprocal of d, whose top bit is set: (2^128 - 1) / d - 2^64. */
+static uint64_t reciprocal(uint64_t d)
+{
+    uint64_t rest;
+
+    return divide_words(~d, UINT64_MAX, d, &rest);
+}
+
+/* The same quotient as divide_words with the reciprocal v of d. */
+static inline uint64_t divide_by(uint64_t high, uint64_t low, uint64_t d, uint64_t v,
+                                 uint64_t *remainder)
+{
+    uint64_t q1, q0 = multiply_words(v, high, &q1), rest;
+
+    q0 += low;
+    q1 += high + (uint64_t)(q0 < low) + 1;
+    rest = low - q1 * d;
+    if (rest > q0) {
+        q1--;
+        rest += d;
+    }
+    if (rest >= d) {
+        q1++;
+        rest -= d;
+    }
+    *remainder = rest;
+    return q1;
+}
+
+/* Set q, which may be a or NULL, to the quotient of a by d, and return the
+ * remainder. */
+static uint64_t divide_row(uint64_t *q, const uint64_t *a, size_t n, uint64_t d)
+{
+    unsigned s = leading_zeros(d);
+    uint64_t rest = 0, v, digit;
+    size_t i;
+
+    if (n == 1) {
+        digit = a[0] / d;
+        rest = a[0] - digit * d;
+        if (q) {
+            q[0] = digit;
+        }
+        return rest;
+    }
+    d <<= s;
+    v = reciprocal(d);
+    if (s) {
+        rest = a[n - 1] >> (64 - s);
+    }
+    for (i = n; i > 0; i--) {
+        uint64_t low = a[i - 1] << s;
+
+        if (s && i > 1) {
+            low |= a[i - 2] >> (64 - s);
+        }
+        digit = divide_by(rest, low, d, v, &rest);
+        if (q) {
+            q[i - 1] = digit;
+        }
+    }
+    return rest >> s;
+}
+
+/* The reciprocal of the two digits d1 and d0, the top bit of d1 set:
+ * (2^192 - 1) / d - 2^64. */
+static uint64_t reciprocal_of_two(uint64_t d1, uint64_t d0)
+{
+    uint64_t v = reciprocal(d1), p = d1 * v + d0, high, low;
+
+    if (p < d0) {
+        v--;
+        if (p >= d1) {
+            v--;
+            p -= d1;
+        }
+        p -= d1;
+    }
+    low = multiply_words(v, d0, &high);
+    p += high;
+    if (p < high) {
+        v--;
+        if (p > d1 || (p == d1 && low >= d0)) {
+            v--;
+        }
+    }
+    return v;
+}
+
+/* Algorithm D. v has at least two digits; u has room for one more. The
+ * quotient has nu - nv + 1 digits; the remainder replaces the low nv digits
+ * of u. v is changed. */
+static void divide_digits(uint64_t *q, uint64_t *u, size_t nu, uint64_t *v, size_t nv)
+{
+    unsigned s = leading_zeros(v[nv - 1]);
+    uint64_t d1, d0, inverse;
+    size_t i, j;
+
+    if (s) {
+        for (i = nv - 1; i > 0; i--) {
+            v[i] = v[i] << s | v[i - 1] >> (64 - s);
+        }
+        v[0] <<= s;
+        u[nu] = u[nu - 1] >> (64 - s);
+        for (i = nu - 1; i > 0; i--) {
+            u[i] = u[i] << s | u[i - 1] >> (64 - s);
+        }
+        u[0] <<= s;
+    } else {
+        u[nu] = 0;
+    }
+    d1 = v[nv - 1];
+    d0 = v[nv - 2];
+    inverse = reciprocal_of_two(d1, d0);
+    for (j = nu - nv + 1; j > 0; j--) {
+        uint64_t *w = u + j - 1;
+        uint64_t u2 = w[nv], u1 = w[nv - 1], u0 = w[nv - 2], trial;
+
+        if (u2 == d1 && u1 == d0) {
+            trial = UINT64_MAX;
+            w[nv] = u2 - subtract_row(w, v, nv, trial);
+        } else {
+            /* The quotient of three digits by two, and the remainder. */
+            uint64_t q0, r1, r0, t1, t0, borrow = 0, less;
+
+            q0 = multiply_words(inverse, u2, &trial);
+            q0 += u1;
+            trial += u2 + (uint64_t)(q0 < u1);
+            r1 = u1 - trial * d1;
+            t0 = multiply_words(d0, trial, &t1);
+            r0 = subtract_words(u0, t0, &borrow);
+            r1 = r1 - t1 - borrow;
+            borrow = 0;
+            r0 = subtract_words(r0, d0, &borrow);
+            r1 = r1 - d1 - borrow;
+            trial++;
+            if (r1 >= q0) {
+                uint64_t carry = 0;
+
+                trial--;
+                r0 = add_words(r0, d0, &carry);
+                r1 += d1 + carry;
+            }
+            if (r1 > d1 || (r1 == d1 && r0 >= d0)) {
+                trial++;
+                borrow = 0;
+                r0 = subtract_words(r0, d0, &borrow);
+                r1 = r1 - d1 - borrow;
+            }
+            /* The two top digits are done; now the others. */
+            less = subtract_row(w, v, nv - 2, trial);
+            borrow = 0;
+            w[nv - 2] = subtract_words(r0, less, &borrow);
+            w[nv - 1] = r1 - borrow;
+            w[nv] = (uint64_t)0 - (uint64_t)(r1 < borrow);
+        }
+        if (w[nv]) {
+            trial--;
+            w[nv] += sum(w, w, nv, v, nv);
+        }
+        q[j - 1] = trial;
+    }
+    if (s) {
+        for (i = 0; i + 1 < nv; i++) {
+            u[i] = u[i] >> s | u[i + 1] << (64 - s);
+        }
+        u[i] >>= s;
     }
 }
 
 static int truncate_integer(struct thread *th, const struct integer *a,
                             const struct integer *b, value *result)
 {
-    uint64_t space = 4 * (uint64_t)a->n + 2 * b->n + 2;
-    uint32_t local[64], *work;
-    uint32_t *u, *v, *q;
+    uint64_t space = 2 * (uint64_t)a->n + b->n + 2;
+    uint64_t local[2 * SMALL_DIGITS], *work = local, *u, *v, *q;
     size_t nu, nv, nq;
     value quotient, remainder;
     int status;
 
-    if (space > SIZE_MAX / sizeof *work) {
-        return prim_heap_error(th, space * sizeof *work);
-    }
-    work = space <= 64 ? local : malloc((size_t)space * sizeof *work);
-    if (!work) {
-        return prim_heap_error(th, space * sizeof *work);
+    if (space > sizeof local / sizeof *local) {
+        if (space > SIZE_MAX / sizeof *work) {
+            return prim_heap_error(th, SIZE_MAX);
+        }
+        work = malloc((size_t)space * sizeof *work);
+        if (!work) {
+            return prim_heap_error(th, space * sizeof *work);
+        }
     }
     u = work;
-    v = u + 2 * a->n + 1;
-    q = v + 2 * b->n;
-    nu = magnitude32(a, u);
-    nv = magnitude32(b, v);
+    v = u + a->n + 1;
+    q = v + b->n;
+    nu = copy_magnitude(a, u);
+    nv = copy_magnitude(b, v);
     nq = nu >= nv ? nu - nv + 1 : 0;
     if (nq) {
-        divide32(u, nu, v, nv, q);
+        if (nv == 1) {
+            u[0] = divide_row(q, u, nu, v[0]);
+        } else {
+            divide_digits(q, u, nu, v, nv);
+        }
     }
     status = magnitude_result(th, q, nq, a->sign != b->sign, &quotient);
     if (status == PRIM_OK) {
@@ -813,15 +1325,37 @@ static int truncate_integer(struct thread *th, const struct integer *a,
     return status;
 }
 
+/* Euclid's steps while the operands differ much in length or are short,
+ * and then the binary algorithm, which needs no division. */
 static uint64_t word_gcd(uint64_t x, uint64_t y)
 {
-    while (y) {
+    unsigned twos;
+
+    if (x < y) {
+        uint64_t t = x;
+
+        x = y;
+        y = t;
+    }
+    while (y && (y < 4096 || x >> 8 >= y)) {
         uint64_t r = x % y;
 
         x = y;
         y = r;
     }
-    return x;
+    if (!y) {
+        return x;
+    }
+    twos = trailing_zeros(x | y);
+    x >>= trailing_zeros(x);
+    y >>= trailing_zeros(y);
+    while (x != y) {
+        uint64_t less = x < y ? x : y, more = x < y ? y - x : x - y;
+
+        x = less;
+        y = more >> trailing_zeros(more);
+    }
+    return x << twos;
 }
 
 /* A rational whose parts are fixnums, or whose numerator is and whose
@@ -873,11 +1407,18 @@ static inline int64_t small_gcd(int64_t x, int64_t y)
 }
 
 /* Set *order to a negative number, 0, or a positive one, as a is less than b,
- * equal, or greater. Return 0 if that takes integers beyond a word. */
+ * equal, or greater. Return 0 if they aren't integers and that takes
+ * integers beyond a word. */
 int rational_order(value a, value b, int *order)
 {
     struct small_rational x, y;
+    struct integer i, j;
     int64_t left, right;
+
+    if (integer_view(a, &i) && integer_view(b, &j)) {
+        *order = compare(&i, &j);
+        return 1;
+    }
 
     if (!small_rational(a, &x) || !small_rational(b, &y) ||
         !multiply_small(x.numerator, y.denominator, &left) ||
@@ -954,20 +1495,44 @@ int rational_arithmetic(struct thread *th, unsigned op, value a, value b, value 
     return 1;
 }
 
-static uint64_t prefix63(const uint32_t *u, size_t n, unsigned shift)
+/* The 63 bits of u, of at least two digits, that follow the shift highest. */
+static uint64_t prefix63(const uint64_t *u, size_t n, unsigned shift)
 {
-    return (uint64_t)u[n - 1] << (64 - shift) | pair32(u + n - 3) >> shift;
+    return (shift ? u[n - 1] << shift | u[n - 2] >> (64 - shift) : u[n - 1]) >> 1;
+}
+
+/* Set u to c[0] * u + c[1] * v, and v to c[2] * u + c[3] * v. Of the first two
+ * coefficients one is not positive and the other not negative, and the last
+ * two have the opposite signs. Neither result is negative or has more digits. */
+static void lehmer_step(uint64_t *u, uint64_t *v, size_t n, const int64_t c[4])
+{
+    int flip = c[0] < 0 || c[1] > 0;
+    uint64_t a = c[0] < 0 ? 0 - (uint64_t)c[0] : (uint64_t)c[0];
+    uint64_t b = c[1] < 0 ? 0 - (uint64_t)c[1] : (uint64_t)c[1];
+    uint64_t e = c[2] < 0 ? 0 - (uint64_t)c[2] : (uint64_t)c[2];
+    uint64_t f = c[3] < 0 ? 0 - (uint64_t)c[3] : (uint64_t)c[3];
+    uint64_t ca = 0, cb = 0, ce = 0, cf = 0, less1 = 0, less2 = 0;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        uint64_t x = u[i], y = v[i];
+        uint64_t p = multiply_add(a, x, 0, &ca), q = multiply_add(b, y, 0, &cb);
+        uint64_t s = multiply_add(e, x, 0, &ce), t = multiply_add(f, y, 0, &cf);
+
+        /* The signs of the two rows are opposite. */
+        u[i] = flip ? subtract_words(q, p, &less1) : subtract_words(p, q, &less1);
+        v[i] = flip ? subtract_words(s, t, &less2) : subtract_words(t, s, &less2);
+    }
 }
 
 /* Lehmer's GCD: run Euclid on the leading 63 bits of the larger operand
  * and the same bits of the other. Apply the accumulated steps in one pass. */
-static int lehmer32(uint32_t *u, uint32_t *v, size_t n)
+static int lehmer(uint64_t *u, uint64_t *v, size_t n)
 {
     const uint64_t margin = UINT64_C(1) << 32;
-    unsigned shift = word_length(u[n - 1] | v[n - 1]) + 1;
+    unsigned shift = leading_zeros(u[n - 1] | v[n - 1]);
     uint64_t x = prefix63(u, n, shift), y = prefix63(v, n, shift);
-    int64_t a = 1, b = 0, c = 0, d = 1, cu = 0, cv = 0;
-    size_t i;
+    int64_t c[4] = {1, 0, 0, 1};
 
     while (y >= margin) {
         uint64_t r = x % y;
@@ -980,27 +1545,19 @@ static int lehmer32(uint32_t *u, uint32_t *v, size_t n)
         if (r < margin || y - r < margin) {
             break;
         }
-        e = a - q * c;
-        f = b - q * d;
-        a = c;
-        b = d;
-        c = e;
-        d = f;
+        e = c[0] - q * c[2];
+        f = c[1] - q * c[3];
+        c[0] = c[2];
+        c[1] = c[3];
+        c[2] = e;
+        c[3] = f;
         x = y;
         y = r;
     }
-    if (!c) {
+    if (!c[2]) {
         return 0;
     }
-    for (i = 0; i < n; i++) {
-        int64_t s = a * u[i] + b * v[i] + cu;
-        int64_t t = c * u[i] + d * v[i] + cv;
-
-        u[i] = (uint32_t)s;
-        v[i] = (uint32_t)t;
-        cu = s >> 32;
-        cv = t >> 32;
-    }
+    lehmer_step(u, v, n, c);
     return 1;
 }
 
@@ -1008,46 +1565,50 @@ static int integer_gcd(struct thread *th, const struct integer *a,
                        const struct integer *b, value *result)
 {
     uint64_t max = a->n > b->n ? a->n : b->n;
-    uint64_t space = 2 * (max + a->n + b->n) + 3;
-    uint32_t local[64], *work, *u, *v, *scratch;
+    uint64_t space = 2 * (max + a->n + b->n) + 4;
+    uint64_t local[2 * SMALL_DIGITS], *work = local, *u, *v, *scratch;
     size_t nu, nv;
     int status;
 
     if (a->n == 1 && b->n == 1) {
-        uint64_t x = a->sign ? 0 - a->d[0] : a->d[0];
-        uint64_t y = b->sign ? 0 - b->d[0] : b->d[0];
-
-        return unsigned_result(th, word_gcd(x, y), result);
+        return unsigned_result(th, word_gcd((a->d[0] ^ a->sign) - a->sign,
+                                            (b->d[0] ^ b->sign) - b->sign), result);
     }
-    if (space > SIZE_MAX / sizeof *work) {
-        return prim_heap_error(th, space * sizeof *work);
-    }
-    work = space <= 64 ? local : malloc((size_t)space * sizeof *work);
-    if (!work) {
-        return prim_heap_error(th, space * sizeof *work);
+    if (space > sizeof local / sizeof *local) {
+        if (space > SIZE_MAX / sizeof *work) {
+            return prim_heap_error(th, SIZE_MAX);
+        }
+        work = malloc((size_t)space * sizeof *work);
+        if (!work) {
+            return prim_heap_error(th, space * sizeof *work);
+        }
     }
     u = work;
-    v = u + 2 * a->n + 1;
-    scratch = v + 2 * b->n + 1;
-    nu = magnitude32(a, u);
-    nv = magnitude32(b, v);
-    while (nv && (nu > 2 || nv > 2)) {
-        uint32_t *tmp;
+    v = u + a->n + 1;
+    scratch = v + b->n + 1;
+    nu = copy_magnitude(a, u);
+    nv = copy_magnitude(b, v);
+    while (nv && (nu > 1 || nv > 1)) {
+        uint64_t *tmp;
         size_t n;
 
         if (nu == nv + 1) {
             v[nv] = 0;
         }
-        if (nu >= nv && nu <= nv + 1 && lehmer32(u, v, nu)) {
-            nu = trim32(u, nu);
-            nv = trim32(v, nv);
+        if (nu > 1 && nu >= nv && nu <= nv + 1 && lehmer(u, v, nu)) {
+            nu = trim(u, nu);
+            nv = trim(v, nu);
             continue;
         }
         if (nu >= nv) {
             /* One exact step. Algorithm D normalizes its divisor in place. */
-            memcpy(scratch, v, nv * sizeof *v);
-            divide32(u, nu, scratch, nv, scratch + nv);
-            nu = trim32(u, nv);
+            if (nv == 1) {
+                u[0] = divide_row(NULL, u, nu, v[0]);
+            } else {
+                memcpy(scratch, v, nv * sizeof *v);
+                divide_digits(scratch + nv, u, nu, scratch, nv);
+            }
+            nu = trim(u, nv);
         }
         tmp = u;
         u = v;
@@ -1057,9 +1618,7 @@ static int integer_gcd(struct thread *th, const struct integer *a,
         nv = n;
     }
     if (nu && nv) {
-        uint64_t g = word_gcd(packed_word(u, nu, 0), packed_word(v, nv, 0));
-
-        status = unsigned_result(th, g, result);
+        status = unsigned_result(th, word_gcd(u[0], v[0]), result);
     } else {
         status = magnitude_result(th, nu ? u : v, nu ? nu : nv, 0, result);
     }
@@ -1067,6 +1626,50 @@ static int integer_gcd(struct thread *th, const struct integer *a,
         free(work);
     }
     return status;
+}
+
+/* Set *result to what the instruction op, one of ADD, SUB, MUL, LOGAND,
+ * LOGIOR, LOGXOR, and ASH, gives for the integers a and b. Return 0 without
+ * an effect if they aren't integers or are long, or if there is no room for
+ * the result: this never collects. */
+int integer_arithmetic(struct thread *th, unsigned op, value a, value b, value *result)
+{
+    struct integer x, y;
+    size_t n;
+
+    if (!integer_view(a, &x) || !integer_view(b, &y)) {
+        return 0;
+    }
+    if (op == MISER_OP_ASH) {
+        int64_t bits;
+
+        if (!is_fixnum(b)) {
+            return 0;
+        }
+        bits = fixnum_value(b);
+        if (bits > 64 * SMALL_DIGITS) {
+            return 0;
+        }
+        n = x.n + (bits > 0 ? (size_t)bits / 64 + 1 : 0);
+    } else if (op == MISER_OP_MUL) {
+        n = x.n + y.n + 1;
+    } else {
+        n = (x.n > y.n ? x.n : y.n) + 1;
+    }
+    if (n > SMALL_DIGITS || !room_for_digits(th, n)) {
+        return 0;
+    }
+    switch (op) {
+    case MISER_OP_ADD:
+    case MISER_OP_SUB:
+        return add(th, &x, &y, op == MISER_OP_SUB, result) == PRIM_OK;
+    case MISER_OP_MUL:
+        return multiply(th, &x, &y, result) == PRIM_OK;
+    case MISER_OP_ASH:
+        return shift(th, &x, fixnum_value(b), result) == PRIM_OK;
+    default:
+        return logical(th, op, &x, &y, result) == PRIM_OK;
+    }
 }
 
 static uint64_t integer_float_bits(const struct integer *a, int single, int *overflow)
@@ -1241,6 +1844,9 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
     if (binary) {
         bv = args[1];
     }
+    if (th->nhandles > THREAD_HANDLES - 3) {
+        return MISER_TRAP_CONTROL_STACK_EXHAUSTED;
+    }
     if (!integer_view(bv, &b)) {
         return prim_type_error(th, bv, MISER_CLASS_INTEGER);
     }
@@ -1262,9 +1868,6 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
         if (b.n == 1 && !b.d[0]) {
             return prim_numeric_error(th, MISER_TRAP_DIVISION_BY_ZERO, prim, av, bv);
         }
-        if (th->nhandles > THREAD_HANDLES - 3) {
-            return MISER_TRAP_CONTROL_STACK_EXHAUSTED;
-        }
         if (a.n == 1 && !a.d[0]) {
             *result = make_cons(th, make_fixnum(0), make_fixnum(0));
             return *result ? PRIM_OK : prim_heap_error(th, 2 * WORD_BYTES);
@@ -1274,16 +1877,19 @@ int integer_prim(struct thread *th, unsigned prim, value *args, value *result)
         *result = make_fixnum(compare(&a, &b));
         return PRIM_OK;
     case MISER_PRIM_INTEGER_LOGAND:
+        return logical(th, MISER_OP_LOGAND, &a, &b, result);
     case MISER_PRIM_INTEGER_LOGIOR:
+        return logical(th, MISER_OP_LOGIOR, &a, &b, result);
     case MISER_PRIM_INTEGER_LOGXOR:
+        return logical(th, MISER_OP_LOGXOR, &a, &b, result);
     case MISER_PRIM_INTEGER_LOGNOT:
-        return logical(th, prim, &a, &b, result);
+        return logical(th, 0, &a, &b, result);
     case MISER_PRIM_INTEGER_ASH:
         if (args[1] == make_fixnum(0)) {
             *result = av;
             return PRIM_OK;
         }
-        return shift(th, &a, args[1], result);
+        return shift_by(th, &a, args[1], result);
     case MISER_PRIM_INTEGER_LENGTH: {
         size_t n = a.n;
 
