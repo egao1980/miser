@@ -453,7 +453,9 @@ static void scan_cards(void)
     size_t i;
 
     for (i = 0; i < vm.image.cards_count; i++) {
-        int fresh = stored(vm.image.base + (i << CARD_SHIFT));
+        const char *card = vm.image.base + (i << CARD_SHIFT);
+        int fresh = stored(card) | stored(card + LINE_BYTES) | stored(card + 2 * LINE_BYTES) |
+                    stored(card + 3 * LINE_BYTES);
 
         if (fresh || (vm.image.cards[i] && !gc.young)) {
             vm.image.cards[i] = (unsigned char)scan_card(i);
@@ -480,16 +482,16 @@ static void scan_part(value *p, const value *lo, const value *hi)
     }
 }
 
-#define CARD_WORDS (MISER_CARD_BYTES / WORD_BYTES)
-_Static_assert(CARD_WORDS == 64, "a card has one word of mark bits");
+#define LINE_WORDS (LINE_BYTES / WORD_BYTES)
+_Static_assert(LINE_WORDS == 16, "a line has 16 mark bits");
 
-/* Scan the old objects on card k of the block. The object that holds the
- * card's first word may start before it: last is the block's last marked
- * object before the card, or 0. */
-static void scan_block_card(struct block *b, unsigned k, value *last)
+/* Scan the old objects on line j of the block, which has some. */
+static void scan_line(struct block *b, unsigned j)
 {
-    value *lo = (value *)b + k * CARD_WORDS;
-    uint64_t bits = b->marks[k];
+    value *lo = (value *)b + j * LINE_WORDS;
+    unsigned shift = j % 4 * 16, i = j / 4;
+    uint64_t bits = b->marks[i] >> shift & 0xffff;
+    uint64_t before = b->marks[i] & (((uint64_t)1 << shift) - 1);
 
     if (b->kind == BLOCK_CONSES) {
         for (; bits; bits &= bits - 1) {
@@ -500,11 +502,21 @@ static void scan_block_card(struct block *b, unsigned k, value *last)
         }
         return;
     }
-    if (last && last + object_words(last) > lo) {
-        scan_part(last, lo, lo + CARD_WORDS);
+    /* An object may start on an earlier line. */
+    if (b->lines[j - 1] && !(bits & 1)) {
+        while (!before && i > 0) {
+            before = b->marks[--i];
+        }
+        if (before) {
+            value *p = (value *)b + i * 64 + 63 - __builtin_clzll(before);
+
+            if (p + object_words(p) > lo) {
+                scan_part(p, lo, lo + LINE_WORDS);
+            }
+        }
     }
     for (; bits; bits &= bits - 1) {
-        scan_part(lo + __builtin_ctzll(bits), lo, lo + CARD_WORDS);
+        scan_part(lo + __builtin_ctzll(bits), lo, lo + LINE_WORDS);
     }
 }
 
@@ -520,18 +532,18 @@ static void scan_old(void)
         for (i = 0; i < c->nblocks; i++) {
             struct block *b = (struct block *)(c->base + (size_t)i * BLOCK_BYTES);
             const atomic_uchar *cards = &card_table[card_index(b)];
-            value *last = 0;
 
             if (c->free >> i & 1) {
                 continue;
             }
-            for (k = 0; k < BLOCK_BYTES / MISER_CARD_BYTES; k++) {
-                if (cards[k] && (last || b->marks[k])) {
+            for (k = 0; k < LINES_PER_BLOCK; k += 8) {
+                uint64_t dirty, lines;
+
+                memcpy(&dirty, (const void *)(cards + k), 8);
+                memcpy(&lines, b->lines + k, 8);
+                for (dirty &= lines; dirty; dirty &= dirty - 1) {
                     gc.dirty++;
-                    scan_block_card(b, k, last);
-                }
-                if (b->marks[k]) {
-                    last = (value *)b + k * CARD_WORDS + 63 - __builtin_clzll(b->marks[k]);
+                    scan_line(b, k + (unsigned)__builtin_ctzll(dirty) / 8);
                 }
             }
         }
@@ -540,24 +552,26 @@ static void scan_old(void)
         value *p = (value *)(l + 1), *end = (value *)((char *)l + l->bytes);
         value *lo = (value *)l;
 
-        for (; l->mark && lo < end; lo += CARD_WORDS) {
+        for (; l->mark && lo < end; lo += LINE_WORDS) {
             if (stored(lo)) {
                 gc.dirty++;
-                scan_part(p, lo, lo + CARD_WORDS);
+                scan_part(p, lo, lo + LINE_WORDS);
             }
         }
     }
 }
 
-static void clear_cards(const char *base, size_t bytes)
+void clear_cards(const char *base, size_t bytes)
 {
     size_t i;
 
-    for (i = 0; i < bytes; i += MISER_CARD_BYTES) {
-        atomic_uchar *card = &card_table[card_index(base + i)];
+    for (i = 0; i < bytes; i += 8 * LINE_BYTES) {
+        atomic_uchar *cards = &card_table[card_index(base + i) & ~(size_t)7];
+        uint64_t eight;
 
-        if (atomic_load_explicit(card, memory_order_relaxed)) {
-            atomic_store_explicit(card, 0, memory_order_relaxed);
+        memcpy(&eight, (const void *)cards, 8);
+        if (eight) {
+            memset((void *)cards, 0, 8);
         }
     }
 }
@@ -1133,7 +1147,10 @@ static void verify_old(void)
         }
     }
     for (i = 0; i < vm.image.cards_count; i++) {
-        if (vm.image.cards[i] || stored(vm.image.base + (i << CARD_SHIFT))) {
+        const char *card = vm.image.base + (i << CARD_SHIFT);
+
+        if (vm.image.cards[i] || stored(card) || stored(card + 128) || stored(card + 256) ||
+            stored(card + 384)) {
             scan_card(i);
         }
     }

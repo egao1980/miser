@@ -18,6 +18,7 @@
 #define CARD_SHIFT 9
 
 _Static_assert(MISER_CARD_BYTES == 1 << CARD_SHIFT, "card size");
+_Static_assert(LINE_BYTES == 1 << 7, "line size");
 _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
 
 #define REGISTER_RESERVE ((size_t)64 * 1024)
@@ -300,14 +301,16 @@ struct heap {
     unsigned long young_collections;
 };
 
-/* One byte for each card of memory, by address: a store marks it, whatever
- * it stores into. Cards 512 MB apart share a byte. */
-#define CARD_TABLE_BITS 20
+/* One byte for each line of memory, by address: a store marks it, whatever
+ * it stores into. Lines 4 GB apart share a byte. No line holds both old
+ * and young objects, so stores that initialize objects cost nothing later. */
+#define CARD_TABLE_BITS 25
+#define LINE_SHIFT 7
 extern atomic_uchar card_table[1 << CARD_TABLE_BITS];
 
 static inline size_t card_index(const void *p)
 {
-    return (uintptr_t)p >> CARD_SHIFT & ((1 << CARD_TABLE_BITS) - 1);
+    return (uintptr_t)p >> LINE_SHIFT & ((1 << CARD_TABLE_BITS) - 1);
 }
 
 /* The loaded image. */
@@ -659,6 +662,9 @@ size_t layout_words(unsigned widetag, uint64_t info);
  * is not valid. */
 uint64_t layout_bytes(unsigned widetag, uint64_t info);
 void gc_collect(struct thread *th);
+
+/* Forget the stores into the memory at base. */
+void clear_cards(const char *base, size_t bytes);
 void gc_set_policy(size_t minimum, unsigned percent);
 /* The bytes of the heap that are committed: the blocks in use, less the
  * pages that a trim gave back, the unused blocks kept committed, and the
