@@ -235,8 +235,10 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
                 store(slot, layout);
                 string_remember_layout(th, s, layout, end, past);
             } else {
+                string_write_begin(s);
                 write_splice((unsigned char *)view.bytes + from, end - start, insert, fill_char,
                              (size_t)n);
+                string_write_end(s);
             }
             os_mutex_unlock(mutex);
             return PRIM_OK;
@@ -283,6 +285,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
         buffer[MISER_STRING_BUFFER_INDEX] = layout;
         if (!(word_load(&p[0]) & HEADER_FLAG(MISER_FLAG_INDIRECT))) {
             words = object_words(p);
+            string_write_begin(s);
             word_fetch_or(&p[0], HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT));
             store(&p[1], b);
             if (words > 2) {
@@ -292,6 +295,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
                                               (words - 3) * WORD_BYTES));
             }
             word_fetch_and(&p[0], ~HEADER_FLAG(MISER_FLAG_ASCII));
+            string_write_end(s);
         } else {
             store(&p[1], b);
         }
@@ -313,7 +317,9 @@ static int fill_ascii(value s, size_t start, size_t end, uint32_t c)
     if (c < 0x80) {
         os_mutex_lock(mutex);
         if ((word_load(obj(s)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII)) {
+            string_write_begin(s);
             memset((unsigned char *)(obj(s) + 1) + start, (int)c, end - start);
+            string_write_end(s);
             stored = 1;
         }
         os_mutex_unlock(mutex);
@@ -651,7 +657,9 @@ static int move_elements(value target, size_t to, value source, size_t start, si
             os_mutex_lock(mutex);
             ok = (word_load(obj(target)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII);
             if (ok) {
+                string_write_begin(target);
                 memcpy((unsigned char *)(obj(target) + 1) + to, copy, count);
+                string_write_end(target);
             }
             os_mutex_unlock(mutex);
             return ok;
@@ -660,8 +668,10 @@ static int move_elements(value target, size_t to, value source, size_t start, si
         ok = (word_load(obj(target)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII) &&
              (word_load(obj(source)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII);
         if (ok) {
+            string_write_begin(target);
             memmove((unsigned char *)(obj(target) + 1) + to,
                     (unsigned char *)(obj(source) + 1) + start, count);
+            string_write_end(target);
         }
         unlock_string_pair(target, source);
         return ok;
