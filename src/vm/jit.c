@@ -4345,14 +4345,24 @@ static uintptr_t label_address(uintptr_t label)
     return label ? sljit_get_label_addr((struct sljit_label *)label) : 0;
 }
 
-/* SLJIT remembers an emission error through code generation. */
+/* SLJIT remembers an emission error through code generation. Report the
+ * first one only: the likely cause is that memory is short, and then every
+ * compilation fails. For the same reason this avoids stderr, whose lock
+ * needs memory on Windows when several threads want it. */
 static void report_error(struct sljit_compiler *c)
 {
-    if (!c) {
-        fputs("miser: cannot allocate a JIT compiler; interpreting bytecode\n", stderr);
-    } else if (sljit_get_compiler_error(c)) {
-        fprintf(stderr, "miser: SLJIT error %d; interpreting bytecode\n", sljit_get_compiler_error(c));
+    static atomic_flag reported = ATOMIC_FLAG_INIT;
+    char text[80];
+    int n;
+
+    if ((c && !sljit_get_compiler_error(c)) || atomic_flag_test_and_set(&reported)) {
+        return;
     }
+    n = c ? snprintf(text, sizeof text, "miser: SLJIT error %d; interpreting bytecode\n",
+                     (int)sljit_get_compiler_error(c))
+          : snprintf(text, sizeof text,
+                     "miser: cannot allocate a JIT compiler; interpreting bytecode\n");
+    os_write(2, text, (size_t)n);
 }
 
 /* Calls and returns get everything they need from the site, the callee,

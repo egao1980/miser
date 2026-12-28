@@ -362,7 +362,8 @@ void stack_free(struct stack *s)
 
 /* Make the count words of s from from usable, committing them. Return
  * STACK_OVERFLOW if they pass the limit, which opens the reserve
- * zone, or STACK_EXHAUSTED if they cannot be reached at all. */
+ * zone, STACK_EXHAUSTED if they cannot be reached at all, or
+ * STACK_NO_MEMORY if the system has no memory for them. */
 int stack_reach(struct stack *s, value *from, size_t count)
 {
     size_t need = (size_t)(from - s->base) + count;
@@ -382,7 +383,7 @@ int stack_reach(struct stack *s, value *from, size_t count)
                         ? s->base + bytes / WORD_BYTES : s->end;
 
         if (os_commit(s->committed, (size_t)(to - s->committed) * WORD_BYTES) != 0) {
-            return STACK_EXHAUSTED;
+            return STACK_NO_MEMORY;
         }
         s->committed = to;
     }
@@ -414,6 +415,16 @@ value *stack_high_water(const struct stack *regs, value *fp, value *sp)
         }
     }
     return high;
+}
+
+/* The trap for a stack that could not be reached. */
+static int stack_trap(struct thread *th, int status)
+{
+    if (status != STACK_NO_MEMORY) {
+        return MISER_TRAP_CONTROL_STACK_EXHAUSTED;
+    }
+    th->trap_args[0] = make_fixnum((int64_t)STACK_STEP);
+    return MISER_TRAP_HEAP_EXHAUSTED;
 }
 
 void stack_trim(struct stack *s, value *top)
@@ -1266,7 +1277,7 @@ int make_safepoint(struct thread *th)
 }
 
 /* Push a control stack entry. Return STACK_OK, STACK_OVERFLOW if it
- * went into the reserve zone, or STACK_EXHAUSTED if it was not pushed. */
+ * went into the reserve zone, or a greater status if it was not pushed. */
 static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t landing,
                       value datum)
 {
@@ -1275,7 +1286,7 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
 
     if ((size_t)(th->ctl.fast - e) < ENTRY_WORDS) {
         status = stack_reach(&th->ctl, e, ENTRY_WORDS);
-        if (status == STACK_EXHAUSTED) {
+        if (status >= STACK_EXHAUSTED) {
             return status;
         }
     }
@@ -2398,7 +2409,7 @@ static int run(struct thread *th, value fn)
             trapno = -1;
             if ((size_t)(th->regs.fast - fp) < size) {
                 status = stack_reach(&th->regs, fp, size);
-                if (status == STACK_EXHAUSTED) {
+                if (status >= STACK_EXHAUSTED) {
                     goto stack_problem;
                 }
                 if (status == STACK_OVERFLOW) {
@@ -2556,7 +2567,7 @@ static int run(struct thread *th, value fn)
             status = STACK_OK;
             if ((size_t)(th->binds.fast - th->bsp) < 2) {
                 status = stack_reach(&th->binds, th->bsp, 2);
-                if (status == STACK_EXHAUSTED) {
+                if (status >= STACK_EXHAUSTED) {
                     goto stack_problem;
                 }
             }
@@ -3328,7 +3339,7 @@ static int run(struct thread *th, value fn)
         trapno = -1;
         if ((size_t)(th->regs.fast - fp) < top + 1 + nkeys) {
             status = stack_reach(&th->regs, fp, top + 1 + nkeys);
-            if (status == STACK_EXHAUSTED) {
+            if (status >= STACK_EXHAUSTED) {
                 goto stack_problem;
             }
             if (status == STACK_OVERFLOW) {
@@ -3471,8 +3482,10 @@ static int run(struct thread *th, value fn)
             if (length && can_forward_rest(ctp, fixed, dx_list)) {
                 rest_tail = 1;
             } else {
-                if (stack_reach(&th->regs, at, length) != STACK_OK) {
-                    TRAP1(MISER_TRAP_CONTROL_STACK_EXHAUSTED, nil);
+                status = stack_reach(&th->regs, at, length);
+                if (status != STACK_OK) {
+                    trapno = stack_trap(th, status);
+                    goto trap;
                 }
                 for (f = list; is_cons(f); f = cdr(f)) {
                     *at++ = car(f);
@@ -3483,8 +3496,10 @@ static int run(struct thread *th, value fn)
             value *at = fp + first + count;
             size_t i;
 
-            if (stack_reach(&th->regs, at, th->mv_count) != STACK_OK) {
-                TRAP1(MISER_TRAP_CONTROL_STACK_EXHAUSTED, nil);
+            status = stack_reach(&th->regs, at, th->mv_count);
+            if (status != STACK_OK) {
+                trapno = stack_trap(th, status);
+                goto trap;
             }
             for (i = 0; i < th->mv_count; i++) {
                 at[i] = i ? th->mv_buf[i - 1] : acc;
@@ -3577,8 +3592,8 @@ static int run(struct thread *th, value fn)
         continue;
 
     stack_problem:
-        trapno = MISER_TRAP_CONTROL_STACK_EXHAUSTED;
-        if (status == STACK_EXHAUSTED) {
+        trapno = stack_trap(th, status);
+        if (status >= STACK_EXHAUSTED) {
             goto unhandled;
         }
         goto trap;
@@ -3668,7 +3683,8 @@ static int run(struct thread *th, value fn)
         /* Room for the safepoint's frame of two registers and the
          * handler's, of at most one argument. */
         status = stack_reach(&th->regs, th->sp, 2 * MISER_FRAME_HEADER_WORDS + 3);
-        if (status == STACK_EXHAUSTED) {
+        if (status >= STACK_EXHAUSTED) {
+            trapno = stack_trap(th, status);
             goto unhandled;
         }
         if (status == STACK_OK) {
@@ -3724,7 +3740,10 @@ static int run(struct thread *th, value fn)
             goto unhandled;
         }
         status = stack_reach(&th->regs, frame, MISER_FRAME_HEADER_WORDS + n);
-        if (status == STACK_EXHAUSTED) {
+        if (status >= STACK_EXHAUSTED) {
+            if (status == STACK_NO_MEMORY && trapno != MISER_TRAP_HEAP_EXHAUSTED) {
+                trapno = stack_trap(th, status);
+            }
             goto unhandled;
         }
         if (status == STACK_OVERFLOW && trapno != MISER_TRAP_CONTROL_STACK_EXHAUSTED) {
@@ -3771,15 +3790,17 @@ int vm_callback(struct thread *th, value f, unsigned nargs,
     const unsigned char *pc = th->pc;
     unsigned n = th->nargs, i;
     size_t floor = th->exit_floor;
-    int status = VM_RETURNED, trap;
+    int status, trap;
 
     /* The caller's function and acc, to which no frame refers, and the
      * arguments go above the caller's frame, where collections find them. */
     *result = vm.nil;
-    if (stack_reach(&th->regs, saved, 2 + (size_t)nargs) != STACK_OK) {
-        report_trap(MISER_TRAP_CONTROL_STACK_EXHAUSTED, th->trap_args);
+    status = stack_reach(&th->regs, saved, 2 + (size_t)nargs);
+    if (status != STACK_OK) {
+        report_trap(stack_trap(th, status), th->trap_args);
         return VM_TRAP_EXIT;
     }
+    status = VM_RETURNED;
     saved[0] = th->fn;
     saved[1] = th->acc;
     for (i = 0; i < nargs; i++) {
@@ -3821,6 +3842,7 @@ int vm_call(struct thread *th, value f, unsigned nargs, const value *args)
     value name = vm.nil;
     value callee = callable(f, &name);
     value *frame = th->sp;
+    int status;
 
     current = th;
     if (!callee || template_of(callee) == undefined_template()) {
@@ -3829,8 +3851,9 @@ int vm_call(struct thread *th, value f, unsigned nargs, const value *args)
                     th->trap_args);
         return VM_TRAP_EXIT;
     }
-    if (stack_reach(&th->regs, frame, MISER_FRAME_HEADER_WORDS + nargs) != STACK_OK) {
-        report_trap(MISER_TRAP_CONTROL_STACK_EXHAUSTED, th->trap_args);
+    status = stack_reach(&th->regs, frame, MISER_FRAME_HEADER_WORDS + nargs);
+    if (status != STACK_OK) {
+        report_trap(stack_trap(th, status), th->trap_args);
         return VM_TRAP_EXIT;
     }
     frame[0] = vm.nil;

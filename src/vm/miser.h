@@ -970,10 +970,11 @@ void unbind_to(struct thread *th, value *to);
 /* The template or closure that calling f runs, or 0 if f is not callable
  * or names an undefined function. */
 value defined_callable(value f);
-enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED };
+enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED, STACK_NO_MEMORY };
 /* Make the count words of s from from usable, committing them. Return
  * STACK_OVERFLOW if they pass the limit, which opens the reserve
- * zone, or STACK_EXHAUSTED if they cannot be reached at all. */
+ * zone, STACK_EXHAUSTED if they cannot be reached at all, or
+ * STACK_NO_MEMORY if the system has no memory for them. */
 int stack_reach(struct stack *s, value *from, size_t count);
 /* Highest word reachable by returning to any caller frame on regs. */
 value *stack_high_water(const struct stack *regs, value *fp, value *sp);
