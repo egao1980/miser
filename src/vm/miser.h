@@ -467,6 +467,17 @@ static inline void mark_card(const value *slot)
     }
 }
 
+/* The same for count words from slot, at least one. */
+static inline void mark_cards(const value *slot, size_t count)
+{
+    const value *last = slot + count - 1;
+
+    for (; slot < last; slot += LINE_BYTES / WORD_BYTES) {
+        mark_card(slot);
+    }
+    mark_card(last);
+}
+
 static inline void store(value *slot, value v)
 {
     word_store(slot, v);
@@ -589,14 +600,15 @@ static inline value *trap_handler(struct thread *th, unsigned trap, unsigned ari
     return arithmetic_target(word_load(&obj(vector)[1 + trap]), arity, *available);
 }
 
-/* Follow #(operation %binary) to #(*kinds* %complex-op i+ i- i* %float-op).
+/* Follow #(operation %binary) to
+ * #(*kinds* %complex-op i+ i- i* %float-op %rational-op).
  * Neither the definition nor the kind table is a compile-time constant. */
 static inline const value *arithmetic_path(const value *handler, size_t available,
                                            value *operation, value *kinds)
 {
     const value *wrapper = specialization(handler, 2);
     const value *binary = wrapper ? arithmetic_target(word_load(&wrapper[1]), 3, available) : NULL;
-    const value *path = binary ? specialization(binary, 6) : NULL;
+    const value *path = binary ? specialization(binary, 7) : NULL;
     value name;
 
     if (!path) {
@@ -1031,7 +1043,9 @@ int comparison_double(value v, double *d);
 /* A guarded shortcut for the Lisp handler of GENERIC-ADD, SUB, or MUL
  * when either operand is a real or complex float. Return zero to run the
  * actual handler. This neither collects nor calls Lisp. */
-value float_dispatch(struct thread *th, unsigned trap, value a, value b);
+int number_dispatch(struct thread *th, unsigned trap, value a, value b, value *result);
+int rational_order(value a, value b, int *order);
+int rational_arithmetic(struct thread *th, unsigned op, value a, value b, value *result);
 /* Make the integer x, a fixnum or a bignum, in *result; return PRIM_OK or
  * a trap. */
 int integer_from_s64(struct thread *th, int64_t x, value *result);

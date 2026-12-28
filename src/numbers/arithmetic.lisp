@@ -157,7 +157,11 @@ the result is in lowest terms without the GCD of its large terms."
 (mark-specialization #'add2 '#(:add %binary))
 (mark-specialization #'subtract2 '#(:subtract %binary))
 (mark-specialization #'multiply2 '#(:multiply %binary))
-(mark-specialization #'%binary '#(rep::*kinds* %complex-op rep:i+ rep:i- rep:i* %float-op))
+(mark-specialization #'%binary '#(rep::*kinds* %complex-op rep:i+ rep:i- rep:i* %float-op
+                                  %rational-op))
+;; For rationals with fixnum parts: the kinds of integers and ratios.
+(mark-specialization #'%rational-op '#(:add :subtract :multiply 0 1))
+
 (mark-specialization #'%float-op '#(:add :subtract :multiply 2 3))
 (mark-specialization #'%complex-op '#(:add :subtract :multiply 5 6))
 
@@ -170,13 +174,14 @@ the result is in lowest terms without the GCD of its large terms."
          (prim:%primitive 'float-divide a (prim:%primitive 'integer-to-double b)))
         ((and (prim:%typep a ':fixnum) (prim:%typep b ':double-float))
          (prim:%primitive 'float-divide (prim:%primitive 'integer-to-double a) b))
-        (t (%binary ':divide a b))))
+        (t (or (prim:%primitive 'divide-rationals a b)
+               (%binary ':divide a b)))))
 
 (defun %negate (x)
   (rep:check-number x)
   (case (rep:kind x)
     ((0) (rep:i-negate x))
-    ((1) (rep:make-ratio (rep:i-negate (numerator x)) (denominator x)))
+    ((1) (rep:%make-reduced-ratio (rep:i-negate (numerator x)) (denominator x)))
     ((2 3) (prim:%primitive 'float-multiply x (float -1 x)))
     (otherwise (complex (%negate (realpart x)) (%negate (imagpart x))))))
 

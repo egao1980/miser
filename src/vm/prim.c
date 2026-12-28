@@ -2496,6 +2496,11 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return find_in_packages(th, args, result);
     case MISER_PRIM_PROBE_STRING:
         return probe_string(th, args, result);
+    case MISER_PRIM_DIVIDE_RATIONALS:
+        if (!rational_arithmetic(th, MISER_OP_QUOTIENT, args[0], args[1], result)) {
+            *result = vm.nil;
+        }
+        return PRIM_OK;
     case MISER_PRIM_FIXNUM_DIGITS:
         return fixnum_digits(th, args[0], args[1], result);
     case MISER_PRIM_CONCATENATED_STRING:

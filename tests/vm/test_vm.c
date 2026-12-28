@@ -1753,7 +1753,7 @@ int test_float_shortcuts(void)
     } while (0)
     const int64_t limit = INT64_C(1) << 53;
     value names[NOPERATIONS], handlers[NOPERATIONS], f[NOPERATIONS];
-    value binary, real, complex, kinds, table, z, big, tiny;
+    value binary, real, complex, rational, kinds, table, z, big, tiny, half, third;
     signed char *kind;
     int i;
 
@@ -1762,12 +1762,14 @@ int test_float_shortcuts(void)
     binary = symbol();
     real = symbol();
     complex = symbol();
+    rational = symbol();
     kinds = symbol();
     table = keep(alloc_object(th, MISER_WIDETAG_S8_VECTOR, 256));
     obj(kinds)[MISER_SYMBOL_VALUE] = table;
     kind = (signed char *)(obj(table) + 1);
     memset(kind, -1, 256);
     kind[MISER_TYPE_CODE_FIXNUM] = 0;
+    kind[MISER_WIDETAG_RATIO] = 1;
     kind[MISER_TYPE_CODE_SINGLE_FLOAT] = 2;
     kind[MISER_TYPE_CODE_FLONUM] = kind[MISER_WIDETAG_DOUBLE_FLOAT] = 3;
     kind[MISER_WIDETAG_COMPLEX_SINGLE_FLOAT] = 5;
@@ -1779,9 +1781,17 @@ int test_float_shortcuts(void)
         set_trap_handler(arithmetic_traps[i], handlers[i]);
         f[i] = arithmetic_loop(i);
     }
-    defun(binary, specialize(nil_function(3), 6, kinds, complex, vm.nil, vm.nil, vm.nil, real));
+    defun(binary, specialize(nil_function(3), 7, kinds, complex, vm.nil, vm.nil, vm.nil, real,
+                             rational));
     defun(real, specialize(nil_function(4), 5, names[0], names[1], names[2], FIX(2), FIX(3)));
     defun(complex, specialize(nil_function(5), 5, names[0], names[1], names[2], FIX(5), FIX(6)));
+    defun(rational, specialize(nil_function(3), 5, names[0], names[1], names[2], FIX(0), FIX(1)));
+    half = keep(primitive(MISER_PRIM_DIVIDE_RATIONALS, FIX(-3), FIX(-6), 0, 0));
+    third = keep(primitive(MISER_PRIM_DIVIDE_RATIONALS, FIX(1), FIX(3), 0, 0));
+    CHECK(is_type(half, MISER_WIDETAG_RATIO));
+    CHECK(primitive(MISER_PRIM_DIVIDE_RATIONALS, half, FIX(0), 0, 0) == vm.nil);
+    CHECK(primitive(MISER_PRIM_DIVIDE_RATIONALS, FIX(MISER_MOST_NEGATIVE_FIXNUM), FIX(-1), 0, 0) == vm.nil);
+    CHECK(primitive(MISER_PRIM_DIVIDE_RATIONALS, half, half, 0, 0) == FIX(1));
 
     for (i = 0; i < 2; i++) {
 #ifdef MISER_JIT
@@ -1825,6 +1835,19 @@ int test_float_shortcuts(void)
     CHECK_FLOAT(TIMES, z, big, vm.nil);
     tiny = make_complex(D(1.0), D(0x1p-200));
     CHECK_FLOAT(TIMES, tiny, tiny, vm.nil);
+
+    CHECK_FLOAT(PLUS, half, half, FIX(1));
+    CHECK_FLOAT(MINUS, half, half, FIX(0));
+    CHECK_FLOAT(TIMES, FIX(6), third, FIX(2));
+    CHECK_FLOAT(TIMES, FIX(MISER_MOST_NEGATIVE_FIXNUM), half, FIX(MISER_MOST_NEGATIVE_FIXNUM / 2));
+    CHECK_FLOAT(PLUS, FIX(MISER_MOST_NEGATIVE_FIXNUM), half, vm.nil);
+    CHECK_FLOAT(PLUS, half, vm.t, vm.nil);
+    CHECK_FLOAT(PLUS, half, D(1.0), vm.nil);
+    kind[MISER_WIDETAG_RATIO] = 0;
+    CHECK_FLOAT(PLUS, half, half, vm.nil);
+    kind[MISER_WIDETAG_RATIO] = 1;
+    defun(rational, nil_function(3));
+    CHECK_FLOAT(PLUS, half, half, vm.nil);
 
     kind[MISER_TYPE_CODE_FIXNUM] = 1;
     CHECK_FLOAT(TIMES, D(0.5), FIX(2), vm.nil);

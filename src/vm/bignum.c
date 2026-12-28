@@ -824,6 +824,136 @@ static uint64_t word_gcd(uint64_t x, uint64_t y)
     return x;
 }
 
+/* A rational whose parts are fixnums, or whose numerator is and whose
+ * denominator is 1. */
+struct small_rational {
+    int64_t numerator, denominator;
+};
+
+static int small_rational(value v, struct small_rational *r)
+{
+    if (is_fixnum(v)) {
+        r->numerator = fixnum_value(v);
+        r->denominator = 1;
+        return 1;
+    }
+    if (is_type(v, MISER_WIDETAG_RATIO)) {
+        value n = obj(v)[MISER_RATIO_NUMERATOR], d = obj(v)[MISER_RATIO_DENOMINATOR];
+
+        if (is_fixnum(n | d)) {
+            r->numerator = fixnum_value(n);
+            r->denominator = fixnum_value(d);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline uint64_t magnitude(int64_t x)
+{
+    return x < 0 ? 0 - (uint64_t)x : (uint64_t)x;
+}
+
+/* Multiply unless the magnitude of the product can exceed 2^61. */
+static inline int multiply_small(int64_t x, int64_t y, int64_t *product)
+{
+    uint64_t ux = magnitude(x), uy = magnitude(y);
+
+    if ((ux | uy) >> 30 && uy && ux > (UINT64_C(1) << 61) / uy) {
+        return 0;
+    }
+    *product = x * y;
+    return 1;
+}
+
+/* The greatest common divisor, often of 1 and another. */
+static inline int64_t small_gcd(int64_t x, int64_t y)
+{
+    return x == 1 || y == 1 ? 1 : (int64_t)word_gcd(magnitude(x), magnitude(y));
+}
+
+/* Set *order to a negative number, 0, or a positive one, as a is less than b,
+ * equal, or greater. Return 0 if that takes integers beyond a word. */
+int rational_order(value a, value b, int *order)
+{
+    struct small_rational x, y;
+    int64_t left, right;
+
+    if (!small_rational(a, &x) || !small_rational(b, &y) ||
+        !multiply_small(x.numerator, y.denominator, &left) ||
+        !multiply_small(y.numerator, x.denominator, &right)) {
+        return 0;
+    }
+    *order = (left > right) - (left < right);
+    return 1;
+}
+
+/* Set *result to the sum, difference, product, or quotient, as op, a MISER_OP_
+ * code, says. Return 0 without an effect if a or b is not a small rational, the result isn't one, a
+ * divisor is zero, or there is no room for a ratio. As in %RATIONAL-OP, take
+ * the common divisors before the products. */
+int rational_arithmetic(struct thread *th, unsigned op, value a, value b, value *result)
+{
+    struct small_rational x, y;
+    int64_t n, d, g, h;
+    value *p;
+
+    if (!small_rational(a, &x) || !small_rational(b, &y)) {
+        return 0;
+    }
+    if (op == MISER_OP_ADD || op == MISER_OP_SUB) {
+        int64_t left, right;
+
+        g = small_gcd(x.denominator, y.denominator);
+        if (!multiply_small(x.numerator, y.denominator / g, &left) ||
+            !multiply_small(y.numerator, x.denominator / g, &right)) {
+            return 0;
+        }
+        n = op == MISER_OP_ADD ? left + right : left - right;
+        h = small_gcd(n, g);
+        n /= h;
+        if (!multiply_small(x.denominator / g, y.denominator / h, &d)) {
+            return 0;
+        }
+    } else {
+        if (op != MISER_OP_MUL) {
+            int64_t t = y.numerator;
+
+            if (!t) {
+                return 0;
+            }
+            /* Keep the sign in the numerator. */
+            y.numerator = t < 0 ? -y.denominator : y.denominator;
+            y.denominator = t < 0 ? -t : t;
+        }
+        g = small_gcd(x.numerator, y.denominator);
+        h = small_gcd(y.numerator, x.denominator);
+        if (!multiply_small(x.numerator / g, y.numerator / h, &n) ||
+            !multiply_small(x.denominator / h, y.denominator / g, &d)) {
+            return 0;
+        }
+    }
+    if (n < MISER_MOST_NEGATIVE_FIXNUM || n > (int64_t)MISER_MOST_POSITIVE_FIXNUM ||
+        d > (int64_t)MISER_MOST_POSITIVE_FIXNUM) {
+        return 0;
+    }
+    if (d == 1) {
+        *result = make_fixnum(n);
+        return 1;
+    }
+    if (!room_to_box(th)) {
+        return 0;
+    }
+    p = alloc_raw(th, MISER_RATIO_FIXED_WORDS, make_header(MISER_WIDETAG_RATIO, 0, 0));
+    if (!p) {
+        return 0;
+    }
+    p[MISER_RATIO_NUMERATOR] = make_fixnum(n);
+    p[MISER_RATIO_DENOMINATOR] = make_fixnum(d);
+    *result = tag_pointer(p, MISER_OBJECT_LOWTAG);
+    return 1;
+}
+
 static uint64_t prefix63(const uint32_t *u, size_t n, unsigned shift)
 {
     return (uint64_t)u[n - 1] << (64 - shift) | pair32(u + n - 3) >> shift;

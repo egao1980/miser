@@ -1206,9 +1206,11 @@
 #define MISER_PRIM_FIXNUM_DIGITS 197
 /* Return true if STRING can be printed between double quotes as it is, if QUOTED is true; or else if it is an ASCII letter in uppercase and then only such letters, digits, and punctuation that the standard syntax reads as part of a symbol. */
 #define MISER_PRIM_READS_AS_WRITTEN 198
+/* Return the rational A / B if A, B and it are rationals with fixnum parts, or else NIL. B can be zero, and A and B any objects. */
+#define MISER_PRIM_DIVIDE_RATIONALS 199
 /* Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is not a character. */
-#define MISER_PRIM_STRING_FROM_ELEMENTS 199
-#define MISER_PRIM_COUNT 200
+#define MISER_PRIM_STRING_FROM_ELEMENTS 200
+#define MISER_PRIM_COUNT 201
 #define MISER_PRIM_WRITE_BYTES_ARGS 4
 #define MISER_PRIM_READ_BYTES_ARGS 4
 #define MISER_PRIM_EXIT_ARGS 1
@@ -1408,6 +1410,7 @@
 #define MISER_PRIM_CONCATENATED_STRING_ARGS 1
 #define MISER_PRIM_FIXNUM_DIGITS_ARGS 2
 #define MISER_PRIM_READS_AS_WRITTEN_ARGS 2
+#define MISER_PRIM_DIVIDE_RATIONALS_ARGS 2
 #define MISER_PRIM_STRING_FROM_ELEMENTS_ARGS 2
 
 /* X(NAME, "name", number of arguments) */
@@ -1611,6 +1614,7 @@
     X(CONCATENATED_STRING, "concatenated-string", 1) \
     X(FIXNUM_DIGITS, "fixnum-digits", 2) \
     X(READS_AS_WRITTEN, "reads-as-written", 2) \
+    X(DIVIDE_RATIONALS, "divide-rationals", 2) \
     X(STRING_FROM_ELEMENTS, "string-from-elements", 2)
 
 /* Image roots. */

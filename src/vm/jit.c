@@ -594,8 +594,7 @@ static uintptr_t native_arithmetic(struct thread *th, const struct call_site *si
     struct native_code *target;
 
     th->sp = frame_end(th, template_of(caller));
-    result = float_dispatch(th, trap, a, b);
-    if (result) {
+    if (number_dispatch(th, trap, a, b, &result)) {
         th->acc = result;
         th->mv_count = 1;
         return site->resume;
@@ -661,7 +660,8 @@ static int float_primitive(unsigned prim)
 {
     return prim == MISER_PRIM_INTEGER_TO_DOUBLE || prim == MISER_PRIM_INTEGER_TO_SINGLE ||
            (prim >= MISER_PRIM_FLOAT_ADD && prim <= MISER_PRIM_FLOAT_CLASSIFY) ||
-           prim == MISER_PRIM_COMPLEX_PART || prim == MISER_PRIM_FLOAT_COMPLEX;
+           prim == MISER_PRIM_COMPLEX_PART || prim == MISER_PRIM_FLOAT_COMPLEX ||
+           prim == MISER_PRIM_DIVIDE_RATIONALS;
 }
 
 static int supported_primitive(unsigned prim)
@@ -854,13 +854,19 @@ static int SLJIT_FUNC native_primitive(struct thread *th, unsigned prim, value *
 
 /* Keep IEEE unordered comparisons the same on both backends. Zero
  * denotes a miss, not NIL (which, like T, is a symbol). */
-static value SLJIT_FUNC float_compare(value a, value b, unsigned op)
+static value SLJIT_FUNC number_compare(value a, value b, unsigned op)
 {
     double x, y;
     int result;
 
     if (!comparison_double(a, &x) || !comparison_double(b, &y)) {
-        return 0;
+        int order;
+
+        if (!rational_order(a, b, &order)) {
+            return 0;
+        }
+        x = order;
+        y = 0;
     }
     switch (op) {
     case MISER_OP_LESS:
@@ -2357,7 +2363,7 @@ static void binary(struct builder *b, unsigned op)
         float_arithmetic(b, float_op(op));
     } else {
         sljit_emit_op1(c, SLJIT_MOV32, TMP, 0, SLJIT_IMM, op);
-        CALL(c, SLJIT_ARGS3(W, W, W, 32), float_compare);
+        CALL(c, SLJIT_ARGS3(W, W, W, 32), number_compare);
         guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
     }

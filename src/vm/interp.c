@@ -1205,6 +1205,19 @@ static inline int hot_callee(struct thread *th, const unsigned char *pc, int wor
 
 /* Use local doubles for comparisons. Taking the addresses of run's x and
  * y can make the C compiler spill the operands of ADD, SUB and MUL. */
+/* Set th->acc to the order of a and b, for all such results the address of a
+ * variable of run() would cost it a register. */
+static int compare_rationals(struct thread *th, value a, value b)
+{
+    int order;
+
+    if (!rational_order(a, b, &order)) {
+        return 0;
+    }
+    th->acc = make_fixnum(order);
+    return 1;
+}
+
 #define COMPARE(OP, number)                                               \
     a = fp[pc[0]];                                                        \
     b = acc;                                                              \
@@ -1219,7 +1232,11 @@ static inline int hot_callee(struct thread *th, const unsigned char *pc, int wor
         double lhs, rhs;                                                  \
                                                                           \
         if (!comparison_double(a, &lhs) || !comparison_double(b, &rhs)) { \
-            TRAP2(number, a, b);                                          \
+            if (!compare_rationals(th, a, b)) {                           \
+                TRAP2(number, a, b);                                      \
+            }                                                             \
+            lhs = (double)fixnum_value(th->acc);                          \
+            rhs = 0;                                                      \
         }                                                                 \
         acc = lhs OP rhs ? t : nil;                                       \
     }                                                                     \
@@ -2632,6 +2649,11 @@ static int run(struct thread *th, value fn)
                     goto known_result;
                 }
             }
+            if (is_type(acc, MISER_WIDETAG_RATIO) &&
+                rational_arithmetic(th, MISER_OP_SUB, make_fixnum(0), acc, &th->acc)) {
+                acc = th->acc;
+                continue;
+            }
             if (unary) {
                 TRAP1(MISER_TRAP_GENERIC_NEGATE, acc);
             }
@@ -3424,10 +3446,9 @@ static int run(struct thread *th, value fn)
         /* The native and portable paths use the same checked chain of
          * live definitions. Never skip an entry poll or a debugger frame. */
         if (trapno >= MISER_TRAP_GENERIC_ADD && trapno <= MISER_TRAP_GENERIC_MUL) {
-            value v = float_dispatch(th, (unsigned)trapno, th->trap_args[0], th->trap_args[1]);
-
-            if (v) {
-                acc = v;
+            if (number_dispatch(th, (unsigned)trapno, th->trap_args[0], th->trap_args[1],
+                                &th->acc)) {
+                acc = th->acc;
                 th->mv_count = 1;
                 continue;
             }

@@ -1274,6 +1274,9 @@ sign if it is negative.")
                       "Return true if STRING can be printed between double quotes as it is, if QUOTED is true;
 or else if it is an ASCII letter in uppercase and then only such letters, digits, and
 punctuation that the standard syntax reads as part of a symbol.")
+    (divide-rationals (a b)
+                      "Return the rational A / B if A, B and it are rationals with fixnum parts, or else NIL. B can be
+zero, and A and B any objects.")
     (string-from-elements (vector count)
                           "Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is
 not a character."))
