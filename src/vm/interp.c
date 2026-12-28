@@ -169,7 +169,7 @@ void vm_init(void)
     heap_init();
     vm.heap.stress = stress != 0;
     vm.heap.verify = verify != 0;
-    vm.heap.young_divisor = young ? (unsigned)strtoul(young, 0, 10) : 4;
+    vm.heap.young_divisor = young ? (unsigned)strtoul(young, 0, 10) : 2;
     vm.heap.verbose = verbose != 0;
     if (threshold && strtoul(threshold, 0, 10) > 0) {
         vm.heap.threshold = vm.heap.fixed_threshold = (size_t)strtoul(threshold, 0, 10);
