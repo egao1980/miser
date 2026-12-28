@@ -85,6 +85,11 @@ struct region {
 #define THREAD_HANDLES 1024
 
 #ifdef MISER_JIT
+struct landing {
+    size_t pc;                  /* offset in the function's bytecode */
+    uintptr_t address;
+};
+
 struct native_code {
     struct call_site *sites;
     size_t nsites;
@@ -104,6 +109,8 @@ struct native_code {
     uint32_t rest, allow_other_keys;
     value template;             /* weak */
     const unsigned char *pc;
+    struct landing *landings;   /* where nonlocal exits to the function go on */
+    size_t nlandings;
     size_t loop_bytes;          /* different back edges can share pc */
     size_t code_bytes;          /* space held for the code and its call sites */
     void *code;                 /* C entry point */
@@ -890,6 +897,10 @@ static inline void jit_leave_frames(struct thread *th, const value *fp)
 /* A zero span selects a function body after argument setup, not a loop. */
 void jit_run(struct thread *th, value *tp, size_t bytes);
 void jit_resume(struct thread *th);
+uintptr_t jit_landing(struct thread *th, value fn, size_t pc);
+int jit_land(struct thread *th);
+void jit_return_to(struct thread *th, const value *fp);
+uintptr_t jit_exit(struct thread *th, value point);     /* interp.c */
 void jit_sweep(int all, size_t live_bytes);
 void jit_clear_stack(struct thread *th);
 int jit_prim(struct thread *th, unsigned prim, const value *args, value *result);
