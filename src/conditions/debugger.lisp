@@ -9,6 +9,7 @@
   (:import-from #:miser-internal/conditions/signals #:*handler-clusters*)
   (:import-from #:miser-ext
                 #:*invoke-debugger-hook* #:disable-debugger #:enable-debugger #:backtrace)
+  (:export #:*abandon-callback*)
   (:documentation
    "The debugger: INVOKE-DEBUGGER, BREAK, and the standard debugger, which
 reports a condition and its restarts on *DEBUG-IO* and reads commands from it
@@ -52,6 +53,10 @@ this variable bound to NIL, before *DEBUGGER-HOOK*; BREAK does not rebind it.")
 (defconstant +nesting-limit+ 10
   "The number of nested calls of INVOKE-DEBUGGER after which it gives up, which
 an error in the debugger itself causes.")
+
+(defvar *abandon-callback* nil
+  "NIL, or in a callback on a thread that C made, a function that leaves the
+callback. It is called where an unhandled error would end the program.")
 
 ;;;; Backtraces
 
@@ -121,6 +126,12 @@ or may not be set up yet."
 
 ;;;; The standard debugger
 
+(defun %end-program (code)
+  "Exit with status CODE, or leave the callback that failed on a foreign thread."
+  (when *abandon-callback*
+    (funcall *abandon-callback*))
+  (%exit code))
+
 (defun %quit (code)
   (finish-output *standard-output*)
   (finish-output *error-output*)
@@ -154,7 +165,9 @@ or may not be set up yet."
   (let ((line (read-line stream nil nil)))
     (when (null line)
       (format stream "~&End of input in the debugger.~%")
-      (%quit 1))
+      (finish-output *standard-output*)
+      (finish-output *error-output*)
+      (%end-program 1))
     line))
 
 (defun %named-restart (name restarts)
@@ -257,7 +270,7 @@ printer and exit with status 1."
          (stream (handler-case (%banner condition restarts *debug-io*)
                    (serious-condition ()
                      (%raw-report condition)
-                     (%exit 1)))))
+                     (%end-program 1)))))
     ;; The commands run outside any cleanup that the error interrupted, where
     ;; the VM would hold Ctrl-C back; leaving the debugger, which is always a
     ;; transfer of control, restores the cleanup depth where it lands.
@@ -288,7 +301,7 @@ status 1."
                   (finish-output stream))
     (serious-condition ()
       (%raw-report condition)))
-  (%exit 1))
+  (%end-program 1))
 
 (defun disable-debugger ()
   "Make INVOKE-DEBUGGER report the condition and a backtrace on *ERROR-OUTPUT*

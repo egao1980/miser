@@ -258,6 +258,9 @@ long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, in
 long os_thread_start(void (*run)(void *), void *arg, void **thread);
 void os_thread_join(void *thread);
 void os_thread_yield(void);
+/* Have the current thread call run(arg) when it ends, unless the whole
+ * process does; return 0 or a code. All calls pass the same function. */
+long os_thread_at_exit(void (*run)(void *), void *arg);
 /* A new mutex or condition variable, or 0 if memory runs out. */
 void *os_mutex_new(void);
 void os_mutex_free(void *mutex);

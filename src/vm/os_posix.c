@@ -1940,6 +1940,29 @@ void os_thread_yield(void)
     sched_yield();
 }
 
+static pthread_key_t exit_key;
+static void (*exit_run)(void *);
+static int exit_error;
+
+static void make_exit_key(void)
+{
+    exit_error = pthread_key_create(&exit_key, exit_run);
+}
+
+long os_thread_at_exit(void (*run)(void *), void *arg)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    int e;
+
+    pthread_mutex_lock(&lock);
+    exit_run = run;
+    pthread_once(&once, make_exit_key);
+    e = exit_error ? exit_error : pthread_setspecific(exit_key, arg);
+    pthread_mutex_unlock(&lock);
+    return -(long)e;
+}
+
 void *os_mutex_new(void)
 {
     pthread_mutex_t *m = malloc(sizeof *m);

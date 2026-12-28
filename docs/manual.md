@@ -673,8 +673,9 @@ directly or building higher-level interfaces such as CFFI.
   `call-arguments-limit` arguments. Use `miser-ffi:foreign-call-vector` or
   `miser-ffi:foreign-call-var-vector` when the pointer and signature would
   put the Lisp call over that limit. Callbacks live for the process
-  lifetime, must be entered on a thread currently inside `foreign-call`,
-  and cannot unwind across C frames. Builds without `:miser-ffi-full` use
+  lifetime and cannot unwind across C frames. C can call them on a thread
+  inside `foreign-call` or on [a thread of its own](#callbacks-on-foreign-threads).
+  Builds without `:miser-ffi-full` use
   a fixed signature table without `float`, varargs, structs by value, or
   callbacks. On 32-bit VMs this table cannot pass or return 64-bit
   integers. On wasm64, integer arguments and results must be 64 bits,
@@ -687,6 +688,30 @@ directly or building higher-level interfaces such as CFFI.
   closed when the world restarts. Reopen libraries from
   `miser-sys:*init-hooks*`. Rebuild signatures that use platform-dependent
   types there too: a signature records the types of the VM that made it.
+
+#### Callbacks on foreign threads
+
+C can call a callback on a thread that Miser did not make. The first
+callback gives the thread its own Lisp stacks and a
+`miser-thread:thread` object, and it keeps them until it ends. It sees the
+global values of special variables.
+
+- **Errors.** Nothing unwinds into C. If an error is not handled, the
+  debugger runs as usual, and its `abort` restart leaves the callback. With
+  the debugger disabled, Miser reports the error and leaves the callback;
+  the program goes on. `miser-thread:abort-thread` also leaves only the
+  callback. C then gets zero: 0, 0.0, or a null pointer. C often takes zero
+  for success, so a callback that can fail should handle its errors and
+  return its own code for them.
+- **Other threads.** `miser-thread:interrupt-thread` returns `t` at once,
+  and the function runs in the thread's current or next callback, or never
+  if there is none. `miser-thread:join-thread` waits until C ends the
+  thread, and returns no values. It waits forever if the thread itself
+  waits for the joining thread.
+- **Worlds.** Saving a world or running another needs these threads to have
+  ended, like all others.
+- **Limits.** If memory for the thread runs out, or the world has no thread
+  support, Miser says so on the standard error and C gets zero.
 
 ## Performance
 

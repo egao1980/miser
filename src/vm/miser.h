@@ -278,7 +278,8 @@ struct thread {
     int state;
     int id;
     int joining;
-    void *os_thread;               /* to join it, or 0 for the main thread */
+    int foreign;                   /* C made it, and a callback attached it */
+    void *os_thread;               /* to join it, or 0 for the main and foreign threads */
     /* Scratch for a sampling stop, not GC roots. */
     value sampled_fn;              /* last saved function at the request, or 0 if none */
     int64_t sample_us;             /* request time, then delay to the poll */
@@ -441,6 +442,7 @@ struct vm {
     int stopping;                 /* a thread is stopping the world */
     unsigned running;             /* threads in THREAD_RUNNING */
     int last_thread_id;
+    size_t stack_bytes;           /* the main thread's, and foreign threads' too */
     value *callbacks;             /* the functions that foreign callbacks call */
     size_t callback_count, callback_capacity;
     void *callback_list;          /* the callbacks, which ffi.c frees */
@@ -949,12 +951,16 @@ int vm_call(struct thread *th, value f, unsigned nargs, const value *args);
 /* Call f as vm_call does, from a foreign function that FOREIGN-CALL called
  * on this thread, with the nargs arguments that argument(th, i, &x, data)
  * makes, returning PRIM_OK or a trap, and set *result to its value. Exits
- * cannot leave f, and the registers of the caller of FOREIGN-CALL are kept. */
+ * cannot leave f, and the registers of the caller of FOREIGN-CALL are kept,
+ * except mv_count, the number of f's values. */
 int vm_callback(struct thread *th, value f, unsigned nargs,
                 int (*argument)(struct thread *th, unsigned i, value *x, void *data), void *data,
                 value *result);
 /* The thread that last called vm_call on this system thread, or 0. */
 struct thread *vm_current_thread(void);
+void vm_set_current_thread(struct thread *th);
+/* The function in the trap vector for the trap, or NIL. */
+value vm_trap_handler(unsigned trapno);
 enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED };
 /* Make the count words of s from from usable, committing them. Return
  * STACK_OVERFLOW if they pass the limit, which opens the reserve
@@ -1382,6 +1388,10 @@ void safepoint_stop(struct thread *th);
  * has an interrupt that it can take, which wakes it as it wakes PARK. */
 void thread_sleep(struct thread *th, int64_t microseconds);
 int thread_prim(struct thread *th, unsigned prim, value *args, value *result);
+/* Make a thread for the system thread that calls this, which C made, in
+ * the safe state, and have it freed when that ends; return 0 if memory
+ * runs out. */
+struct thread *thread_attach(void);
 
 /* ffi.c */
 /* Run one of the primitives for foreign libraries, memory, and functions,

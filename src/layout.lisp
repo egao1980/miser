@@ -787,7 +787,11 @@ there would be CALL-ARGUMENTS-LIMIT arguments or more.")
     (bind-global-variable (symbol)
      "BIND attempted to dynamically bind SYMBOL, a global variable (DEFGLOBAL). The handler must not
 return.")
-    (generic-negate (number) "Slow path for NEGATE."))
+    (generic-negate (number) "Slow path for NEGATE.")
+    (foreign-thread (function)
+                    "C called the callback of FUNCTION on a thread that it made. The call has the callback's
+arguments after FUNCTION; C gets its value, or zero if it has none. FUNCTION is NIL when such a
+thread ends."))
   "Traps, as (name arguments doc). A trap calls the function at the trap's
 number in the trap vector (root TRAP-VECTOR) with the arguments, as an
 ordinary Lisp call; its value becomes acc and execution continues after the
