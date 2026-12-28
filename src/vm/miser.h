@@ -175,6 +175,7 @@ struct method_site {
 #define JIT_CALLEE_THRESHOLD 8
 #define JIT_REUSE_BYTES 128
 #define JIT_DEPTH 64
+#define JIT_FLOATS 14
 
 struct jit_site {
     const unsigned char *pc;
@@ -267,6 +268,7 @@ struct thread {
     struct jit_return jit_returns[JIT_DEPTH];
     unsigned jit_head;
     uint64_t jit_entries;
+    double jit_floats[JIT_FLOATS];      /* registers during a call of C */
 #ifdef MISER_JIT_ROOM
     int native;                 /* native code runs, so nothing may collect */
     size_t room[3];             /* see use_room */

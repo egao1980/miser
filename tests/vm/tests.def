@@ -23,6 +23,7 @@ TEST(test_float_shortcuts)
 TEST(test_word_map)
 #ifdef MISER_JIT
 TEST(test_jit_reduction)
+TEST(test_jit_float_registers)
 TEST(test_jit_cache)
 TEST(test_jit_settings)
 TEST(test_jit_exits)
