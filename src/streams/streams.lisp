@@ -671,9 +671,10 @@ after the last element stored."
                (do ((i start (+ i 1)))
                    ((>= i end) end)
                  (when copy
-                   (setq i (fd-read-characters file sequence i end))
-                   (when (>= i end)
-                     (return end)))
+                   (let ((next (fd-read-characters file sequence i end)))
+                     (cond ((null next) (setq copy nil))
+                           ((>= next end) (return end))
+                           (t (setq i next)))))
                  (let ((element (cond (binary (read-byte stream nil nil))
                                       (t (read-char stream nil nil)))))
                    (unless element
