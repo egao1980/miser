@@ -71,6 +71,20 @@ object EXPECTED or signals a TYPE-ERROR about it."
     (check-search 'dotted (member 'absent tail :test 'eq))
     (check-search 'dotted (member 'absent tail))))
 
+(deftest set-functions-with-an-empty-list
+  ;; There is nothing to compare, so KEY, which rejects A, is not called.
+  (check (equal (adjoin 'a '() :key #'car) '(a)))
+  (dolist (function '(union nunion set-difference nset-difference
+                      set-exclusive-or nset-exclusive-or))
+    (check (equal (funcall function (list 'a) '() :key #'car) '(a))))
+  (dolist (function '(union nunion set-exclusive-or nset-exclusive-or))
+    (check (equal (funcall function '() (list 'a) :key #'car) '(a))))
+  (dolist (function '(intersection nintersection))
+    (check (null (funcall function (list 'a) '() :key #'car)))
+    (check (null (funcall function '() (list 'a) :key #'car))))
+  (check (not (subsetp '(a) '() :key #'car)))
+  (check (subsetp '() '(a) :key #'car)))
+
 (deftest association-lists
   (let* ((big (ash 1 80))
          (alist (list nil '(a . 1) nil '(nil . 2) (cons (ash 1 80) 3) '(end)))
