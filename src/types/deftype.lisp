@@ -304,7 +304,7 @@ is NIL. DIMENSIONS is *, a rank, or a list of dimensions, each * or a number."
                           ((not (eq (%type-code data) +widetag-array-header+))
                            (cond (data (eq (%type-code data) code))
                                  (t (null code)))))))))
-          ((and (<= +widetag-simple-vector+ type) (<= type +widetag-double-float-vector+))
+          ((%typep object ':vector)
            (and (or (eq code t) (eq type code))
                 (or (eq dimensions '*)
                     (eq dimensions 1)
