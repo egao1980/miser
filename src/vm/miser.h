@@ -703,7 +703,7 @@ value make_double(struct thread *th, double d);
 /* Make room for bytes in the region r of th, if that takes no collection.
  * Return whether there is room now. */
 int alloc_room(struct thread *th, struct region *r, size_t bytes);
-/* The same for an object that alloc_raw is to make. */
+/* The same for an object of exactly that size that alloc_raw is to make. */
 int object_room(struct thread *th, size_t bytes);
 /* What a thread can still allocate from r before it takes another block. */
 size_t region_unused(const struct region *r);

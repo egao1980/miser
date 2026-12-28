@@ -288,3 +288,16 @@ the kernel printer."
   (check (string= (format nil "~D thing~:P, ~D pon~:@P" 1 2) "1 thing, 2 ponies"))
   (check (string= (format nil "a~%b~&c") (format nil "a~%b~%c")))
   (check (string= (format nil "~? and ~A" "~A~A" '(1 2) 3) "12 and 3")))
+
+;; Native code makes sure of room for the longest encoding of a part, and the
+;; part itself is shorter: a collection must not start in between.
+(deftest parts-of-strings-while-memory-runs-out
+  (let ((string (make-string 60 :initial-element #\a)) (kept nil) (wrong 0))
+    (dotimes (index 600000)
+      (let ((start (mod index 7)) (end (+ 40 (mod index 17))))
+        (when (zerop (mod index 5000))
+          (setq kept nil))
+        (push (subseq string start end) kept)
+        (unless (= (length (car kept)) (- end start))
+          (setq wrong (+ wrong 1)))))
+    (check (= wrong 0))))

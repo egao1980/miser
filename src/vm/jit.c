@@ -721,7 +721,11 @@ static int supported_primitive(unsigned prim)
 /* Whether a string of at most n bytes fits without a collection. */
 static int room_for_string(struct thread *th, uint64_t n)
 {
-    return n <= 2048 && object_room(th, (size_t)(3 + (n + 8) / 8) * WORD_BYTES);
+    size_t most = (size_t)(3 + (n + 8) / 8) * WORD_BYTES;
+
+    /* A shorter string than that may go where short objects go. */
+    return n <= 2048 && object_room(th, most) &&
+           (most <= LINE_BYTES || alloc_room(th, &th->small, LINE_BYTES));
 }
 
 static int string_room(struct thread *th, unsigned prim, const value *args)
