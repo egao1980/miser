@@ -126,10 +126,12 @@ is a cons of nonnegative size and position; empty fields never allocate masks.")
   "Extract an unsigned byte from INTEGER."
   (rep:check-integer integer)
   (multiple-value-bind (size position) (%byte bytespec)
-    (let ((shifted (ash integer (- position))))
-      (cond ((eql size 0) 0)
-            ((and (not (minusp shifted)) (>= size (integer-length shifted))) shifted)
-            (t (logand shifted (1- (ash 1 size))))))))
+    (cond ((and (prim:%typep size ':fixnum) (prim:%typep position ':fixnum))
+           (prim:%primitive 'integer-field integer size position))
+          (t (let ((shifted (ash integer (- position))))
+               (cond ((eql size 0) 0)
+                     ((and (not (minusp shifted)) (>= size (integer-length shifted))) shifted)
+                     (t (logand shifted (1- (ash 1 size))))))))))
 
 (defun ldb-test (bytespec integer)
   "Test a byte without constructing an unbounded mask for a negative integer."

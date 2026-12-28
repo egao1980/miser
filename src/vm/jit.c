@@ -677,6 +677,40 @@ static int float_primitive(unsigned prim)
            prim == MISER_PRIM_DIVIDE_RATIONALS;
 }
 
+/* Those for which number_room answers. */
+static int number_primitive(unsigned prim)
+{
+    switch (prim) {
+    case MISER_PRIM_INTEGER_ADD:
+    case MISER_PRIM_INTEGER_SUBTRACT:
+    case MISER_PRIM_INTEGER_MULTIPLY:
+    case MISER_PRIM_INTEGER_TRUNCATE:
+    case MISER_PRIM_INTEGER_GCD:
+    case MISER_PRIM_INTEGER_NEGATE:
+    case MISER_PRIM_INTEGER_COMPARE:
+    case MISER_PRIM_INTEGER_LOGAND:
+    case MISER_PRIM_INTEGER_LOGIOR:
+    case MISER_PRIM_INTEGER_LOGXOR:
+    case MISER_PRIM_INTEGER_LOGNOT:
+    case MISER_PRIM_INTEGER_ASH:
+    case MISER_PRIM_INTEGER_LENGTH:
+    case MISER_PRIM_INTEGER_LOGCOUNT:
+    case MISER_PRIM_INTEGER_DIGITS:
+    case MISER_PRIM_INTEGER_HASH:
+    case MISER_PRIM_INTEGER_FIELD:
+    case MISER_PRIM_DIGITS_END:
+    case MISER_PRIM_DIGITS_INTEGER:
+    case MISER_PRIM_FLOAT_DECIMAL:
+    case MISER_PRIM_DECIMAL_FLOAT:
+    case MISER_PRIM_RATIO_FLOAT:
+    case MISER_PRIM_FLOAT_RATIONAL:
+    case MISER_PRIM_FLOAT_FIXED:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 static int supported_primitive(unsigned prim)
 {
     switch (prim) {
@@ -707,25 +741,12 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_FIND_IN_TABLE:
     case MISER_PRIM_FIND_IN_PACKAGES:
     case MISER_PRIM_PROBE_STRING:
-    case MISER_PRIM_FIXNUM_DIGITS:
     case MISER_PRIM_CONCATENATED_STRING:
     case MISER_PRIM_STRING_FROM_ELEMENTS:
     case MISER_PRIM_CHAR_OFFSET:
-    case MISER_PRIM_INTEGER_ADD:
-    case MISER_PRIM_INTEGER_SUBTRACT:
-    case MISER_PRIM_INTEGER_MULTIPLY:
-    case MISER_PRIM_INTEGER_NEGATE:
-    case MISER_PRIM_INTEGER_COMPARE:
-    case MISER_PRIM_INTEGER_LOGAND:
-    case MISER_PRIM_INTEGER_LOGIOR:
-    case MISER_PRIM_INTEGER_LOGXOR:
-    case MISER_PRIM_INTEGER_LOGNOT:
-    case MISER_PRIM_INTEGER_ASH:
-    case MISER_PRIM_INTEGER_LENGTH:
-    case MISER_PRIM_INTEGER_LOGCOUNT:
         return 1;
     default:
-        return float_primitive(prim);
+        return float_primitive(prim) || number_primitive(prim);
     }
 }
 
@@ -750,8 +771,6 @@ static int string_room(struct thread *th, unsigned prim, const value *args)
     case MISER_PRIM_STRING_FROM_ELEMENTS:
         return is_fixnum(args[1]) && args[1] <= make_fixnum(512) &&
                room_for_string(th, 4 * (uint64_t)fixnum_value(args[1]));
-    case MISER_PRIM_FIXNUM_DIGITS:
-        return room_for_string(th, 72);
     case MISER_PRIM_CONCATENATED_STRING:
         for (tail = args[0]; is_cons(tail); tail = word_load(&obj(tail)[1])) {
             value string = word_load(&obj(tail)[0]);
@@ -825,41 +844,29 @@ static int SLJIT_FUNC native_primitive(struct thread *th, unsigned prim, value *
 {
     if ((prim == MISER_PRIM_STRING_FROM_BYTES || prim == MISER_PRIM_SUBSTRING ||
          prim == MISER_PRIM_MAPPED_STRING || prim == MISER_PRIM_FILLED_STRING || prim == MISER_PRIM_CONCATENATED_STRING ||
-         prim == MISER_PRIM_FIXNUM_DIGITS || prim == MISER_PRIM_STRING_FROM_ELEMENTS) && !string_room(th, prim, args)) {
+         prim == MISER_PRIM_STRING_FROM_ELEMENTS) && !string_room(th, prim, args)) {
         return 0;
     }
     if (prim == MISER_PRIM_REPLACE_VECTOR) {
         return jit_replace_vector(th, args);
     }
-    /* The integer primitives can allocate bignums even though the
-     * bytecode fast paths for these same operations never do. */
-    if (prim == MISER_PRIM_INTEGER_NEGATE || prim == MISER_PRIM_INTEGER_LOGNOT) {
-        if (th->nhandles > THREAD_HANDLES - 1 || !is_fixnum(args[0])) {
-            return 0;
-        }
-        if (prim == MISER_PRIM_INTEGER_LOGNOT) {
-            th->acc = ~args[0] & ~(value)MISER_FIXNUM_TAG_MASK;
-            return 1;
-        }
-        if (args[0] != make_fixnum(MISER_MOST_NEGATIVE_FIXNUM)) {
-            th->acc = 0 - args[0];
-            return 1;
-        }
-        return room_to_box(th) && prim_call(th, prim, args, &th->acc) == PRIM_OK;
+    if (prim == MISER_PRIM_INTEGER_LOGNOT && is_fixnum(args[0])) {
+        th->acc = ~args[0] & ~(value)MISER_FIXNUM_TAG_MASK;
+        return 1;
     }
-    if (prim == MISER_PRIM_INTEGER_ADD || prim == MISER_PRIM_INTEGER_SUBTRACT ||
-        prim == MISER_PRIM_INTEGER_MULTIPLY) {
-        return is_fixnum(args[0] | args[1]) && room_to_box(th) &&
-               prim_call(th, prim, args, &th->acc) == PRIM_OK;
-    }
-    if (prim == MISER_PRIM_INTEGER_ASH ||
-        (prim >= MISER_PRIM_INTEGER_LOGAND && prim <= MISER_PRIM_INTEGER_LOGXOR)) {
+    if ((prim == MISER_PRIM_INTEGER_ASH ||
+         (prim >= MISER_PRIM_INTEGER_LOGAND && prim <= MISER_PRIM_INTEGER_LOGXOR)) &&
+        is_fixnum(args[0] | args[1])) {
         unsigned op = prim == MISER_PRIM_INTEGER_ASH ? MISER_OP_ASH
                       : prim == MISER_PRIM_INTEGER_LOGAND ? MISER_OP_LOGAND
                       : prim == MISER_PRIM_INTEGER_LOGIOR ? MISER_OP_LOGIOR : MISER_OP_LOGXOR;
 
-        return th->nhandles <= THREAD_HANDLES - 2 && is_fixnum(args[0] | args[1]) &&
-               fixnum_arithmetic(op, args[0], args[1], &th->acc);
+        if (fixnum_arithmetic(op, args[0], args[1], &th->acc)) {
+            return 1;
+        }
+    }
+    if (number_primitive(prim) && !number_room(th, prim, args)) {
+        return 0;
     }
     return (!float_primitive(prim) || room_to_box(th)) &&
            prim_call(th, prim, args, &th->acc) == PRIM_OK;

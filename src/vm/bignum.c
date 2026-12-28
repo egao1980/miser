@@ -1135,24 +1135,14 @@ static inline uint64_t divide_by(uint64_t high, uint64_t low, uint64_t d, uint64
     return q1;
 }
 
-/* Set q, which may be a or NULL, to the quotient of a by d, and return the
- * remainder. */
-static uint64_t divide_row(uint64_t *q, const uint64_t *a, size_t n, uint64_t d)
+/* Set q, which may be a or NULL, to the quotient of a by d, which was shifted
+ * left by its s leading zeros and has the reciprocal v. Return the remainder. */
+static uint64_t divide_row_by(uint64_t *q, const uint64_t *a, size_t n, uint64_t d, unsigned s,
+                              uint64_t v)
 {
-    unsigned s = leading_zeros(d);
-    uint64_t rest = 0, v, digit;
+    uint64_t rest = 0, digit;
     size_t i;
 
-    if (n == 1) {
-        digit = a[0] / d;
-        rest = a[0] - digit * d;
-        if (q) {
-            q[0] = digit;
-        }
-        return rest;
-    }
-    d <<= s;
-    v = reciprocal(d);
     if (s) {
         rest = a[n - 1] >> (64 - s);
     }
@@ -1168,6 +1158,22 @@ static uint64_t divide_row(uint64_t *q, const uint64_t *a, size_t n, uint64_t d)
         }
     }
     return rest >> s;
+}
+
+/* The same for any d but 0. */
+static uint64_t divide_row(uint64_t *q, const uint64_t *a, size_t n, uint64_t d)
+{
+    unsigned s = leading_zeros(d);
+
+    if (n == 1) {
+        uint64_t x = a[0];
+
+        if (q) {
+            q[0] = x / d;
+        }
+        return x % d;
+    }
+    return divide_row_by(q, a, n, d << s, s, reciprocal(d << s));
 }
 
 /* The reciprocal of the two digits d1 and d0, the top bit of d1 set:
@@ -1407,25 +1413,28 @@ static inline int64_t small_gcd(int64_t x, int64_t y)
 }
 
 /* Set *order to a negative number, 0, or a positive one, as a is less than b,
- * equal, or greater. Return 0 if they aren't integers and that takes
- * integers beyond a word. */
+ * equal, or greater. Return 0 unless both are integers or have fixnum parts. */
 int rational_order(value a, value b, int *order)
 {
     struct small_rational x, y;
     struct integer i, j;
-    int64_t left, right;
 
     if (integer_view(a, &i) && integer_view(b, &j)) {
         *order = compare(&i, &j);
         return 1;
     }
-
-    if (!small_rational(a, &x) || !small_rational(b, &y) ||
-        !multiply_small(x.numerator, y.denominator, &left) ||
-        !multiply_small(y.numerator, x.denominator, &right)) {
+    if (!small_rational(a, &x) || !small_rational(b, &y)) {
         return 0;
     }
-    *order = (left > right) - (left < right);
+    if ((x.numerator ^ y.numerator) < 0) {
+        *order = x.numerator < 0 ? -1 : 1;
+    } else {
+        uint64_t h1, h2, l1 = multiply_words(magnitude(x.numerator), (uint64_t)y.denominator, &h1);
+        uint64_t l2 = multiply_words(magnitude(y.numerator), (uint64_t)x.denominator, &h2);
+        int above = h1 != h2 ? (h1 > h2 ? 1 : -1) : (l1 > l2) - (l1 < l2);
+
+        *order = x.numerator < 0 ? -above : above;
+    }
     return 1;
 }
 
@@ -1441,6 +1450,15 @@ int rational_arithmetic(struct thread *th, unsigned op, value a, value b, value 
 
     if (!small_rational(a, &x) || !small_rational(b, &y)) {
         return 0;
+    }
+    /* Often one operand leaves the other as it is. */
+    if (op == MISER_OP_ADD || op == MISER_OP_SUB ? b == make_fixnum(0) : b == make_fixnum(1)) {
+        *result = a;
+        return 1;
+    }
+    if ((op == MISER_OP_ADD && a == make_fixnum(0)) || (op == MISER_OP_MUL && a == make_fixnum(1))) {
+        *result = b;
+        return 1;
     }
     if (op == MISER_OP_ADD || op == MISER_OP_SUB) {
         int64_t left, right;
@@ -1807,6 +1825,866 @@ static int from_float(struct thread *th, unsigned prim, value arg, value *result
         }
     }
     return signed_result(th, d, n, result);
+}
+
+/* Conversions between integers or floats and digits. Those of long integers
+ * that take a time quadratic in the length are left to Lisp, which splits
+ * them in halves. */
+
+/* The most digits of an integer that INTEGER-DIGITS converts by division. */
+#define DIVISION_DIGITS 60
+/* The digits of the integers that the conversions of floats need: 5^400 and
+ * the least doubles have less than 1100 bits. */
+#define FLOAT_DIGITS 24
+
+/* The largest power of base below 2^64, and its exponent in *width. */
+static uint64_t chunk_power(unsigned base, unsigned *width)
+{
+    uint64_t power = base;
+
+    if (base == 10) {
+        *width = 19;
+        return UINT64_C(10000000000000000000);
+    }
+    for (*width = 1; power <= UINT64_MAX / base; ++*width) {
+        power *= base;
+    }
+    return power;
+}
+
+/* Write the digits of x before p, at least width of them. */
+static unsigned char *write_digits(unsigned char *p, uint64_t x, unsigned base, unsigned width)
+{
+    static const char digits[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    unsigned char *end = p;
+
+    if (base == 10) {
+        while (x >= 10) {
+            uint64_t q = x / 100;
+            unsigned r = (unsigned)(x - q * 100);
+
+            *--p = (unsigned char)('0' + r % 10);
+            *--p = (unsigned char)('0' + r / 10);
+            x = q;
+        }
+    }
+    while (x) {
+        *--p = (unsigned char)digits[x % base];
+        x /= base;
+    }
+    while ((size_t)(end - p) < width) {
+        *--p = '0';
+    }
+    return p;
+}
+
+/* INTEGER-DIGITS: (integer base). */
+static int integer_digits(struct thread *th, const struct integer *a, unsigned base, value *result)
+{
+    uint64_t local[SMALL_DIGITS], *d = local;
+    unsigned char text[640], *copy = text, *p;
+    unsigned width, shift = base & (base - 1) ? 0 : trailing_zeros(base);
+    /* No base has more than 59 bits to spare in its chunk. */
+    size_t n, size = shift ? a->n * 64 / shift + 2 : (a->n * 64 / 58 + 1) * 41 + 1;
+
+    if (!shift && a->n > DIVISION_DIGITS) {
+        *result = vm.nil;
+        return PRIM_OK;
+    }
+    if (a->n > SMALL_DIGITS || size > sizeof text) {
+        d = malloc(a->n * sizeof *d + size);
+        if (!d) {
+            return prim_heap_error(th, a->n * sizeof *d + size);
+        }
+        copy = (unsigned char *)(d + a->n);
+    }
+    p = copy + size;
+    n = copy_magnitude(a, d);
+    if (shift) {
+        uint64_t bits = n * 64, i;
+
+        bits -= n ? leading_zeros(d[n - 1]) : 0;
+        for (i = 0; i < bits; i += shift) {
+            size_t w = (size_t)(i / 64);
+            unsigned part = (unsigned)(i % 64);
+            uint64_t x = d[w] >> part;
+
+            if (part + shift > 64 && w + 1 < n) {
+                x |= d[w + 1] << (64 - part);
+            }
+            x &= base - 1;
+            *--p = (unsigned char)(x < 10 ? '0' + x : 'A' + x - 10);
+        }
+    } else if (n > 1) {
+        uint64_t power = chunk_power(base, &width), inverse;
+        unsigned s = leading_zeros(power);
+
+        inverse = reciprocal(power << s);
+        while (n > 1) {
+            uint64_t rest = divide_row_by(d, d, n, power << s, s, inverse);
+
+            n = trim(d, n);
+            p = write_digits(p, rest, base, n ? width : 0);
+        }
+    }
+    if (!shift && n) {
+        p = write_digits(p, d[0], base, 0);
+    }
+    if (p == copy + size) {
+        *--p = '0';
+    }
+    if (a->sign) {
+        *--p = '-';
+    }
+    n = (size_t)(copy + size - p);
+    *result = alloc_object(th, MISER_WIDETAG_STRING, n);
+    if (*result) {
+        memcpy(obj(*result) + 1, p, n);
+    }
+    if (d != local) {
+        free(d);
+    }
+    return *result ? PRIM_OK : prim_heap_error(th, n + 2 * WORD_BYTES);
+}
+
+/* The weight of the character c as a digit, or 255. */
+static inline unsigned digit_weight(unsigned c)
+{
+    return c - '0' < 10 ? c - '0' : (c | 32) - 'a' < 26 ? (c | 32) - 'a' + 10 : 255;
+}
+
+/* DIGITS-END and DIGITS-INTEGER: (string start end base). */
+static int read_digits(struct thread *th, unsigned prim, value *args, value *result)
+{
+    struct string_view view;
+    struct draft r;
+    size_t i, from, to, n, len = 0;
+    unsigned base, width, shift;
+    int status;
+    value string = args[0];
+
+    if (!is_type(string, MISER_WIDETAG_STRING)) {
+        return prim_type_error(th, string, MISER_CLASS_SIMPLE_STRING);
+    }
+    status = prim_check_range(th, string, args[1], args[2],
+                              header_length(word_load(obj(string))));
+    if (status != PRIM_OK) {
+        return status;
+    }
+    if (!is_fixnum(args[3]) || args[3] < make_fixnum(2) || args[3] > make_fixnum(36)) {
+        return prim_index_error(th, vm.nil, args[3], 37);
+    }
+    base = (unsigned)fixnum_value(args[3]);
+    from = (size_t)fixnum_value(args[1]);
+    to = (size_t)fixnum_value(args[2]);
+    *result = vm.nil;
+    if (prim == MISER_PRIM_DIGITS_END) {
+        string_snapshot(string, &view);
+        if (view.ascii) {
+            for (i = from; i < to && digit_weight(view.bytes[i]) < base; i++) {
+            }
+            if (!inline_string_moved(string, string)) {
+                *result = make_fixnum((int64_t)i);
+            }
+        }
+        return PRIM_OK;
+    }
+    shift = base & (base - 1) ? 0 : trailing_zeros(base);
+    n = (to - from) / 64 * word_length(base - 1) + (to - from) % 64 * word_length(base - 1) / 64 + 2;
+    status = begin_result(th, &r, n);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    string_snapshot(string, &view);
+    if (!view.ascii) {
+        return PRIM_OK;
+    }
+    if (shift) {
+        uint64_t word = 0;
+        unsigned part = 0;
+
+        for (i = to; i > from; i--) {
+            uint64_t x = digit_weight(view.bytes[i - 1]);
+
+            if (x >= base) {
+                return PRIM_OK;
+            }
+            word |= x << part;
+            part += shift;
+            if (part >= 64) {
+                r.d[len++] = word;
+                part -= 64;
+                word = part ? x >> (shift - part) : 0;
+            }
+        }
+        r.d[len++] = word;
+    } else {
+        uint64_t power = chunk_power(base, &width);
+        size_t next = from + (to - from) % width;
+
+        for (i = from; i < to || i == next; next += width) {
+            uint64_t word = 0;
+            size_t k;
+
+            for (; i < next; i++) {
+                unsigned x = digit_weight(view.bytes[i]);
+
+                if (x >= base) {
+                    return PRIM_OK;
+                }
+                word = word * base + x;
+            }
+            for (k = 0; k < len; k++) {
+                r.d[k] = multiply_add(r.d[k], power, 0, &word);
+            }
+            if (word) {
+                r.d[len++] = word;
+            }
+            if (i == to) {
+                break;
+            }
+        }
+    }
+    if (inline_string_moved(string, string)) {
+        return PRIM_OK;
+    }
+    while (len < n) {
+        r.d[len++] = 0;
+    }
+    return end_result(th, &r, result);
+}
+
+/* INTEGER-HASH: (integer). Fold 28 bits at a time until a fixnum remains. */
+static int64_t integer_hash(const struct integer *a)
+{
+    uint64_t hash = 0, bits = (uint64_t)signed_length(a->d, a->n) * 64, i;
+    uint64_t top = a->d[bits / 64 - 1] ^ a->sign;
+
+    bits -= 64 - word_length(top);
+    for (i = 0;; i += 28) {
+        size_t w = (size_t)(i / 64);
+        unsigned part = (unsigned)(i % 64);
+        uint64_t x = digit(a, w) >> part;
+
+        if (part > 36) {
+            x |= digit(a, w + 1) << (64 - part);
+        }
+        hash = (hash * 31 + (x & 0xFFFFFFF)) & 0xFFFFFFF;
+        if (bits <= i + 61) {
+            return (int64_t)hash;
+        }
+    }
+}
+
+/* INTEGER-FIELD: (integer size position). */
+static int integer_field(struct thread *th, const struct integer *a, value size, value position,
+                         value *result)
+{
+    uint64_t bits, n;
+    size_t whole, i;
+    unsigned part;
+    struct draft r;
+    int status;
+
+    if (!is_fixnum(size) || !is_fixnum(position) || word_less(size, 0) || word_less(position, 0)) {
+        return prim_type_error(th, is_fixnum(size) && !word_less(size, 0) ? position : size,
+                               MISER_CLASS_FIXNUM);
+    }
+    bits = (uint64_t)fixnum_value(size);
+    n = bits / 64 + 1;
+    if ((uint64_t)fixnum_value(position) / 64 >= a->n) {
+        whole = a->n;
+        part = 0;
+    } else {
+        whole = (size_t)((uint64_t)fixnum_value(position) / 64);
+        part = (unsigned)((uint64_t)fixnum_value(position) % 64);
+    }
+    if (!a->sign && n > a->n - whole) {
+        n = a->n - whole + 1;
+        bits = UINT64_MAX;
+    }
+    if (n > MAX_DIGITS) {
+        return prim_heap_error(th, SIZE_MAX);
+    }
+    status = begin_result(th, &r, (size_t)n);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    for (i = 0; i < n; i++) {
+        r.d[i] = part ? digit(a, whole + i) >> part | digit(a, whole + i + 1) << (64 - part)
+                      : digit(a, whole + i);
+    }
+    if (bits != UINT64_MAX) {
+        r.d[n - 1] &= (UINT64_C(1) << bits % 64) - 1;
+    }
+    return end_result(th, &r, result);
+}
+
+/* Set r, of room for FLOAT_DIGITS, to a * 5^k and return its length. */
+static size_t times_power_of_five(uint64_t *r, size_t n, unsigned k)
+{
+    const uint64_t five27 = UINT64_C(7450580596923828125);
+
+    while (k) {
+        uint64_t power = five27, carry = 0;
+        size_t i;
+
+        if (k < 27) {
+            for (power = 1; k; k--) {
+                power *= 5;
+            }
+        } else {
+            k -= 27;
+        }
+        for (i = 0; i < n; i++) {
+            r[i] = multiply_add(r[i], power, 0, &carry);
+        }
+        if (carry) {
+            r[n++] = carry;
+        }
+    }
+    return n;
+}
+
+/* Shift the n digits of r left, to the length returned. */
+static size_t shift_left(uint64_t *r, size_t n, unsigned bits)
+{
+    size_t whole = bits / 64, i;
+    unsigned part = bits % 64;
+
+    r[n] = 0;
+    for (i = n + 1; i > 0; i--) {
+        uint64_t x = r[i - 1] << part;
+
+        if (part && i > 1) {
+            x |= r[i - 2] >> (64 - part);
+        }
+        r[i - 1 + whole] = x;
+    }
+    memset(r, 0, whole * sizeof *r);
+    return trim(r, n + 1 + whole);
+}
+
+/* Set *bits to those of the float nearest to the n digits of q, and a little
+ * more if sticky, times 2^exponent, with ties to even. Return 0 if it is too
+ * large or rounds to zero. */
+static int nearest_float(const uint64_t *q, size_t n, int sticky, int exponent,
+                         int single, uint64_t *bits)
+{
+    unsigned precision = single ? 24 : 53, drop = 64 - precision, s;
+    int least = single ? -126 : -1022, e;
+    uint64_t top, rest, half, infinity = single ? UINT64_C(0x7F800000) : UINT64_C(0x7FF0000000000000);
+    size_t i;
+
+    s = leading_zeros(q[n - 1]);
+    top = q[n - 1] << s;
+    if (n > 1) {
+        top |= s ? q[n - 2] >> (64 - s) : 0;
+        sticky |= (s ? q[n - 2] << s : q[n - 2]) != 0;
+        for (i = 0; i + 2 < n; i++) {
+            sticky |= q[i] != 0;
+        }
+    }
+    e = exponent + (int)(n * 64 - s) - 1;
+    if (e < least) {
+        if (least - e >= (int)precision) {
+            return 0;
+        }
+        drop += (unsigned)(least - e);
+        e = least;
+        *bits = 0;
+    } else {
+        if (e > (single ? 127 : 1023)) {
+            return 0;
+        }
+        *bits = (uint64_t)(e - least) << (precision - 1);
+    }
+    half = UINT64_C(1) << (drop - 1);
+    rest = top & (2 * half - 1);
+    top = drop == 64 ? 0 : top >> drop;
+    if (rest > half || (rest == half && (sticky || (top & 1)))) {
+        top++;
+    }
+    *bits += top;
+    return *bits < infinity;
+}
+
+/* The same for the quotient of u and v times 2^exponent. Both arrays have room
+ * for the longer one shifted by the length of the other. */
+static int nearest_quotient(uint64_t *u, size_t nu, uint64_t *v, size_t nv,
+                            int exponent, int single, uint64_t *bits)
+{
+    uint64_t q[2 * FLOAT_DIGITS + 4];
+    /* The quotient gets at least 65 bits. */
+    size_t have = nu * 64 - leading_zeros(u[nu - 1]), need = nv * 64 - leading_zeros(v[nv - 1]) + 66, nq;
+
+    if (have < need) {
+        nu = shift_left(u, nu, (unsigned)(need - have));
+        exponent -= (int)(need - have);
+    }
+    if (nv == 1) {
+        u[0] = divide_row(q, u, nu, v[0]);
+        nq = nu;
+    } else {
+        nq = nu - nv + 1;
+        divide_digits(q, u, nu, v, nv);
+    }
+    return nearest_float(q, trim(q, nq), trim(u, nv) != 0, exponent, single, bits);
+}
+
+static int float_result(struct thread *th, uint64_t bits, int single, int negative, value *result)
+{
+    if (single) {
+        bits |= (uint64_t)negative << 31;
+        *result = bits << MISER_IMMEDIATE_PAYLOAD_SHIFT | MISER_SINGLE_FLOAT_SUBTAG;
+        return PRIM_OK;
+    }
+    *result = make_double(th, bits_double(bits | (uint64_t)negative << 63));
+    return *result ? PRIM_OK : prim_heap_error(th, 2 * WORD_BYTES);
+}
+
+/* RATIO-FLOAT: (numerator denominator single-p). */
+static int ratio_float(struct thread *th, const struct integer *a, const struct integer *b,
+                       int single, value *result)
+{
+    uint64_t u[2 * FLOAT_DIGITS + 4], v[FLOAT_DIGITS + 1], bits;
+    size_t nu, nv;
+
+    *result = vm.nil;
+    if (a->n > FLOAT_DIGITS || b->n > FLOAT_DIGITS) {
+        return PRIM_OK;
+    }
+    nu = copy_magnitude(a, u);
+    nv = copy_magnitude(b, v);
+    if (!nu || !nv) {
+        return PRIM_OK;
+    }
+    if (nu == 1 && nv == 1 && (u[0] | v[0]) >> (single ? 24 : 53) == 0) {
+        /* Both are exact, and one operation rounds once. For a single, the
+         * double quotient has the digits for a second rounding to be harmless. */
+        double x = (double)u[0] / (double)v[0];
+
+        if (single) {
+            union { float f; uint32_t u; } y;
+
+            y.f = (float)x;
+            bits = y.u;
+        } else {
+            bits = double_bits(x);
+        }
+    } else if (!nearest_quotient(u, nu, v, nv, 0, single, &bits)) {
+        return PRIM_OK;
+    }
+    return float_result(th, bits, single, a->sign != b->sign, result);
+}
+
+/* DECIMAL-FLOAT: (integer scale single-p). */
+static int decimal_float(struct thread *th, const struct integer *a, value scale, int single,
+                         value *result)
+{
+    static const double tens[] = {1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11,
+                                  1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
+    uint64_t u[2 * FLOAT_DIGITS + 4], v[FLOAT_DIGITS + 1], bits;
+    size_t n;
+    int64_t k;
+    int done;
+
+    *result = vm.nil;
+    if (a->sign || a->n > 4 || !is_fixnum(scale) || fixnum_value(scale) > 400 ||
+        fixnum_value(scale) < -400) {
+        return PRIM_OK;
+    }
+    k = fixnum_value(scale);
+    n = copy_magnitude(a, u);
+    if (!n) {
+        return PRIM_OK;
+    }
+    if (!single && n == 1 && u[0] >> 53 == 0 && k >= -22 && k <= 22) {
+        double x = (double)u[0];
+
+        *result = make_double(th, k < 0 ? x / tens[-k] : x * tens[k]);
+        return *result ? PRIM_OK : prim_heap_error(th, 2 * WORD_BYTES);
+    }
+    if (k >= 0) {
+        n = times_power_of_five(u, n, (unsigned)k);
+        done = nearest_float(u, n, 0, (int)k, single, &bits);
+    } else {
+        v[0] = 1;
+        done = nearest_quotient(u, n, v, times_power_of_five(v, 1, (unsigned)-k), (int)k,
+                                single, &bits);
+    }
+    return done ? float_result(th, bits, single, 0, result) : PRIM_OK;
+}
+
+/* a - b for numbers of n digits, as -1, 0, or 1. */
+static int order(const uint64_t *a, const uint64_t *b, size_t n)
+{
+    while (n > 0) {
+        n--;
+        if (a[n] != b[n]) {
+            return a[n] < b[n] ? -1 : 1;
+        }
+    }
+    return 0;
+}
+
+static void times_ten(uint64_t *a, size_t n)
+{
+    uint64_t carry = 0;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        a[i] = multiply_add(a[i], 10, 0, &carry);
+    }
+}
+
+/* FLOAT-DECIMAL: (float). The shortest digits that read back, after Burger and
+ * Dybvig: r / s is the value of the digits to come, and m / s what it can miss
+ * below, and above unless the float is a power of two, when that is twice m. */
+static int float_decimal(struct thread *th, value v, value *result)
+{
+    uint64_t r[FLOAT_DIGITS + 1] = {0}, s[FLOAT_DIGITS + 1] = {0}, m[FLOAT_DIGITS + 1] = {0};
+    uint64_t up[FLOAT_DIGITS + 1], sig;
+    unsigned char text[24];
+    int exponent, negative, k, binary, unequal, even, single = is_single_float(v);
+    int kind = unpack_float(v, &sig, &exponent, &negative), low, high;
+    unsigned shift, spare;
+    size_t nr = 1, ns = 1, nm = 1, n, length = 0;
+
+    if (!kind) {
+        return prim_type_error(th, v, MISER_CLASS_DOUBLE_FLOAT);
+    }
+    if (kind == 2 || !sig) {
+        return prim_numeric_error(th, MISER_TRAP_FLOATING_POINT_INVALID_OPERATION,
+                                  MISER_PRIM_FLOAT_DECIMAL, v, make_fixnum(0));
+    }
+    unequal = sig == UINT64_C(1) << (single ? 23 : 52) && exponent > (single ? -149 : -1074);
+    even = !(sig & 1);
+    /* The least k with the value below 10^k, or one more or less. */
+    k = (exponent + (int)word_length(sig) - 1) * 30103;
+    k = k > 0 ? (k + 99999) / 100000 : -(-k / 100000);
+    binary = exponent - k;
+    shift = unequal ? 2 : 1;
+    r[0] = sig;
+    s[0] = m[0] = 1;
+    if (k > 0) {
+        ns = times_power_of_five(s, ns, (unsigned)k);
+    } else {
+        nr = times_power_of_five(r, nr, (unsigned)-k);
+        nm = times_power_of_five(m, nm, (unsigned)-k);
+    }
+    /* Leave four spare bits at the top of s, for r times ten. */
+    spare = (leading_zeros(s[ns - 1]) + 128 - 4 - (shift + (unsigned)(binary < 0 ? -binary : 0)) % 64) % 64;
+    ns = shift_left(s, ns, shift + (unsigned)(binary < 0 ? -binary : 0) + spare);
+    nr = shift_left(r, nr, shift + (unsigned)(binary > 0 ? binary : 0) + spare);
+    nm = shift_left(m, nm, (unsigned)(binary > 0 ? binary : 0) + spare);
+    n = (nr > ns ? nr : ns) + 1;
+    for (;;) {
+        /* Correct the estimate: the upper bound is at most s, but its tenth not. */
+        sum(up, r, n, m, n);
+        if (unequal) {
+            sum(up, up, n, m, n);
+        }
+        if (order(up, s, n) >= (even ? 0 : 1)) {
+            times_ten(s, n);
+            k++;
+            continue;
+        }
+        times_ten(up, n);
+        if (order(up, s, n) >= (even ? 0 : 1)) {
+            break;
+        }
+        times_ten(r, n);
+        times_ten(m, n);
+        k--;
+    }
+    ns = trim(s, n);
+    if (leading_zeros(s[ns - 1]) < 4) {
+        ns++;
+    }
+    n = ns;
+    do {
+        uint64_t digit = 0;
+        int c;
+
+        times_ten(r, n);
+        times_ten(m, n);
+        if (s[n - 1]) {
+            /* At most one too small, or a little more if the top is short. */
+            digit = r[n - 1] / (s[n - 1] + 1);
+            subtract_row(r, s, n, digit);
+        }
+        while (order(r, s, n) >= 0) {
+            difference(r, r, n, s, n);
+            digit++;
+        }
+        sum(up, r, n, m, n);
+        if (unequal) {
+            sum(up, up, n, m, n);
+        }
+        low = order(r, m, n) < (even ? 1 : 0);
+        high = order(up, s, n) >= (even ? 0 : 1);
+        if (high) {
+            if (low) {
+                sum(up, r, n, r, n);
+                c = order(up, s, n);
+                digit += (uint64_t)(c > 0 || (c == 0 && (digit & 1)));
+            } else {
+                digit++;
+            }
+        }
+        text[length++] = (unsigned char)('0' + digit);
+    } while (!low && !high && length < sizeof text);
+    v = alloc_object(th, MISER_WIDETAG_STRING, length);
+    if (!v) {
+        return prim_heap_error(th, 4 * WORD_BYTES);
+    }
+    memcpy(obj(v) + 1, text, length);
+    *result = make_cons(th, v, make_fixnum(k));
+    return *result ? PRIM_OK : prim_heap_error(th, 2 * WORD_BYTES);
+}
+
+/* FLOAT-RATIONAL: (float). An odd numerator over a power of two is reduced. */
+static int float_rational(struct thread *th, value v, value *result)
+{
+    uint64_t sig, d[2 * SMALL_DIGITS] = {0};
+    int exponent, negative, kind = unpack_float(v, &sig, &exponent, &negative), status;
+    unsigned twos;
+    value numerator, denominator, *p;
+
+    if (!kind) {
+        return prim_type_error(th, v, MISER_CLASS_DOUBLE_FLOAT);
+    }
+    if (kind == 2) {
+        return prim_numeric_error(th, MISER_TRAP_FLOATING_POINT_INVALID_OPERATION,
+                                  MISER_PRIM_FLOAT_RATIONAL, v, make_fixnum(0));
+    }
+    if (!sig) {
+        *result = make_fixnum(0);
+        return PRIM_OK;
+    }
+    twos = trailing_zeros(sig);
+    sig >>= twos;
+    exponent += (int)twos;
+    if (exponent >= 0) {
+        d[0] = sig;
+        return magnitude_result(th, d, shift_left(d, 1, (unsigned)exponent), negative, result);
+    }
+    numerator = make_fixnum(negative ? -(int64_t)sig : (int64_t)sig);
+    d[-exponent / 64] = UINT64_C(1) << -exponent % 64;
+    status = magnitude_result(th, d, (size_t)(-exponent / 64) + 1, 0, &denominator);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    handle_push(th, denominator);
+    p = alloc_raw(th, MISER_RATIO_FIXED_WORDS, make_header(MISER_WIDETAG_RATIO, 0, 0));
+    handle_pop(th, 1);
+    if (!p) {
+        return prim_heap_error(th, MISER_RATIO_FIXED_WORDS * WORD_BYTES);
+    }
+    p[MISER_RATIO_NUMERATOR] = numerator;
+    p[MISER_RATIO_DENOMINATOR] = denominator;
+    *result = tag_pointer(p, MISER_OBJECT_LOWTAG);
+    return PRIM_OK;
+}
+
+/* FLOAT-FIXED: (float places). */
+static int float_fixed(struct thread *th, value v, value places, value *result)
+{
+    uint64_t d[FLOAT_DIGITS + 1] = {0}, sig;
+    int exponent, negative, kind = unpack_float(v, &sig, &exponent, &negative);
+    struct integer a;
+    size_t n;
+
+    if (!kind) {
+        return prim_type_error(th, v, MISER_CLASS_DOUBLE_FLOAT);
+    }
+    *result = vm.nil;
+    /* 5^200 has 465 bits. */
+    if (kind == 2 || !is_fixnum(places) || word_less(places, 0) || places > make_fixnum(200) ||
+        exponent > 700) {
+        return PRIM_OK;
+    }
+    d[0] = sig;
+    n = sig ? times_power_of_five(d, 1, (unsigned)fixnum_value(places)) : 1;
+    exponent += (int)fixnum_value(places);
+    if (exponent >= 0) {
+        n = shift_left(d, n, (unsigned)exponent);
+    } else {
+        size_t whole = (size_t)(-exponent / 64), i;
+        unsigned part = (unsigned)(-exponent % 64);
+        uint64_t rest = 0, half = 0, odd;
+
+        /* The bit below the point, and whether there are others after it. */
+        for (i = 0; i < n && i <= whole; i++) {
+            uint64_t low = i < whole ? d[i] : d[i] & ((UINT64_C(1) << part) - 1);
+            size_t top = part ? whole : whole - 1;
+
+            if (i == top) {
+                half = low >> ((part ? part : 64) - 1);
+                low &= (UINT64_C(1) << ((part ? part : 64) - 1)) - 1;
+            }
+            rest |= low;
+        }
+        for (i = 0; i + whole < n; i++) {
+            d[i] = d[i + whole] >> part;
+            if (part && i + whole + 1 < n) {
+                d[i] |= d[i + whole + 1] << (64 - part);
+            }
+        }
+        memset(d + i, 0, (n - i) * sizeof *d);
+        odd = d[0] & 1;
+        if (half && (rest || odd)) {
+            uint64_t carry = 1;
+
+            for (i = 0; carry; i++) {
+                d[i] = add_words(d[i], 0, &carry);
+            }
+        }
+    }
+    a.d = d;
+    a.n = FLOAT_DIGITS;
+    a.sign = 0;
+    while (a.n > 1 && !d[a.n - 1]) {
+        a.n--;
+    }
+    return integer_digits(th, &a, 10, result);
+}
+
+/* Whether v is a float below 2^64. */
+static int fixed_is_short(value v)
+{
+    uint64_t sig;
+    int exponent, negative;
+
+    return unpack_float(v, &sig, &exponent, &negative) == 1 && exponent < 11;
+}
+
+/* Whether the primitive on numbers can run in native code, which allows no
+ * collection: it allocates nothing, or there is room for the most that it can
+ * allocate for these arguments. Wrong arguments are for the primitive. */
+int number_room(struct thread *th, unsigned prim, const value *args)
+{
+    struct integer a, b;
+    size_t n;
+
+    switch (prim) {
+    case MISER_PRIM_INTEGER_COMPARE:
+    case MISER_PRIM_INTEGER_LENGTH:
+    case MISER_PRIM_INTEGER_LOGCOUNT:
+    case MISER_PRIM_INTEGER_HASH:
+    case MISER_PRIM_DIGITS_END:
+        return 1;
+    case MISER_PRIM_RATIO_FLOAT:
+    case MISER_PRIM_DECIMAL_FLOAT:
+        return room_to_box(th);
+    case MISER_PRIM_FLOAT_DECIMAL:
+        /* A string of at most 24 characters and a cons. */
+        return alloc_room(th, &th->small, 8 * WORD_BYTES) &&
+               alloc_room(th, &th->conses, 2 * WORD_BYTES);
+    case MISER_PRIM_FLOAT_RATIONAL:
+        /* A power of two up to 2^1074 and a ratio, or an integer. */
+        return alloc_room(th, &th->small, (19 + MISER_RATIO_FIXED_WORDS) * WORD_BYTES);
+    case MISER_PRIM_FLOAT_FIXED:
+        /* Below 2^64 times 10^20. */
+        return is_fixnum(args[1]) && args[1] >= 0 && args[1] <= make_fixnum(20) &&
+               fixed_is_short(args[0]) && alloc_room(th, &th->small, 9 * WORD_BYTES);
+    case MISER_PRIM_DIGITS_INTEGER:
+        /* No digit has more than six bits. */
+        if (!is_fixnum(args[1] | args[2]) || word_less(args[2], args[1]) ||
+            args[2] - args[1] > make_fixnum(320)) {
+            return 0;
+        }
+        return room_for_digits(th, (size_t)fixnum_value(args[2] - args[1]) * 6 / 64 + 2);
+    default:
+        break;
+    }
+    if (!integer_view(args[0], &a) || a.n >= SMALL_DIGITS) {
+        return 0;
+    }
+    switch (prim) {
+    case MISER_PRIM_INTEGER_DIGITS:
+        if (!is_fixnum(args[1]) || word_less(args[1], make_fixnum(2)) || a.n > 8) {
+            return 0;
+        }
+        n = a.n * 64 / (word_length((uint64_t)fixnum_value(args[1])) - 1) + 2;
+        return alloc_room(th, &th->small, (3 + (n + 8) / 8) * WORD_BYTES);
+    case MISER_PRIM_INTEGER_FIELD:
+        if (!is_fixnum(args[1])) {
+            return 0;
+        }
+        n = a.sign && (args[1] < 0 || fixnum_value(args[1]) / 64 >= SMALL_DIGITS)
+                ? SMALL_DIGITS : a.sign ? (size_t)fixnum_value(args[1]) / 64 + 1 : a.n + 1;
+        return n < SMALL_DIGITS && room_for_digits(th, n);
+    case MISER_PRIM_INTEGER_NEGATE:
+    case MISER_PRIM_INTEGER_LOGNOT:
+        return room_for_digits(th, a.n + 1);
+    default:
+        break;
+    }
+    if (!integer_view(args[1], &b) || b.n >= SMALL_DIGITS) {
+        return 0;
+    }
+    n = (a.n > b.n ? a.n : b.n) + 1;
+    switch (prim) {
+    case MISER_PRIM_INTEGER_MULTIPLY:
+        n = a.n + b.n + 1;
+        break;
+    case MISER_PRIM_INTEGER_TRUNCATE:
+        /* Two integers side by side, and a cons. */
+        return alloc_room(th, &th->small, (a.n + b.n + 4) * WORD_BYTES) &&
+               alloc_room(th, &th->conses, 2 * WORD_BYTES);
+    case MISER_PRIM_INTEGER_ASH:
+        if (!is_fixnum(args[1]) || fixnum_value(args[1]) > 64 * SMALL_DIGITS) {
+            return 0;
+        }
+        n = a.n + (fixnum_value(args[1]) > 0 ? (size_t)fixnum_value(args[1]) / 64 + 1 : 0);
+        break;
+    default:
+        break;
+    }
+    return n <= SMALL_DIGITS && room_for_digits(th, n);
+}
+
+/* The primitives on digits and those of integers with other arguments. */
+int digit_prim(struct thread *th, unsigned prim, value *args, value *result)
+{
+    struct integer a, b;
+
+    if (prim == MISER_PRIM_DIGITS_END || prim == MISER_PRIM_DIGITS_INTEGER) {
+        return read_digits(th, prim, args, result);
+    }
+    if (prim == MISER_PRIM_FLOAT_DECIMAL) {
+        return float_decimal(th, args[0], result);
+    }
+    if (prim == MISER_PRIM_FLOAT_RATIONAL) {
+        return float_rational(th, args[0], result);
+    }
+    if (prim == MISER_PRIM_FLOAT_FIXED) {
+        return float_fixed(th, args[0], args[1], result);
+    }
+    if (!integer_view(args[0], &a)) {
+        return prim_type_error(th, args[0], MISER_CLASS_INTEGER);
+    }
+    switch (prim) {
+    case MISER_PRIM_INTEGER_DIGITS:
+        if (!is_fixnum(args[1]) || args[1] < make_fixnum(2) || args[1] > make_fixnum(36)) {
+            return prim_index_error(th, vm.nil, args[1], 37);
+        }
+        return integer_digits(th, &a, (unsigned)fixnum_value(args[1]), result);
+    case MISER_PRIM_INTEGER_HASH:
+        *result = make_fixnum(integer_hash(&a));
+        return PRIM_OK;
+    case MISER_PRIM_INTEGER_FIELD:
+        return integer_field(th, &a, args[1], args[2], result);
+    case MISER_PRIM_DECIMAL_FLOAT:
+        return decimal_float(th, &a, args[1], args[2] != vm.nil, result);
+    default:
+        if (!integer_view(args[1], &b)) {
+            return prim_type_error(th, args[1], MISER_CLASS_INTEGER);
+        }
+        return ratio_float(th, &a, &b, args[2] != vm.nil, result);
+    }
 }
 
 int integer_prim(struct thread *th, unsigned prim, value *args, value *result)

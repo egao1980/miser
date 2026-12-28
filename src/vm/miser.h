@@ -1036,6 +1036,8 @@ int prim_index_error(struct thread *th, value object, value index, uint64_t limi
 int prim_check_range(struct thread *th, value object, value start, value end, size_t n);
 int prim_numeric_error(struct thread *th, int trap, unsigned prim, value a, value b);
 /* Numeric dispatchers are called through prim_call, which roots their arguments. */
+int number_room(struct thread *th, unsigned prim, const value *args);
+int digit_prim(struct thread *th, unsigned prim, value *args, value *result);
 int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
 int float_prim(struct thread *th, unsigned prim, value *args, value *result);
 /* A float or a fixnum in the exact integer range of a double. */

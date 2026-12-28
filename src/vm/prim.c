@@ -710,31 +710,6 @@ static int substring(struct thread *th, value string, value start, value end, in
     return status;
 }
 
-/* FIXNUM-DIGITS: (integer base). */
-static int fixnum_digits(struct thread *th, value integer, value base, value *result)
-{
-    unsigned char digits[72], *p = digits + sizeof digits;
-    uint64_t n, radix;
-
-    if (!is_fixnum(integer) || !is_fixnum(base)) {
-        return prim_type_error(th, is_fixnum(integer) ? base : integer, MISER_CLASS_FIXNUM);
-    }
-    if (base < make_fixnum(2) || base > make_fixnum(36)) {
-        return prim_index_error(th, vm.nil, base, 37);
-    }
-    n = fixnum_value(integer) < 0 ? 0 - (uint64_t)fixnum_value(integer)
-                                  : (uint64_t)fixnum_value(integer);
-    radix = (uint64_t)fixnum_value(base);
-    do {
-        *--p = (unsigned char)"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[n % radix];
-        n /= radix;
-    } while (n);
-    if (fixnum_value(integer) < 0) {
-        *--p = '-';
-    }
-    return new_string(th, integer, p, (size_t)(digits + sizeof digits - p), 1, result);
-}
-
 /* CONCATENATED-STRING: (strings). */
 static int concatenated_string(struct thread *th, value strings, value *result)
 {
@@ -2286,6 +2261,12 @@ static int frame_catches(struct thread *th, value *result)
     return PRIM_OK;
 }
 
+static int digit_primitive(unsigned prim)
+{
+    return prim == MISER_PRIM_INTEGER_DIGITS ||
+           (prim >= MISER_PRIM_DIGITS_END && prim <= MISER_PRIM_FLOAT_FIXED);
+}
+
 int prim_call(struct thread *th, unsigned prim, value *args, value *result)
 {
     int integer = (prim >= MISER_PRIM_INTEGER_ADD && prim <= MISER_PRIM_FLOAT_DECODE) ||
@@ -2305,7 +2286,7 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return ffi_prim(th, prim, args, result);
     }
     if (integer || (prim >= MISER_PRIM_FLOAT_ADD && prim <= MISER_PRIM_FLOAT_CLASSIFY) ||
-        prim == MISER_PRIM_FLOAT_COMPLEX || prim == MISER_PRIM_COMPLEX_PART) {
+        prim == MISER_PRIM_FLOAT_COMPLEX || prim == MISER_PRIM_COMPLEX_PART || digit_primitive(prim)) {
         unsigned i, n = prim_arg_counts[prim];
         int status;
 
@@ -2315,7 +2296,9 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         for (i = 0; i < n; i++) {
             handle_push(th, args[i]);
         }
-        status = integer ? integer_prim(th, prim, args, result) : float_prim(th, prim, args, result);
+        status = integer ? integer_prim(th, prim, args, result)
+                 : digit_primitive(prim) ? digit_prim(th, prim, args, result)
+                                         : float_prim(th, prim, args, result);
         handle_pop(th, n);
         return status;
     }
@@ -2501,8 +2484,6 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
             *result = vm.nil;
         }
         return PRIM_OK;
-    case MISER_PRIM_FIXNUM_DIGITS:
-        return fixnum_digits(th, args[0], args[1], result);
     case MISER_PRIM_CONCATENATED_STRING:
         return concatenated_string(th, args[0], result);
     case MISER_PRIM_STRING_FROM_ELEMENTS:

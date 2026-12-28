@@ -697,6 +697,9 @@ without a call for an ASCII character."
 (defun %digits-end (token start base)
   "Return the index of the first character of TOKEN, a simple string, at or after
 START that is not a digit in BASE."
+  #-miser-xc-host
+  (miser-internal/kernel/strings:digits-end token start (length token) base)
+  #+miser-xc-host
   (let ((length (length token)))
     (do ((index start (+ index 1)))
         ((or (>= index length) (not (%digit (schar token index) base))) index))))
@@ -704,6 +707,9 @@ START that is not a digit in BASE."
 (defun %digits-value (token start end base)
   "Return the integer that the digits in BASE of TOKEN, a simple string, from
 START to END denote."
+  #-miser-xc-host
+  (miser-internal/kernel/strings:digits-value token start end base)
+  #+miser-xc-host
   (let ((value 0))
     (do ((index start (+ index 1)))
         ((>= index end) value)
@@ -744,8 +750,12 @@ NIL. A ratio with a zero denominator is a reader error on STREAM."
     ((#\S #\F) 1f0)
     (otherwise 1d0)))
 
+(defvar *powers-of-ten*
+  (coerce (loop for i below 16 collect (expt 10 i)) 'simple-vector)
+  "The powers of ten below 10^16, which never change.")
+
 (defun %parse-float (token)
-  "Return the float that TOKEN denotes in decimal, or NIL."
+  "Return the float that TOKEN, a simple string, denotes in decimal, or NIL."
   (let ((length (length token))
         (index 0)
         (negative nil)
@@ -754,40 +764,36 @@ NIL. A ratio with a zero denominator is a reader error on STREAM."
         (fraction-digits 0)
         (marker nil)
         (exponent 0))
-    (flet ((digit ()
-             (and (< index length) (digit-char-p (char token index))))
+    (flet ((digits ()
+             ;; Skip digits, and return their value and their number.
+             (let* ((start index)
+                    (end (cond ((< start length) (%digits-end token start 10))
+                               (t start))))
+               (setf index end)
+               (values (if (= start end) 0 (%digits-value token start end 10)) (- end start))))
            (sign ()
              (cond ((and (< index length) (find (char token index) "+-"))
                     (prog1 (char= (char token index) #\-)
                       (incf index)))
                    (t nil))))
       (setf negative (sign))
-      (do ()
-          ((not (digit)))
-        (setf mantissa (+ (* mantissa 10) (digit)))
-        (incf digits)
-        (incf index))
+      (multiple-value-setq (mantissa digits) (digits))
       (when (and (< index length) (char= (char token index) #\.))
         (incf index)
-        (do ()
-            ((not (digit)))
-          (setf mantissa (+ (* mantissa 10) (digit)))
-          (incf fraction-digits)
-          (incf index)))
+        (multiple-value-bind (fraction count) (digits)
+          (setf fraction-digits count
+                mantissa (+ (cond ((zerop mantissa) 0)
+                                  ((< count 16) (* mantissa (svref *powers-of-ten* count)))
+                                  (t (* mantissa (expt 10 count))))
+                            fraction))))
       (when (and (< index length) (find (char-upcase (char token index)) "ESFDL"))
         (setf marker (char-upcase (char token index)))
         (incf index)
-        (let ((exponent-negative (sign))
-              (exponent-digits 0))
-          (do ()
-              ((not (digit)))
-            (setf exponent (+ (* exponent 10) (digit)))
-            (incf exponent-digits)
-            (incf index))
-          (when (zerop exponent-digits)
-            (return-from %parse-float nil))
-          (when exponent-negative
-            (setf exponent (- exponent)))))
+        (let ((exponent-negative (sign)))
+          (multiple-value-bind (value count) (digits)
+            (when (zerop count)
+              (return-from %parse-float nil))
+            (setf exponent (if exponent-negative (- value) value)))))
       (when (or (< index length)
                 (zerop (+ digits fraction-digits))
                 (and (null marker) (zerop fraction-digits)))
@@ -803,6 +809,9 @@ any format signals FLOATING-POINT-OVERFLOW, and one too small is zero, both
 found from its magnitude without computing a huge power of ten."
   (let ((prototype (%float-prototype marker)))
     (cond ((zerop mantissa) (float 0 prototype))
+          #-miser-xc-host
+          ((miser-internal/kernel/primitives:%primitive 'decimal-float mantissa scale
+                                                        (typep prototype 'single-float)))
           (t (let ((magnitude (+ scale (floor (* (integer-length mantissa) 30103) 100000))))
                ;; MAGNITUDE is within one of the decimal exponent of the value.
                (cond ((> magnitude 400)

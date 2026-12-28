@@ -6,7 +6,7 @@
                 #:layout-print-object #:slot-description-name #:slot-description-index)
   (:import-from #:miser-internal/kernel/strings #:decode-char #:ensure-simple-string #:non-simple-string-p)
   (:import-from #:miser-ext #:package-local-nicknames)
-  (:import-from #:miser-internal/format/digits #:float-digit-list #:unsigned-digits)
+  (:import-from #:miser-internal/format/digits #:float-text #:unsigned-digits)
   (:export
    #:output-object
    #:output-ugly-object
@@ -282,36 +282,39 @@ notation; with the exponent marker of its format unless that format is
            (when marker
              (write-char marker stream)
              (write-char #\0 stream)))
-          (t (multiple-value-bind (digits k) (float-digit-list float)
-               (cond ((<= -2 k 7)
-                      (cond ((<= k 0)
-                             (write-string "0." stream)
-                             (dotimes (i (- k))
-                               (write-char #\0 stream))
-                             (%output-digit-list digits stream))
-                            (t (dotimes (i k)
-                                 (write-char (or (pop digits) #\0) stream))
-                               (write-char #\. stream)
-                               (%output-digit-list (or digits '(#\0)) stream)))
-                      (when marker
-                        (write-char marker stream)
-                        (write-char #\0 stream)))
-                     (t (write-char (car digits) stream)
-                        (write-char #\. stream)
-                        (%output-digit-list (or (cdr digits) '(#\0)) stream)
-                        (write-char (or marker #\e) stream)
-                        (%output-digits (- k 1) 10 stream))))))))
-
-(defun %output-digit-list (digits stream)
-  (dolist (digit digits)
-    (write-char digit stream)))
+          (t (multiple-value-bind (digits k) (float-text float)
+               (let ((length (length digits)))
+                 (flet ((fraction (start)
+                          ;; The digits from START on, or a zero.
+                          (cond ((< start length) (write-string digits stream :start start))
+                                (t (write-char #\0 stream)))))
+                   (cond ((<= -2 k 7)
+                          (cond ((<= k 0)
+                                 (write-string "0." stream)
+                                 (dotimes (i (- k))
+                                   (write-char #\0 stream))
+                                 (write-string digits stream))
+                                (t (write-string digits stream :end (min k length))
+                                   (dotimes (i (- k length))
+                                     (write-char #\0 stream))
+                                   (write-char #\. stream)
+                                   (fraction k)))
+                          (when marker
+                            (write-char marker stream)
+                            (write-char #\0 stream)))
+                         (t (write-char (schar digits 0) stream)
+                            (write-char #\. stream)
+                            (fraction 1)
+                            (write-char (or marker #\e) stream)
+                            (%output-digits (- k 1) 10 stream))))))))))
 
 (defun %output-digits (integer base stream)
-  (cond ((%typep integer ':fixnum)
-         (write-string (%primitive 'fixnum-digits integer base) stream))
-        (t (when (< integer 0)
-             (write-char #\- stream))
-           (write-string (unsigned-digits (abs integer) base) stream))))
+  (write-string (or (%primitive 'integer-digits integer base)
+                    (progn
+                      (when (< integer 0)
+                        (write-char #\- stream))
+                      (unsigned-digits (abs integer) base)))
+                stream))
 
 (defun %output-character (character stream)
   "Print CHARACTER, with #\\ and its name if it is not graphic when
@@ -699,7 +702,7 @@ printer variables; or return NIL."
         ((%typep object ':fixnum)
          (and (eql *print-base* 10)
               (not *print-radix*)
-              (%primitive 'fixnum-digits object 10)))))
+              (%primitive 'integer-digits object 10)))))
 
 (defun readable-text (object)
   "Return the string that PRIN1 prints for OBJECT, for a symbol perhaps its name, if

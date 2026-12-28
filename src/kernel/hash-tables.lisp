@@ -298,12 +298,7 @@ linear probing then walks."
 
 (defun %integer-hash (integer)
   "Fold the bits of INTEGER into a hash, which for a fixnum is its EQ hash."
-  (let ((hash 0))
-    (loop
-      (when (%typep integer ':fixnum)
-        (return (%mix hash (logand integer #xFFFFFFF))))
-      (setq hash (%mix hash (logand integer #xFFFFFFF))
-            integer (ash integer -28)))))
+  (%primitive 'integer-hash integer))
 
 (defun %number-hash (number)
   "Return a hash of NUMBER that is the same for EQL numbers."
