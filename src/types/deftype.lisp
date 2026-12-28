@@ -22,7 +22,8 @@
    #:known-vector-widetag
    #:array-of-type-p
    #:cached-typep
-   #:expand-typep)
+   #:expand-typep
+   #:string-array-p)
   (:documentation
    "Type specifier expansion, the DEFTYPE macro, and the compiler macro of TYPEP,
 for host and target.
@@ -312,6 +313,11 @@ is NIL. DIMENSIONS is *, a rank, or a list of dimensions, each * or a number."
                              (eql (car dimensions) (%header-info object)))))))
           (t nil))))
 
+(defun string-array-p (object)
+  "True if OBJECT is a string. The compiler knows this function as a test, as it
+knows STRINGP."
+  (array-of-type-p object +widetag-string+ 1 nil))
+
 (defun %structure-name-p (name)
   "True if NAME names a structure type whose objects are those that STRUCT-TYPEP
 recognizes: not STRUCTURE-OBJECT or STREAM, whose types include objects of
@@ -335,7 +341,9 @@ NAME, a symbol, without expanding NAME, or NIL."
                ((bit) `(or (eql ,var 0) (eql ,var 1)))
                ((keyword) `(keywordp ,var))
                ((sequence) `(or (%typep ,var ':list) (%typep ,var ':vector)))
-               ((string base-string) (%array-test var '(character 1) nil nil))
+               ((string base-string)
+                `(or ,(%widetag-test var +widetag-string+)
+                     (and ,(%widetag-test var +widetag-array-header+) (string-array-p ,var))))
                ((bit-vector) (%array-test var '(bit 1) nil nil))
                ((simple-array) (%array-test var '() t nil))
                ((simple-bit-vector) (%widetag-test var +widetag-bit-vector+))

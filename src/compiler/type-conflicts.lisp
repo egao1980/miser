@@ -392,7 +392,7 @@ of a global call is still in acc when its area has been filled."
          (input (register-fact (first slots) facts))
          (name (aref constants (second instruction)))
          (unary (and slots (null (rest slots))))
-         (type (cond (unary (case name ((stringp) 'string) ((floatp) 'float)))
+         (type (cond (unary (case name ((stringp miser-internal/types/deftype:string-array-p) 'string) ((floatp) 'float)))
                      ((and (eq name 'typep) (second slots) (null (cddr slots))
                            (eq (first producer) ':lda-const))
                       (aref constants (second producer)))))

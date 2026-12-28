@@ -869,6 +869,31 @@ of a value the type and operands of the condition that it signals."
   (check (= (dpb -1 (byte 0 (ash 1 70)) 17) 17))
   (check (ldb-test (byte (ash 1 70) 100) -1)))
 
+(deftest shift-counts-and-field-sizes-of-any-size
+  ;; Often enough for native code, which has a way of its own for short results.
+  (let ((shift (compile nil '(lambda (x n) (ash x n))))
+        (field (compile nil '(lambda (x size position)
+                              (miser-internal/kernel/primitives:%primitive 'integer-field
+                                                                           x size position))))
+        (integers (list 0 1 -1 5 -5 most-positive-fixnum most-negative-fixnum
+                        (expt 2 64) (- (expt 2 64)) (1- (expt 3 100)) (- (expt 3 100)))))
+    (dotimes (i 300)
+      (dolist (x integers)
+        (dolist (n '(0 1 2 63 64 65 200 2047 2048 2049 5000))
+          (check (= (funcall shift x n) (* x (expt 2 n))))
+          (check (= (funcall shift x (- n)) (floor x (expt 2 n)))))
+        (dolist (n (list most-negative-fixnum (1+ most-negative-fixnum) (- (expt 2 64)) (- (expt 10 40))))
+          (check (eql (funcall shift x n) (if (minusp x) -1 0))))
+        (dolist (size '(0 1 63 64 65 2047 2048 2049))
+          (check (= (funcall field x size 3) (mod (floor x 8) (expt 2 size)))))
+        (dolist (size (list -1 -64 -65 -2048 most-negative-fixnum))
+          (check (handler-case (progn (funcall field x size 0) nil) (type-error () t)))))
+      (check (eql (funcall shift 0 most-positive-fixnum) 0))
+      (check (eql (funcall shift 0 (expt 10 40)) 0)))
+    (dolist (x '(1 -1))
+      (dolist (n (list most-positive-fixnum (expt 10 40)))
+        (check (handler-case (progn (funcall shift x n) nil) (serious-condition () t)))))))
+
 (deftest byte-field-evaluation
   (let ((calls '()))
     (check (= 255 (ldb (byte 8 (progn (push 'position calls) 3))

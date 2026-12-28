@@ -2683,11 +2683,11 @@ int number_room(struct thread *th, unsigned prim, const value *args)
         n = a.n * 64 / (word_length((uint64_t)fixnum_value(args[1])) - 1) + 2;
         return room_up_to(th, (3 + (n + 8) / 8) * WORD_BYTES);
     case MISER_PRIM_INTEGER_FIELD:
-        if (!is_fixnum(args[1])) {
+        if (!is_fixnum(args[1]) || word_less(args[1], 0) ||
+            (a.sign && fixnum_value(args[1]) / 64 >= SMALL_DIGITS)) {
             return 0;
         }
-        n = a.sign && (args[1] < 0 || fixnum_value(args[1]) / 64 >= SMALL_DIGITS)
-                ? SMALL_DIGITS : a.sign ? (size_t)fixnum_value(args[1]) / 64 + 1 : a.n + 1;
+        n = a.sign ? (size_t)fixnum_value(args[1]) / 64 + 1 : a.n + 1;
         return n < SMALL_DIGITS && room_for_digits(th, n);
     case MISER_PRIM_INTEGER_NEGATE:
     case MISER_PRIM_INTEGER_LOGNOT:
