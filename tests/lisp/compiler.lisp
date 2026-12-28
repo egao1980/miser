@@ -788,6 +788,25 @@ return the values and what the cleanups added to LOG."
                    (control-error () 'dead))
                  'dead)))))
 
+(deftest global-function-objects-in-native-code
+  ;; #'NAME sees each new definition, and signals while there is none.
+  (let ((get (compile nil '(lambda () #'%changing-function))))
+    (flet ((result ()
+             (let (last)
+               (dotimes (i 300 last)
+                 (setq last (handler-case (funcall (funcall get) 1)
+                              (undefined-function (c) (cell-error-name c))))))))
+      (check (eq (result) '%changing-function))
+      (setf (fdefinition '%changing-function) (compile nil '(lambda (x) (+ x 1))))
+      (check (eql (result) 2))
+      (let ((n 5))
+        (setf (fdefinition '%changing-function) (lambda (x) (+ x n))))
+      (check (eql (result) 6))
+      (setf (fdefinition '%changing-function) #'print-object)
+      (check (eq (funcall get) #'print-object))
+      (fmakunbound '%changing-function)
+      (check (eq (result) '%changing-function)))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect

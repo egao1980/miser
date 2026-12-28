@@ -1087,6 +1087,16 @@ static struct sljit_jump *poll(struct sljit_compiler *c)
 static int can_resume(const unsigned char *start, unsigned pc, unsigned bytes);
 static int32_t branch_delta(const unsigned char *end, int wide);
 
+/* The word that holds the global function of constant i now. */
+static const value *global_function_word(const struct builder *b, unsigned i)
+{
+    value f = b->constants[i];
+
+    return is_type(f, MISER_WIDETAG_SYMBOL) ? &obj(f)[MISER_SYMBOL_FUNCTION]
+           : is_type(f, MISER_WIDETAG_FUNCTION_CELL) ? &obj(f)[MISER_FUNCTION_CELL_FUNCTION]
+                                                     : &b->constants[i];
+}
+
 static void emit_call(struct builder *b, int tail)
 {
     struct sljit_compiler *c = b->c;
@@ -1103,11 +1113,7 @@ static void emit_call(struct builder *b, int tail)
     site->count = p[2];
     site->resumable = can_resume(b->start, b->pc, b->bytes);
     if (global) {
-        value f = b->constants[p[0]];
-
-        site->function = is_type(f, MISER_WIDETAG_SYMBOL) ? &obj(f)[MISER_SYMBOL_FUNCTION]
-                         : is_type(f, MISER_WIDETAG_FUNCTION_CELL)
-                               ? &obj(f)[MISER_FUNCTION_CELL_FUNCTION] : &b->constants[p[0]];
+        site->function = global_function_word(b, p[0]);
     } else if (op == MISER_OP_CALL || op == MISER_OP_TAIL_CALL) {
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
     } else {
@@ -3817,7 +3823,6 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         }
         emit_step(b);
         break;
-    case MISER_OP_LDA_FUNCTION:
     case MISER_OP_ALLOCATE:
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
@@ -3860,6 +3865,28 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, MISER_UNBOUND_MARKER));
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
         break;
+    case MISER_OP_LDA_FUNCTION: {
+        /* An undefined function may be a closure, one for each name. */
+        value undefined = word_load(&vm.roots[MISER_ROOT_UNDEFINED_FUNCTION]);
+        struct sljit_jump *plain;
+
+        if (!is_function(undefined)) {
+            emit_step(b);
+            break;
+        }
+        undefined = tag_pointer(template_of(undefined), MISER_FUNCTION_LOWTAG);
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(),
+                       (sljit_sw)(uintptr_t)global_function_word(b, p[0]));
+        sljit_emit_op2(c, SLJIT_AND, X, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
+        sljit_emit_op1(c, SLJIT_MOV_U8, TMP, 0, WORD(X, 0));
+        sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, A, 0);
+        plain = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_WIDETAG_CLOSURE);
+        sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, WORD(X, MISER_CLOSURE_TEMPLATE));
+        sljit_set_label(plain, sljit_emit_label(c));
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, HEADER, 0, SLJIT_IMM, to_signed(undefined)));
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        break;
+    }
     case MISER_OP_LDA_CLOSED:
         /* The code belongs to the template, not to any one closure. */
         sljit_emit_op1(c, SLJIT_MOV, A, 0, FIELD(fn));
