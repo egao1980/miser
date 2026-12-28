@@ -104,6 +104,7 @@ void vm_init(void)
         char *jit = os_getenv("MISER_JIT");
 
         vm.jit_enabled = !jit || strcmp(jit, "0") != 0;
+        vm.jit_callee_threshold = JIT_CALLEE_THRESHOLD;
         free(jit);
     }
 #endif

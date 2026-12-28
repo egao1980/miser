@@ -1909,7 +1909,8 @@ int test_jit_cache(void)
     {
         size_t min_bytes = JIT_MIN_BYTES * (unit > 4096 ? unit / 4096 : 1);
 
-        while (vm.jit_code_bytes + 3 * unit < min_bytes) {
+        while (vm.jit_code_bytes + 3 * unit <
+               min_bytes + (vm.heap.live + vm.heap.allocated) / 16) {
             CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
         }
     }
@@ -3505,6 +3506,27 @@ static value line_function(int n, int opcode)
         I(NOP);
     }
     return asm_end(&a, (unsigned)n);
+}
+
+/* Outside these tests, native code calls a function a few times before
+ * that is compiled too. */
+int test_jit_callee_threshold(void)
+{
+    value caller, first, f;
+
+    boot(1 << 20);
+    vm.jit_callee_threshold = JIT_CALLEE_THRESHOLD;
+    caller = countdown();
+    first = line_function(1, LDA_T);
+    CHECK_RESULT(call(caller, 2, FIX(4 * JIT_THRESHOLD), first), vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, caller, 0, 0, 0) == vm.t);
+    f = line_function(1, LDA_T);
+    CHECK_RESULT(call(caller, 2, FIX(JIT_CALLEE_THRESHOLD / 2), f), vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.nil);
+    CHECK_RESULT(call(caller, 2, FIX(4 * JIT_CALLEE_THRESHOLD), f), vm.t);
+    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.t);
+    end();
+    return 0;
 }
 
 /* A new function can have the address of a dead one that a site called.
