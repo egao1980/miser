@@ -1006,6 +1006,42 @@ only an entry that matches must be tested for it."
               (car ,tail)))
           (t form))))
 
+(defun %constant-designator (form)
+  "Return FORM if it is a string, a keyword, or a quoted symbol, or else NIL."
+  (cond ((stringp form) form)
+        ((keywordp form) form)
+        ((and (consp form) (eq (car form) 'quote) (consp (cdr form)) (null (cdr (cdr form)))
+              (car (cdr form)) (symbolp (car (cdr form))))
+         form)
+        (t nil)))
+
+(define-compiler-macro find-package (&whole form name)
+  "Look up a package named by a constant once."
+  (let ((name (%constant-designator name)))
+    (cond (name `(prim:%remembered-package (load-time-value (list nil)) ,name))
+          (t form))))
+
+(define-compiler-macro find-symbol (&whole form string &optional package)
+  (let ((name (%constant-designator package)))
+    (cond (name `(find-symbol ,string
+                              (prim:%remembered-designator (load-time-value (list nil)) ,name)))
+          (t form))))
+
+(define-compiler-macro intern (&whole form string &optional package)
+  (let ((name (%constant-designator package)))
+    (cond (name `(intern ,string
+                         (prim:%remembered-designator (load-time-value (list nil)) ,name)))
+          (t form))))
+
+(define-compiler-macro make-array (&whole form &rest arguments)
+  "Make most simple vectors without parsing keywords."
+  (cond ((or (and (consp arguments) (null (cdr arguments)))
+             (and (consp arguments) (consp (cdr arguments))
+                  (eq (second arguments) ':initial-element)
+                  (consp (cddr arguments)) (null (cdddr arguments))))
+         `(prim:%make-simple-vector ,(first arguments) ,(third arguments)))
+        (t form)))
+
 (define-compiler-macro getf (&whole form &rest arguments &environment environment)
   "Search the property list in place."
   (let ((tail (make-symbol "TAIL"))

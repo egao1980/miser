@@ -145,14 +145,6 @@ DISPLACED-TO from DISPLACED-INDEX-OFFSET if DISPLACED-TO is given."
         (t (%make-array (%dimensions dimensions) +widetag-simple-vector+ element t
                         nil nil nil nil nil 0 nil))))
 
-(define-compiler-macro make-array (&whole form &rest arguments)
-  (cond ((or (and (consp arguments) (null (cdr arguments)))
-             (and (consp arguments) (consp (cdr arguments))
-                  (eq (second arguments) ':initial-element)
-                  (consp (cddr arguments)) (null (cdddr arguments))))
-         `(%make-simple-vector ,(first arguments) ,(third arguments)))
-        (t form)))
-
 (defun vector (&rest objects)
   "Return a new simple vector of OBJECTS."
   (let ((vector (%allocate-vector ':simple-vector (length objects)))

@@ -162,7 +162,7 @@ so FIND-PACKAGE reads it without *PACKAGE-LOCK*.")
 (dolist (package (%all-packages))
   (%object-set package ':structure-instance ':layout (find-layout 'package t)))
 
-(defvar *package* (find-package "COMMON-LISP-USER")
+(defvar *package* (find-package (string "COMMON-LISP-USER")) ; %REMEMBERED-PACKAGE needs *PACKAGE*
   "The current package.")
 
 ;;;; Symbol tables
@@ -1654,32 +1654,6 @@ symbols that did not remain."
           (%primitive 'memory-barrier)
           (cond ((eql end (%transition-begin)) result)
                 (t (with-package-lock (find-all)))))))))
-
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (defun %constant-designator (form)
-    "Return FORM if it is a string, a keyword, or a quoted symbol, or else NIL."
-    (cond ((stringp form) form)
-          ((keywordp form) form)
-          ((and (consp form) (eq (car form) 'quote) (consp (cdr form)) (null (cdr (cdr form)))
-                (car (cdr form)) (symbolp (car (cdr form))))
-           form)
-          (t nil))))
-
-;; A package that is named by a constant is looked up once.
-(define-compiler-macro find-package (&whole form name)
-  (let ((name (%constant-designator name)))
-    (cond (name `(%remembered-package (load-time-value (list nil)) ,name))
-          (t form))))
-
-(define-compiler-macro find-symbol (&whole form string &optional package)
-  (let ((name (%constant-designator package)))
-    (cond (name `(find-symbol ,string (%remembered-designator (load-time-value (list nil)) ,name)))
-          (t form))))
-
-(define-compiler-macro intern (&whole form string &optional package)
-  (let ((name (%constant-designator package)))
-    (cond (name `(intern ,string (%remembered-designator (load-time-value (list nil)) ,name)))
-          (t form))))
 
 (defvar *gentemp-counter* 0
   "The number that GENTEMP tries next.")
