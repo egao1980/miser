@@ -20,6 +20,7 @@ $env:MISER_GC_THRESHOLD = 4000000   # once more with a small heap
 | `storm` | threads store new objects into old ones | `storm (...)`, no `BAD` |
 | `packages` | lookups while packages change | `bad 0` |
 | `slotrace` | threads read and write a slot while the class of the object changes | `slotrace: ... bad 0`; errors in the thread counts are fine |
+| `memory-limit` | four threads fill the heap under a limit on the memory of the process; file `limit-mb` holds the megabytes to try for | `memory-limit: ... bad 0`, or an end with a message that memory ran out; never a crash |
 
 Known, and older than this branch: `No slot S1 in MK for SLOT-BOUNDP` (any
 slot number) in `instances`. Count it and run again; anything else is new.
