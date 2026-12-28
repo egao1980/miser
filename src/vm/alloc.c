@@ -264,6 +264,10 @@ static int more_blocks(struct region *r, int kind, int empty)
     unsigned n = vm.running > 1 ? BATCH : 1;
     struct block **link = &r->more, *b;
 
+    /* The system had no memory for a hole of these. Try it again. */
+    if (r->more) {
+        return next_hole(r) > 0 ? 0 : -1;
+    }
     while (n-- > 0) {
         if (!empty && (b = vm.heap.partial[kind])) {
             vm.heap.partial[kind] = b->next;
