@@ -25,7 +25,7 @@ $env:MISER_GC_THRESHOLD = 4000000   # once more with a small heap
 `floats.lsp` needs no `secs`. It makes 6000 random functions with float loops
 from a fixed seed, and compares each one interpreted and as native code:
 `& $m -- floats.lsp` prints `floats: 6000 functions, 5986 native, bad 0` in
-about 20 seconds. The number of native ones can differ a little. Use a Miser
+about 20 seconds. The number of native ones varies (5408 to 5986 so far). Use a Miser
 built from `cl-stack` d88fa65 or later, which keeps floats in registers.
 
 Known, and older than this branch: `No slot S1 in MK for SLOT-BOUNDP` (any
