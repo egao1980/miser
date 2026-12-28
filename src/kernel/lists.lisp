@@ -390,7 +390,9 @@ or a fixnum, EQUAL is the same as EQ."
           data (cdr data))))
 
 (defun %member-p (item list key test test-not)
-  (let ((item (%key key item)))
+  ;; KEY may not accept ITEM, so do not call it if there is nothing to compare.
+  (let ((item (cond ((and key (consp list)) (funcall key item))
+                    (t item))))
     (macrolet ((scan (match)
                  `(do ((tail list (cdr tail)))
                       ((null tail) nil)
