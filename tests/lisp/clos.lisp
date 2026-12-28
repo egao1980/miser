@@ -981,6 +981,32 @@
       (check (null (miser-ext:weak-pointer-value (second weak))))
       (check (null (miser-ext:weak-pointer-value (third weak))))
       (check (eql 5 (funcall site 'identity 5)))))
+  (deftest tail-calls-through-registers
+    ;; The function's register comes right after the arguments, where a method
+    ;; gets more of them. A call that then goes the slow way needs it again.
+    (defgeneric held-one (x))
+    (defgeneric held-key (x &key p))
+    (defgeneric held-rest (x &rest r))
+    (defgeneric held-two (x y))
+    (let ((one (compile nil '(lambda (v x) (declare (ignorable v)) (funcall (svref v 0) x))))
+          (first (compile nil '(lambda (x v) (funcall (svref v 0) x))))
+          (key (compile nil '(lambda (x v) (funcall (svref v 1) x :p 1))))
+          (rest (compile nil '(lambda (x v) (funcall (svref v 2) x 1 2 3))))
+          (two (compile nil '(lambda (x y v) (funcall (svref v 3) x y))))
+          (functions (vector #'held-one #'held-key #'held-rest #'held-two)))
+      (dotimes (k 20)
+        ;; A new method has no native code when a site first finds it.
+        (eval `(defmethod held-one ((x integer)) (list x ,k)))
+        (eval `(defmethod held-key ((x integer) &key p) (list x p ,k)))
+        (eval `(defmethod held-rest ((x integer) &rest r) (list x r ,k)))
+        (eval `(defmethod held-two ((x integer) (y integer)) (list x y ,k)))
+        (dotimes (i 100)
+          (unless (and (equal (list i k) (funcall one functions i))
+                       (equal (list i k) (funcall first i functions))
+                       (equal (list i 1 k) (funcall key i functions))
+                       (equal (list i '(1 2 3) k) (funcall rest i functions))
+                       (equal (list i 5 k) (funcall two i 5 functions)))
+            (check (equal (list i k) (funcall first i functions))))))))
   (deftest call-sites-outlive-generic-functions
     ;; The same site calls one generic function after another. Each dies before
     ;; the next is made, which then often gets its address.

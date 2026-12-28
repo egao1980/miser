@@ -354,7 +354,7 @@ static const value *cache_cell(value function)
 }
 
 /* The site calls GENERIC. Let it find the methods by itself from now on. */
-static void add_methods(struct call_site *site, value generic, size_t first, size_t count)
+static void add_methods(struct call_site *site, value generic, size_t held, size_t first, size_t count)
 {
     struct method_site *old = site_methods(site), *m = &refused_methods;
     value function = word_load_acquire(&obj(generic)[MISER_FUNCALLABLE_INSTANCE_FUNCTION]);
@@ -390,6 +390,7 @@ static void add_methods(struct call_site *site, value generic, size_t first, siz
             }
             m->added = (uint32_t)((first + required) * WORD_BYTES);
             m->further = (uint32_t)((count - required) * WORD_BYTES);
+            m->held = held >= first + required && held < first + count + 3 ? (uint32_t)held : NO_ARGUMENT;
             m->keys = code >> 9 & 1;
             m->reader = code >> 10 & 1;
             m->writer = code >> 11 & 1;
@@ -469,7 +470,9 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
         f = word_load(&obj(f)[MISER_FUNCTION_CELL_FUNCTION]);
     }
     if (is_type(f, MISER_WIDETAG_FUNCALLABLE_INSTANCE) && !apply) {
-        add_methods(site, f, first, count);
+        int global = op == MISER_OP_CALL_GLOBAL || op == MISER_OP_TAIL_CALL_GLOBAL;
+
+        add_methods(site, f, global ? SIZE_MAX : index, first, count);
     }
     /* A recursive call can reuse the current template, but only after
      * checking the live binding and the identity of the closure. */
@@ -627,6 +630,9 @@ static uintptr_t SLJIT_FUNC make_call(struct thread *th, struct call_site *site,
 
         /* Call the generic function, so without the arguments for the method. */
         memmove(added, added + 3, m->further);
+        if (m->held != NO_ARGUMENT) {
+            fp[m->held] = m->generic;
+        }
         site = m->base;
     }
     th->fp = fp;

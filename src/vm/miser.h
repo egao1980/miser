@@ -142,6 +142,7 @@ struct method_site {
     uint32_t added;             /* where to add arguments, in bytes from FP */
     uint32_t keys;              /* whether entries have a list of keywords */
     uint32_t further;           /* bytes of arguments after the required ones */
+    uint32_t held;              /* the register of the function, if they go over it */
     uint32_t reader, writer;    /* whether an entry can be a slot location */
     uint32_t refills;
     int stale;
