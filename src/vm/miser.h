@@ -164,11 +164,18 @@ struct method_site {
 
 #define JIT_CALLEES 2048
 #define JIT_SETS 1024
-#define JIT_MIN_BYTES ((size_t)768 * 1024)
-#define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
+#ifndef JIT_MIN_BYTES
+#define JIT_MIN_BYTES ((size_t)4 * 1024 * 1024)
+#endif
+#define JIT_MAX_BYTES ((size_t)16 * 1024 * 1024)
 #define JIT_MAX_BLOCKS 8192
 #ifndef JIT_THRESHOLD
 #define JIT_THRESHOLD 128
+#endif
+/* Calls from native code before a function gets it too, or 0 to compile it
+ * at the first one. */
+#ifndef JIT_CALLEE_THRESHOLD
+#define JIT_CALLEE_THRESHOLD 8
 #endif
 #define JIT_REUSE_BYTES 128
 #define JIT_DEPTH 64
