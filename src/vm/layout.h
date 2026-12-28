@@ -1081,58 +1081,58 @@
 #define MISER_PRIM_OS_TERM_SIZE 160
 /* Wait up to TIMEOUT microseconds (NIL to wait indefinitely, 0 to poll) for raw terminal input into bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF, NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code. */
 #define MISER_PRIM_OS_TERM_READ 161
-/* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. An end can be NIL for the end of a string. */
-#define MISER_PRIM_COMPARE_BYTES 162
 /* Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT. END can be NIL for the end of a string. */
-#define MISER_PRIM_FNV1A_BYTES 163
+#define MISER_PRIM_FNV1A_BYTES 162
 /* Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL. */
-#define MISER_PRIM_CLOS_LOOKUP_1 164
+#define MISER_PRIM_CLOS_LOOKUP_1 163
 /* Look up ARG1 and ARG2's current wrappers in the 2-key CLOS dispatch cache held in CELL; return the entry's value, T if either argument needs the Lisp wrapper fallback, or NIL. */
-#define MISER_PRIM_CLOS_LOOKUP_2 165
+#define MISER_PRIM_CLOS_LOOKUP_2 164
 /* Atomically install the file FROM at TO only if TO does not already exist, removing FROM on success and failing without modifying TO or FROM if TO exists; and return 0. */
-#define MISER_PRIM_OS_INSTALL_FILE 166
+#define MISER_PRIM_OS_INSTALL_FILE 165
 /* Return a new temporary file descriptor open for reading and writing, or a negative error code. The system removes the file when its last handle and mapping are gone. */
-#define MISER_PRIM_OS_OPEN_TEMPORARY_FILE 167
+#define MISER_PRIM_OS_OPEN_TEMPORARY_FILE 166
 /* Return true if the running VM includes the JIT. */
-#define MISER_PRIM_JIT_AVAILABLE_P 168
+#define MISER_PRIM_JIT_AVAILABLE_P 167
 /* Return true if this thread may enter native code. */
-#define MISER_PRIM_JIT_ENABLED_P 169
+#define MISER_PRIM_JIT_ENABLED_P 168
 /* Enable or disable native execution in this VM. Return NIL. */
-#define MISER_PRIM_SET_JIT_ENABLED 170
+#define MISER_PRIM_SET_JIT_ENABLED 169
 /* Set the thread's local JIT inhibition and return the old setting. */
-#define MISER_PRIM_SET_JIT_INHIBITED 171
+#define MISER_PRIM_SET_JIT_INHIBITED 170
 /* Discard the shared native code and all threads' cached entries. Return NIL. */
-#define MISER_PRIM_JIT_CLEAR_CACHE 172
+#define MISER_PRIM_JIT_CLEAR_CACHE 171
 /* Return true if a body or loop of FUNCTION has native code. */
-#define MISER_PRIM_JIT_COMPILED_P 173
+#define MISER_PRIM_JIT_COMPILED_P 172
 /* For NIL return #(blocks bytes compilations evictions thread-entries); for a function, return #(body-p bytes loops bytecode-bytes rejection). See src/ext/jit.lisp. */
-#define MISER_PRIM_JIT_DEBUG_INFO 174
+#define MISER_PRIM_JIT_DEBUG_INFO 173
 /* Return the nonnegative greatest common divisor of two integers, zero if both are zero. */
-#define MISER_PRIM_INTEGER_GCD 175
+#define MISER_PRIM_INTEGER_GCD 174
 /* Return the operating system's own descriptor of the socket FD, a non-negative integer: FD itself on POSIX, the SOCKET on Windows; or a negative error code if FD is not an open socket. */
-#define MISER_PRIM_OS_SOCKET_DESCRIPTOR 176
+#define MISER_PRIM_OS_SOCKET_DESCRIPTOR 175
 /* Forget the socket FD without closing it, as OS-CLOSE forgets a descriptor that it closes, and return the operating system's own descriptor of it, as OS-SOCKET-DESCRIPTOR does: the caller then owns that descriptor. Return a negative error code, having changed nothing, if FD is not an open socket. */
-#define MISER_PRIM_OS_DETACH_SOCKET 177
+#define MISER_PRIM_OS_DETACH_SOCKET 176
 /* Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be rebased. */
-#define MISER_PRIM_REBASE_IMAGE 178
+#define MISER_PRIM_REBASE_IMAGE 177
 /* Snapshot memory statistics without forcing a collection, and return a new simple vector of fixnums: 16 summary words when DETAILED is NIL, or heap layout, hole, stack, image, weak, finalizer (if DETAILED is a symbol naming the finalizer list), and non-destructive reachable-object census entries starting at ROOM-CENSUS-OFFSET when DETAILED is true. */
-#define MISER_PRIM_ROOM_STATISTICS 179
+#define MISER_PRIM_ROOM_STATISTICS 178
 /* Return a new STACK object. If FUNCTION is NIL, return the current thread's main stack (creating it once lazily). Otherwise create a new fiber stack owned by the current thread that will call FUNCTION with one argument when first switched to, with a register stack of STACK-SIZE bytes (a positive fixnum) or NIL for the VM default. The function must not return. */
-#define MISER_PRIM_MAKE_STACK 180
+#define MISER_PRIM_MAKE_STACK 179
 /* Switch the current thread from its active stack to STACK, passing VALUE. If STACK is new, its stacks are allocated (starting at cleanup depth 1) and its function is called with VALUE; if suspended, its SWITCH-STACK returns VALUE. MODE controls suspension and interrupt deferral: NIL suspends and restores STACK's saved interrupt hold (yield); fixnum 0 or 1 suspends and sets STACK's interrupt hold for a resume (1 if Lisp interrupts are deferred, else inheriting the caller's hold or nonzero cleanup depth); T (any other non-NIL value) unwinds the outgoing non-main stack's bindings, frees its OS stacks immediately, and restores STACK's saved interrupt hold. Return a negative fixnum from *SWITCH-FAILURES*, having changed nothing, if the switch cannot be made. */
-#define MISER_PRIM_SWITCH_STACK 181
+#define MISER_PRIM_SWITCH_STACK 180
 /* Free the OS stacks of a new or suspended non-main STACK immediately, marking it dead, and return T. Return NIL, having done nothing, if STACK is a main stack, is running, is already dead, or is on another thread's active call chain. */
-#define MISER_PRIM_RELEASE_STACK 182
+#define MISER_PRIM_RELEASE_STACK 181
 /* Return the current state of STACK as one of STACK-STATE-NEW, STACK-STATE-SUSPENDED, STACK-STATE-RUNNING, or STACK-STATE-DEAD. */
-#define MISER_PRIM_STACK_STATE 183
+#define MISER_PRIM_STACK_STATE 182
 /* Change the owning VM thread id of a new or suspended non-main STACK to the positive fixnum THREAD-ID and return T, or return NIL if STACK is a main stack, running, dead, or on another thread's active call chain. */
-#define MISER_PRIM_MIGRATE_STACK 184
+#define MISER_PRIM_MIGRATE_STACK 183
 /* Debugger helper for cleanup-sourced fiber interrupt holds. When RESTORE is NIL, increment the current fiber's debugger lift depth (masking a cleanup-sourced hold while leaving WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decrement the lift depth and recompute the effective hold, returning T. */
-#define MISER_PRIM_FIBER_CLEANUP_HOLD 185
-/* Compare characters A-START to A-END of the simple string A with characters B-START to B-END of the simple string B by their codes. Return 0 if they are the same, -(k + 1) if A is less at character k of the range, or k + 1 if it is greater. An end can be NIL for the end of a string. */
-#define MISER_PRIM_COMPARE_STRINGS 186
+#define MISER_PRIM_FIBER_CLEANUP_HOLD 184
+/* Compare characters A-START to A-END of the simple string A with characters B-START to B-END of the simple string B by their codes, or if FOLD is true, by those of their uppercase counterparts. Return 0 if they are the same, -(k + 1) if A is less at character k of the range, or k + 1 if it is greater. An end can be NIL for the end of a string. */
+#define MISER_PRIM_COMPARE_STRINGS 185
 /* Copy the UTF-8 encoding of characters START to END of the simple STRING to the u8-vector TARGET from TARGET-START, and return the index after it; or return minus the number of bytes it takes, if TARGET has no room for them. END can be NIL for the end of STRING. */
-#define MISER_PRIM_ENCODE_STRING 187
+#define MISER_PRIM_ENCODE_STRING 186
+/* Return the index, from B-START, of the first characters of B-START to B-END of the simple string B that are characters A-START to A-END of the simple string A, or of the last if FROM-END is true, or NIL if there are none. An end can be NIL for the end of a string. */
+#define MISER_PRIM_SEARCH_STRING 187
 #define MISER_PRIM_COUNT 188
 
 /* X(NAME, "name", number of arguments) */
@@ -1299,7 +1299,6 @@
     X(OS_TERM_DISABLE_RAW, "os-term-disable-raw", 0) \
     X(OS_TERM_SIZE, "os-term-size", 0) \
     X(OS_TERM_READ, "os-term-read", 4) \
-    X(COMPARE_BYTES, "compare-bytes", 6) \
     X(FNV1A_BYTES, "fnv1a-bytes", 3) \
     X(CLOS_LOOKUP_1, "clos-lookup-1", 3) \
     X(CLOS_LOOKUP_2, "clos-lookup-2", 4) \
@@ -1323,8 +1322,9 @@
     X(STACK_STATE, "stack-state", 1) \
     X(MIGRATE_STACK, "migrate-stack", 2) \
     X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1) \
-    X(COMPARE_STRINGS, "compare-strings", 6) \
-    X(ENCODE_STRING, "encode-string", 5)
+    X(COMPARE_STRINGS, "compare-strings", 7) \
+    X(ENCODE_STRING, "encode-string", 5) \
+    X(SEARCH_STRING, "search-string", 7)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

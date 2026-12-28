@@ -876,7 +876,7 @@ the empty slot for it."
           (when (or (eq other key)
                     (and (simple-string-p other)
                          (= (%byte-length other) n)
-                         (= (%primitive 'compare-bytes key 0 nil other 0 nil) 0))
+                         (= (%primitive 'compare-strings key 0 nil other 0 nil nil) 0))
                     (and (non-simple-string-p other)
                          (equal key other)))
             (return word))))
