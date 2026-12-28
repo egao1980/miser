@@ -6,6 +6,7 @@
                 #:%type-code
                 #:%header-info
                 #:%object-ref
+                #:%object-ref-x
                 #:%primitive
                 #:%struct-typep)
   (:import-from #:miser-internal/kernel/early-macros
@@ -19,6 +20,7 @@
    #:type-expand-1
    #:type-expand
    #:known-vector-widetag
+   #:array-of-type-p
    #:cached-typep
    #:expand-typep)
   (:documentation
@@ -248,13 +250,67 @@ there DEFTYPE is MISER-XC's, which leaves the types of COMMON-LISP alone."
   "Element types whose upgraded element type is known without the type system,
 and the widetag of their simple vectors, as (element-type . widetag).")
 
+(defun %class-test (object type)
+  "Return a test of whether the value of the form OBJECT is of TYPE if TYPE is a
+symbol that might name a class when the test runs, or else NIL."
+  ;; The built-in tests know the other names of COMMON-LISP. The host expander
+  ;; must make the same choice as the target's.
+  (and #.(not (member ':clos miser-internal/build-order:*omitted-features*))
+       (symbolp type)
+       (not (type-expander type))
+       (or (not (eq type (find-symbol (symbol-name type) (find-package '#:common-lisp))))
+           (member type '(stream structure-object class standard-class generic-function
+                          standard-generic-function method standard-method)))
+       `(cached-typep ,object ',type (load-time-value (list nil)))))
+
 (defun %typep-call (var type)
-  "Return a call of TYPEP on VAR and TYPE that the compiler macro of TYPEP leaves
-alone."
-  `(funcall 'typep ,var ',type))
+  "Return a call that tests whether the value of VAR is of TYPE, one of TYPEP that
+the compiler macro of TYPEP leaves alone unless TYPE may name a class."
+  (or (%class-test var type)
+      `(funcall 'typep ,var ',type)))
 
 (defun %widetag-test (var &rest widetags)
   `(or ,@(mapcar (lambda (widetag) `(eq (%type-code ,var) ,widetag)) widetags)))
+
+(defconstant +first-dimension+
+  #.(1+ (miser-internal/layout:object-slot-index 'miser-internal/layout::array-header
+                                                 'miser-internal/layout::displacement))
+  "The word number of an array header's first dimension.")
+
+(defun array-of-type-p (object code dimensions simple)
+  "True if OBJECT is an array, a simple one if SIMPLE, whose data vector has the
+widetag CODE, or any if CODE is T, or none, the element type being NIL, if CODE
+is NIL. DIMENSIONS is *, a rank, or a list of dimensions, each * or a number."
+  #+miser-xc-host (list object code dimensions simple)
+  #-miser-xc-host
+  (let ((type (%type-code object)))
+    (cond ((eq type +widetag-array-header+)
+           (let ((rank (%header-info object)))
+             (and (or (null simple) (null (%object-ref object ':array-header ':displacement)))
+                  (cond ((eq dimensions '*) t)
+                        ((%typep dimensions ':fixnum) (eq rank dimensions))
+                        (t (do ((axis 0 (1+ axis))
+                                (rest dimensions (cdr rest)))
+                               ((null rest) (eq axis rank))
+                             (unless (and (< axis rank)
+                                          (or (eq (car rest) '*)
+                                              (eql (car rest)
+                                                   (%object-ref-x object (+ +first-dimension+ axis)))))
+                               (return nil)))))
+                  (or (eq code t)
+                      (do ((data (%object-ref object ':array-header ':data)
+                                 (%object-ref data ':array-header ':data)))
+                          ((not (eq (%type-code data) +widetag-array-header+))
+                           (cond (data (eq (%type-code data) code))
+                                 (t (null code)))))))))
+          ((and (<= +widetag-simple-vector+ type) (<= type +widetag-double-float-vector+))
+           (and (or (eq code t) (eq type code))
+                (or (eq dimensions '*)
+                    (eq dimensions 1)
+                    (and (consp dimensions) (null (cdr dimensions))
+                         (or (eq (car dimensions) '*)
+                             (eql (car dimensions) (%header-info object)))))))
+          (t nil))))
 
 (defun %structure-name-p (name)
   "True if NAME names a structure type whose objects are those that STRUCT-TYPEP
@@ -279,9 +335,9 @@ NAME, a symbol, without expanding NAME, or NIL."
                ((bit) `(or (eql ,var 0) (eql ,var 1)))
                ((keyword) `(keywordp ,var))
                ((sequence) `(or (%typep ,var ':list) (%typep ,var ':vector)))
-               ((string base-string)
-                `(or (%typep ,var ':simple-string)
-                     (and ,(%widetag-test var +widetag-array-header+) ,(%typep-call var name))))
+               ((string base-string) (%array-test var '(character 1) nil nil))
+               ((bit-vector) (%array-test var '(bit 1) nil nil))
+               ((simple-array) (%array-test var '() t nil))
                ((simple-bit-vector) (%widetag-test var +widetag-bit-vector+))
                ((miser-ext:weak-pointer) (%widetag-test var +widetag-weak-pointer+))
                ((miser-ext:weak-vector) (%widetag-test var +widetag-weak-vector+))
@@ -354,6 +410,48 @@ arguments of a CONS type."
           '(car cdr) types)
     (nreverse tests)))
 
+(defun %array-test (var args simple env)
+  "Return a test of whether the value of the variable VAR is an array, a simple one
+if SIMPLE, of ARGS, the element type and dimensions of the type, or NIL."
+  (let* ((element-type (cond (args (car args)) (t '*)))
+         (dimensions (cond ((cdr args) (cadr args)) (t '*)))
+         (code (cond ((eq element-type '*) t)
+                     (t (%vector-widetag element-type env))))
+         (vectorp (or (eql dimensions 1) (equal dimensions '(*)))))
+    (cond ((or (cddr args)
+               (not (or code (null element-type)))
+               (not (or (eq dimensions '*)
+                        (typep dimensions '(integer 0 1023))
+                        (and (listp dimensions)
+                             (every (lambda (dimension)
+                                      (or (eq dimension '*) (typep dimension '(integer 0))))
+                                    dimensions)))))
+           nil)
+          ((and vectorp (integerp code))
+           (cond (simple (%widetag-test var code))
+                 (t `(or ,(%widetag-test var code)
+                         (and ,(%widetag-test var +widetag-array-header+)
+                              (array-of-type-p ,var ,code 1 nil))))))
+          ((and simple (integerp code) (consp dimensions) (null (cdr dimensions)))
+           `(and ,(%widetag-test var code)
+                 (= (%header-info ,var) ,(car dimensions))))
+          (t `(array-of-type-p ,var ,code ',(cond (vectorp 1) (t dimensions)) ,simple)))))
+
+(defun %bounds-test (var head args)
+  "Return a test of whether the value of VAR is of the number type HEAD, without
+INTEGER, and between the bounds ARGS, or NIL."
+  (flet ((bound-test (bound inclusive exclusive)
+           (cond ((eq bound '*) t)
+                 ((typep bound head) `(,inclusive ,var ',bound))
+                 ((and (consp bound) (null (cdr bound)) (typep (car bound) head))
+                  `(,exclusive ,var ',(car bound))))))
+    (let ((low (bound-test (cond (args (car args)) (t '*)) '>= '>))
+          (high (bound-test (cond ((cdr args) (cadr args)) (t '*)) '<= '<)))
+      (and low high (null (cddr args))
+           ;; Without a bound, TYPEP still keeps out a NaN, which fails any comparison.
+           (not (and (eq low t) (eq high t)))
+           `(and ,(%symbol-test var head) ,low ,high)))))
+
 (defun %compound-test (var type env)
   "Return a form that tests whether the value of the variable VAR is of the
 compound type TYPE, without expanding TYPE, or NIL."
@@ -368,10 +466,11 @@ compound type TYPE, without expanding TYPE, or NIL."
        (and args (null (cdr args)) (car args) (symbolp (car args))
             `(and (funcall ',(car args) ,var) t)))
       ((not)
-       (let ((test (and args (null (cdr args)) (%type-test var (car args) env))))
+       (let ((test (and args (null (cdr args))
+                        (or (%type-test var (car args) env) (%class-test var (car args))))))
          (and test `(not ,test))))
       ((and or)
-       (let ((tests (mapcar (lambda (type) (%type-test var type env)) args)))
+       (let ((tests (mapcar (lambda (type) (or (%type-test var type env) (%class-test var type))) args)))
          (and (some 'identity tests)
               `(,head ,@(mapcar (lambda (test type) (or test (%typep-call var type)))
                                 tests args)))))
@@ -383,16 +482,8 @@ compound type TYPE, without expanding TYPE, or NIL."
              (high (%integer-bound (cond ((cdr args) (cadr args)) (t '*)) -1)))
          (and low high (null (cddr args))
               (%integer-test var low high))))
-      ((simple-array)
-       (let ((widetag (and args (%vector-widetag (car args) env)))
-             (dimensions (cond ((cdr args) (cadr args)) (t '*))))
-         (and widetag (null (cddr args))
-              (cond ((or (eql dimensions 1) (equal dimensions '(*)))
-                     (%widetag-test var widetag))
-                    ((and (consp dimensions) (null (cdr dimensions))
-                          (integerp (car dimensions)) (>= (car dimensions) 0))
-                     `(and ,(%widetag-test var widetag)
-                           (= (%header-info ,var) ,(car dimensions))))))))
+      ((single-float double-float float rational real) (%bounds-test var head args))
+      ((array simple-array) (%array-test var args (eq head 'simple-array) env))
       (otherwise nil))))
 
 (defun %expand-until (function type env)
@@ -429,14 +520,7 @@ no part of TYPE has a test of its own."
   (let* ((var (gensym "OBJECT"))
          (test (%type-test var type env)))
     (cond (test `(let ((,var ,object)) ,test))
-          ;; Leave COMMON-LISP names to the built-in tests. A user name,
-          ;; not an expansion, might name a class only when the test runs.
-          ;; The host expander must make the same choice as the target's.
-          ((and #.(not (member ':clos miser-internal/build-order:*omitted-features*))
-                (symbolp type) (not (type-expander type))
-                (not (eq type (find-symbol (symbol-name type) (find-package '#:common-lisp)))))
-           `(cached-typep ,object ',type (load-time-value (list nil))))
-          (t nil))))
+          (t (%class-test object type)))))
 
 (defun expand-typep (object-form type-specifier &optional environment)
   "Return a form that tests whether the value of OBJECT-FORM is of the type
