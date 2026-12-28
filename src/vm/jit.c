@@ -382,6 +382,10 @@ static void add_methods(struct call_site *site, value generic, size_t held, size
             m->cell = cell;
             m->unbound = shared[0];
             m->builtins = obj(shared[1]) + 1;
+            m->by_eql = header_length(shared[-1]) > 2;
+            for (i = 0; i < 2; i++) {
+                m->eqls[i] = m->by_eql ? shared[2 + i] : vm.nil;
+            }
             for (i = 0; i < 2; i++) {
                 size_t position = code >> 3 * i & 7;
 
@@ -1520,7 +1524,7 @@ static void emit_access_slot(struct sljit_compiler *c, struct shared_labels *sha
 static void emit_find_method(struct sljit_compiler *c, struct shared_labels *shared,
                              struct sljit_label **declined, struct sljit_jump *unknown[2])
 {
-    struct sljit_jump *fail[56], *found[2 * METHOD_PROBES + 2], *any, *one, *access, *plain, *none;
+    struct sljit_jump *fail[56], *found[2 * METHOD_PROBES + 3], *any, *one, *access, *plain, *none, *by_eql;
     struct sljit_label *loop, *label;
     size_t nfail = 0, nfound = 0, i;
 
@@ -1529,6 +1533,7 @@ static void emit_find_method(struct sljit_compiler *c, struct shared_labels *sha
     sljit_emit_op1(c, SLJIT_MOV, TMP, 0, WORD(X, MISER_FUNCALLABLE_INSTANCE_FUNCTION));
     unknown[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, METHODS(function));
 
+    by_eql = sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, METHODS(by_eql), SLJIT_IMM, 0);
     sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, METHODS(cell));
     sljit_emit_op1(c, SLJIT_MOV, TMP, 0, WORD(TMP, 0));
     sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, METHODS(argument[0]));
@@ -1553,6 +1558,17 @@ static void emit_find_method(struct sljit_compiler *c, struct shared_labels *sha
             sljit_set_label(one, sljit_emit_label(c));
         }
     }
+
+    /* Finding an EQL specializer takes a loop, which C does as well. */
+    sljit_set_label(by_eql, sljit_emit_label(c));
+    sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, B, 0);
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, HEADER, 0);
+    sljit_emit_op1(c, SLJIT_MOV_P, B, 0, FP, 0);
+    CALL(c, SLJIT_ARGS2(W, P, P), find_by_eql);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, A, 0);
+    sljit_emit_op1(c, SLJIT_MOV, B, 0, T_REG, 0);
+    found[nfound++] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, 0);
+    fail[nfail++] = way_out(c, sljit_emit_jump(c, SLJIT_JUMP));
 
     /* Without a class to dispatch on there can be only one entry. */
     sljit_set_label(any, sljit_emit_label(c));

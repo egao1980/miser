@@ -1602,6 +1602,71 @@ static value clos_current_wrapper(value v, value builtins)
     return w;
 }
 
+#ifdef MISER_JIT
+/* The key of the argument v in a cache, and its hash: the EQL specializer that
+ * it matches, or else its wrapper, or 0 if that is for the discriminating
+ * function. */
+static value native_key(value v, value eqls, value builtins, uint64_t *hash)
+{
+    value key;
+
+    if (eqls != vm.nil) {
+        const value *p = obj(eqls) + 1, *end = p + header_length(p[-1]);
+
+        for (; p < end; p += 3) {
+            if (p[0] == v) {
+                *hash = (uint64_t)fixnum_value(p[2]);
+                return p[1];
+            }
+        }
+    }
+    key = clos_current_wrapper(v, builtins);
+    if (key == vm.nil) {
+        return 0;
+    }
+    v = word_load(&obj(key)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT]);
+    *hash = (uint64_t)fixnum_value(v);
+    return is_fixnum(v) ? key : 0;
+}
+
+/* The entry in the cache for a call from the frame fp, or 0. The keys are as
+ * %CURRENT-KEY finds them, and the place is as for %PROBE. */
+value find_by_eql(const struct method_site *m, const value *fp)
+{
+    value cache = word_load_acquire(m->cell), key[2] = {0, 0}, builtins = tag_pointer((value *)(uintptr_t)(m->builtins - 1), MISER_OBJECT_LOWTAG);
+    uint64_t hash = 0, further = 0;
+    size_t n = m->argument[1] == UINT32_MAX ? 1 : 2, i, start, mask;
+
+    if (!is_cons(cache) && !is_type(cache, MISER_WIDETAG_SIMPLE_VECTOR)) {
+        return 0;
+    }
+    for (i = 0; i < n; i++) {
+        key[i] = native_key(fp[m->argument[i] / WORD_BYTES], m->eqls[i], builtins, i ? &further : &hash);
+        if (!key[i]) {
+            return 0;
+        }
+    }
+    if (is_cons(cache)) {
+        value keys = car(cache);
+
+        return car(keys) == key[0] && (n < 2 || car(cdr(keys)) == key[1]) ? cache : 0;
+    }
+    mask = header_length(word_load(obj(cache))) - 1;
+    start = (size_t)(hash ^ 7 * further) & mask;
+    for (i = 0; i <= mask; i++) {
+        value entry = word_load(&obj(cache)[1 + ((start + i) & mask)]);
+
+        if (entry == vm.nil) {
+            return 0;
+        }
+        if (car(car(entry)) == key[0] && (n < 2 || car(cdr(car(entry))) == key[1])) {
+            return entry;
+        }
+    }
+    return 0;
+}
+#endif
+
 /* CLOS-LOOKUP-1: (cell builtins arg). Return the cached target on a hit,
  * vm.t when the cache is populated but ARG needs the Lisp wrapper path
  * (array header, condition, obsolete instance, uncached built-in), or vm.nil

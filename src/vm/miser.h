@@ -138,6 +138,8 @@ struct method_site {
     const value *cell;          /* whose first word is the cache */
     value unbound;              /* the marker of an unbound slot */
     const value *builtins;      /* the wrappers of built-in classes, by type code */
+    int by_eql;                 /* whether EQL specializers are among the keys */
+    value eqls[2];              /* (object specializer hash)*, for each argument, or NIL */
     uint32_t argument[2];       /* those to dispatch on, in bytes from FP */
     uint32_t added;             /* where to add arguments, in bytes from FP */
     uint32_t keys;              /* whether entries have a list of keywords */
@@ -809,6 +811,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc);
 int jit_vector_ref(value v, value index, struct thread *th);
 int jit_vector_set(value v, value index, value x, struct thread *th);
 int jit_replace_vector(struct thread *th, const value *args);
+value find_by_eql(const struct method_site *m, const value *fp);
 
 /* Include the low bits: an entry and its loop can be two bytes apart. */
 static inline size_t jit_set_index(const unsigned char *pc)
