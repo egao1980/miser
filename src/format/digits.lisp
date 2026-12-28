@@ -60,7 +60,11 @@ powers of BASE down to integers that INTEGER-DIGITS converts."
 
 (defun negative-p (number)
   "True if NUMBER is negative, including a floating-point negative zero."
-  (cond ((floatp number) (minusp (float-sign number)))
+  (cond ((floatp number)
+         #-miser-xc-host
+         (not (eql 0 (logand 8 (miser-internal/kernel/primitives:%primitive 'float-classify number))))
+         #+miser-xc-host
+         (minusp (float-sign number)))
         (t (minusp number))))
 
 (defun float-digit-list (float)

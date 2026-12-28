@@ -87,7 +87,9 @@ is a cons of nonnegative size and position; empty fields never allocate masks.")
 (defun logbitp (index integer)
   "Test bit INDEX, including sign-extension bits."
   (%nonnegative index)
-  (not (eql (logand (ash integer (- index)) 1) 0)))
+  (not (eql 0 (cond ((and (prim:%typep index ':fixnum) (not (prim:%typep integer ':fixnum)))
+                     (prim:%primitive 'integer-field integer 1 index))
+                    (t (logand (ash integer (- index)) 1))))))
 
 (defun boole (operation a b)
   "Apply one of the sixteen BOOLE bitwise operations to integers A and B."

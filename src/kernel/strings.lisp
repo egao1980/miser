@@ -452,10 +452,17 @@ none, and the index where parsing stopped."
           ((#\-) (setq negative t index (+ index 1)))
           ((#\+) (setq index (+ index 1)))
           (otherwise nil)))
-      (when (< index end)
-        (let ((stop (digits-end string index end radix)))
-          (when (< index stop)
-            (setq value (digits-value string index stop radix) index stop))))
+      (cond ((<= (- end index) 4)
+             ;; So few digits take less time than two calls.
+             (loop
+               (let ((weight (and (< index end) (digit-char-p (schar string index) radix))))
+                 (unless weight
+                   (return))
+                 (setq value (+ (* (or value 0) radix) weight)
+                       index (+ index 1)))))
+            (t (let ((stop (digits-end string index end radix)))
+                 (when (< index stop)
+                   (setq value (digits-value string index stop radix) index stop)))))
       (unless junk-allowed
         (loop
           (unless (and (< index end) (whitespace-p (schar string index)))

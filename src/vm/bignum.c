@@ -137,18 +137,34 @@ static inline uint64_t multiply_add(uint64_t x, uint64_t y, uint64_t z, uint64_t
 /* The sum of x, y, and *carry, which is 0 or 1. */
 static inline uint64_t add_words(uint64_t x, uint64_t y, uint64_t *carry)
 {
+#if defined(__clang__)
+    unsigned long long out;
+    uint64_t sum = __builtin_addcll(x, y, *carry, &out);
+
+    *carry = out;
+    return sum;
+#else
     uint64_t s = x + y, t = s + *carry;
 
     *carry = (uint64_t)(s < x) | (uint64_t)(t < s);
     return t;
+#endif
 }
 
 static inline uint64_t subtract_words(uint64_t x, uint64_t y, uint64_t *borrow)
 {
+#if defined(__clang__)
+    unsigned long long out;
+    uint64_t difference = __builtin_subcll(x, y, *borrow, &out);
+
+    *borrow = out;
+    return difference;
+#else
     uint64_t s = x - y, t = s - *borrow;
 
     *borrow = (uint64_t)(x < y) | (uint64_t)(s < t);
     return t;
+#endif
 }
 
 /* Whether an integer of n digits or fewer can be made without a collection.
@@ -298,7 +314,7 @@ static int add(struct thread *th, const struct integer *a, const struct integer 
     const struct integer *t = a;
     uint64_t carry = (uint64_t)subtract, am = 0, bm = subtract ? UINT64_MAX : 0, sign, top;
     struct draft r;
-    size_t i, n;
+    size_t i, n, more;
     int status;
 
     /* The masks go with the operands: a is the longer one from here on. */
@@ -309,12 +325,22 @@ static int add(struct thread *th, const struct integer *a, const struct integer 
         bm = 0;
     }
     n = a->n;
-    status = begin_result(th, &r, n);
+    /* The top digits tell, but for a carry, if there is one digit more. */
+    top = a->d[n - 1] ^ am;
+    sign = (b->n == n ? b->d[n - 1] : b->sign) ^ bm;
+    more = (size_t)((~(top ^ sign) & (top ^ (top + sign))) >> 63);
+    status = begin_result(th, &r, n + more);
     if (status != PRIM_OK) {
         return status;
     }
-    for (i = 0; i < b->n; i++) {
-        r.d[i] = add_words(a->d[i] ^ am, b->d[i] ^ bm, &carry);
+    if (!subtract) {
+        for (i = 0; i < b->n; i++) {
+            r.d[i] = add_words(a->d[i], b->d[i], &carry);
+        }
+    } else {
+        for (i = 0; i < b->n; i++) {
+            r.d[i] = add_words(a->d[i] ^ am, b->d[i] ^ bm, &carry);
+        }
     }
     sign = b->sign ^ bm;
     /* Copy the rest once the carry can go no further. */
@@ -331,6 +357,10 @@ static int add(struct thread *th, const struct integer *a, const struct integer 
         }
     }
     top = (a->sign ^ am) + sign + carry;
+    if (more) {
+        r.d[n] = top;
+        return end_result(th, &r, result);
+    }
     if (top != (r.d[n - 1] & SIGN_BIT ? UINT64_MAX : 0)) {
         /* One digit more than either operand. */
         uint64_t *from = r.d;
@@ -440,10 +470,14 @@ static int shift(struct thread *th, const struct integer *a, int64_t bits, value
     if (bits < 0) {
         const uint64_t *d = a->d + whole;
 
-        for (i = 0; i + 1 < n; i++) {
-            r.d[i] = part ? d[i] >> part | d[i + 1] << (64 - part) : d[i];
+        if (part) {
+            for (i = 0; i + 1 < n; i++) {
+                r.d[i] = d[i] >> part | d[i + 1] << (64 - part);
+            }
+            r.d[i] = (uint64_t)(to_signed(d[i]) >> part);
+        } else {
+            memcpy(r.d, d, n * sizeof *d);
         }
-        r.d[i] = (uint64_t)(to_signed(d[i]) >> part);
     } else {
         for (i = 0; i < whole; i++) {
             r.d[i] = 0;
@@ -1331,37 +1365,30 @@ static int truncate_integer(struct thread *th, const struct integer *a,
     return status;
 }
 
-/* Euclid's steps while the operands differ much in length or are short,
- * and then the binary algorithm, which needs no division. */
+/* Euclid's algorithm; and while the operands are long, the binary one, whose
+ * steps are more but take no division. */
 static uint64_t word_gcd(uint64_t x, uint64_t y)
 {
-    unsigned twos;
+    if ((x | y) >> 48 && x && y) {
+        unsigned twos = trailing_zeros(x | y);
 
-    if (x < y) {
-        uint64_t t = x;
+        x >>= trailing_zeros(x);
+        y >>= trailing_zeros(y);
+        while (x != y) {
+            uint64_t less = x < y ? x : y, more = x < y ? y - x : x - y;
 
-        x = y;
-        y = t;
+            x = less;
+            y = more >> trailing_zeros(more);
+        }
+        return x << twos;
     }
-    while (y && (y < 4096 || x >> 8 >= y)) {
+    while (y) {
         uint64_t r = x % y;
 
         x = y;
         y = r;
     }
-    if (!y) {
-        return x;
-    }
-    twos = trailing_zeros(x | y);
-    x >>= trailing_zeros(x);
-    y >>= trailing_zeros(y);
-    while (x != y) {
-        uint64_t less = x < y ? x : y, more = x < y ? y - x : x - y;
-
-        x = less;
-        y = more >> trailing_zeros(more);
-    }
-    return x << twos;
+    return x;
 }
 
 /* A rational whose parts are fixnums, or whose numerator is and whose
@@ -1883,9 +1910,26 @@ static int integer_digits(struct thread *th, const struct integer *a, unsigned b
 {
     uint64_t local[SMALL_DIGITS], *d = local;
     unsigned char text[640], *copy = text, *p;
-    unsigned width, shift = base & (base - 1) ? 0 : trailing_zeros(base);
+    unsigned width, shift;
+    size_t n, size;
+
+    if (a->n == 1 && base >= 8) {
+        /* At most 22 digits and a sign. */
+        p = write_digits(text + 24, (a->d[0] ^ a->sign) - a->sign, base, 1);
+        if (a->sign) {
+            *--p = '-';
+        }
+        n = (size_t)(text + 24 - p);
+        *result = alloc_object(th, MISER_WIDETAG_STRING, n);
+        if (!*result) {
+            return prim_heap_error(th, n + 2 * WORD_BYTES);
+        }
+        memcpy(obj(*result) + 1, p, n);
+        return PRIM_OK;
+    }
+    shift = base & (base - 1) ? 0 : trailing_zeros(base);
     /* No base has more than 59 bits to spare in its chunk. */
-    size_t n, size = shift ? a->n * 64 / shift + 2 : (a->n * 64 / 58 + 1) * 41 + 1;
+    size = shift ? a->n * 64 / shift + 2 : (a->n * 64 / 58 + 1) * 41 + 1;
 
     if (!shift && a->n > DIVISION_DIGITS) {
         *result = vm.nil;
@@ -2598,6 +2642,9 @@ int number_room(struct thread *th, unsigned prim, const value *args)
         return room_for_digits(th, (size_t)fixnum_value(args[2] - args[1]) * 6 / 64 + 2);
     default:
         break;
+    }
+    if (prim == MISER_PRIM_INTEGER_DIGITS && is_fixnum(args[0])) {
+        return alloc_room(th, &th->small, 12 * WORD_BYTES);
     }
     if (!integer_view(args[0], &a) || a.n >= SMALL_DIGITS) {
         return 0;
