@@ -3292,10 +3292,21 @@ static int emit_make_closure(struct builder *b, const unsigned *p, const value *
     return 1;
 }
 
+/* Jump if the string at src is indirect by now. */
+static struct sljit_jump *moved_string(struct sljit_compiler *c, int src)
+{
+    emit_acquire_fence(c);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM1(src), -MISER_OBJECT_LOWTAG);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM,
+                    HEADER_FLAG(MISER_FLAG_INDIRECT));
+    return sljit_emit_jump(c, SLJIT_NOT_ZERO);
+}
+
 static void emit_byte_op(struct builder *b, unsigned op, const unsigned *p)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *not_obj, *fast, *slow, *retry = NULL, *done;
+    struct sljit_jump *not_obj, *fast, *slow, *retry = NULL, *done, *inline_done, *wide[3] = {0};
+    unsigned i;
     struct sljit_label *slow_label;
     int src = op == MISER_OP_BYTE_REF ? A : ACC;
 
@@ -3331,14 +3342,38 @@ static void emit_byte_op(struct builder *b, unsigned op, const unsigned *p)
     }
     done = sljit_emit_jump(c, SLJIT_JUMP);
 
+    /* A string that is not ASCII, with its bytes in it. */
+    sljit_set_label(slow, sljit_emit_label(c));
+    slow = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_WIDETAG_STRING);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(src), WORD_BYTES - MISER_OBJECT_LOWTAG);
+    wide[0] = moved_string(c, src);
+    if (op == MISER_OP_BYTE_LENGTH) {
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, HEADER, 0);
+    } else {
+        check_fixnum(b, ACC);
+        wide[1] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, ACC, 0, HEADER, 0);
+        sljit_emit_op2(c, SLJIT_LSHR, B, 0, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+        sljit_emit_op2(c, SLJIT_ADD, B, 0, B, 0, A, 0);
+        sljit_emit_op1(c, SLJIT_MOV_U8, B, 0, SLJIT_MEM1(B), 3 * WORD_BYTES - MISER_OBJECT_LOWTAG);
+        wide[2] = moved_string(c, src);
+        sljit_emit_op2(c, SLJIT_SHL, ACC, 0, B, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+    }
+    inline_done = sljit_emit_jump(c, SLJIT_JUMP);
+
     slow_label = sljit_emit_label(c);
     sljit_set_label(not_obj, slow_label);
     sljit_set_label(slow, slow_label);
+    for (i = 0; i < 3; i++) {
+        if (wide[i]) {
+            sljit_set_label(wide[i], slow_label);
+        }
+    }
     if (retry) {
         sljit_set_label(retry, slow_label);
     }
     emit_step(b);
     sljit_set_label(done, sljit_emit_label(c));
+    sljit_set_label(inline_done, sljit_emit_label(c));
 }
 
 static unsigned char small_vector_tag(value v)
