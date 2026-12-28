@@ -721,7 +721,7 @@ static int supported_primitive(unsigned prim)
 /* Whether a string of at most n bytes fits without a collection. */
 static int room_for_string(struct thread *th, uint64_t n)
 {
-    return n <= 2048 && alloc_room(th, &th->small, (size_t)(3 + (n + 8) / 8) * WORD_BYTES);
+    return n <= 2048 && object_room(th, (size_t)(3 + (n + 8) / 8) * WORD_BYTES);
 }
 
 static int string_room(struct thread *th, unsigned prim, const value *args)
@@ -3019,6 +3019,26 @@ static int SLJIT_FUNC small_room(struct thread *th, size_t bytes)
     return alloc_room(th, &th->small, bytes);
 }
 
+/* Make a simple vector of NILs, or return 0 if that is for the interpreter. */
+static value SLJIT_FUNC new_vector(struct thread *th, value length)
+{
+    size_t n, i;
+    value nil = vm.nil, *p;
+
+    if (!is_fixnum(length) || length >= make_fixnum(MISER_LARGE_OBJECT_BYTES / WORD_BYTES - 1)) {
+        return 0; /* A negative one is large too. */
+    }
+    n = (size_t)fixnum_value(length);
+    if (!object_room(th, (n + 1) * WORD_BYTES) ||
+        !(p = alloc_raw(th, n + 1, make_header(MISER_WIDETAG_SIMPLE_VECTOR, 0, n)))) {
+        return 0;
+    }
+    for (i = 1; i <= n; i++) {
+        p[i] = nil;
+    }
+    return tag_pointer(p, MISER_OBJECT_LOWTAG);
+}
+
 /* Take bytes for a cons or a small object, and leave their address in A.
  * If that needs a collection, leave the whole instruction to the
  * interpreter, before anything has been written. */
@@ -3596,9 +3616,20 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         next_tag = b->acc_tag;
         emit_step(b);
         break;
+    case MISER_OP_ALLOCATE_VECTOR:
+        if (p[0] == MISER_WIDETAG_SIMPLE_VECTOR) {
+            sljit_emit_op1(c, SLJIT_MOV, B, 0, ACC, 0);
+            sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+            CALL(c, SLJIT_ARGS2(W, P, W), new_vector);
+            guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+            emit_release_fence(c);
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+            break;
+        }
+        emit_step(b);
+        break;
     case MISER_OP_LDA_FUNCTION:
     case MISER_OP_ALLOCATE:
-    case MISER_OP_ALLOCATE_VECTOR:
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
     case MISER_OP_QUOTIENT:

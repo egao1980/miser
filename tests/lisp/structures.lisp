@@ -489,3 +489,30 @@ restarts offered."
     (miser-internal/kernel/environment:remove-compile-time-properties 'shrunk)
     (check (null (get 'shrunk-x 'defstruct:structure-function)))
     (check (eq (defstruct:structure-constructor 'shrunk) 'make-shrunk))))
+
+(defstruct %made (a 7) b (c t) (d :word) e (f -128))
+
+(defstruct (%made-longer (:include %made))
+  g h i j k l m n o p q)
+
+;; Native code makes these in one step, and leaves the ones for which there
+;; is no room to the interpreter.
+(deftest structures-made-in-a-loop
+  (let ((short nil) (long nil) (index 60000) (wrong nil))
+    (dotimes (index 60000)
+      (when (zerop (mod index 1000))
+        (setq short nil long nil))
+      (push (make-%made :b index :e (list index)) short)
+      (push (make-%made-longer :a index :q (list index)) long))
+    (check (equal (list (length short) (length long)) '(1000 1000)))
+    (mapc (lambda (one other)
+            (setq index (- index 1))
+            (unless (and (equal (list index (list index) 7 t :word -128)
+                                (list (%made-b one) (%made-e one) (%made-a one)
+                                      (%made-c one) (%made-d one) (%made-f one)))
+                         (equal (list index nil t (list index) nil)
+                                (list (%made-a other) (%made-b other) (%made-c other)
+                                      (%made-longer-q other) (%made-longer-g other))))
+              (push index wrong)))
+          short long)
+    (check (null wrong))))

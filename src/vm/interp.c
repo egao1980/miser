@@ -1654,7 +1654,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         info = (uint64_t)fixnum_value(acc);
         words = layout_words(pc[1], info);
         if (!words || words >= MISER_LARGE_OBJECT_BYTES / WORD_BYTES ||
-            !alloc_room(th, &th->small, words * WORD_BYTES)) {
+            !object_room(th, words * WORD_BYTES)) {
             return 0;
         }
         v = alloc_object(th, pc[1], info);

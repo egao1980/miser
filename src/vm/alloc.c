@@ -382,6 +382,32 @@ int alloc_room(struct thread *th, struct region *r, size_t bytes)
     return r->limit - r->ptr >= bytes;
 }
 
+/* The same for an object that alloc_raw makes, which goes where alloc_slow
+ * puts it if it is longer than a line and doesn't fit here. */
+int object_room(struct thread *th, size_t bytes)
+{
+    struct region *r = &th->medium;
+
+    if (bytes <= LINE_BYTES || th->small.limit - th->small.ptr >= bytes) {
+        return alloc_room(th, &th->small, bytes);
+    }
+    if (bytes >= MISER_LARGE_OBJECT_BYTES || vm.heap.stress) {
+        return 0;
+    }
+    if (r->limit - r->ptr >= bytes || (next_hole(r) > 0 && r->limit - r->ptr >= bytes)) {
+        return 1;
+    }
+    world_lock();
+    if (!vm.stopping && vm.heap.allocated < vm.heap.threshold) {
+        r->line = LINES_PER_BLOCK;
+        if (next_hole(r) <= 0) {
+            more_blocks(r, BLOCK_OBJECTS, 1);
+        }
+    }
+    world_unlock();
+    return r->limit - r->ptr >= bytes;
+}
+
 static value *take_cons(struct thread *th)
 {
     struct region *r = &th->conses;
