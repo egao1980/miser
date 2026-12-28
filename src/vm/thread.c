@@ -74,6 +74,7 @@ void world_unlock(void)
 
 void world_yield(struct thread *th)
 {
+    NOT_NATIVE(th, "stop");
     while (vm.stopping) {
         th->state = THREAD_STOPPED;
         vm.running--;

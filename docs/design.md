@@ -164,6 +164,13 @@ give back. Compiling the VM with `MISER_JIT_UNDO` makes a chosen way out
 the only one, and [generated calls](../tests/shapes/shapes.lisp) compare
 each with the interpreter.
 
+Native code cannot collect, so it has to make sure of room before it
+allocates, in the part of the heap where the object will go: objects of up
+to a line, longer ones and conses each have their own. What there is no
+room for is left to the interpreter. `make test-room` runs the Lisp tests
+with a VM that ends when native code takes room that it has not asked for,
+even if there happens to be enough.
+
 Calls with `eql` specializers, or with more than two arguments to
 dispatch on, go through the discriminating function, and so does `apply`.
 

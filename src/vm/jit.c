@@ -946,7 +946,23 @@ enum { SCRATCHES = 5, SAVEDS = 6 };
 #define SLOT(i) WORD(FP, i)
 #define FIELD(name) SLJIT_MEM1(TH), offsetof(struct thread, name)
 #define FIX8(x) SLJIT_IMM, to_signed(make_fixnum((int8_t)(x)))
-#define CALL(c, args, fn) sljit_emit_icall(c, SLJIT_CALL, args, SLJIT_IMM, SLJIT_FUNC_ADDR(fn))
+#define CALL_C(c, args, fn) sljit_emit_icall(c, SLJIT_CALL, args, SLJIT_IMM, SLJIT_FUNC_ADDR(fn))
+#ifdef MISER_JIT_ROOM
+#define CALL(c, args, fn) (emit_no_room(c), CALL_C(c, args, fn))
+#else
+#define CALL CALL_C
+#endif
+
+#ifdef MISER_JIT_ROOM
+static void emit_no_room(struct sljit_compiler *c)
+{
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        sljit_emit_op1(c, SLJIT_MOV, FIELD(room[i]), SLJIT_IMM, 0);
+    }
+}
+#endif
 
 struct point {
     unsigned length;            /* zero between instruction boundaries */
@@ -3052,9 +3068,17 @@ static void emit_allocate(struct builder *b, int cons, size_t bytes)
     sljit_sw ptr = cons ? offsetof(struct thread, conses.ptr) : offsetof(struct thread, small.ptr);
     sljit_sw limit = cons ? offsetof(struct thread, conses.limit)
                           : offsetof(struct thread, small.limit);
-    struct sljit_label *again = sljit_emit_label(c);
+    struct sljit_label *again;
     struct sljit_jump *room;
 
+#ifdef MISER_JIT_ROOM
+    /* Ask each time, so that the answer can be that there is none. */
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_IMM, (sljit_sw)bytes);
+    CALL(c, SLJIT_ARGS2(32, P, W), small_room);
+    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+#endif
+    again = sljit_emit_label(c);
     sljit_emit_op1(c, SLJIT_MOV_P, A, 0, SLJIT_MEM1(TH), ptr);
     sljit_emit_op2(c, SLJIT_SUB, B, 0, SLJIT_MEM1(TH), limit, A, 0);
     room = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, SLJIT_IMM, (sljit_sw)bytes);
@@ -5217,7 +5241,14 @@ static int execute(struct thread *th, void *code, uintptr_t address)
     }
     memcpy(&run, &code, sizeof run);
     th->jit_entries++;
+#ifdef MISER_JIT_ROOM
+    memset(th->room, 0, sizeof th->room);
+    th->native = 1;
+#endif
     th->pc = run(th, address);
+#ifdef MISER_JIT_ROOM
+    th->native = 0;
+#endif
     fp = th->fp;
     while (n < JIT_DEPTH && newest_return(th)->fp == fp) {
         const struct jit_return *newest = newest_return(th);

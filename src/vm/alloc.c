@@ -354,6 +354,7 @@ value *alloc_slow(struct thread *th, size_t bytes)
     if (p) {
         return p;
     }
+    NOT_NATIVE(th, "allocation beyond the room");
     world_lock();
     world_yield(th);
     p = take(th, bytes);
@@ -363,7 +364,7 @@ value *alloc_slow(struct thread *th, size_t bytes)
 
 /* No collection: the frames of native code are not ready for one. A
  * stop that another thread has asked for comes first too. */
-int alloc_room(struct thread *th, struct region *r, size_t bytes)
+static int region_room(struct thread *th, struct region *r, size_t bytes)
 {
     if (r->limit - r->ptr >= bytes) {
         return 1;
@@ -382,14 +383,20 @@ int alloc_room(struct thread *th, struct region *r, size_t bytes)
     return r->limit - r->ptr >= bytes;
 }
 
+int alloc_room(struct thread *th, struct region *r, size_t bytes)
+{
+    return FOUND_ROOM(th, r == &th->conses ? ROOM_CONS : ROOM_SHORT, bytes,
+                      region_room(th, r, bytes));
+}
+
 /* The same for an object that alloc_raw makes, which goes where alloc_slow
  * puts it if it is longer than a line and doesn't fit here. */
-int object_room(struct thread *th, size_t bytes)
+static int find_object_room(struct thread *th, size_t bytes)
 {
     struct region *r = &th->medium;
 
     if (bytes <= LINE_BYTES || th->small.limit - th->small.ptr >= bytes) {
-        return alloc_room(th, &th->small, bytes);
+        return region_room(th, &th->small, bytes);
     }
     if (bytes >= MISER_LARGE_OBJECT_BYTES || vm.heap.stress) {
         return 0;
@@ -407,6 +414,55 @@ int object_room(struct thread *th, size_t bytes)
     world_unlock();
     return r->limit - r->ptr >= bytes;
 }
+
+int object_room(struct thread *th, size_t bytes)
+{
+    return FOUND_ROOM(th, bytes > LINE_BYTES ? ROOM_LONG : ROOM_SHORT, bytes,
+                      find_object_room(th, bytes));
+}
+
+#ifdef MISER_JIT_ROOM
+#include <stdio.h>
+
+_Noreturn void no_room(struct thread *th, const char *what, size_t bytes)
+{
+    fprintf(stderr, "%s of %lu bytes from native code: room for %lu short, %lu long, %lu conses\n",
+            what, (unsigned long)bytes, (unsigned long)th->room[ROOM_SHORT],
+            (unsigned long)th->room[ROOM_LONG], (unsigned long)th->room[ROOM_CONS]);
+    abort(); /* The debugger or the crash report names the caller. */
+}
+
+void use_room(struct thread *th, int kind, size_t bytes)
+{
+    if (th->native) {
+        if (th->room[kind] < bytes) {
+            no_room(th, "allocation", bytes);
+        }
+        th->room[kind] -= bytes;
+    }
+}
+
+int find_room(struct thread *th, int kind, size_t bytes, int found)
+{
+    static atomic_int every = -1;
+    static atomic_uint asked;
+
+    if (!th->native) {
+        return found;
+    }
+    if (every < 0) {
+        char *text = os_getenv("MISER_JIT_ROOM");
+
+        every = text ? atoi(text) : 0;
+        free(text);
+    }
+    if (every > 0 && ++asked % (unsigned)every == 0) {
+        found = 0;
+    }
+    th->room[kind] = found ? bytes : 0;
+    return found;
+}
+#endif
 
 static value *take_cons(struct thread *th)
 {
@@ -432,6 +488,7 @@ value *alloc_cons_slow(struct thread *th)
     if (p) {
         return p;
     }
+    NOT_NATIVE(th, "cons beyond the room");
     world_lock();
     world_yield(th);
     p = take_cons(th);
