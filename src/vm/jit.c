@@ -3826,8 +3826,6 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
     case MISER_OP_ALLOCATE:
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
-    case MISER_OP_QUOTIENT:
-    case MISER_OP_REMAINDER:
     case MISER_OP_MV_LIST:
     case MISER_OP_VALUES_LIST:
         emit_step(b);
@@ -3865,6 +3863,39 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, MISER_UNBOUND_MARKER));
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
         break;
+    case MISER_OP_QUOTIENT:
+    case MISER_OP_REMAINDER: {
+        struct sljit_jump *negate, *done;
+        struct sljit_label *end;
+
+        sljit_emit_op1(c, SLJIT_MOV, B, 0, ACC, 0);
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
+        sljit_emit_op2(c, SLJIT_OR, TMP, 0, A, 0, B, 0);
+        check_fixnum(b, TMP);
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, B, 0, SLJIT_IMM, 0));
+        /* Only by -1 can the quotient overflow. The tags divide away, and
+         * stay in the remainder. */
+        negate = sljit_emit_cmp(c, SLJIT_EQUAL, B, 0, SLJIT_IMM, to_signed(make_fixnum(-1)));
+        if (op == MISER_OP_QUOTIENT) {
+            sljit_emit_op0(c, SLJIT_DIV_SW);
+            sljit_emit_op2(c, SLJIT_SHL, ACC, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+        } else {
+            sljit_emit_op0(c, SLJIT_DIVMOD_SW);
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, B, 0);
+        }
+        done = sljit_emit_jump(c, SLJIT_JUMP);
+        sljit_set_label(negate, sljit_emit_label(c));
+        if (op == MISER_OP_QUOTIENT) {
+            sljit_emit_op2(c, SLJIT_SUB | SLJIT_SET_OVERFLOW, A, 0, SLJIT_IMM, 0, A, 0);
+            guard(b, sljit_emit_jump(c, SLJIT_OVERFLOW));
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        } else {
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_IMM, 0);
+        }
+        end = sljit_emit_label(c);
+        sljit_set_label(done, end);
+        break;
+    }
     case MISER_OP_LDA_FUNCTION: {
         /* An undefined function may be a closure, one for each name. */
         value undefined = word_load(&vm.roots[MISER_ROOT_UNDEFINED_FUNCTION]);

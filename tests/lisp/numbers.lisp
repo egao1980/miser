@@ -79,6 +79,38 @@
     (check (= sum (- (truncate (* 2048 2047) 2))))
     (check (< (- (ext:get-bytes-consed) before) 16384))))
 
+(deftest fixnum-division-in-native-code
+  ;; The least fixnum by -1 is no fixnum, and twice a remainder may be none.
+  (let ((rem (compile nil '(lambda (a b) (rem a b))))
+        (values (list 0 1 -1 2 -2 3 -3 7 -7 8 -8 most-positive-fixnum most-negative-fixnum
+                      (1- most-positive-fixnum) (1+ most-negative-fixnum)
+                      (floor most-positive-fixnum 2) (1+ (floor most-positive-fixnum 2)))))
+    (dotimes (i 200)
+      (dolist (a values)
+        (dolist (b values)
+          (cond ((eql b 0)
+                 (when (< i 2)
+                   (check (handler-case (progn (funcall rem a b) nil) (division-by-zero () t)))
+                   (check (handler-case (progn (round a b) nil) (division-by-zero () t)))))
+                (t
+                 (dolist (name '(floor ceiling truncate round))
+                   (multiple-value-bind (q r) (funcall name a b)
+                     (unless (and (eql (+ (* q b) r) a)
+                                  (ecase name
+                                    ((floor) (or (eql r 0) (eq (minusp r) (minusp b))))
+                                    ((ceiling) (or (eql r 0) (not (eq (minusp r) (minusp b)))))
+                                    ((truncate) (or (eql r 0) (eq (minusp r) (minusp a))))
+                                    ((round) (or (< (* 2 (abs r)) (abs b))
+                                                 (and (eql (* 2 (abs r)) (abs b)) (evenp q)))))
+                                  (< (abs r) (abs b)))
+                       (check (equal (list name a b) (list q r))))))
+                 (unless (and (eql (funcall rem a b) (nth-value 1 (truncate a b)))
+                              (eql (mod a b) (nth-value 1 (floor a b))))
+                   (check (equal (list 'rem a b) (funcall rem a b)))))))))
+    (check (equal (list (gcd) (gcd -4) (gcd 12 -18) (gcd 12 18 -27 0)) '(0 4 6 3)))
+    (check (handler-case (progn (gcd 1.5) nil) (type-error () t)))
+    (check (handler-case (progn (gcd 1 2 'a) nil) (type-error () t)))))
+
 (deftest large-integer-products
   ;; Exercise the transform on all-ones digits and on a negative operand
   ;; whose low word is zero, without a second multiplication as the oracle.
