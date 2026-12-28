@@ -1089,7 +1089,7 @@ static void verify_words(value *p)
 static struct {
     uint64_t *marks;
     size_t blocks, larges;
-} full;
+} full_marks;
 
 static void verify_old(void)
 {
@@ -1131,18 +1131,18 @@ static void verify_old(void)
         }
     }
     /* Mark all as a full collection does, keep that, and go back. */
-    full.marks = calloc(n + 1, 2 * (GRANULES_PER_BLOCK / 8) + LINES_PER_BLOCK);
+    full_marks.marks = calloc(n + 1, 2 * (GRANULES_PER_BLOCK / 8) + LINES_PER_BLOCK);
     old = calloc(m + 1, sizeof *old);
-    if (!full.marks || !old) {
+    if (!full_marks.marks || !old) {
         vm_fatal("out of memory for MISER_GC_VERIFY");
     }
-    full.blocks = n;
-    full.larges = m;
+    full_marks.blocks = n;
+    full_marks.larges = m;
     n = 0;
     for (c = vm.heap.chunks; c; c = c->next) {
         for (i = 0; i < c->nblocks; i++, n++) {
             if (!(c->free >> i & 1)) {
-                char *to = (char *)(full.marks + full.blocks * (GRANULES_PER_BLOCK / 64)) +
+                char *to = (char *)(full_marks.marks + full_marks.blocks * (GRANULES_PER_BLOCK / 64)) +
                            n * (GRANULES_PER_BLOCK / 8 + LINES_PER_BLOCK);
 
                 memcpy(to, chunk_block(c, (unsigned)i)->marks, GRANULES_PER_BLOCK / 8);
@@ -1185,10 +1185,10 @@ static void verify_old(void)
         for (i = 0; i < c->nblocks; i++, n++) {
             if (!(c->free >> i & 1)) {
                 struct block *b = chunk_block(c, (unsigned)i);
-                char *from = (char *)(full.marks + full.blocks * (GRANULES_PER_BLOCK / 64)) +
+                char *from = (char *)(full_marks.marks + full_marks.blocks * (GRANULES_PER_BLOCK / 64)) +
                              n * (GRANULES_PER_BLOCK / 8 + LINES_PER_BLOCK);
 
-                memcpy(full.marks + n * (GRANULES_PER_BLOCK / 64), b->marks, GRANULES_PER_BLOCK / 8);
+                memcpy(full_marks.marks + n * (GRANULES_PER_BLOCK / 64), b->marks, GRANULES_PER_BLOCK / 8);
                 memcpy(b->marks, from, GRANULES_PER_BLOCK / 8);
                 memcpy(b->lines, from + GRANULES_PER_BLOCK / 8, LINES_PER_BLOCK);
             }
@@ -1213,7 +1213,7 @@ static void verify_young(void)
     for (c = vm.heap.chunks; c; c = c->next) {
         for (i = 0; i < c->nblocks; i++, n++) {
             for (k = 0; !(c->free >> i & 1) && k < GRANULES_PER_BLOCK / 64; k++) {
-                if (full.marks[n * (GRANULES_PER_BLOCK / 64) + k] & ~chunk_block(c, (unsigned)i)->marks[k]) {
+                if (full_marks.marks[n * (GRANULES_PER_BLOCK / 64) + k] & ~chunk_block(c, (unsigned)i)->marks[k]) {
                     vm_fatal("a young collection missed a live object");
                 }
             }
@@ -1224,8 +1224,8 @@ static void verify_young(void)
             vm_fatal("a young collection missed a live large object");
         }
     }
-    free(full.marks);
-    full.marks = 0;
+    free(full_marks.marks);
+    full_marks.marks = 0;
 }
 
 /* Settings that ask for more than the automatic threshold are ignored

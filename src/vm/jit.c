@@ -1594,7 +1594,7 @@ static void emit_access_slot(struct sljit_compiler *c, struct shared_labels *sha
 static void emit_find_method(struct sljit_compiler *c, struct shared_labels *shared,
                              struct sljit_label **declined, struct sljit_jump *unknown[2])
 {
-    struct sljit_jump *fail[56], *found[2 * METHOD_PROBES + 3], *any, *one, *access, *plain, *none, *by_eql;
+    struct sljit_jump *fail[56], *found[2 * METHOD_PROBES + 3], *any, *one = 0, *access, *plain, *none, *by_eql;
     struct sljit_label *loop, *label;
     size_t nfail = 0, nfound = 0, i;
 

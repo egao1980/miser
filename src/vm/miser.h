@@ -118,6 +118,8 @@ struct native_code {
     unsigned char evicted;      /* marked while sweeping dead or cold blocks */
 };
 
+struct method_site;
+
 /* What the code that makes all calls needs to know about one of them.
  * Threads can race to set the target. Any callee of the right arity will
  * do, and a single pointer cannot be torn. */
