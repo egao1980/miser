@@ -1,6 +1,9 @@
 /* test_os.c -- The primitives for files, time, the environment,
  * processes, and sockets. */
 
+/* Under -std=c11, glibc and musl declare symlink and realpath only for this. */
+#define _GNU_SOURCE
+
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,6 +87,36 @@ static int ends_with(value v, const char *text)
 static int is_code(value v)
 {
     return v && is_fixnum(v) && fixnum_value(v) < 0;
+}
+
+/* Links, other names of a linked file, and a missing one, as realpath()
+ * has them. */
+static int check_truenames(void)
+{
+#ifndef _WIN32
+    static const char *const names[] = {
+        DIRECTORY, DIRECTORY "/one", DIRECTORY "/two", DIRECTORY "/alone", DIRECTORY "/link/one",
+        DIRECTORY "/link/", DIRECTORY "/link/../miser-test-dir/./alone", ".", "/",
+    };
+    FILE *file;
+    size_t i;
+
+    CHECK((file = fopen(DIRECTORY "/one", "w")) && fclose(file) == 0);
+    CHECK((file = fopen(DIRECTORY "/alone", "w")) && fclose(file) == 0);
+    CHECK(link(DIRECTORY "/one", DIRECTORY "/two") == 0);
+    CHECK(symlink(".", DIRECTORY "/link") == 0 && symlink("nowhere", DIRECTORY "/dead") == 0);
+    for (i = 0; i < sizeof names / sizeof *names; i++) {
+        char *expected = realpath(names[i], 0);
+
+        CHECK(expected && text_is(P(MISER_PRIM_OS_TRUENAME, 1, S(names[i])), expected));
+        free(expected);
+    }
+    CHECK(is_code(P(MISER_PRIM_OS_TRUENAME, 1, S(DIRECTORY "/dead"))));
+    CHECK(unlink(DIRECTORY "/one") == 0 && unlink(DIRECTORY "/two") == 0);
+    CHECK(unlink(DIRECTORY "/alone") == 0);
+    CHECK(unlink(DIRECTORY "/link") == 0 && unlink(DIRECTORY "/dead") == 0);
+#endif
+    return 0;
 }
 
 /* Make a file, write it, append to it, read it back, find it in a
@@ -181,6 +214,7 @@ int test_os_files(void)
         free(name);
         CHECK(P(MISER_PRIM_OS_DELETE_FILE, 1, S(path)) == FIX(0));
     }
+    CHECK(check_truenames() == 0);
     CHECK(P(MISER_PRIM_OS_DELETE_DIRECTORY, 1, S(DIRECTORY)) == FIX(0));
     CHECK(P(MISER_PRIM_OS_STAT, 1, S(DIRECTORY)) == vm.nil);
     CHECK(P(MISER_PRIM_OS_LIST_DIRECTORY, 1, S(DIRECTORY)) == vm.nil);
