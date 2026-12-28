@@ -1094,8 +1094,9 @@ int test_foreign(void)
         CHECK(number(P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("ldexp"),
                        TYPES(3, F(DOUBLE), F(DOUBLE), F(S32)),
                        VALUES(2, make_double(&th, 3.0), FIX(-1)))) == 1.5);
-        q = P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("sqrtf"), TYPES(2, F(FLOAT), F(FLOAT)),
-              VALUES(1, make_single_float(4.0f)));
+        /* The 32-bit UCRT exports truncf, but defines sqrtf in a header. */
+        q = P(MISER_PRIM_FOREIGN_CALL, 3, FUNCTION("truncf"), TYPES(2, F(FLOAT), F(FLOAT)),
+              VALUES(1, make_single_float(2.5f)));
 #ifdef MISER_NO_FFI
         CHECK(!q && trap == MISER_TRAP_UNSUPPORTED_FOREIGN_TYPE);
 #else
