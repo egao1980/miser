@@ -1283,7 +1283,8 @@ another number of characters."
                 (check (eq (funcall igf inst) c))))))))
     (%check-concurrent-construction)
     (%check-concurrent-dispatch)
-    (%check-concurrent-redefinition-and-locks)))
+    (%check-concurrent-redefinition-and-locks)
+    (%check-accessors-during-change-class)))
 
 #-miser-no-clos
 (defun %check-concurrent-construction ()
@@ -1991,3 +1992,38 @@ and the class of their argument change."
             (check (eql (slot-value written 'b) 5))
             (during-migration accessed write-b)
             (check (eql (slot-value accessed 'b) 5))))))))
+
+(defun %check-accessors-during-change-class ()
+  "A slot's reader and writer never leave the slots of an instance whose class
+another thread changes. An error is fine, as is any value of a slot."
+  (let ((few (gensym "FEW")) (many (gensym "MANY")) (slot-x (gensym "SLOT-X")))
+    (eval `(defclass ,few () ((x :initform 1 :accessor ,slot-x))))
+    (eval `(defclass ,many ()
+             (,@(loop :repeat 40 :collect (list (gensym "PAD") :initform ':pad))
+              (x :initform 1 :accessor ,slot-x))))
+    (let ((object (make-instance many)) (stop nil) (wrong nil)
+          (get-x (compile nil `(lambda (object) (,slot-x object))))
+          (set-x (compile nil `(lambda (object value) (setf (,slot-x object) value)))))
+      (flet ((repeat (function)
+               (mt:make-thread
+                (lambda ()
+                  (loop :until stop :do
+                    (handler-case (dotimes (i 1000) (funcall function i)) (error () nil)))))))
+        (let ((threads (list (repeat (lambda (i)
+                                       (declare (ignore i))
+                                       (let ((x (funcall get-x object)))
+                                         (unless (typep x '(or fixnum (eql :pad)))
+                                           (setq wrong (type-of x))))))
+                             (repeat (lambda (i) (funcall set-x object i)))))
+              (guards '()))
+          (dotimes (i 20000)
+            (change-class object few)
+            (push (make-array 60 :initial-element ':guard) guards)
+            (change-class object many)
+            (when (zerop (mod i 1000))
+              (unless (every (lambda (guard) (every (lambda (x) (eq x ':guard)) guard)) guards)
+                (setq wrong ':overwritten))
+              (setq guards '())))
+          (setq stop t)
+          (mapc #'mt:join-thread threads)
+          (check (null wrong)))))))
