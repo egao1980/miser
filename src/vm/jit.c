@@ -550,7 +550,12 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
     dest = call_frame(th, caller, first, args == spread ? 0 : count, site);
     atomic_store_explicit(&th->fn, callee, memory_order_relaxed);
     if (params.defaults) {
-        if (!apply && target->entry) {
+        if (apply) {
+            /* A call of a method from another site may need it there. */
+            if (target->entry) {
+                th->jit_callees[callee_offset(target->template) / sizeof target] = target;
+            }
+        } else if (target->entry) {
             if (count - target->arity <= target->optional) {
                 add_callee(th, site, target);
             } else if (target->full_entry) {

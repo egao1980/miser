@@ -109,6 +109,51 @@ imply that the sum is a fixnum. On overflow, the VM calls a
 [Lisp handler](../src/numbers/arithmetic.lisp)
 and resumes at the next instruction with a bignum in the accumulator.
 
+## Calls of generic functions
+
+A generic function is an object that holds its *discriminating function*,
+a closure over a [cache](../src/clos/dispatch.lisp). The cache maps the
+wrappers of the arguments' classes to an *entry*, a method's function
+with what `call-next-method` needs, or, for a slot's reader or writer,
+to the slot's location. It has one entry or a hash table of them.
+
+Calling the discriminating function, which then calls the method, costs
+two calls and a lookup in C. So native code does the lookup at the call,
+and calls the method directly. The first call from a site makes a
+[method site](../src/vm/miser.h), which records the generic function, its
+discriminating function, the address of the cache, and which one or two
+arguments to dispatch on. All sites share one copy of the code. It:
+
+1. checks that the site still calls this generic function and that its
+   discriminating function is the same, so tracing, a custom
+   discriminating function, and a new definition all work as before;
+2. reads the wrappers, which must be current;
+3. looks in the cache for the entry;
+4. adds three arguments for the method, moving `&key` and `&rest`
+   arguments up, once it has checked the names of the former;
+5. jumps to the entry as to any function, from the method site.
+
+The last step compares the function with the one that the site called
+last, as an ordinary call does. What the site remembers is a method, not
+a class, so classes that inherit it count as one. A site that calls many
+methods keeps the first and finds the others in the thread's table of
+callees. If anything is unusual, such as an obsolete instance or a miss,
+the discriminating function gets the call as if nothing had been tried.
+
+A site cannot be out of date, since every call reads the cache that a
+new method or class empties. A method site doesn't change after a single
+store has published it, so threads need no lock and never see parts of
+two. It refers to its Lisp values weakly: each collection discards the
+method sites whose generic function died or changed. They are never saved.
+
+Calls with `eql` specializers, or with more than two arguments to
+dispatch on, go through the discriminating function, and so does `apply`.
+
+On an Apple M-series processor, in nanoseconds with the loop around the
+call, before and after: one method 13.8 and 5.8, where a call of an
+ordinary function takes 6.1; one method and 50 classes 14.5 and 6.5; 8
+methods 15.0 and 7.3; 50 methods 19.7 and 7.7; a reader 12.4 and 4.5.
+
 ## Tapes and worlds
 
 `compile-file` writes a *tape* of instructions for extending a running

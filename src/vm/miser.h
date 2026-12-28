@@ -152,7 +152,7 @@ struct method_site {
 #define NO_CALLEE ((value)MISER_CONS_LOWTAG)
 #define NON_DIRECT_CALLEE ((value)MISER_OBJECT_LOWTAG)
 
-#define JIT_CALLEES 256
+#define JIT_CALLEES 1024
 #define JIT_SETS 512
 #define JIT_MIN_BYTES ((size_t)768 * 1024)
 #define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
