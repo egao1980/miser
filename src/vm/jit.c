@@ -654,6 +654,19 @@ static int SLJIT_FUNC native_word_handler(struct thread *th, unsigned op, value 
     return word_handler(th, op);
 }
 
+/* LOGAND, LOGIOR, LOGXOR, or ASH of the register that the high bits of code
+ * number and b, unless both are fixnums that native code could do. */
+static int SLJIT_FUNC native_integer(struct thread *th, unsigned code, value b, value *fp)
+{
+    unsigned op = code & 255;
+
+    if (!native_word_handler(th, op, fp) || !integer_arithmetic(th, op, fp[code >> 8], b, &th->acc)) {
+        return 0;
+    }
+    th->mv_count = 1;
+    return 1;
+}
+
 /* These primitives allocate at most one boxed double or complex. With
  * this much room alloc_raw cannot take its slow path. */
 static int float_primitive(unsigned prim)
@@ -2150,11 +2163,34 @@ static void emit_lisp_call(struct builder *b, unsigned op, const unsigned *p, co
     }
 }
 
+/* Return the jump taken on overflow, with ACC unchanged. */
+static struct sljit_jump *overflow_arithmetic(struct builder *b, int op, int rhs, sljit_sw arg)
+{
+    struct sljit_jump *overflow;
+
+    sljit_emit_op2(b->c, op | SLJIT_SET_OVERFLOW, TMP, 0, A, 0, rhs, arg);
+    overflow = sljit_emit_jump(b->c, SLJIT_OVERFLOW);
+    sljit_emit_op1(b->c, SLJIT_MOV, ACC, 0, TMP, 0);
+    return overflow;
+}
+
 static void checked_arithmetic(struct builder *b, int op, int rhs, sljit_sw arg)
 {
-    sljit_emit_op2(b->c, op | SLJIT_SET_OVERFLOW, TMP, 0, A, 0, rhs, arg);
-    guard(b, sljit_emit_jump(b->c, SLJIT_OVERFLOW));
-    sljit_emit_op1(b->c, SLJIT_MOV, ACC, 0, TMP, 0);
+    guard(b, overflow_arithmetic(b, op, rhs, arg));
+}
+
+/* Call native_integer for the operands in the slot and ACC. */
+static void emit_integer(struct builder *b, unsigned op, unsigned slot)
+{
+    struct sljit_compiler *c = b->c;
+
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, (sljit_sw)(op | slot << 8));
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, ACC, 0);
+    sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, FP, 0);
+    CALL(c, SLJIT_ARGS4(32, P, 32, W, P), native_integer);
+    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
 }
 
 /* Invert flonum_encode. The rotated exponent bits that the tag replaced
@@ -2233,7 +2269,7 @@ static int float_op(unsigned op)
     return op == MISER_OP_SUB ? SLJIT_SUB_F64 : op == MISER_OP_MUL ? SLJIT_MUL_F64 : SLJIT_ADD_F64;
 }
 
-static void float_arithmetic(struct builder *b, int op)
+static void float_arithmetic(struct builder *b, int op, struct sljit_jump *overflow)
 {
     struct sljit_compiler *c = b->c;
     struct sljit_jump *other, *done, *generic, *mixed, *single_done;
@@ -2266,6 +2302,7 @@ static void float_arithmetic(struct builder *b, int op)
     sljit_set_label(other, sljit_emit_label(c));
     sljit_set_label(generic, sljit_emit_label(c));
     sljit_set_label(mixed, sljit_emit_label(c));
+    sljit_set_label(overflow, sljit_emit_label(c));
     emit_call(b, 0);
     sljit_set_label(done, sljit_emit_label(c));
     sljit_set_label(single_done, sljit_emit_label(c));
@@ -2277,17 +2314,20 @@ static void float_arithmetic(struct builder *b, int op)
 static void shift_fixnum(struct builder *b, unsigned slot)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *right, *done;
+    struct sljit_jump *right, *done, *miss[3], *shifted;
+    struct sljit_label *slow;
+    size_t i;
 
     sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(slot));
     sljit_emit_op2(c, SLJIT_OR, TMP, 0, A, 0, ACC, 0);
-    check_fixnum(b, TMP);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
+    miss[0] = sljit_emit_jump(c, SLJIT_NOT_ZERO);
     sljit_emit_op2(c, SLJIT_ASHR, B, 0, ACC, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
     right = sljit_emit_cmp(c, SLJIT_SIG_LESS, B, 0, SLJIT_IMM, 0);
-    guard(b, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, SLJIT_IMM, 64));
+    miss[1] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, SLJIT_IMM, 64);
     sljit_emit_op2(c, SLJIT_SHL, TMP, 0, A, 0, B, 0);
     sljit_emit_op2(c, SLJIT_ASHR, HEADER, 0, TMP, 0, B, 0);
-    guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, A, 0));
+    miss[2] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, A, 0);
     sljit_emit_op1(c, SLJIT_MOV, ACC, 0, TMP, 0);
     done = sljit_emit_jump(c, SLJIT_JUMP);
 
@@ -2297,13 +2337,27 @@ static void shift_fixnum(struct builder *b, unsigned slot)
     sljit_emit_select(c, SLJIT_GREATER, B, SLJIT_IMM, 63, B);
     sljit_emit_op2(c, SLJIT_ASHR, A, 0, A, 0, B, 0);
     sljit_emit_op2(c, SLJIT_AND, ACC, 0, A, 0, SLJIT_IMM, ~MISER_FIXNUM_TAG_MASK);
+    if (b->carry) {
+        for (i = 0; i < 3; i++) {
+            guard(b, miss[i]);
+        }
+        sljit_set_label(done, sljit_emit_label(c));
+        return;
+    }
+    shifted = sljit_emit_jump(c, SLJIT_JUMP);
+    slow = sljit_emit_label(c);
+    for (i = 0; i < 3; i++) {
+        sljit_set_label(miss[i], slow);
+    }
+    emit_integer(b, MISER_OP_ASH, slot);
     sljit_set_label(done, sljit_emit_label(c));
+    sljit_set_label(shifted, sljit_emit_label(c));
 }
 
-static void binary(struct builder *b, unsigned op)
+static void binary(struct builder *b, unsigned op, unsigned slot)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *other, *done;
+    struct sljit_jump *other, *done, *overflow = NULL;
 
     sljit_emit_op2(c, SLJIT_OR, TMP, 0, A, 0, B, 0);
     sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
@@ -2313,26 +2367,25 @@ static void binary(struct builder *b, unsigned op)
     case MISER_OP_ADD_FX:
     case MISER_OP_LD_ADD:
     case MISER_OP_ADD:
-        checked_arithmetic(b, SLJIT_ADD, B, 0);
+        overflow = overflow_arithmetic(b, SLJIT_ADD, B, 0);
         break;
     case MISER_OP_SUB_FX:
     case MISER_OP_SUB:
-        checked_arithmetic(b, SLJIT_SUB, B, 0);
+        overflow = overflow_arithmetic(b, SLJIT_SUB, B, 0);
         break;
     case MISER_OP_MUL_FX:
     case MISER_OP_MUL:
         /* Untag just one factor: signed word overflow is then exactly
          * fixnum overflow. */
         sljit_emit_op2(c, SLJIT_ASHR, A, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
-        checked_arithmetic(b, SLJIT_MUL, B, 0);
+        overflow = overflow_arithmetic(b, SLJIT_MUL, B, 0);
         break;
     case MISER_OP_LOGAND:
     case MISER_OP_LOGIOR:
     case MISER_OP_LOGXOR:
-        guard(b, other);
         sljit_emit_op2(c, op == MISER_OP_LOGAND ? SLJIT_AND
                           : op == MISER_OP_LOGIOR ? SLJIT_OR : SLJIT_XOR, ACC, 0, A, 0, B, 0);
-        return;
+        break;
     case MISER_OP_LD_LESS:
     case MISER_OP_LESS:
         compare(c, SLJIT_SIG_LESS);
@@ -2355,12 +2408,17 @@ static void binary(struct builder *b, unsigned op)
      * helper that could clobber the loop-carried floating register. */
     if (b->carry || (op >= MISER_OP_ADD_FX && op <= MISER_OP_LD_ADD_FX)) {
         guard(b, other);
+        if (overflow) {
+            guard(b, overflow);
+        }
         return;
     }
     done = sljit_emit_jump(c, SLJIT_JUMP);
     sljit_set_label(other, sljit_emit_label(c));
     if (op == MISER_OP_ADD || op == MISER_OP_LD_ADD || op == MISER_OP_SUB || op == MISER_OP_MUL) {
-        float_arithmetic(b, float_op(op));
+        float_arithmetic(b, float_op(op), overflow);
+    } else if (op == MISER_OP_LOGAND || op == MISER_OP_LOGIOR || op == MISER_OP_LOGXOR) {
+        emit_integer(b, op, slot);
     } else {
         sljit_emit_op1(c, SLJIT_MOV32, TMP, 0, SLJIT_IMM, op);
         CALL(c, SLJIT_ARGS3(W, W, W, 32), number_compare);
@@ -3583,7 +3641,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         } else if (op == MISER_OP_AREF1 || op == MISER_OP_LD_AREF1 || op == MISER_OP_SVREF) {
             vector_read(b, p[0], op == MISER_OP_SVREF);
         } else {
-            binary(b, op);
+            binary(b, op, p[0]);
         }
         break;
     case MISER_OP_SET_SVREF:
