@@ -16,6 +16,47 @@
   (miser-ext:finalize (list 1 2 3) (lambda () (setf (car box) ':finalized)))
   nil)
 
+(defun %finalize-in-threads (threads count)
+  "Threads give an old vector new objects with finalizers, and drop every other
+one. Each finalizer must run once, and only after its object is dropped."
+  (let* ((size (* threads count))
+         (holder (make-array size :initial-element nil))
+         (dropped (make-array size :initial-element nil))
+         (ran (make-array size :initial-element 0))
+         (early (list nil)))
+    (flet ((work (thread)
+             (loop :for i :from (* thread count) :below (* (1+ thread) count)
+                   :do (let ((i i))
+                         (setf (svref holder i)
+                               (miser-ext:finalize (list i (list 'content i))
+                                                   (lambda ()
+                                                     (unless (svref dropped i) (setf (car early) i))
+                                                     (incf (svref ran i))))))
+                       (make-array 2000 :initial-element i)
+                       ;; Drop one that may be old by now.
+                       (let ((j (- i 100)))
+                         (when (and (>= j (* thread count)) (oddp j))
+                           (setf (svref dropped j) t
+                                 (svref holder j) nil))))))
+      (miser-ext:gc)
+      (mapc #'mt:join-thread
+            (loop :for thread :below threads
+                  :collect (mt:make-thread #'work :arguments (list thread))))
+      (miser-ext:gc)
+      (check (null (car early)))
+      (check (loop :for i :below size
+                   :always (cond ((svref dropped i)
+                                  (and (null (svref holder i)) (eql (svref ran i) 1)))
+                                 (t
+                                  (and (eql (svref ran i) 0)
+                                       (equal (svref holder i) (list i (list 'content i))))))))
+      ;; The others die now, most of them old.
+      (fill dropped t)
+      (fill holder nil)
+      (miser-ext:gc)
+      (check (every (lambda (n) (eql n 1)) ran))
+      (check (null (car early))))))
+
 (defstruct (atomic-box (:constructor make-atomic-box (count)))
   count
   (fixed 0 :read-only t))
@@ -734,6 +775,10 @@
       (miser-internal/threads/threads::%finalizers-pending)
       (check (null (car box))))
     (check (eq (car box) ':finalized)))
+  (let ((ballast (make-array 3000000 :initial-element 0)))
+    (dotimes (round 3)
+      (%finalize-in-threads 4 400))
+    (check (eql (length ballast) 3000000)))
 
   ;; thread-local-specials
   (let ((*special* ':outer))
