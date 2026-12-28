@@ -680,6 +680,21 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_COMPARE_BYTES:
     case MISER_PRIM_FNV1A_BYTES:
     case MISER_PRIM_REPLACE_BYTES:
+    case MISER_PRIM_STRING_FROM_BYTES:
+    case MISER_PRIM_SUBSTRING:
+    case MISER_PRIM_MAPPED_STRING:
+    case MISER_PRIM_FILLED_STRING:
+    case MISER_PRIM_SAME_STRING_P:
+    case MISER_PRIM_COMPARE_STRINGS:
+    case MISER_PRIM_FOLDED_HASH:
+    case MISER_PRIM_COUNT_CHARACTERS:
+    case MISER_PRIM_SEARCH_STRING:
+    case MISER_PRIM_FIND_IN_TABLE:
+    case MISER_PRIM_FIND_IN_PACKAGES:
+    case MISER_PRIM_PROBE_STRING:
+    case MISER_PRIM_CONCATENATED_STRING:
+    case MISER_PRIM_STRING_FROM_ELEMENTS:
+    case MISER_PRIM_CHAR_OFFSET:
     case MISER_PRIM_INTEGER_ADD:
     case MISER_PRIM_INTEGER_SUBTRACT:
     case MISER_PRIM_INTEGER_MULTIPLY:
@@ -698,8 +713,101 @@ static int supported_primitive(unsigned prim)
     }
 }
 
+/* Whether a string of at most n bytes fits without a collection. */
+static int room_for_string(struct thread *th, uint64_t n)
+{
+    return n <= 2048 && alloc_room(th, &th->small, (size_t)(3 + (n + 8) / 8) * WORD_BYTES);
+}
+
+static int string_room(struct thread *th, unsigned prim, const value *args)
+{
+    size_t n, sum = 0;
+    value tail;
+
+    switch (prim) {
+    case MISER_PRIM_STRING_FROM_BYTES:
+        return is_fixnum(args[1] | args[2]) && !word_less(args[2], args[1]) &&
+               room_for_string(th, (uint64_t)fixnum_value(args[2] - args[1]));
+    case MISER_PRIM_FILLED_STRING:
+        return is_fixnum(args[0]) && args[0] <= make_fixnum(512) &&
+               room_for_string(th, 4 * (uint64_t)fixnum_value(args[0]));
+    case MISER_PRIM_STRING_FROM_ELEMENTS:
+        return is_fixnum(args[1]) && args[1] <= make_fixnum(512) &&
+               room_for_string(th, 4 * (uint64_t)fixnum_value(args[1]));
+    case MISER_PRIM_CONCATENATED_STRING:
+        for (tail = args[0]; is_cons(tail); tail = word_load(&obj(tail)[1])) {
+            value string = word_load(&obj(tail)[0]);
+
+            if (!is_type(string, MISER_WIDETAG_STRING)) {
+                return 1;
+            }
+            sum += 4 * header_length(word_load(obj(string)));
+        }
+        return room_for_string(th, sum);
+    default:
+        /* Another thread can store wider characters after this, so leave room
+         * for the longest encodings. */
+        n = 0;
+        if (is_type(args[0], MISER_WIDETAG_STRING)) {
+            n = header_length(word_load(obj(args[0])));
+        }
+        if (prim == MISER_PRIM_SUBSTRING && is_fixnum(args[1] | args[2]) &&
+            word_less(args[1], args[2]) && args[2] <= make_fixnum((int64_t)n)) {
+            n = (size_t)fixnum_value(args[2] - args[1]);
+        }
+        return n && n <= 512 && room_for_string(th, 4 * n);
+    }
+}
+
+#define DIRECT_PRIMITIVE(name)                                                    \
+    static int SLJIT_FUNC native_##name(struct thread *th, value *args)           \
+    {                                                                             \
+        return name(th, args, &th->acc) == PRIM_OK;                               \
+    }
+DIRECT_PRIMITIVE(replace_bytes)
+DIRECT_PRIMITIVE(compare_bytes)
+DIRECT_PRIMITIVE(compare_strings)
+DIRECT_PRIMITIVE(fnv1a_bytes)
+DIRECT_PRIMITIVE(count_characters)
+DIRECT_PRIMITIVE(search_string)
+DIRECT_PRIMITIVE(find_in_table)
+DIRECT_PRIMITIVE(find_in_packages)
+DIRECT_PRIMITIVE(probe_string)
+#undef DIRECT_PRIMITIVE
+
+/* The address of the function for a primitive that needs no more than its
+ * arguments, or 0 if native_primitive must look at it. */
+static sljit_sw direct_primitive(unsigned prim)
+{
+    switch (prim) {
+    case MISER_PRIM_REPLACE_BYTES: return SLJIT_FUNC_ADDR(native_replace_bytes);
+    case MISER_PRIM_COMPARE_BYTES: return SLJIT_FUNC_ADDR(native_compare_bytes);
+    case MISER_PRIM_COMPARE_STRINGS: return SLJIT_FUNC_ADDR(native_compare_strings);
+    case MISER_PRIM_FNV1A_BYTES: return SLJIT_FUNC_ADDR(native_fnv1a_bytes);
+    case MISER_PRIM_COUNT_CHARACTERS: return SLJIT_FUNC_ADDR(native_count_characters);
+    case MISER_PRIM_SEARCH_STRING: return SLJIT_FUNC_ADDR(native_search_string);
+    case MISER_PRIM_FIND_IN_TABLE: return SLJIT_FUNC_ADDR(native_find_in_table);
+    case MISER_PRIM_FIND_IN_PACKAGES: return SLJIT_FUNC_ADDR(native_find_in_packages);
+    case MISER_PRIM_PROBE_STRING: return SLJIT_FUNC_ADDR(native_probe_string);
+    default: return 0;
+    }
+}
+
+static value SLJIT_FUNC native_same_string(value a, value b)
+{
+    if (!is_type(a, MISER_WIDETAG_STRING) || !is_type(b, MISER_WIDETAG_STRING)) {
+        return 0;
+    }
+    return same_string(a, b) ? vm.t : vm.nil;
+}
+
 static int SLJIT_FUNC native_primitive(struct thread *th, unsigned prim, value *args)
 {
+    if ((prim == MISER_PRIM_STRING_FROM_BYTES || prim == MISER_PRIM_SUBSTRING ||
+         prim == MISER_PRIM_MAPPED_STRING || prim == MISER_PRIM_FILLED_STRING || prim == MISER_PRIM_CONCATENATED_STRING ||
+         prim == MISER_PRIM_STRING_FROM_ELEMENTS) && !string_room(th, prim, args)) {
+        return 0;
+    }
     if (prim == MISER_PRIM_REPLACE_VECTOR) {
         return jit_replace_vector(th, args);
     }
@@ -3496,7 +3604,23 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         if (!supported_primitive(p[0]) || prim_arg_counts[p[0]] != p[2]) {
             return 0;
         }
+        if (p[0] == MISER_PRIM_SAME_STRING_P) {
+            sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[1]));
+            sljit_emit_op1(c, SLJIT_MOV, B, 0, SLOT(p[1] + 1));
+            CALL(c, SLJIT_ARGS2(W, W, W), native_same_string);
+            guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+            break;
+        }
         sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+        if (direct_primitive(p[0])) {
+            sljit_emit_op2(c, SLJIT_ADD, B, 0, FP, 0, SLJIT_IMM, p[1] * WORD_BYTES);
+            sljit_emit_icall(c, SLJIT_CALL, SLJIT_ARGS2(32, P, P), SLJIT_IMM,
+                             direct_primitive(p[0]));
+            guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
+            break;
+        }
         sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, p[0]);
         sljit_emit_op2(c, SLJIT_ADD, TMP, 0, FP, 0, SLJIT_IMM, p[1] * WORD_BYTES);
         CALL(c, SLJIT_ARGS3(32, P, 32, P), native_primitive);

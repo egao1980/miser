@@ -175,9 +175,12 @@ POSITION, an index, :START, or :END, and return true if that could be done."
                    (%input-unread stream) nil)
              t))))
 
+(declaim (inline string-output-builder))
+
 (defun string-output-builder (stream)
   "Return the builder of the string output STREAM, which must be open."
-  (%check-open stream)
+  (unless (%stream-open-p stream)
+    (%check-open stream))
   (%output-builder stream))
 
 (defun fill-pointer-write-char (stream character)
@@ -193,18 +196,14 @@ it holds. Only what was written since the column was last found is searched."
          (let* ((builder (%output-builder stream))
                 (bytes (builder-bytes builder))
                 (end (builder-length builder))
-                (mark (%output-mark stream))
-                (start end))
-           (loop
-             (cond ((<= start mark)
-                    (setf (%stream-column stream)
-                          (+ (%stream-column stream) (utf-8-count bytes mark end)))
-                    (return))
-                   ((= (%byte-ref bytes (- start 1)) 10)
-                    (setf (%stream-column stream) (utf-8-count bytes start end))
-                    (return)))
-             (setq start (- start 1)))
-           (setf (%output-mark stream) end)
+                (mark (%output-mark stream)))
+           (when (< mark end)
+             (let ((newline (%primitive 'search-string (load-time-value (string #\Newline)) 0 1
+                                        bytes mark end nil t)))
+               (setf (%stream-column stream)
+                     (cond (newline (utf-8-count bytes (+ mark newline 1) end))
+                           (t (+ (%stream-column stream) (utf-8-count bytes mark end))))
+                     (%output-mark stream) end)))
            (%stream-column stream)))
         (t (let* ((string (%fill-pointer-string stream))
                   (end (fill-pointer string))

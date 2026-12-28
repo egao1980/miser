@@ -357,17 +357,10 @@ elements of ARRAY, and return the hash and true if one depends on an address."
               address (or address element-address))))))
 
 (defun %string-hash (string fold)
-  (let ((hash 0)
-        (offset 0)
-        (end (%byte-length string)))
-    (cond (fold
-           (loop
-             (when (>= offset end)
-               (return hash))
-             (multiple-value-bind (character next) (miser-internal/kernel/strings:decode-char string offset)
-               (setq hash (%mix hash (char-code (char-upcase character)))
-                     offset next))))
-          (t (logand (name-hash string) #xFFFFFFF)))))
+  "Return the hash of the simple STRING for EQUAL, or for EQUALP if FOLD: the one
+that %ARRAY-HASH gives a vector of the same characters."
+  (cond (fold (%primitive 'folded-hash string))
+        (t (logand (name-hash string) #xFFFFFFF))))
 
 (defun %equal-hash (object depth)
   "Return the hash of OBJECT for EQUAL, and true if it depends on an address."
@@ -812,22 +805,22 @@ slot where the search ended, valid until the index changes."
   "Return the word of VECTOR, the simple vector of pairs of a non-weak EQUAL
 table, that holds simple string KEY (whose FNV-1a hash is HASH), or NIL and
 the empty slot for it."
-  (let ((slot (%home hash mask))
-        (n (%byte-length key)))
-    (loop
-      (let ((entry (%aref1 index slot)))
-        (when (eql entry 0)
-          (return (values nil slot)))
-        (let* ((word (%checked-word vector 1 (- (* 2 entry) 1)))
-               (other (%object-ref-x vector word)))
-          (when (or (eq other key)
-                    (and (simple-string-p other)
-                         (= (%byte-length other) n)
-                         (= (%primitive 'compare-bytes key 0 n other 0 n) 0))
-                    (and (non-simple-string-p other)
-                         (equal key other)))
-            (return word))))
-      (setq slot (logand (+ slot 1) mask)))))
+  (let* ((slot (%home hash mask))
+         (found (%primitive 'probe-string vector index mask slot key)))
+    (cond ((null found)
+           (loop
+             (let ((entry (%aref1 index slot)))
+               (when (eql entry 0)
+                 (return (values nil slot)))
+               (let* ((word (%checked-word vector 1 (- (* 2 entry) 1)))
+                      (other (%object-ref-x vector word)))
+                 (when (or (eq other key)
+                           (cond ((simple-string-p other) (%primitive 'same-string-p key other))
+                                 (t (and (non-simple-string-p other) (equal key other)))))
+                   (return word))))
+             (setq slot (logand (+ slot 1) mask))))
+          ((< found 0) (values nil (- -1 found)))
+          (t found))))
 
 (defun gethash (key table &optional default)
   "Return the value of KEY in TABLE and true, or DEFAULT and NIL."
@@ -843,7 +836,7 @@ the empty slot for it."
                    (t (values default nil)))))
           ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
            (let ((word (%string-probe vector (%slot table index) (- (%slot table size) 1) key
-                                      (logand (%primitive 'fnv1a-bytes key 0 (%byte-length key))
+                                      (logand (%primitive 'fnv1a-bytes key 0 nil)
                                               #xFFFFFFF))))
              (cond (word (values (%object-ref-x vector (+ word 1)) t))
                    (t (values default nil)))))
@@ -865,7 +858,7 @@ the empty slot for it."
                            value)
                      (t (%insert table key value hash address slot))))))
           ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
-           (let ((hash (logand (%primitive 'fnv1a-bytes key 0 (%byte-length key)) #xFFFFFFF)))
+           (let ((hash (logand (%primitive 'fnv1a-bytes key 0 nil) #xFFFFFFF)))
              (multiple-value-bind (word slot)
                  (and vector (%string-probe vector (%slot table index) (- (%slot table size) 1) key hash))
                (cond (word (%object-set-x vector (+ word 1) value)
@@ -1039,7 +1032,9 @@ deep."
 
 (defun sxhash (object)
   "Return a hash code of OBJECT, a nonnegative fixnum, equal for EQUAL objects."
-  (%sxhash object 4))
+  (cond ((simple-string-p object) (logand (name-hash object) #xFFFFFFF))
+        ((symbolp object) (logand (%header-info object) #xFFFFFFF))
+        (t (%sxhash object 4))))
 
 ;;;; Saving
 

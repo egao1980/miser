@@ -44,6 +44,10 @@ packages is element 0 of the VM root LISP-ROOTS."))
   name nicknames use-list used-by-list local-nicknames shadowing-symbols
   internal-symbols external-symbols documentation source)
 
+(defconstant +external-symbols-word+ 9
+  "The word of a package that holds its external symbols: the eighth slot, after
+the header and the layout.")
+
 (defun %print-package (package stream)
   (when *print-readably*
     (error 'print-not-readable :object package))
@@ -198,20 +202,8 @@ return SOURCE."
 
 (defun %table-find (table name hash)
   "Return the symbol named NAME in TABLE, and true if it is there."
-  (when (%packed-table-p table)
-    (let ((symbol (svref table (%packed-slot table name hash))))
-      (return-from %table-find
-        (if (eql symbol +empty-slot+) (values nil nil) (values symbol t)))))
-  (let* ((mask (- (%table-capacity table) 1))
-         (index (logand hash mask)))
-    (loop
-      (let ((symbol (svref table (+ 1 index))))
-        (cond ((eql symbol +empty-slot+) (return (values nil nil)))
-              ((and (not (eql symbol +removed-slot+))
-                    (eql (%symbol-hash symbol) hash)
-                    (string= (symbol-name symbol) name))
-               (return (values symbol t)))))
-      (setq index (logand (+ index 1) mask)))))
+  (let ((symbol (%primitive 'find-in-table table name hash)))
+    (if (eql symbol +empty-slot+) (values nil nil) (values symbol t))))
 
 (defun %table-put (table symbol)
   "Put SYMBOL, which TABLE does not hold, in the first empty or removed slot of
@@ -454,6 +446,7 @@ Cold initialization finds packages before the cache exists."
 (defun %local-nickname-target (name)
   (and (boundp '*package*)
        (packagep *package*)
+       (%package-local-nicknames *package*)
        (%package-name *package*)
        (let ((target (cdr (assoc name (%package-local-nicknames *package*) :test 'string=))))
          (and target (%package-name target) target))))
@@ -690,22 +683,18 @@ Packages made afterwards, such as a program's, stay unlocked."
 (defun %find-symbol (string package hash)
   (let ((end (%transition-end)))
     (%primitive 'memory-barrier)
-    (multiple-value-bind (symbol found) (%table-find (%package-external-symbols package) string hash)
-      (when found
+    (let ((symbol (%primitive 'find-in-table (%package-external-symbols package) string hash)))
+      (unless (eql symbol +empty-slot+)
         (return-from %find-symbol (values symbol ':external))))
-    (multiple-value-bind (symbol found) (%table-find (%package-internal-symbols package) string hash)
-      (when found
+    (let ((symbol (%primitive 'find-in-table (%package-internal-symbols package) string hash)))
+      (unless (eql symbol +empty-slot+)
         (return-from %find-symbol (values symbol ':internal))))
-    (dolist (used (%package-use-list package))
-      (multiple-value-bind (symbol found) (%table-find (%package-external-symbols used) string hash)
-        (when found
-          (%primitive 'memory-barrier)
-          (when (eql end (%transition-begin))
-            (return-from %find-symbol (values symbol ':inherited)))
-          (return-from %find-symbol (%find-symbol-synchronized string package hash)))))
-    (%primitive 'memory-barrier)
-    (cond ((eql end (%transition-begin)) (values nil nil))
-          (t (%find-symbol-synchronized string package hash)))))
+    (let ((symbol (%primitive 'find-in-packages (%package-use-list package)
+                              +external-symbols-word+ string hash)))
+      (%primitive 'memory-barrier)
+      (cond ((not (eql end (%transition-begin))) (%find-symbol-synchronized string package hash))
+            ((eql symbol +empty-slot+) (values nil nil))
+            (t (values symbol ':inherited))))))
 
 (defun find-symbol (string &optional (package *package*))
   "Return the symbol named STRING accessible in PACKAGE and its status, one of

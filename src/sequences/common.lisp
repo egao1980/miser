@@ -134,6 +134,8 @@ from TARGET-START, as REPLACE does."
   "Return a simple vector with the elements of the simple vector ELEMENTS whose data
 has widetag CODE: ELEMENTS itself if CODE is that of a simple vector."
   (cond ((eql code +widetag-simple-vector+) elements)
+        ((and (eql code +widetag-string+)
+              (%primitive 'string-from-elements elements (%header-info elements))))
         (t (replace-elements (make-vector code (%header-info elements)) 0
                              elements 0 (%header-info elements)))))
 

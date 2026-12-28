@@ -1084,9 +1084,22 @@ struct string_view {
     int ascii;
 };
 void string_snapshot(value s, struct string_view *view);
+size_t string_view_offset(struct thread *th, value s, const struct string_view *view, size_t i);
 const unsigned char *held_string_bytes(value s, size_t *bytes, value *holder);
 /* The UTF-8 bytes of a string, and their number in *bytes. */
 const unsigned char *string_bytes(value s, size_t *bytes);
+/* Whether two simple strings have the same characters. */
+int same_string(value a, value b);
+/* The primitives on bytes that native code calls directly. */
+int replace_bytes(struct thread *th, value *args, value *result);
+int compare_bytes(struct thread *th, value *args, value *result);
+int compare_strings(struct thread *th, value *args, value *result);
+int fnv1a_bytes(struct thread *th, value *args, value *result);
+int count_characters(struct thread *th, value *args, value *result);
+int search_string(struct thread *th, value *args, value *result);
+int find_in_table(struct thread *th, value *args, value *result);
+int find_in_packages(struct thread *th, value *args, value *result);
+int probe_string(struct thread *th, value *args, value *result);
 /* The length of the UTF-8 sequence that starts with byte, and the code of
  * the character it encodes. */
 size_t utf8_length(unsigned byte);

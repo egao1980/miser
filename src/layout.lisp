@@ -1180,9 +1180,10 @@ or a negative error code.")
 bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF,
 NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code.")
     (compare-bytes (a a-start a-end b b-start b-end)
-     "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
+                   "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
 string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B
-at relative byte offset k, or +(k + 1) if A > B at relative byte offset k.")
+at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. Here and in the other
+primitives that read bytes, NIL as the end stands for all bytes.")
     (fnv1a-bytes (object start end)
      "Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT.")
     (clos-lookup-1 (cell builtins arg)
@@ -1224,7 +1225,47 @@ has no more than INDEX characters. The offset found last is remembered.")
     (gc-setting (which value)
      "Return the least number of bytes to allocate between collections if WHICH is 0, or that
 number as a percentage of the live bytes, 0 if automatic, if WHICH is 1. Unless VALUE is NIL,
-set it to the fixnum VALUE first."))
+set it to the fixnum VALUE first.")
+    (substring (string start end)
+               "Return a new string of characters START to END, or to the last if END is NIL, of the simple
+STRING.")
+    (mapped-string (string map start end)
+                   "Return a new string of the characters of the simple STRING, with those from START to END, or to
+the last if END is NIL, in upper case if MAP is 1, in lower case if MAP is 2, or in reverse
+order if MAP is 3.")
+    (filled-string (length character)
+                   "Return a new simple string of LENGTH characters, each CHARACTER.")
+    (same-string-p (a b) "Return T if the simple strings A and B have the same characters, or NIL.")
+    (compare-strings (a a-start a-end b b-start b-end folded)
+                     "Compare characters A-START to A-END of the simple string A with characters B-START to B-END of
+the simple string B, or their uppercase counterparts if FOLDED is true; NIL as the end stands
+for the length. Return 0 if they are the same, -(k + 1) if those of A are less and the k-th from
+A-START is the first that differs, or k + 1 if they are greater.")
+    (folded-hash (string) "Return the hash for EQUALP of the simple STRING.")
+    (count-characters (object start end)
+                      "Return the number of characters whose encodings are bytes START to END of the string or
+u8-vector OBJECT.")
+    (search-string (a a-start a-end b b-start b-end folded from-end)
+                   "Return the index, from B-START, of the first place in characters B-START to B-END of the simple
+string B with characters A-START to A-END of the simple string A, or of the last if FROM-END is
+true, or NIL if there is none. Compare uppercase counterparts if FOLDED is true. Either can be a
+u8-vector, whose bytes stand for characters.")
+    (find-in-table (table name hash)
+                   "Return the symbol named by the simple string NAME, whose hash is HASH, in the symbol table
+TABLE of a package, or 0.")
+    (find-in-packages (packages word name hash)
+                      "Return the symbol that FIND-IN-TABLE finds first in the tables that word WORD of the
+structures PACKAGES, a list, holds, or 0.")
+    (probe-string (vector index mask slot key)
+                  "Return the word of VECTOR, the pairs of an EQUAL hash table with the index INDEX, that holds
+the simple string KEY, searching from SLOT; or -1 minus the empty slot that ends the search; or
+NIL if there is a key that is neither a string nor a symbol before that.")
+    (concatenated-string (strings)
+                         "Return a new string of the characters of the list of simple strings STRINGS, or NIL if it holds
+anything else.")
+    (string-from-elements (vector count)
+                          "Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is
+not a character."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

@@ -197,6 +197,29 @@ PREDICATE."
 satisfy PREDICATE."
   (%count (not-predicate predicate) sequence from-end start end key))
 
+(defun %string-test (sequence-1 sequence-2 test test-not key)
+  "Return :SAME or :FOLDED if SEQUENCE-1 and SEQUENCE-2 are simple strings whose
+characters match under these arguments if they are the same, or the same
+ignoring case; or NIL."
+  (cond ((or key test-not (not (simple-string-p sequence-1)) (not (simple-string-p sequence-2))) nil)
+        ((or (null test) (eq test 'eql) (eq test #'eql) (eq test 'char=) (eq test #'char=)
+             (eq test 'equal) (eq test #'equal) (eq test 'eq) (eq test #'eq))
+         ':same)
+        ((or (eq test 'char-equal) (eq test #'char-equal) (eq test 'equalp) (eq test #'equalp))
+         ':folded)))
+
+(defun %mismatch-strings (string-1 string-2 folded start1 end1 start2 end2)
+  "MISMATCH of simple strings."
+  (let ((order (%primitive 'compare-strings string-1 start1 end1 string-2 start2 end2 folded)))
+    (cond ((= order 0) nil)
+          (t (+ start1 (abs order) -1)))))
+
+(defun %search-string (string-1 string-2 folded from-end start1 end1 start2 end2)
+  "SEARCH of simple strings."
+  (let ((index (%primitive 'search-string string-1 start1 end1 string-2 start2 end2
+                           folded from-end)))
+    (and index (+ start2 index))))
+
 (defun mismatch (sequence-1 sequence-2 &key from-end test test-not key (start1 0) end1
                                             (start2 0) end2)
   "Return the index in SEQUENCE-1 of the first element, from START1 to END1, that
@@ -204,6 +227,10 @@ does not match the corresponding element of SEQUENCE-2, from START2 to END2, or
 the index where the shorter range ends; or NIL if they match entirely. If
 FROM-END, compare from the ends, and return one more than the index of the last
 element that does not match."
+  (let ((kind (and (not from-end) (%string-test sequence-1 sequence-2 test test-not key))))
+    (when kind
+      (return-from mismatch
+        (%mismatch-strings sequence-1 sequence-2 (eq kind ':folded) start1 end1 start2 end2))))
   (let ((test (two-argument-test test test-not)))
     (multiple-value-bind (data-1 offset-1 end1) (random-access sequence-1 start1 end1)
       (multiple-value-bind (data-2 offset-2 end2) (random-access sequence-2 start2 end2)
@@ -230,6 +257,10 @@ element that does not match."
   "Return the index in SEQUENCE-2 of the first subsequence, from START2 to END2, that
 matches the elements of SEQUENCE-1 from START1 to END1, or of the last if
 FROM-END, or NIL if there is none."
+  (let ((kind (%string-test sequence-1 sequence-2 test test-not key)))
+    (when kind
+      (return-from search
+        (%search-string sequence-1 sequence-2 (eq kind ':folded) from-end start1 end1 start2 end2))))
   (let ((test (two-argument-test test test-not)))
     (multiple-value-bind (data-1 offset-1 end1) (random-access sequence-1 start1 end1)
       (multiple-value-bind (data-2 offset-2 end2) (random-access sequence-2 start2 end2)

@@ -370,6 +370,7 @@ and the decimal conversion in MISER-INTERNAL/FORMAT/DIGITS."))
         ;; These print as they are, so callers must not change the text.
         ((and (not escape-p) (not *print-pretty*) (not *print-circle*)
               (cond ((stringp object) object)
+                    #-miser-xc-host
                     ((and object (symbolp object) *readtable* (eq *print-case* ':upcase)
                           (eq (readtable-case *readtable*) ':upcase))
                      (symbol-name object)))))
