@@ -939,7 +939,7 @@ it call."
                       "(lambda (x) (declare (notinline car)) (funcall 'car x))"))
       (check (not (intersection '(:car :ld-car) (%opcodes (%compile source))))
              "NOTINLINE failed to prevent open-coding in ~A" source)))
-  (check (member 'typep (%called (%compile "(lambda (x) (g (the (array t (*)) x)))")))
+  (check (member 'typep (%called (%compile "(lambda (x) (g (the (complex double-float) x)))")))
          "a type without an open-coded test is checked with TYPEP")
   (check (not (member 'typep (%called (%compile "(lambda (x) (g (the (integer 0 9) x)))"))))
          "an integer range is checked without calling TYPEP")

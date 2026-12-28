@@ -456,6 +456,59 @@
   (dolist (type '(string condition standard-object (unsigned-byte 64) small-index))
     (check (eq (car (expand-typep 'x type)) 'let))))
 
+(deftest open-coded-array-and-class-tests
+  (let* ((text (make-array 5 :element-type 'character :initial-element #\a :fill-pointer 2))
+         (grid (make-array '(2 3) :element-type 'double-float :initial-element 0d0))
+         (objects (list text "abc" "" grid (make-array '(2 3)) (make-array '()) (vector) (vector 1 2)
+                        (make-array 3 :displaced-to text :element-type 'character)
+                        (make-array 6 :displaced-to grid :element-type 'double-float)
+                        (make-array '(2 1) :displaced-to
+                                    (make-array 4 :displaced-to text :element-type 'character)
+                                    :element-type 'character)
+                        (make-array 3 :element-type 'double-float :initial-element 0d0)
+                        (make-array 3 :element-type nil) (make-array '(2 3) :element-type nil)
+                        (make-array '(2 3) :adjustable t) (make-array 3 :element-type 'bit :fill-pointer 0)
+                        #*101 (make-array 0 :element-type '(unsigned-byte 8)) nil 'a 7 -7 1/2 #\a '(1)
+                        0d0 -0d0 1d0 1.5d0 0f0 1f0 2f0 (miser-ext:make-double-float #x7ff80000 1)
+                        (miser-ext:make-single-float #x7fc00001)
+                        miser-ext:double-float-positive-infinity #c(1d0 2d0) (expt 10 30)
+                        *standard-output* (make-string-input-stream "") (make-broadcast-stream)
+                        (find-class 'class) (find-class 'type-test-parent) #'car #'print-object
+                        (first (miser-mop:generic-function-methods #'print-object))
+                        (make-type-test-child) (make-hash-table) (make-condition 'type-test-condition)
+                        (make-instance 'type-test-funcallable))))
+    (dolist (type '((vector character) (vector character *) (vector character 5) (vector character 3)
+                    (vector base-char) (vector t) (vector * 3) (vector *) (vector nil) (vector double-float)
+                    (vector (unsigned-byte 8)) (vector (mod 256)) (vector bit) bit-vector (bit-vector 3)
+                    (string 5) (string 3) (simple-string 3) (array character (*)) (array character 1)
+                    (array character) (array character (2 1)) (array character (* 1)) (array * (2 *))
+                    (array * 2) (array * 0) (array * ()) (array nil) (array t (2 3)) (array * (2 3 *))
+                    (array double-float (* *)) (array double-float (3 2)) (array nil (* *)) (array *)
+                    simple-array (simple-array *) (simple-array * (*)) (simple-array * (3))
+                    (simple-array character) (simple-array character 1) (simple-array character (3))
+                    (simple-array double-float (* *)) (simple-array double-float (2 3))
+                    (simple-array t (2 3)) (simple-array nil (*)) (simple-array * 0)
+                    (and (not (vector nil)) (array character 1)) (or null string)
+                    (double-float 0d0) (double-float (0d0)) (double-float * 1d0) (double-float 0d0 (1d0))
+                    (double-float * *) (single-float 0f0 1f0) (single-float * (1f0)) (float 0f0 1f0)
+                    (float 0d0) (float * *) (real 0) (real (0) 1) (real * *) (rational 0 1) (rational (1/2))
+                    stream (or null stream) (not stream) class (not class) standard-class method
+                    generic-function standard-generic-function structure-object (or class symbol)
+                    (or null type-test-funcallable) (not type-test-funcallable) (and class (not standard-class))
+                    (or type-test-condition type-test-parent) (cons type-test-funcallable *)))
+      (let ((test (compile nil `(lambda (x) (typep x ',type)))))
+        ;; Twice: the second time, the tests of classes use what they remember.
+        (dotimes (i 2)
+          (dolist (object objects)
+            (check (%open-coding-agrees-p type object test))))))
+    (dolist (type '((vector character) (or null string) (double-float 0d0) (array * (* *))))
+      (check (eq (car (expand-typep 'x type)) 'let)))
+    ;; Errors as from TYPEP, not from the compiler.
+    (dolist (type '((array character (* . 1)) (array character -1) (vector character 1 2)
+                    (double-float 0) (double-float 0d0 1d0 2d0)))
+      (let ((test (compile nil `(lambda (x) (typep x ',type)))))
+        (check (%signals-p 'error (lambda () (funcall test "abc"))))))))
+
 (deftest case-keys
   ;; NIL as a key designates no keys, a clause without forms returns NIL, and
   ;; T and OTHERWISE are ordinary keys in ECASE and CCASE.
