@@ -1302,10 +1302,19 @@ dispatched positions, of which at least one has EQL specializers."
       ((null tail) t)
     (unless (and (cdr tail) (%valid-key-p (car tail) keys)) (return nil))))
 
+(defun %given-arguments (first more)
+  "Cut the new list FIRST off at the first missing argument, or add MORE to it."
+  (let ((last nil))
+    (do ((tail first (cdr tail)))
+        ((or (null tail) (eq (car tail) +missing-arg+))
+         (cond (last (setf (cdr last) (and (null tail) more)) first)
+               (t (and (null tail) more))))
+      (setf last tail))))
+
 (defun %tail-slow (gf cell limit hit req first more)
   "Call GF on REQ and further arguments, those in FIRST up to the first missing
 one and MORE, checking them all. A cache hit HIT takes them directly."
-  (let* ((tail (nconc (ldiff first (member +missing-arg+ first)) more)))
+  (let* ((tail (%given-arguments first more)))
     (when (> (length tail) limit)
       (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                                    :format-arguments (list (g-name gf) (+ (length req) (length tail)))))
