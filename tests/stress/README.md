@@ -8,8 +8,7 @@ exit code other than 0 is a failure.
 cd tests\stress
 Set-Content secs 600
 $m = "..\..\build\miser.exe"
-foreach ($f in "redefinition","instances","readtables","storm") { & $m -- "$f.lsp"; "exit $LASTEXITCODE" }
-$env:SECONDS = 600; & $m -- packages.lsp; "exit $LASTEXITCODE"
+foreach ($f in "redefinition","instances","readtables","storm","packages") { & $m -- "$f.lsp"; "exit $LASTEXITCODE" }
 $env:MISER_GC_THRESHOLD = 4000000   # once more with a small heap
 ```
 

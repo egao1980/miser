@@ -1,4 +1,4 @@
-;; lookups while other threads change packages; SECONDS from the environment
+;; lookups while other threads change packages
 (require "miser-thread")
 (defpackage :ps-keep (:use) (:nicknames :ps-kept))
 (defpackage :ps-p (:use) (:export #:moving))
@@ -42,4 +42,4 @@
   (sleep seconds) (setf *stop* t) (mapc #'miser-thread:join-thread ts)
   (format t "~&bad ~a ~s~%counts ~s~%" (length *bad*) (subseq *bad* 0 (min 5 (length *bad*))) *counts*)))
 (compile 'main)
-(main 20)
+(main (with-open-file (s "secs") (read s)))
