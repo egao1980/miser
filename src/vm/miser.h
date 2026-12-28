@@ -358,8 +358,16 @@ static inline unsigned lowest_bit(uint64_t bits)
 #ifdef _MSC_VER
     unsigned long i;
 
+#ifdef _M_IX86
+    if (_BitScanForward(&i, (unsigned long)bits)) {
+        return i;
+    }
+    _BitScanForward(&i, (unsigned long)(bits >> 32));
+    return i + 32;
+#else
     _BitScanForward64(&i, bits);
     return i;
+#endif
 #else
     return (unsigned)__builtin_ctzll(bits);
 #endif
@@ -370,8 +378,16 @@ static inline unsigned highest_bit(uint64_t bits)
 #ifdef _MSC_VER
     unsigned long i;
 
+#ifdef _M_IX86
+    if (_BitScanReverse(&i, (unsigned long)(bits >> 32))) {
+        return i + 32;
+    }
+    _BitScanReverse(&i, (unsigned long)bits);
+    return i;
+#else
     _BitScanReverse64(&i, bits);
     return i;
+#endif
 #else
     return 63 - (unsigned)__builtin_clzll(bits);
 #endif
