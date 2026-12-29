@@ -13,7 +13,6 @@
 #include <ws2tcpip.h>
 #include <mswsock.h>
 #include <windows.h>
-#include <shellapi.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -2953,6 +2952,75 @@ void os_cond_broadcast(void *cond)
 
 /* The process. */
 
+/* Split the command line s as CommandLineToArgvW does, without loading
+ * shell32.dll, which would add milliseconds to every start. Store the
+ * arguments one after another, each ended with a zero, at out, which has
+ * room for one unit more than s has, and return how many there are.
+ *
+ * The program's name runs to the next quote if it begins with one, and
+ * otherwise to the next space or control character. The other arguments
+ * are separated by spaces and tabs outside quoted parts. In them, 2n
+ * backslashes before a quote stand for n backslashes, and the quote
+ * begins or ends a quoted part; 2n + 1 stand for n backslashes and a
+ * quote; and two quotes in a quoted part stand for one and end the part. */
+static int split_command_line(const wchar_t *s, wchar_t *out)
+{
+    int n = 1;
+
+    if (*s == L'"') {
+        for (s++; *s && *s != L'"'; s++) {
+            *out++ = *s;
+        }
+    } else {
+        for (; *s > L' '; s++) {
+            *out++ = *s;
+        }
+    }
+    s += *s != 0;
+    *out++ = 0;
+    for (;;) {
+        int quoted = 0;
+
+        while (*s == L' ' || *s == L'\t') {
+            s++;
+        }
+        if (!*s) {
+            return n;
+        }
+        n++;
+        for (; *s && (quoted || (*s != L' ' && *s != L'\t')); s++) {
+            size_t slashes = 0;
+
+            for (; *s == L'\\'; s++) {
+                slashes++;
+            }
+            if (*s == L'"') {
+                for (; slashes > 1; slashes -= 2) {
+                    *out++ = L'\\';
+                }
+                if (slashes) {
+                    *out++ = L'"';
+                } else if (quoted && s[1] == L'"') {
+                    *out++ = L'"';
+                    s++;
+                    quoted = 0;
+                } else {
+                    quoted = !quoted;
+                }
+                continue;
+            }
+            for (; slashes; slashes--) {
+                *out++ = L'\\';
+            }
+            if (!*s || (!quoted && (*s == L' ' || *s == L'\t'))) {
+                break;
+            }
+            *out++ = *s;
+        }
+        *out++ = 0;
+    }
+}
+
 char **os_arguments(int *argc, char **argv)
 {
     static char **args;
@@ -2960,15 +3028,17 @@ char **os_arguments(int *argc, char **argv)
 
     (void)argv;
     if (!args) {
-        int n, i;
-        wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+        const wchar_t *line = GetCommandLineW();
+        wchar_t *w = malloc((wcslen(line) + 1) * sizeof *w), *at = w;
+        int n = w ? split_command_line(line, w) : 0, i;
 
         args = w ? calloc((size_t)n + 1, sizeof *args) : 0;
         for (i = 0; args && i < n; i++) {
-            args[i] = narrow(w[i]);
+            args[i] = narrow(at);
+            at += wcslen(at) + 1;
         }
         count = args ? n : 0;
-        LocalFree(w);
+        free(w);
     }
     *argc = count;
     return args;
@@ -3214,12 +3284,9 @@ void os_catch_interrupts(void (*handler)(void))
 
 void os_init(void)
 {
-    WSADATA data;
-
     kernel32 = GetModuleHandleW(L"kernel32.dll");
     guarantee_stack();
     AddVectoredExceptionHandler(0, on_exception);
-    WSAStartup(MAKEWORD(2, 2), &data);
 }
 
 /* Terminal control and raw byte input. */

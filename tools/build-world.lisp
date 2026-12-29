@@ -108,8 +108,11 @@ environment variable MISER_VERSION, or dev without it, as the VM's is."))
        (cold (miser-internal/bootstrap/build:build-world
               :output (merge-pathnames "cold.mir" *directory*)
               :tapes *tapes*
+              ;; The saved world keeps the system packages locked, so that
+              ;; it does not lock them again each time it starts.
               :operations (when (or *release-p* *subset*)
                             `((:call miser-internal/kernel/system:reinitialize)
+                              (:call miser-internal/kernel/packages:lock-system-packages)
                               (:call miser-exe:save-the-world ,world :exit t
                                      ,@(when *strip-p*
                                          '(:keep-documentation nil :keep-source-locations nil

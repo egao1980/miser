@@ -51,7 +51,14 @@ if /i "%TOOL%"=="msvc" (
   echo build.bat: unknown toolchain %TOOL%
   exit /b 1
 )
-set LIBS=ws2_32.lib shell32.lib
+rem Most programs use no sockets, so ws2_32.dll is not loaded at every start:
+rem /DELAYLOAD below keeps the VM's own calls from loading it before the
+rem socket module does, which also starts Winsock (src\sockets\sockets.lisp).
+rem Apart from it the VM imports only kernel32.dll and the C runtime. The
+rem test program also links shell32.dll, to compare the VM's arguments with
+rem its own.
+set LIBS=ws2_32.lib delayimp.lib
+set TEST_LIBS=shell32.lib
 rem Link static libffi when available (or required via FFI=1); pass FFI=0 to use
 rem the built-in fixed signature table without libffi.
 set FFI_ROOT=
@@ -96,7 +103,7 @@ rem reads too, or else dev, a development build.
 if defined MISER_VERSION set FLAGS=!FLAGS! /DMISER_VERSION=\"!MISER_VERSION!\"
 rem A saved executable embeds this VM; do not stamp it with the link time.
 rem Reserve an 8 MB C stack to match POSIX defaults for deep FFI callbacks.
-set LINKFLAGS=/link /Brepro /STACK:8388608
+set LINKFLAGS=/link /Brepro /STACK:8388608 /DELAYLOAD:ws2_32.dll
 rem Keep the compiler support library static in both builds. /MD would
 rem also import VCRUNTIME140.dll, which isn't supplied by Windows.
 if /i "%~2"=="ucrt" (
@@ -147,12 +154,12 @@ if /i "%2"=="ansi-test" (
   exit /b !errorlevel!
 )
 if /i "%2"=="test" (
-  %CC% %FLAGS% /Fobuild\ /Fe:build\miser-test.exe %LIB_SRC% %TEST_SRC% %LIBS% %LINKFLAGS% || exit /b 1
+  %CC% %FLAGS% /Fobuild\ /Fe:build\miser-test.exe %LIB_SRC% %TEST_SRC% %LIBS% %TEST_LIBS% %LINKFLAGS% || exit /b 1
   build\miser-vm.exe --version || exit /b 1
   build\miser-test.exe || exit /b 1
 )
 if /i "%2"=="bench" (
-  %CC% %FLAGS% /Fobuild\ /Fe:build\miser-test.exe %LIB_SRC% %TEST_SRC% %LIBS% %LINKFLAGS% || exit /b 1
+  %CC% %FLAGS% /Fobuild\ /Fe:build\miser-test.exe %LIB_SRC% %TEST_SRC% %LIBS% %TEST_LIBS% %LINKFLAGS% || exit /b 1
   build\miser-test.exe bench || exit /b 1
 )
 set WORLD=

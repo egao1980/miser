@@ -1387,7 +1387,9 @@ compiled in, as most calls come from native code, which finds the method itself.
                    (unless (and (>= n min) (or (not max) (<= n max))) (count-error args)))
                  (%dispatch-or-hit gf profile cell args)))))))
 
-(defglobal *native-dispatch* (vector *unbound* *built-in-wrappers*)
+(defglobal *native-dispatch*
+    (vector #.(miser-internal/layout:constant-value 'miser-internal/layout::dispatch-tag)
+            *unbound* *built-in-wrappers*)
   "What native code needs to know to find methods in a cache, the same for all.")
 
 (defun %dispatch-code (gf)
@@ -1402,11 +1404,17 @@ whether entries can be slot locations of readers, or of writers."
                (null (section-parameters ll '&optional))
                (direct-method-arity-p min restp)
                (some #'direct-entry (g-methods gf)))
-      (logior (or (caar profile) 7) (ash (or (caadr profile) 7) 3) (ash min 6)
-              (cond (restp 512)
-                    ((and (= min 1) profile) 1024)
-                    ((and (= min 2) (eql (caar profile) 1)) 2048)
-                    (t 0))))))
+      (let* ((bits #.(miser-internal/layout:constant-value 'miser-internal/layout::dispatch-field-bits))
+             (absent (1- (ash 1 bits))))
+        (logior (or (caar profile) absent)
+                (ash (or (caadr profile) absent) bits)
+                (ash min (* 2 bits))
+                (cond (restp #.(miser-internal/layout:constant-value 'miser-internal/layout::dispatch-keywords))
+                      ((and (= min 1) profile)
+                       #.(miser-internal/layout:constant-value 'miser-internal/layout::dispatch-reader))
+                      ((and (= min 2) (eql (caar profile) 1))
+                       #.(miser-internal/layout:constant-value 'miser-internal/layout::dispatch-writer))
+                      (t 0)))))))
 
 (defun discriminator (gf)
   "Build the standard discriminator and remember it for constructor eligibility."

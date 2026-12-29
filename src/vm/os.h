@@ -197,7 +197,9 @@ long os_wait(long pid, int block, int64_t *status);
 long os_kill(long pid, int sig);
 
 /* Sockets, which are descriptors. An address is the 4 bytes of an IPv4
- * address or the 16 of an IPv6 one, in network order, and a port. */
+ * address or the 16 of an IPv6 one, in network order, and a port. On
+ * Windows these need Winsock started, which the VM leaves to the socket
+ * module (src/sockets/sockets.lisp): most programs use no sockets. */
 struct os_address {
     unsigned char bytes[16];
     size_t length;

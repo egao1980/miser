@@ -283,6 +283,16 @@
 #define MISER_WRAPPER_HASH_SLOT 4
 /* Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start. */
 #define MISER_ROOM_CENSUS_OFFSET 65
+/* Width of each argument position and of the required argument count. */
+#define MISER_DISPATCH_FIELD_BITS 3
+/* Entries include the accepted keyword names. */
+#define MISER_DISPATCH_KEYWORDS 512
+/* A hit may be a reader slot number. */
+#define MISER_DISPATCH_READER 1024
+/* A hit may be a writer slot number. */
+#define MISER_DISPATCH_WRITER 2048
+/* First word of the shared CLOS dispatch vector, before the unbound marker and wrappers. */
+#define MISER_DISPATCH_TAG 1129074515
 
 /* Widetags. */
 #define MISER_WIDETAG_SYMBOL 1
