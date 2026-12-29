@@ -3489,14 +3489,14 @@ static void emit_element_found(struct sljit_compiler *c)
 
 /* Set ACC to the element of the vector A at the index B, a fixnum, and A to 1,
  * or A to 0 if there is none or it needs an allocation. HEADER holds the
- * header, and TMP its widetag. Read numbers and the elements of simple
- * vectors here, and others in C. */
+ * header, and TMP its widetag. Read numbers, the elements of simple
+ * vectors, and the characters of inline ASCII strings here, others in C. */
 static void emit_shared_vector_ref(struct sljit_compiler *c, struct shared_labels *shared)
 {
     static const int loads[] = {SLJIT_MOV_U8, SLJIT_MOV_S8, SLJIT_MOV_U16, SLJIT_MOV_S16,
                                 SLJIT_MOV_U32, SLJIT_MOV_S32, SLJIT_MOV, SLJIT_MOV};
-    struct sljit_jump *above, *outside, *wide[3], *none, *zero;
-    struct sljit_label *label, **refs = shared->vector_refs;
+    struct sljit_jump *above, *outside, *wide[3], *none, *zero, *other;
+    struct sljit_label *label, *in_c, **refs = shared->vector_refs;
     unsigned tag, i;
 
     shared->vector_ref = sljit_emit_label(c);
@@ -3510,9 +3510,9 @@ static void emit_shared_vector_ref(struct sljit_compiler *c, struct shared_label
     sljit_emit_ijump(c, SLJIT_JUMP, SLJIT_MEM2(HEADER, TMP), SLJIT_WORD_SHIFT);
 
     /* Other objects: C needs A and B as they were. */
-    label = sljit_emit_label(c);
+    in_c = sljit_emit_label(c);
     for (tag = 0; tag < VECTOR_KINDS; tag++) {
-        refs[tag] = label;
+        refs[tag] = in_c;
     }
     sljit_emit_op2(c, SLJIT_SUB, A, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
     sljit_emit_op2(c, SLJIT_SHL, B, 0, B, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
@@ -3562,6 +3562,22 @@ static void emit_shared_vector_ref(struct sljit_compiler *c, struct shared_label
     sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM2(A, B), 3);
     zero = unless_flonum(c, &wide[2]);
     pack_double(c, zero);
+    emit_element_found(c);
+
+    /* As in string_read: a byte is of use if the string is still inline. */
+    refs[MISER_WIDETAG_STRING] = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), -WORD_BYTES);
+    sljit_emit_op2(c, SLJIT_AND, HEADER, 0, HEADER, 0, SLJIT_IMM,
+                   HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT));
+    other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, HEADER_FLAG(MISER_FLAG_ASCII));
+    sljit_set_label(other, in_c);
+    sljit_emit_op1(c, SLJIT_MOV_U8, TMP, 0, SLJIT_MEM2(A, B), 0);
+    emit_acquire_fence(c);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A), -WORD_BYTES);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, HEADER, 0, SLJIT_IMM, HEADER_FLAG(MISER_FLAG_INDIRECT));
+    sljit_set_label(sljit_emit_jump(c, SLJIT_NOT_ZERO), in_c);
+    sljit_emit_op2(c, SLJIT_SHL, TMP, 0, TMP, 0, SLJIT_IMM, MISER_IMMEDIATE_PAYLOAD_SHIFT);
+    sljit_emit_op2(c, SLJIT_OR, ACC, 0, TMP, 0, SLJIT_IMM, MISER_CHARACTER_SUBTAG);
     emit_element_found(c);
 
     label = sljit_emit_label(c);
