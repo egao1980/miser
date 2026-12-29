@@ -95,6 +95,8 @@ OR can save it in a temporary, and NOT swaps them."
 
 (defun kind (fact)
   (cond ((symbolp fact) fact)
+        ;; Ordinary propagation's checked structure instance.
+        ((consp fact) ':structure)
         ((evidence-p fact) (evidence-kind fact))
         ((eq (test-yes fact) ':impossible) ':null)
         ((eq (test-no fact) ':impossible) ':non-null-symbol)

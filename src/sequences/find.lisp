@@ -76,27 +76,42 @@ whose key satisfies PREDICATE, and its index; or NIL and NIL."
             ((eq test 'eql) (search-list item list key :eql t))
             (t (search-list item list key test t))))))
 
-(declaim (inline %find-item))
+(defun %string-position (character string from-end)
+  "Return the index of the first CHARACTER in the simple STRING, or of the last if
+FROM-END, or NIL. Characters are immediate, and in a string of ASCII a byte is a
+character: the VM scans a long one faster than a loop here can. Keep the step
+constant on each path."
+  (let ((length (%header-info string))
+        (code (char-code character)))
+    (cond ((and (= length (%byte-length string)) (< code 128))
+           (cond (from-end
+                  (do ((i (1- length) (1- i)))
+                      ((minusp i) nil)
+                    (when (eq code (%byte-ref string i))
+                      (return i))))
+                 ((< length 16)
+                  (dotimes (i length nil)
+                    (when (eq code (%byte-ref string i))
+                      (return i))))
+                 (t (let ((i (%primitive 'scan-bytes string 0 length code code)))
+                      (and (< i length) i)))))
+          (from-end
+           (do ((i (1- length) (1- i)))
+               ((minusp i) nil)
+             (when (eq character (schar string i))
+               (return i))))
+          (t (dotimes (i length nil)
+               (when (eq character (schar string i))
+                 (return i)))))))
 
-(defun %find-item (item sequence from-end test test-not start end key)
-  "Return the element and index as in %FIND. For a character in a simple string,
-EQL and CHAR= agree, so the scan needs no predicate closure or indirect calls."
-  (cond ((and (characterp item) (simple-string-p sequence)
-              (eql start 0) (null end) (null key) (null test-not)
-              (or (null test) (eq test 'char=) (eq test #'char=)
-                  (eq test 'eql) (eq test #'eql)))
-         ;; Characters are immediate. Keep the step constant on each path.
-         (let ((length (%header-info sequence)))
-           (if from-end
-               (do ((i (1- length) (1- i)))
-                   ((minusp i) (values nil nil))
-                 (when (eq item (schar sequence i))
-                   (return (values item i))))
-               (dotimes (i length (values nil nil))
-                 (when (eq item (schar sequence i))
-                   (return (values item i)))))))
-        (t (with-item-predicate (predicate item test test-not)
-             (%find predicate sequence from-end start end key)))))
+(eval-when (:compile-toplevel :execute)
+  (defmacro %character-search-p ()
+    "For a character in a whole simple string, EQL and CHAR= agree, and the scan
+needs no predicate closure or indirect calls."
+    '(and (characterp item) (simple-string-p sequence)
+          (eql start 0) (null end) (null key) (null test-not)
+          (or (null test) (eq test #'char=) (eq test #'eql)
+              (eq test 'char=) (eq test 'eql)))))
 
 (defun find (item sequence &key from-end test test-not (start 0) end key)
   "Return the first element of SEQUENCE from START to END, or the last if FROM-END,
@@ -107,7 +122,19 @@ whose key satisfies the test against ITEM, or NIL."
                  ((eq test 'eq) (%find-list-eq item sequence key))
                  ((eq test 'eql) (%find-list-eql item sequence key))
                  (t (%find-list-test item sequence key test)))))
-        (t (values (%find-item item sequence from-end test test-not start end key)))))
+        ((%character-search-p)
+         (and (%string-position item sequence from-end) item))
+        (t (with-item-predicate (predicate item test test-not)
+             (values (%find predicate sequence from-end start end key))))))
+
+(defun position (item sequence &key from-end test test-not (start 0) end key)
+  "Return the index of the first element of SEQUENCE from START to END, or the last
+if FROM-END, whose key satisfies the test against ITEM, or NIL."
+  (cond ((and (listp sequence) (null from-end) (eql start 0) (null end) (null test-not))
+         (and sequence (%position-list-item item sequence test key)))
+        ((%character-search-p) (%string-position item sequence from-end))
+        (t (with-item-predicate (predicate item test test-not)
+             (nth-value 1 (%find predicate sequence from-end start end key))))))
 
 (defun find-if (predicate sequence &key from-end (start 0) end key)
   "Return the first element of SEQUENCE from START to END, or the last if FROM-END,
@@ -119,13 +146,6 @@ whose key satisfies PREDICATE, or NIL."
 whose key does not satisfy PREDICATE, or NIL."
   (with-not-predicate (pred predicate)
     (values (%find pred sequence from-end start end key))))
-
-(defun position (item sequence &key from-end test test-not (start 0) end key)
-  "Return the index of the first element of SEQUENCE from START to END, or the last
-if FROM-END, whose key satisfies the test against ITEM, or NIL."
-  (cond ((and (listp sequence) (null from-end) (eql start 0) (null end) (null test-not))
-         (and sequence (%position-list-item item sequence test key)))
-        (t (nth-value 1 (%find-item item sequence from-end test test-not start end key)))))
 
 (defun position-if (predicate sequence &key from-end (start 0) end key)
   "Return the index of the first element of SEQUENCE from START to END, or the last
@@ -193,7 +213,7 @@ element that does not match."
                             (t index-1)))))))))))
 
 (defun search (sequence-1 sequence-2 &key from-end test test-not key (start1 0) end1
-                                          (start2 0) end2)
+                                       (start2 0) end2)
   "Return the index in SEQUENCE-2 of the first subsequence, from START2 to END2, that
 matches the elements of SEQUENCE-1 from START1 to END1, or of the last if
 FROM-END, or NIL if there is none."

@@ -67,6 +67,62 @@
       (setf (point-x copy) 3)
       (check (= (point-x point) 10)))))
 
+(defstruct triple a b c)
+
+(defun %x-then-y (object other)
+  (let ((x (point-x object)))
+    (setq object other)
+    (list x (point-y object))))
+
+(defun %y-after-optional-x (object skip)
+  (unless skip (point-x object))
+  (point-y object))
+
+(defun %y-after-escape (object other function)
+  (catch 'escape
+    (setq object other)
+    (funcall function)
+    (point-x object))
+  (point-y object))
+
+(defun %sum-points (list)
+  (let ((sum 0))
+    (dolist (point list sum)
+      (incf sum (+ (point-x point) (point-y point))))))
+
+(defun %w-after-x (object)
+  (list (point-x object) (point3-w object) (point-y object)))
+
+(defun %set-y-after-x (object other)
+  (let ((x (point-x object)))
+    (setq object other)
+    (setf (point-y object) x)))
+
+(deftest repeated-structure-accesses
+  ;; Only the first access through a variable tests the structure of its
+  ;; value. A TRIPLE has the slots of a POINT, so a later access that
+  ;; trusted an earlier one for another value would read it silently.
+  (let ((point (make-point :x 1 :y 2))
+        (triple (make-triple :a 7 :b 8 :c 9)))
+    (flet ((refused-p (function &rest arguments)
+             (handler-case (progn (apply function arguments) nil)
+               (type-error () t))))
+      (check (equal (list (point-x point) (point-y point) (point-z point) (point-x point))
+                    '(1 2 1 1)))
+      (check (equal (%x-then-y point (make-point :x 5 :y 6)) '(1 6)))
+      (check (refused-p '%x-then-y point triple))
+      (check (= (%y-after-optional-x point nil) 2))
+      (check (refused-p '%y-after-optional-x triple t))
+      (check (= (%y-after-escape triple point (lambda ())) 2))
+      (check (refused-p '%y-after-escape point triple (lambda () (throw 'escape nil))))
+      (check (= (%sum-points (list point (make-point :x 3 :y 4))) 10))
+      (check (refused-p '%sum-points (list point triple)))
+      (check (equal (%w-after-x (make-point3 1 4)) '(1 4 5)))
+      (check (refused-p '%w-after-x point))
+      (check (= (%set-y-after-x point (make-point :x 0)) 1))
+      (check (refused-p '%set-y-after-x point triple))
+      (check (= (triple-b triple) 8)))))
+
 (deftest structure-inclusion
   ;; Compile a child against the description left by loading its parent,
   ;; not the one recorded while compiling this file.

@@ -3,6 +3,7 @@
   (:local-nicknames (#:assemble #:miser-internal/compiler/assemble)
                     (#:disassemble #:miser-internal/compiler/disassemble)
                     (#:compile-file #:miser-internal/compiler/compile-file)
+                    (#:defstruct #:miser-internal/kernel/defstruct)
                     (#:tape #:miser-internal/compiler/tape)
                     (#:load #:miser-internal/compiler/load)
                     (#:ir #:miser-internal/compiler/ir)
@@ -419,6 +420,50 @@ and the templates in it."
                       "(lambda (y) (let ((x 1d0)) (f (lambda () (setq x y))) (* x 2d0)))"))
       (check (member ':mul (ops source)) "Unproved operands specialized in ~A" source))))
 
+(deftest structure-instructions
+  ;; What DEFSTRUCT records for POINT, with slots X and Y, and SEGMENT.
+  (let ((accessors (mapcar (lambda (entry)
+                             (cons (read-target (first entry))
+                                   (cons (read-target (second entry)) (third entry))))
+                           '(("point-x" "point" 1) ("point-y" "point" 3)
+                             ("segment-a" "segment" 1)))))
+    (loop :for (accessor . record) :in accessors
+          :do (setf (get accessor 'defstruct:structure-function) record))
+    (unwind-protect
+         (flet ((ops (form) (%opcodes (%compile form))))
+           (let ((ops (ops "(lambda (p) (list (point-x p) (point-y p) (point-x p)))")))
+             (check (and (= 1 (count ':struct-ref ops)) (= 2 (count ':instance-ref ops)))
+                    "Only the first access needs to test the structure: ~S" ops))
+           (let ((ops (ops "(lambda (p v) (setf (point-x p) v) (setf (point-y p) v) (point-x p))")))
+             (check (and (= 1 (count ':struct-set ops)) (member ':instance-set ops)
+                         (member ':instance-ref ops) (not (member ':struct-ref ops)))
+                    "A store tests the structure as a read does: ~S" ops))
+           (check (member ':instance-ref
+                          (ops "(lambda (p q) (if q (point-x p) (point-y p)) (point-x p))"))
+                  "Both arms accepted the instance")
+           (check (member ':instance-ref
+                          (ops "(lambda (p f) (point-x p) (funcall f) (point-y p))"))
+                  "A call cannot change what a register holds")
+           (let ((ops (ops "(lambda (p) (list (point-x p) (segment-a p) (point-y p) (segment-a p)))")))
+             (check (and (= 2 (count ':struct-ref ops)) (= 2 (count ':instance-ref ops)))
+                    "An instance can be accepted as more than one structure: ~S" ops))
+           (dolist (source '("(lambda (p q) (point-x p) (setq p q) (point-y p))"
+                             "(lambda (p q) (when q (point-x p)) (point-y p))"
+                             "(lambda (p q) (if q (point-x p) (segment-a p)) (point-y p))"
+                             "(lambda (p q) (point-x p) (point-y q))"
+                             "(lambda (p) (point-x p) (segment-a p))"
+                             "(lambda (l) (dolist (p l) (point-x p)))"
+                             "(lambda (p n) (dotimes (i n) (when (oddp i) (point-x p)) (point-y p)))"
+                             "(lambda (p f) (catch 'k (funcall f) (point-x p)) (point-y p))"
+                             "(lambda (p f) (unwind-protect (funcall f (point-x p)) (point-y p)))"
+                             "(lambda (p f) (block out (funcall f (lambda () (return-from out)))
+                                              (point-x p))
+                                (point-y p))"))
+             (check (not (intersection '(:instance-ref :instance-set) (ops source)))
+                    "Unproved instance in ~A" source)))
+      (loop :for (accessor) :in accessors
+            :do (remprop accessor 'defstruct:structure-function)))))
+
 (deftest character-and-vector-instructions
   (flet ((ops (form) (%opcodes (%compile form))))
     (let ((code (ops "(lambda (v i)
@@ -560,8 +605,8 @@ and the templates in it."
                  (cons structure 3)
                  (get predicate 'miser-internal/kernel/defstruct:structure-function)
                  structure)
-           (check (equal (%opcodes (%compile "(lambda (p v)
-                                                (list (point-x p) (setf (point-x p) v)
+           (check (equal (%opcodes (%compile "(lambda (p q v)
+                                                (list (point-x p) (setf (point-x q) v)
                                                       (point-p p)))"))
                          '(:entry-exact :lda :struct-ref :stld :struct-set :stld
                            :struct-typep :sta :lda-nil :cons :cons :cons :return))
@@ -789,14 +834,14 @@ or makes a closure."
                                               (loop :for i :below 300 :collect i)
                                               (loop :for i :below 300 :collect i)))))
          "no wide closure")
-  (let ((opcodes (%opcodes (%compile (%source "(lambda (p)
+  (let ((opcodes (%opcodes (%compile (%source "(lambda (p q)
                                                  (declare (special ~{s~D~^ ~}))
                                                  (let (~{(s~D 1)~^ ~})
                                                    (declare (special ~:*~{s~D~^ ~}))
                                                    (setq ~{s~D 2~^ ~})
                                                    (g #'g ~{s~D~^ ~}
                                                       (miser-internal/kernel/primitives:%struct-ref p 'point 0)
-                                                      (miser-internal/kernel/primitives:%struct-set p 'point 0 1)
+                                                      (miser-internal/kernel/primitives:%struct-set q 'point 0 1)
                                                       (miser-internal/kernel/primitives:%struct-typep p 'point))))"
                                               (loop :for i :below 300 :collect i)
                                               (loop :for i :below 300 :collect i)
@@ -1056,7 +1101,7 @@ it call."
                       "(lambda (x) (declare (notinline car)) (funcall 'car x))"))
       (check (not (intersection '(:car :ld-car) (%opcodes (%compile source))))
              "NOTINLINE failed to prevent open-coding in ~A" source)))
-  (check (member 'typep (%called (%compile "(lambda (x) (g (the (complex double-float) x)))")))
+  (check (member 'typep (%called (%compile "(lambda (x) (g (the package x)))")))
          "a type without an open-coded test is checked with TYPEP")
   (check (not (member 'typep (%called (%compile "(lambda (x) (g (the (integer 0 9) x)))"))))
          "an integer range is checked without calling TYPEP")

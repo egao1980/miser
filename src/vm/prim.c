@@ -558,6 +558,51 @@ static int replace_bytes(struct thread *th, value *args, value *result)
     return PRIM_OK;
 }
 
+/* COMPARE-BYTES: (a a-start a-end b b-start b-end). */
+static int compare_bytes(struct thread *th, value *args, value *result)
+{
+    struct string_reads r = {args[0], args[3], 0, 0, 0};
+    value holder_a, holder_b, cmp = make_fixnum(0);
+    unsigned char *a, *b;
+    size_t len_a, len_b, common;
+    int status;
+
+    do {
+        start_reading(&r);
+        status = byte_range(th, args[0], args[1], args[2], 0, &a, &len_a, &holder_a);
+        if (status != PRIM_OK) {
+            continue;
+        }
+        status = byte_range(th, args[3], args[4], args[5], 0, &b, &len_b, &holder_b);
+        if (status != PRIM_OK) {
+            continue;
+        }
+        common = len_a < len_b ? len_a : len_b;
+        cmp = make_fixnum(0);
+        if (common > 0 && memcmp(a, b, common) != 0) {
+            size_t i;
+
+            for (i = 0; i < common; i++) {
+                if (a[i] != b[i]) {
+                    int64_t k = (int64_t)i + 1;
+
+                    cmp = make_fixnum(a[i] < b[i] ? -k : k);
+                    break;
+                }
+            }
+        } else if (len_a != len_b) {
+            int64_t k = (int64_t)common + 1;
+
+            cmp = make_fixnum(len_a < len_b ? -k : k);
+        }
+    } while (!finish_reading(&r));
+    if (status != PRIM_OK) {
+        return status;
+    }
+    *result = cmp;
+    return PRIM_OK;
+}
+
 /* FNV1A-BYTES: (object start end). */
 static int fnv1a_bytes(struct thread *th, value *args, value *result)
 {
@@ -580,6 +625,39 @@ static int fnv1a_bytes(struct thread *th, value *args, value *result)
         return status;
     }
     *result = make_fixnum((int64_t)hash);
+    return PRIM_OK;
+}
+
+/* SCAN-BYTES: (object start end stop-1 stop-2). */
+static int scan_bytes(struct thread *th, value *args, value *result)
+{
+    struct string_reads r = {args[0], args[0], 0, 0, 0};
+    value holder;
+    unsigned char *bytes;
+    size_t length, i = 0;
+    int status;
+
+    if (!is_fixnum(args[3]) || !is_fixnum(args[4])) {
+        return prim_type_error(th, is_fixnum(args[3]) ? args[4] : args[3], MISER_CLASS_FIXNUM);
+    }
+    do {
+        start_reading(&r);
+        status = byte_range(th, args[0], args[1], args[2], 0, &bytes, &length, &holder);
+        if (status != PRIM_OK) {
+            continue;
+        }
+        for (i = 0; i < length; i++) {
+            value byte = make_fixnum(bytes[i]);
+
+            if (bytes[i] > 127 || byte == args[3] || byte == args[4]) {
+                break;
+            }
+        }
+    } while (!finish_reading(&r));
+    if (status != PRIM_OK) {
+        return status;
+    }
+    *result = args[1] + make_fixnum((int64_t)i);
     return PRIM_OK;
 }
 
@@ -1429,6 +1507,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return replace_bytes(th, args, result);
     case MISER_PRIM_CHANGE_CASE:
         return change_case(th, args, result);
+    case MISER_PRIM_COMPARE_BYTES:
+        return compare_bytes(th, args, result);
     case MISER_PRIM_FNV1A_BYTES:
         return fnv1a_bytes(th, args, result);
     case MISER_PRIM_COMPARE_STRINGS:
@@ -1437,6 +1517,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return search_string(th, args, result);
     case MISER_PRIM_ENCODE_STRING:
         return encode_string(th, args, result);
+    case MISER_PRIM_SCAN_BYTES:
+        return scan_bytes(th, args, result);
     case MISER_PRIM_CLOS_LOOKUP_1:
         return clos_lookup(args, 1, result);
     case MISER_PRIM_CLOS_LOOKUP_2:

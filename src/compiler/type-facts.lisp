@@ -6,12 +6,15 @@
   (:export
    #:checked-kind #:constant-kind #:vector-kind #:element-kind
    #:*vector-types* #:direct-vector-p #:identity-kind-p #:refinement #:common-kind
+   #:checked-instance #:checked-instance-p
    #:register-fact #:assign)
   (:documentation
    "A kind describes a Lisp value on normal completion, not the tag or
 storage selected by the VM. NIL means unknown. A check can establish
 a kind, but the reverse need not hold: :FIXNUM covers many integer
-types, and :FIXNUM-VECTOR covers several storage formats."))
+types, and :FIXNUM-VECTOR covers several storage formats. A kind is a
+keyword, or for a structure instance the list of the structures that
+STRUCT-REF or STRUCT-SET has accepted it as."))
 
 (in-package #:miser-internal/compiler/type-facts)
 
@@ -41,9 +44,23 @@ The last entry is the common kind at a join, not a storage format.")
 (defun %small-vector-p (kind)
   (or (eq kind ':fixnum-vector) (assoc kind *small-vectors*)))
 
+(defun checked-instance (name known)
+  "The kind of a value that STRUCT-REF or STRUCT-SET has accepted as an
+instance of the structure NAME, and whose kind was KNOWN before."
+  (cons name (and (consp known) known)))
+
+(defun checked-instance-p (known name)
+  "True if KNOWN is the kind of a value accepted as an instance of the
+structure NAME."
+  (and (consp known) (member name known) t))
+
 (defun common-kind (a b)
-  "Keep the exact storage format until a join forces us to forget it."
+  "Keep the exact storage format until a join forces us to forget it.
+An instance stays one of the structures that both paths accepted it as.
+A is the result when it says no more than B."
   (cond ((eq a b) a)
+        ((and (consp a) (consp b))
+         (if (subsetp a b) a (intersection a b)))
         ((and a b (%small-vector-p a) (%small-vector-p b)) ':fixnum-vector)))
 
 (defun element-kind (vector)

@@ -90,6 +90,54 @@ signals, or NIL if it signals none."
     (check (handler-case (dotimes (i (length a)) (* (aref a i) (aref b i)))
              (type-error (e) (eql 1 (type-error-datum e)))))))
 
+(deftest matrix-loops
+  ;; Fill and count the elements of a matrix in loops that become native
+  ;; code, both code that first met this kind of matrix and code that first
+  ;; met another. Each subscript has its own bound: a column beyond its axis
+  ;; must not reach the next row.
+  (let* ((fill '(lambda (m rows columns x)
+                  (dotimes (i rows)
+                    (dotimes (j columns)
+                      (setf (aref m i j) x)))))
+         (tally '(lambda (m rows columns x)
+                   (let ((n 0))
+                     (dotimes (i rows n)
+                       (dotimes (j columns)
+                         (when (eql (aref m i j) x) (incf n)))))))
+         (first-fill (compile nil fill))
+         (first-tally (compile nil tally)))
+    (flet ((refused-p (function &rest arguments)
+             (handler-case (progn (apply function arguments) nil)
+               (error () t))))
+      (dolist (case '((t a nil) ((unsigned-byte 8) 255 256) ((signed-byte 16) -32768 32768)
+                      ((unsigned-byte 32) 4294967295 -1) (fixnum -5 a)
+                      ((unsigned-byte 64) 18446744073709551615 -1)
+                      (double-float 1.5d0 1) (double-float 1d-300 1f0) (single-float 2.5f0 2.5d0)
+                      (character #\a 97) (bit 1 2)))
+        (destructuring-bind (type x bad) case
+          (let ((m (make-array '(40 30) :element-type type))
+                (data (make-array 1200 :element-type type)))
+            (dolist (functions (list (list (compile nil fill) (compile nil tally))
+                                     (list first-fill first-tally)))
+              (destructuring-bind (fill tally) functions
+                (funcall fill m 40 30 x)
+                (check (= (funcall tally m 40 30 x) 1200))
+                (check (eql (row-major-aref m 1199) x))
+                (let ((view (make-array '(30 40) :element-type type :displaced-to data)))
+                  (funcall fill view 30 40 x)
+                  (check (= (funcall tally view 30 40 x) 1200))
+                  (check (eql (aref data 1199) x)))
+                (check (refused-p fill m 40 31 x))
+                (check (refused-p tally m 41 30 x))
+                (check (refused-p tally m 2 31 x))
+                ;; A refused store changes nothing.
+                (unless (eq type 't)
+                  (check (refused-p fill m 1 2 bad))
+                  (check (= (funcall tally m 40 30 x) 1200)))
+                (when (miser-jit:jit-enabled-p)
+                  (check (plusp (getf (miser-jit:debug-info fill) ':compiled-loops)))
+                  (check (plusp (getf (miser-jit:debug-info tally) ':compiled-loops))))))))))))
+
 (deftest word-vector-arithmetic
   ;; Compare an in-place map with ordinary arithmetic. For an overflow
   ;; after warm-up, check the exact rejected integer and both sides of

@@ -696,7 +696,43 @@ only an out-of-line use needs VAR."
            (not (lookup-function environment 'byte))
            (not (eq (inline-status environment 'byte) 'notinline)))))
 
+  (defun %variable-width-bytespec-p (arguments environment)
+    (let ((bytespec (first arguments)))
+      (and (= (length arguments) 2)
+           (consp bytespec) (eq (first bytespec) 'byte)
+           (consp (cdr bytespec)) (consp (cddr bytespec)) (null (cdddr bytespec))
+           (not (integerp (second bytespec)))
+           (not (lookup-function environment 'byte))
+           (not (eq (inline-status environment 'byte) 'notinline))
+           (not (lookup-function environment 'ldb))
+           (%unshadowed-p environment '(let if and or null typep <= logand ash - 1- locally)))))
+
+  (defun %variable-ldb-expansion (arguments)
+    "Extract a field of a fixnum whose mask is one too. BYTE makes any other
+specifier, or signals its error, before INTEGER is evaluated, and LDB does the
+rest."
+    (let ((bytespec (first arguments))
+          (size (make-symbol "SIZE"))
+          (position (make-symbol "POSITION"))
+          (specifier (make-symbol "SPECIFIER"))
+          (integer (make-symbol "INTEGER")))
+      `(let ((,size ,(second bytespec))
+             (,position ,(third bytespec)))
+         (let ((,specifier
+                 (if (and (typep ,size 'fixnum)
+                          (<= 0 ,size ,(1- (integer-length most-positive-fixnum)))
+                          (typep ,position 'fixnum) (<= 0 ,position))
+                     nil
+                     (byte ,size ,position))))
+           (let ((,integer ,(second arguments)))
+             (if (and (typep ,integer 'fixnum) (null ,specifier))
+                 (logand (ash ,integer (- ,position)) (1- (ash 1 ,size)))
+                 (locally (declare (notinline ldb))
+                   (ldb (or ,specifier (byte ,size ,position)) ,integer))))))))
+
   (defun %ldb-expansion (form arguments environment testp)
+    (when (and (not testp) (%variable-width-bytespec-p arguments environment))
+      (return-from %ldb-expansion (%variable-ldb-expansion arguments)))
     (unless (and (%constant-width-bytespec-p arguments environment)
                  (%unshadowed-p environment
                                 (cond (testp '(not eql logand ash let unless and integerp >= -))
@@ -730,8 +766,8 @@ only an out-of-line use needs VAR."
           (t form))))
 
 (define-compiler-macro ldb (&whole form &rest arguments &environment environment)
-  "Extract a field with a constant fixnum mask without constructing a byte
-specifier. Check the position before evaluating INTEGER, as BYTE would."
+  "Extract a field with a fixnum mask without constructing a byte specifier.
+Check a position before evaluating INTEGER, as BYTE would."
   (%ldb-expansion form arguments environment nil))
 
 (define-compiler-macro ldb-test (&whole form &rest arguments &environment environment)
@@ -1017,6 +1053,47 @@ only an entry that matches must be tested for it."
                                ,(choose next (cdr rest))))))))
         `(let ,bindings
            ,(choose (car vars) (cdr vars)))))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %character-chain-expansion (form operator arguments environment)
+    "Compare three to eight characters a pair at a time, each of which is one
+instruction, once all of them are evaluated. Like the function, stop at the
+first pair that fails."
+    (unless (and (%proper-count-between-p arguments 3 8)
+                 (not (lookup-function environment operator))
+                 (%unshadowed-p environment '(let and)))
+      (return-from %character-chain-expansion form))
+    (let ((vars '())
+          (bindings '())
+          (tests '()))
+      (dolist (argument arguments)
+        (let ((var (make-symbol "CHARACTER")))
+          (when vars
+            (push (list operator (first vars) var) tests))
+          (push var vars)
+          (push (list var argument) bindings)))
+      `(let ,(nreverse bindings)
+         (and ,@(nreverse tests))))))
+
+(define-compiler-macro char= (&whole form &rest arguments &environment environment)
+  "Open-code CHAR= of several characters."
+  (%character-chain-expansion form 'char= arguments environment))
+
+(define-compiler-macro char< (&whole form &rest arguments &environment environment)
+  "Open-code CHAR< of several characters."
+  (%character-chain-expansion form 'char< arguments environment))
+
+(define-compiler-macro char> (&whole form &rest arguments &environment environment)
+  "Open-code CHAR> of several characters."
+  (%character-chain-expansion form 'char> arguments environment))
+
+(define-compiler-macro char<= (&whole form &rest arguments &environment environment)
+  "Open-code CHAR<= of several characters."
+  (%character-chain-expansion form 'char<= arguments environment))
+
+(define-compiler-macro char>= (&whole form &rest arguments &environment environment)
+  "Open-code CHAR>= of several characters."
+  (%character-chain-expansion form 'char>= arguments environment))
 
 (define-compiler-macro max (&whole form &rest arguments &environment environment)
   "Open-code fixed-arity MAX with <, keeping the first argument on ties and NaNs."

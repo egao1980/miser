@@ -112,6 +112,27 @@ signals, or NIL if it signals none."
       (ignore-errors (eval `(untrace ,name)))
       (fmakunbound name)))
   (check (eql (find #\λ "aλb") #\λ))
+  ;; A character in a whole string, short or long, of ASCII or not.
+  (let ((long (concatenate 'string (make-string 40 :initial-element #\a) ":"
+                           (make-string 10 :initial-element #\b) ":")))
+    (check (eql (position #\: long) 40))
+    (check (eql (position #\: long :from-end t) 51))
+    (check (eql (find #\: long) #\:))
+    (check (null (find #\z long)))
+    (check (null (position #\z long :from-end t)))
+    (check (eql (position #\: long :test #'char=) 40))
+    (check (eql (position #\b long :test 'eql) 41))
+    (check (eql (position #\: long :start 41) 51))
+    (check (eql (position #\a long :test-not #'char=) 40))
+    (check (eql (position #\λ long) nil)))
+  (let ((mixed (concatenate 'string (make-string 20 :initial-element #\λ) "x:"
+                            (string #\λ))))
+    (check (eql (position #\: mixed) 21))
+    (check (eql (position #\λ mixed :from-end t) 22))
+    (check (eql (position #\x mixed :from-end t) 20))
+    (check (null (position #\y mixed))))
+  (check (null (position #\a "")))
+  (check (eql (position #\a "a") 0))
   (check (null (find 4 #(1 2 3))))
   (check (eql (position #\b "abcb" :from-end t) 3))
   (check (eql (position-if 'evenp '(1 3 4 6)) 2))
@@ -126,6 +147,18 @@ signals, or NIL if it signals none."
   (check (eql (search '(2 3) #(1 2 3)) 1))
   (check (eql (mismatch "abcd" "abxd") 2))
   (check (null (mismatch '(1 2) #(1 2)))))
+
+(deftest octets-are-equalp
+  (check (equalp (%u8 1 2 3) (%u8 1 2 3)))
+  (check (not (equalp (%u8 1 2 3) (%u8 1 2 4))))
+  (check (not (equalp (%u8 1 2 3) (%u8 1 2))))
+  (check (equalp (%u8) (%u8)))
+  (check (equalp (%u8 1 2) #(1 2)))
+  (check (equalp (%u8 1 2) (make-array 3 :element-type '(unsigned-byte 8) :fill-pointer 2
+                                         :initial-contents '(1 2 3))))
+  (check (not (equalp (%u8 1 2) (make-array 2 :element-type '(unsigned-byte 8) :adjustable t
+                                              :initial-contents '(1 3)))))
+  (check (not (equal (%u8 1 2) (%u8 1 2)))))
 
 (deftest removing
   (check (equal (remove 2 '(1 2 3 2)) '(1 3)))

@@ -88,6 +88,20 @@
           (check (char= #\λ (char s (1- n))))
           (check (= (1- n) (count #\a s))))))))
 
+(deftest strings-ignoring-case
+  (check (string-equal "Hello, World: [0-9]" "hELLO, wORLD: [0-9]"))
+  (check (string-equal "" ""))
+  (check (not (string-equal "abc" "abd")))
+  (check (not (string-equal "abc" "abcd")))
+  ;; These pairs differ in the one bit that tells the cases of a letter apart.
+  (dolist (pair '(("@" "`") ("[" "{") ("^" "~") ("0" #.(string (code-char 16)))
+                  ("1" #.(string (code-char 17)))))
+    (check (not (string-equal (first pair) (second pair)))))
+  (check (string-equal "ÄbCé" "äBcÉ"))
+  (check (not (string-equal "é" "e")))
+  (check (not (string-equal "aé" "Aè")))
+  (check (string-equal "xABCx" "yabcy" :start1 1 :end1 4 :start2 1 :end2 4)))
+
 (defun %expected-case (function string start end)
   "Return a list of the characters of STRING, with those from START to END changed
 as FUNCTION, the name of a function like STRING-UPCASE, does."

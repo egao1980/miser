@@ -1783,8 +1783,11 @@ second are quiet, so that no one can tell."
   (%emit ':typep-class (target:type-class (%constant-argument (second arguments))))
   (%single-value-done context))
 
+;;; Type propagation lets a later access of the same instance skip the
+;;; test of its structure.
 (defun %gen-struct-ref (arguments context)
   (%gen (first arguments) ':value)
+  (setf (fstate-type-flow-p *fs*) t)
   (%emit ':struct-ref (%constant (%constant-argument (second arguments)))
          (%constant-argument (third arguments)))
   (%single-value-done context))
@@ -1792,6 +1795,7 @@ second are quiet, so that no one can tell."
 (defun %gen-struct-set (arguments context)
   (let ((instance (%register-of (first arguments))))
     (%gen (fourth arguments) ':value)
+    (setf (fstate-type-flow-p *fs*) t)
     (%emit ':struct-set instance (%constant (%constant-argument (second arguments)))
            (%constant-argument (third arguments)))
     (%single-value-done context)))

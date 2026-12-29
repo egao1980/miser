@@ -484,6 +484,17 @@ compound type TYPE, without expanding TYPE, or NIL."
       ((cons)
        (and (null (cddr args))
             `(and (%typep ,var ':cons) ,@(%part-tests var args env))))
+      ((complex)
+       ;; A complex number has one of three representations, by the format
+       ;; of its parts. These part types need no analysis to tell which.
+       (and args (null (cdr args))
+            (case (car args)
+              ((double-float long-float) (%widetag-test var +widetag-complex-double-float+))
+              ((single-float short-float) (%widetag-test var +widetag-complex-single-float+))
+              ((float) (%widetag-test var +widetag-complex-single-float+
+                                      +widetag-complex-double-float+))
+              ((rational integer) (%widetag-test var +widetag-complex-rational+))
+              ((real) (%symbol-test var 'complex)))))
       ((integer)
        (let ((low (%integer-bound (cond (args (car args)) (t '*)) 1))
              (high (%integer-bound (cond ((cdr args) (cadr args)) (t '*)) -1)))

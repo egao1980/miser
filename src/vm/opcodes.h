@@ -416,7 +416,11 @@
 #define MISER_OP_DX_MV_LIST 204
 /* Like EXIT-POINT, allocating the token on the DX stack if it fits, else the heap. */
 #define MISER_OP_DX_EXIT_POINT 205
-#define MISER_OP_COUNT 206
+/* acc := slot count of the structure instance in register, whatever its structure. Trap TYPE-ERROR with class STRUCTURE if it is no structure instance, and INDEX-OUT-OF-BOUNDS if it has no such slot. */
+#define MISER_OP_INSTANCE_REF 206
+/* Store acc in slot count of the structure instance in register, checked as INSTANCE-REF checks it. */
+#define MISER_OP_INSTANCE_SET 207
+#define MISER_OP_COUNT 208
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -625,6 +629,8 @@
     X(DX_ALLOCATE, 202, "w", 2) \
     X(DX_ALLOCATE_VECTOR, 203, "w", 2) \
     X(DX_MV_LIST, 204, "", 1) \
-    X(DX_EXIT_POINT, 205, "rJ", 6)
+    X(DX_EXIT_POINT, 205, "rJ", 6) \
+    X(INSTANCE_REF, 206, "rn", 3) \
+    X(INSTANCE_SET, 207, "rn", 3)
 
 #endif

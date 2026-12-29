@@ -162,6 +162,27 @@ they must expand to their generic implementations."
              (acons tail (if word (list new arg (target:type-class operand)) (list new arg)) sites)
              sites))))))
 
+(defun %structure-access (tail before constants sites facts)
+  "Note that the STRUCT-REF or STRUCT-SET at TAIL, on normal completion,
+has accepted its instance as one of its structure. If another has done
+so on every path here, record the replacement that tests only what
+keeps the access within the instance. STRUCT-REF names its instance only
+through the load at BEFORE, which the replacement absorbs."
+  (destructuring-bind (op . operands) (first tail)
+    (let* ((set (eq op ':struct-set))
+           (register (cond (set (first operands))
+                           (before (insn:loaded-register (first before)))))
+           (name (aref constants (if set (second operands) (first operands))))
+           (index (if set (third operands) (second operands)))
+           (known (and register (register-fact register facts))))
+      (cond ((null register))
+            ((checked-instance-p known name)
+             (setq sites (acons (if set tail before)
+                                (list (if set ':instance-set ':instance-ref) register index)
+                                sites)))
+            (t (setq facts (assign register (checked-instance name known) facts))))
+      (values sites facts))))
+
 (defun %store (instruction producer acc facts confirm guard)
   (flet ((store (register value source)
            (cond (confirm
@@ -283,6 +304,7 @@ through a temporary even if no branch immediately follows it."
          (branch nil) (refinement nil) (comparison nil)
          (sites '()) (conflicts '()))
     (do ((tail instructions (rest tail))
+         (before nil tail)
          ;; Only confirmation follows the producer through intervening
          ;; instructions. Specialization requires an adjacent load.
          (producer nil (if (and candidates (eq (insn:accumulator-effect (caar tail)) ':preserve))
@@ -329,6 +351,10 @@ through a temporary even if no branch immediately follows it."
                  (when conflict (push conflict conflicts))
                  (setq acc value facts updated guard active checks open)
                  (when (eq acc ':impossible) (setq reachable nil))))
+              ((and (not candidates) (or (eq op ':struct-ref) (eq op ':struct-set)))
+               (multiple-value-setq (sites facts)
+                 (%structure-access tail before constants sites facts))
+               (setq acc nil))
               (t
                (when (or (eq op ':typep-class) (eq op ':type-code))
                  (multiple-value-setq (branch refinement comparison)
@@ -459,6 +485,11 @@ eliminating a float temporary changes only its own count."
           ((:vector-call) (%lower-vector-call tail replacement))
           ((:compare-characters)
            (if replacement (setf (first tail) replacement) (%lower-character-comparison tail)))
+          ((:lda)
+           ;; INSTANCE-REF reads the register that this load put in acc
+           ;; for the STRUCT-REF after it.
+           (setf (first tail) replacement
+                 (rest tail) (cddr tail)))
           (otherwise
            (setf (first tail) replacement)
            (cond ((%right-op (first replacement)) (setq floats t))
