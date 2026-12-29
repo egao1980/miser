@@ -57,6 +57,7 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <sys/attr.h>
 #endif
 
 #include "layout.h"
@@ -1103,10 +1104,44 @@ long os_set_current_directory(const char *path)
     return chdir(path) == 0 ? 0 : fail();
 }
 
+#ifdef __APPLE__
+/* The kernel knows the full name of a file; realpath() asks for every
+ * directory in turn. A file with several links has several names, so
+ * leave that one, like any failure, to realpath(). */
+static char *full_name(const char *path)
+{
+    struct {
+        uint32_t length;
+        attribute_set_t returned;
+        attrreference_t name;
+        uint32_t links;
+        char text[PATH_MAX];
+    } __attribute__((aligned(4), packed)) a;
+    struct attrlist wanted = {ATTR_BIT_MAP_COUNT, 0, ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_FULLPATH,
+                              0, 0, ATTR_FILE_LINKCOUNT, 0};
+
+    if (getattrlist(path, &wanted, &a, sizeof a, 0) != 0 ||
+        !(a.returned.commonattr & ATTR_CMN_FULLPATH) ||
+        ((a.returned.fileattr & ATTR_FILE_LINKCOUNT) && a.links != 1)) {
+        return 0;
+    }
+    return strdup((char *)&a.name + a.name.attr_dataoffset);
+}
+#else
+static char *full_name(const char *path)
+{
+    (void)path;
+    return 0;
+}
+#endif
+
 long os_truename(const char *path, char **name)
 {
-    char *resolved = realpath(path, 0);
+    char *resolved = full_name(path);
 
+    if (!resolved) {
+        resolved = realpath(path, 0);
+    }
     if (!resolved) {
         return fail();
     }
