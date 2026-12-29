@@ -316,6 +316,37 @@
         (mf:yield-fiber))
       (list (length list) (car (first list)) (second *special*)))))
 
+(defun parked-fibers-and-young-collections ()
+  ;; Each fiber parks with an object that only its stack holds, and one that only
+  ;; its binding holds. Allocation makes collections that leave old objects alone.
+  ;; Every third fiber stays parked from round to round.
+  (mf:with-fiber-thread ()
+    (let ((fibers (make-array 300)) (wrong 0))
+      (dotimes (i 300)
+        (let ((i i))
+          (setf (svref fibers i)
+                (mf:make-fiber (lambda ()
+                                 (dotimes (round 8)
+                                   (let ((local (list i round (copy-seq "local")))
+                                         (*special* (list i round (copy-seq "bound"))))
+                                     (mf:yield-fiber round)
+                                     (unless (and (equal local (list i round "local"))
+                                                  (equal *special* (list i round "bound")))
+                                       (incf wrong))))
+                                 ':done)))))
+      (dotimes (round 6)
+        (dotimes (i 300)
+          (when (or (zerop round) (plusp (mod i 3)))
+            (mf:resume-fiber (svref fibers i))))
+        (let ((junk nil))
+          (dotimes (i 200000)
+            (setq junk (list i junk (make-string 8)))
+            (when (zerop (mod i 100))
+              (setq junk nil)))))
+      (dotimes (i 300)
+        (loop until (eq (mf:resume-fiber (svref fibers i)) ':done)))
+      (check (eql wrong 0)))))
+
 (defun fibers-and-collections ()
   ;; What only a suspended fiber's stack, bindings, or registers refer to
   ;; survives collections.
@@ -1493,6 +1524,7 @@ saved with is released there, and it can make and run fibers of its own."
   (fiber-default-stack)
   (fiber-serious-conditions-escape)
   (fibers-and-collections)
+  (parked-fibers-and-young-collections)
   (abandoned-fibers-are-reclaimed)
   (fiber-churn)
   (fiber-migration)

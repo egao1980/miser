@@ -77,6 +77,12 @@ size_t heap_committed(void)
     return bytes;
 }
 
+void count_taken(struct thread *th)
+{
+    vm.heap.allocated += th->small.taken + th->medium.taken + th->conses.taken;
+    th->small.taken = th->medium.taken = th->conses.taken = 0;
+}
+
 void heap_reset_regions(struct thread *th)
 {
     memset(&th->small, 0, sizeof th->small);
@@ -109,8 +115,11 @@ static struct chunk *new_chunk(void)
     }
     for (;; bytes /= 2) {
         c->base = os_reserve(bytes, align);
-        if (c->base) {
+        if (c->base && add_cards(c->base, bytes) == 0) {
             break;
+        }
+        if (c->base) {
+            os_release(c->base, bytes);
         }
         if (bytes == MIN_CHUNK_BYTES) {
             free(c);
@@ -204,11 +213,43 @@ static int commit_lines(struct block *b, unsigned from, unsigned to)
 /* Collect if it is time; the caller holds the world lock. */
 static void collect_if_due(struct thread *th)
 {
+    count_taken(th);
     if (vm.heap.stress || vm.heap.allocated >= vm.heap.threshold) {
         stop_world(th);
         gc_collect(th);
         start_world();
     }
+}
+
+/* Point r at the next hole of at least min_bytes in its block, which its
+ * thread has to itself until the next collection, so this needs no lock.
+ * Return 1, 0 if there is none, or -1 if the system has no memory. */
+static int next_hole_in_block(struct region *r, size_t min_bytes)
+{
+    struct block *b = r->block;
+    unsigned from = r->line;
+
+    while (b && from < LINES_PER_BLOCK) {
+        unsigned to;
+
+        while (from < LINES_PER_BLOCK && b->lines[from]) {
+            from++;
+        }
+        for (to = from; to < LINES_PER_BLOCK && !b->lines[to]; to++) {
+        }
+        if ((size_t)(to - from) * LINE_BYTES >= min_bytes) {
+            if (b->released && commit_lines(b, from, to) != 0) {
+                return -1;
+            }
+            r->ptr = (uintptr_t)b + from * LINE_BYTES;
+            r->limit = (uintptr_t)b + to * LINE_BYTES;
+            r->line = to;
+            r->taken += (size_t)(to - from) * LINE_BYTES;
+            return 1;
+        }
+        from = to;
+    }
+    return 0;
 }
 
 /* Point r at the next hole of at least min_bytes in its block, in
@@ -219,35 +260,18 @@ static int next_hole(struct region *r, int kind, size_t min_bytes)
 {
     for (;;) {
         struct block *b = r->block;
+        int found = next_hole_in_block(r, min_bytes);
 
-        if (b) {
-            unsigned from = r->line;
-
-            while (from < LINES_PER_BLOCK) {
-                unsigned to;
-
-                while (from < LINES_PER_BLOCK && b->lines[from]) {
-                    from++;
-                }
-                for (to = from; to < LINES_PER_BLOCK && !b->lines[to]; to++) {
-                }
-                if ((size_t)(to - from) * LINE_BYTES >= min_bytes) {
-                    if (b->released && commit_lines(b, from, to) != 0) {
-                        r->block = 0;
-                        return -1;
-                    }
-                    r->ptr = (uintptr_t)b + from * LINE_BYTES;
-                    r->limit = (uintptr_t)b + to * LINE_BYTES;
-                    r->line = to;
-                    vm.heap.allocated += (size_t)(to - from) * LINE_BYTES;
-                    return 0;
-                }
-                from = to;
+        if (found) {
+            if (found < 0) {
+                r->block = 0;
+                return -1;
             }
-            if (r->line == FIRST_LINE && min_bytes > LINE_BYTES) {
-                b->next = vm.heap.small_partial;
-                vm.heap.small_partial = b;
-            }
+            return 0;
+        }
+        if (b && r->line == FIRST_LINE && min_bytes > LINE_BYTES) {
+            b->next = vm.heap.small_partial;
+            vm.heap.small_partial = b;
         }
         if (kind == BLOCK_OBJECTS && min_bytes <= LINE_BYTES && vm.heap.small_partial) {
             b = vm.heap.small_partial;
@@ -278,7 +302,7 @@ static value *alloc_large(size_t bytes)
     if (!l) {
         return 0;
     }
-    if (os_commit(l, total) != 0) {
+    if (os_commit(l, total) != 0 || add_cards(l, total) != 0) {
         os_release(l, total);
         return 0;
     }
@@ -332,10 +356,27 @@ static value *take(struct thread *th, size_t bytes, int cons)
     }
 }
 
+/* Take bytes from the block that r's thread has to itself, or return 0. */
+static value *take_own(struct region *r, size_t bytes)
+{
+    uintptr_t p;
+
+    if (vm.heap.stress || (r->limit - r->ptr < bytes && next_hole_in_block(r, bytes) <= 0)) {
+        return 0;
+    }
+    p = r->ptr;
+    r->ptr = p + bytes;
+    return (value *)p;
+}
+
 value *alloc_slow(struct thread *th, size_t bytes)
 {
-    value *p;
+    value *p = bytes >= MISER_LARGE_OBJECT_BYTES
+                   ? 0 : take_own(bytes <= LINE_BYTES ? &th->small : &th->medium, bytes);
 
+    if (p) {
+        return p;
+    }
     world_lock();
     world_yield(th);
     p = take(th, bytes, 0);
@@ -345,8 +386,11 @@ value *alloc_slow(struct thread *th, size_t bytes)
 
 value *alloc_cons_slow(struct thread *th)
 {
-    value *p;
+    value *p = take_own(&th->conses, 2 * WORD_BYTES);
 
+    if (p) {
+        return p;
+    }
     world_lock();
     world_yield(th);
     p = take(th, 2 * WORD_BYTES, 1);

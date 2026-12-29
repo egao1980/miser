@@ -602,6 +602,7 @@ static int switch_stack(struct thread *th, value target, value v, value mode_arg
             }
             context_save(&from->context, th);
             from->fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
+            from->settled = 0;
             if (!from->main) {
                 fiber_update_charge(from, fiber_charge_bytes(from));
             }
