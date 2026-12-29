@@ -120,11 +120,6 @@ the values of its forms, with VARIABLE bound to the condition. A clause
 (defvar *break-on-signals* nil
   "A type: SIGNAL enters the debugger before it signals a condition of this type.")
 
-(defun %applies-p (type condition)
-  "True if a handler of TYPE applies to CONDITION."
-  (cond ((and (symbolp type) (condition-type-p type)) (condition-of-type-p condition type))
-        (t (typep condition type))))
-
 (defun %signal (condition)
   "Signal CONDITION: call each active handler that applies to it, innermost
 cluster first and in order within a cluster, with only the clusters outside
@@ -132,18 +127,30 @@ its own active. Return NIL if they all decline. The description of
 HANDLER-BIND, which the ANSI tests follow, says that the search continues
 after a handler declines, though section 9.1.4 of the standard says that the
 other handlers of its HANDLER-BIND are then not considered."
+  ;; TYPEP can signal an error, for a type that is not defined or from a
+  ;; SATISFIES predicate. If the test that called it were still active, the
+  ;; error would come back to that test, without end. So *BREAK-ON-SIGNALS* is
+  ;; NIL while its type is tested, and TYPEP tests the type of a handler as
+  ;; the handler runs, with only the outer clusters active.
   (let ((type *break-on-signals*))
     (when type
       (let ((*break-on-signals* nil))
-        (when (%applies-p type condition)
+        (when (typep condition type)
           (break "~A~%BREAK was entered because of *BREAK-ON-SIGNALS*." condition)))))
   (do ((clusters *handler-clusters* (cdr clusters)))
       ((null clusters) nil)
-    ;; The type may be undefined: the test must not signal that error to the
-    ;; cluster it is testing.
-    (let ((*handler-clusters* (cdr clusters)))
-      (dolist (binding (car clusters))
-        (when (%applies-p (car binding) condition)
+    (dolist (binding (car clusters))
+      (when (let ((type (car binding)))
+              ;; The name of a condition type, as nearly every handler has, is
+              ;; tested without TYPEP and cannot signal, so it is tested
+              ;; without the binding. MISER-FIBER relies on that: it defers
+              ;; interrupts while the outer clusters of its own handler, of
+              ;; SERIOUS-CONDITION, are the active ones.
+              (cond ((and (symbolp type) (condition-type-p type))
+                     (condition-of-type-p condition type))
+                    (t (let ((*handler-clusters* (cdr clusters)))
+                         (typep condition type)))))
+        (let ((*handler-clusters* (cdr clusters)))
           (funcall (cdr binding) condition))))))
 
 (defvar *warning-observers* '()

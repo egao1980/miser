@@ -317,11 +317,13 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
 
 (defun float (x &optional (prototype nil prototype-p))
   "Convert real X to PROTOTYPE's format, or preserve floats/default to single."
-  (check-real x)
-  (let ((format (cond (prototype-p (kind (check-float prototype)))
-                      ((floatp x) (kind x))
-                      (t 2))))
-    (to-float x format)))
+  (cond ((and (prim:%typep x ':fixnum) (prim:%typep prototype ':double-float))
+         (prim:%primitive 'integer-to-double x))
+        (t (check-real x)
+           (let ((format (cond (prototype-p (kind (check-float prototype)))
+                               ((floatp x) (kind x))
+                               (t 2))))
+             (to-float x format)))))
 
 (defun coerce-float (x result-type)
   "Coerce real X to a float RESULT-TYPE, for the type system's COERCE dispatch."

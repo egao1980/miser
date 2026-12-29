@@ -143,6 +143,48 @@
                                                  (no-such-type () 'inner))
                                    (no-such-type () 'middle)))))))
 
+(defun erring-p (object)
+  (declare (ignore object))
+  (error 'my-error))
+
+(deftest handler-types-that-signal
+  ;; An error from testing the type of a handler goes to the handlers outside
+  ;; the HANDLER-BIND that names the type.
+  (macrolet ((outer (form)
+               `(handler-case ,form
+                  (my-error () 'mine)
+                  (error (condition)
+                    (cond ((search "NO-SUCH-TYPE" (princ-to-string condition)) 'undefined)
+                          (t condition))))))
+    (check (eq 'undefined (outer (handler-case (error 'my-error) (no-such-type () 'inner)))))
+    (check (eq 'undefined (outer (handler-case (error 'my-error)
+                                   (no-such-type () 'inner)
+                                   (error () 'same)))))
+    (check (eq 'undefined (outer (handler-bind ((no-such-type #'identity)) (signal 'plain)))))
+    (check (eq 'undefined (outer (handler-bind (((or no-such-type warning) #'identity))
+                                   (signal 'plain)))))
+    (check (eq 'undefined (outer (let ((*break-on-signals* 'no-such-type)) (signal 'plain)))))
+    (check (eq 'mine (outer (handler-case (signal 'plain)
+                              ((satisfies erring-p) () 'inner)
+                              (my-error () 'same)))))
+    (check (eq 'mine (outer (let ((*break-on-signals* '(satisfies erring-p)))
+                              (signal 'plain)))))
+    ;; A handler that comes first is asked first.
+    (check (eq 'first (outer (handler-case (error 'my-error)
+                               (error () 'first)
+                               (no-such-type () 'inner)))))
+    ;; An outer handler that declines, and one that names no type either.
+    (let ((seen 0))
+      (check (eq 'undefined (outer (handler-bind ((error (lambda (condition)
+                                                           (declare (ignore condition))
+                                                           (incf seen))))
+                                     (handler-bind ((no-such-type #'identity))
+                                       (error 'my-error))))))
+      (check (= seen 1)))
+    (check (eq 'undefined (outer (handler-case (handler-case (error 'my-error)
+                                                 (no-such-type () 'inner))
+                                   (no-such-type () 'middle)))))))
+
 (defmacro signal-my-error (code)
   `(error 'my-error :code ,code))
 

@@ -94,9 +94,12 @@ with EQUALP elements; pathnames are EQUALP if they are EQUAL."
 have the same number of active elements, and TEST is true of each pair."
   (let ((size (cond ((vectorp a) (length a)) (t (array-total-size a)))))
     (and (= size (cond ((vectorp b) (length b)) (t (array-total-size b))))
-         (dotimes (i size t)
-           (unless (funcall test (row-major-aref a i) (row-major-aref b i))
-             (return nil))))))
+         (cond ((and (= (%type-code a) +widetag-u8-vector+) (= (%type-code b) +widetag-u8-vector+))
+                ;; Octets are the same under any test, or they differ.
+                (= 0 (%primitive 'compare-bytes a 0 size b 0 size)))
+               (t (dotimes (i size t)
+                    (unless (funcall test (row-major-aref a i) (row-major-aref b i))
+                      (return nil))))))))
 
 ;;;; Functions
 

@@ -91,6 +91,9 @@ The exit status is 0 if every test passes and 1 otherwise."))
 (defun miser-internal/kernel/primitives:%byte-length (string)
   (length string))
 
+(defun miser-internal/kernel/primitives:%byte-ref (string index)
+  (char-code (char string index)))
+
 (defun miser-internal/kernel/strings:make-builder (capacity)
   (declare (ignore capacity))
   (make-string-output-stream))
@@ -233,10 +236,18 @@ finds them, signaling errors as AREF1 traps."
   (dotimes (i count result)
     (setf (sbit result i) (ldb (byte 1 (+ (* 2 (sbit a i)) (sbit b i))) table))))
 
+(defun %scan-bytes (string start end stop-1 stop-2)
+  "A host character is one unit, whatever its code, so only the stops end the scan."
+  (or (position-if (lambda (character)
+                     (or (= (char-code character) stop-1) (= (char-code character) stop-2)))
+                   string :start start :end end)
+      end))
+
 (defun prim:%primitive (name &rest arguments)
   (apply (cond ((string= name "FILL-VECTOR") '%fill-vector)
                ((string= name "REPLACE-VECTOR") '%replace-vector)
                ((string= name "BIT-BOOLE") '%bit-boole)
+               ((string= name "SCAN-BYTES") '%scan-bytes)
                (t (error "No emulation of the primitive ~S." name)))
          arguments))
 

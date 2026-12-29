@@ -543,7 +543,7 @@ static int tls_assign(struct thread *th, value symbol)
 
 int thread_setup(struct thread *th, size_t stack_bytes, int state)
 {
-    int failed;
+    int failed = 0;
 
     memset(th, 0, sizeof *th);
     atomic_init(&th->pending, 0);
@@ -557,7 +557,13 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
     atomic_init(&th->fn, vm.nil);
     th->mv_buf = malloc((MISER_MULTIPLE_VALUES_LIMIT - 1) * sizeof *th->mv_buf);
     th->tls = os_reserve(MISER_TLS_INDEX_LIMIT * WORD_BYTES, os_page_size());
-    if (!th->mv_buf || !th->tls || stack_init(&th->regs, stack_bytes, REGISTER_RESERVE) != 0 ||
+#ifdef MISER_JIT
+    th->sites = calloc(JIT_MIN_SETS, sizeof *th->sites);
+    th->site_sets = th->sites ? JIT_MIN_SETS : 0;
+    failed = !th->sites;
+#endif
+    if (failed || !th->mv_buf || !th->tls ||
+        stack_init(&th->regs, stack_bytes, REGISTER_RESERVE) != 0 ||
         stack_init(&th->binds, SMALL_STACK, SMALL_RESERVE) != 0 ||
         stack_init(&th->ctl, SMALL_STACK, SMALL_RESERVE) != 0) {
         thread_release(th);
@@ -629,6 +635,12 @@ void thread_release(struct thread *th)
     dx_stack_free(&th->dx);
     free(th->mv_buf);
     th->mv_buf = 0;
+#ifdef MISER_JIT
+    /* The thread can stay listed until it is joined. */
+    free(th->sites);
+    th->sites = 0;
+    th->site_sets = 0;
+#endif
 }
 
 static void bind_special(struct thread *th, value symbol, unsigned slot, value v)
@@ -1824,17 +1836,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
             return 0;
         }
         unbind_to(th, th->bsp - 2 * pc[1]);
-        break;
-    case MISER_OP_LDA_FUNCTION_W:
-        name = k[U16(1)];
-        goto lda_function;
-    case MISER_OP_LDA_FUNCTION:
-        name = k[pc[1]];
-    lda_function:
-        v = global_function(name, &name);
-        if (is_function(v) && template_of(v) == undefined_template()) {
-            return 0;
-        }
         break;
     case MISER_OP_CATCH:
     case MISER_OP_PROTECT:
@@ -3423,6 +3424,23 @@ static int run(struct thread *th, value fn)
             acc = structure_slots(acc, k[U16(0)], 0) ? t : nil;
             pc += 2;
             continue;
+        case MISER_OP_INSTANCE_REF:
+        case MISER_OP_INSTANCE_SET:
+            a = fp[pc[0]];
+            count = pc[1];
+            pc += 2;
+            if (!is_type(a, MISER_WIDETAG_STRUCTURE_INSTANCE)) {
+                TYPE_ERROR(a, MISER_CLASS_STRUCTURE);
+            }
+            if (count >= header_length(obj(a)[0])) {
+                INDEX_ERROR(a, make_fixnum(count), header_length(obj(a)[0]));
+            }
+            if (pc[-3] == MISER_OP_INSTANCE_REF) {
+                acc = word_load(&obj(a)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count]);
+                continue;
+            }
+            store(&obj(a)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count], acc);
+            continue;
         case MISER_OP_STLD4:
         stld4:
             fp[*pc & 15] = acc;
@@ -3777,6 +3795,8 @@ static int run(struct thread *th, value fn)
         fp = th->fp;
         pc = th->pc;
         acc = th->acc;
+        /* For the ENTRY of a callee that left its arguments unparsed. */
+        nargs = th->nargs;
         continue;
 #endif
 

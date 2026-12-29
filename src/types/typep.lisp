@@ -260,6 +260,16 @@ in ENVIRONMENT."
                   (error "Malformed COMPLEX type specifier ~S." exp))
                 (let ((pt (cond ((null args) '*) (t (car args)))))
                   (cond ((eq pt '*) (typep object 'complex))
+                        ;; The usual part types need no analysis.
+                        ((or (eq pt 'double-float) (eq pt 'long-float))
+                         (eq (%type-code object) +widetag-complex-double-float+))
+                        ((or (eq pt 'single-float) (eq pt 'short-float))
+                         (eq (%type-code object) +widetag-complex-single-float+))
+                        ((eq pt 'float)
+                         (let ((tc (%type-code object)))
+                           (or (eq tc +widetag-complex-single-float+)
+                               (eq tc +widetag-complex-double-float+))))
+                        ((eq pt 'real) (typep object 'complex))
                         (t
                          (multiple-value-bind (has-rat has-sfl has-dfl)
                              (complex-part-representations pt environment)

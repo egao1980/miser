@@ -2021,7 +2021,7 @@ int test_jit_cache(void)
     struct assembler a;
     int loop, again, i, span;
     size_t unit, before;
-    value seen[JIT_SETS][2] = {{0}}, f, g, h, name, caller;
+    value seen[JIT_MIN_SETS][2] = {{0}}, f, g, h, name, caller;
     uint64_t entries, evictions;
 
     boot(1 << 20);
@@ -2034,13 +2034,13 @@ int test_jit_cache(void)
     /* Alternate three loops with the same primary slot but distinct
      * secondary slots for the two displaced loops. Each call takes
      * just one backward jump, so all three counters must survive. */
-    for (i = 0; i < 4 * JIT_SETS; i++) {
+    for (i = 0; i < 4 * JIT_MIN_SETS; i++) {
         const unsigned char *pc;
         size_t index;
 
         h = asm_end(&a, 1);
         pc = template_code(template_of(h)) + a.labels[loop];
-        index = jit_set_index(pc);
+        index = jit_set_index(th, pc);
         f = seen[index][0];
         g = seen[index][1];
         if (g) {
@@ -2048,12 +2048,12 @@ int test_jit_cache(void)
         }
         if (!f) {
             seen[index][0] = h;
-        } else if (jit_secondary_index(pc) !=
-                   jit_secondary_index(template_code(template_of(f)) + a.labels[loop])) {
+        } else if (jit_secondary_index(th, pc) !=
+                   jit_secondary_index(th, template_code(template_of(f)) + a.labels[loop])) {
             seen[index][1] = h;
         }
     }
-    CHECK(i < 4 * JIT_SETS);
+    CHECK(i < 4 * JIT_MIN_SETS);
     for (i = 0; i < JIT_THRESHOLD; i++) {
         CHECK_RESULT(call(f, 1, FIX(2)), FIX(0));
         CHECK_RESULT(call(g, 1, FIX(2)), FIX(0));
@@ -2160,6 +2160,61 @@ int test_jit_cache(void)
     entries = th->jit_entries;
     CHECK_RESULT(call(caller, 2, FIX(16), g), FIX(2));
     CHECK(th->jit_entries == entries + 1);
+    end();
+    return 0;
+}
+
+/* A thread that visits more loops than its first table of sites holds
+ * must not keep losing the sites of those it compiled: each would then
+ * run interpreted until it had counted down again. And loops that take
+ * turns must each get to count far enough to be compiled. */
+int test_jit_sites(void)
+{
+    enum { HOT = 96, COLD = 6 * JIT_MIN_SETS, ROUNDS = 12 };
+    struct assembler a;
+    value hot[HOT], cold[COLD];
+    uint64_t entries;
+    int loop, i, round;
+
+    boot(1 << 22);
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 0);
+    for (i = 0; i < HOT; i++) {
+        hot[i] = keep(asm_end(&a, 1));
+    }
+    for (i = 0; i < COLD; i++) {
+        cold[i] = keep(asm_end(&a, 1));
+    }
+    for (round = 0; round < ROUNDS; round++) {
+        /* Long enough to find the code again after losing a site. */
+        for (i = 0; i < HOT; i++) {
+            CHECK_RESULT(call(hot[i], 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
+        }
+        for (i = 0; i < COLD; i++) {
+            CHECK_RESULT(call(cold[i], 1, FIX(2)), FIX(0));
+        }
+    }
+    CHECK(vm.njit == HOT);
+    entries = th->jit_entries;
+    for (i = 0; i < HOT; i++) {
+        CHECK_RESULT(call(hot[i], 1, FIX(2)), FIX(0));
+    }
+    CHECK(th->jit_entries - entries >= HOT * 3 / 4);
+    for (round = 0; round < JIT_THRESHOLD + ROUNDS; round++) {
+        for (i = 0; i < COLD; i++) {
+            CHECK_RESULT(call(cold[i], 1, FIX(2)), FIX(0));
+        }
+    }
+    /* Where a block takes whole pages, the cache holds only some. */
+    entries = th->jit_entries;
+    for (i = 0; i < COLD; i++) {
+        CHECK_RESULT(call(cold[i], 1, FIX(2)), FIX(0));
+    }
+    CHECK(th->jit_entries - entries >= COLD / 16);
     end();
     return 0;
 }
@@ -2426,6 +2481,79 @@ int test_jit_entries(void)
     CHECK_RESULT(call(keyed, 2, FIX(100), key), FIX(72));
     CHECK(th->jit_entries == entries + 2);
     CHECK(call(keyed, 2, FIX(2), symbol()) == 100 + MISER_TRAP_UNKNOWN_KEYWORD_ARGUMENT);
+    end();
+    return 0;
+}
+
+/* A native caller enters a callee that parses its own arguments without
+ * leaving native code, whether it passes some of the optional ones or
+ * none, also from a tail call. A wrong number of them still reaches
+ * ENTRY's trap. SUM takes (a &optional (b 2) (c 5) &key (k 7)). */
+int test_jit_defaults(void)
+{
+    static const int sums[] = {0, 10 + 2 + 5 + 7, 10 + 20 + 5 + 7, 10 + 20 + 30 + 7};
+    struct assembler a;
+    value name, tail, key, caller;
+    uint64_t entries;
+    int loop, skip, n;
+
+    boot(1 << 20);
+    exit_on_traps();
+    name = symbol();
+    tail = symbol();
+    key = symbol();
+    asm_begin(&a);
+    I(ENTRY, K(descriptor(1, 2, 0, 1, 0, 4, FIX(2), FIX(5), key, FIX(7))));
+    I(LD_ADD, 0, 1); I(ADD, 2); I(ADD, 3); I(RETURN);
+    defun(name, asm_end(&a, 5));
+    for (n = 1; n <= 3; n++) {
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 1);
+        LABEL(loop);
+        I(LDA_FIXNUM, 10); I(STA_5); I(LDA_FIXNUM, 20); I(STA_6); I(LDA_FIXNUM, 30); I(STA_7);
+        I(CALL_GLOBAL, K(name), 5, n); I(STA_1);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LD_RETURN, 1);
+        caller = asm_end(&a, 8);
+        CHECK_RESULT(call(caller, 1, FIX(2 * JIT_THRESHOLD)), FIX(sums[n]));
+        /* The first call enters SUM from the interpreter. The loop then
+         * goes native, and so do the other 99. */
+        entries = th->jit_entries;
+        CHECK_RESULT(call(caller, 1, FIX(100)), FIX(sums[n]));
+        CHECK(th->jit_entries == entries + 2);
+    }
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(MOVE, 0, 1); I(TAIL_CALL_GLOBAL, K(name), 1, 1);
+    defun(tail, asm_end(&a, 2));
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(MOVE, 0, 5); I(CALL_GLOBAL, K(tail), 5, 1); I(STA_1);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 1);
+    caller = asm_end(&a, 6);
+    CHECK_RESULT(call(caller, 1, FIX(2 * JIT_THRESHOLD)), FIX(1 + 2 + 5 + 7));
+    entries = th->jit_entries;
+    CHECK_RESULT(call(caller, 1, FIX(100)), FIX(1 + 2 + 5 + 7));
+    CHECK(th->jit_entries == entries + 2);
+    /* Only native code makes this call, on the loop's last iterations. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    skip = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    LABEL(loop);
+    I(LDA_FIXNUM, 2); I(JUMP_IF_NOT_EQ, 0, skip);
+    I(CALL_GLOBAL, K(name), 5, 0);
+    LABEL(skip);
+    I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 0);
+    caller = asm_end(&a, 6);
+    CHECK(call(caller, 1, FIX(2 * JIT_THRESHOLD)) == 100 + MISER_TRAP_WRONG_ARGUMENT_COUNT);
+    CHECK(th->trap_args[1] == FIX(0));
+    thread_reset(th);
+    CHECK_RESULT(call(name, 2, FIX(1), FIX(1)), FIX(1 + 1 + 5 + 7));
     end();
     return 0;
 }
@@ -2959,6 +3087,142 @@ int test_jit_vectors(void)
     CHECK(vector_set(th, v, FIX(1023), FIX(200)) == PRIM_OK);
     CHECK(call(f, 3, FIX(1024), v, FIX(2)) == 100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
     CHECK(vector_ref(th, v, FIX(1023), &x) == PRIM_OK && x == FIX(200));
+    end();
+    return 0;
+}
+
+/* Element i of v, or 0. */
+static value element(value v, int i)
+{
+    value x;
+
+    return vector_ref(th, v, FIX(i), &x) == PRIM_OK ? x : 0;
+}
+
+/* Store first as element 0 of v and rest as elements 1 to n - 1, those
+ * in native code that has only filled the vector warm with zero. The
+ * status is that of the call, or 0 if native code did not run. */
+static int fill_natively(value warm, value zero, value v, int n, value first, value rest)
+{
+    struct assembler a;
+    uint64_t entries = th->jit_entries;
+    value f;
+    int loop, status;
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 4); I(LDA_FIXNUM, 0); I(STA_4);
+    LABEL(loop);
+    I(LDA, 2); I(SET_AREF1, 1, 4); I(MOVE, 3, 2);
+    I(LD_ADDI, 4, 1); I(STA_4); I(JUMP_IF_NOT_EQ, 0, loop);
+    I(LD_RETURN, 1);
+    f = asm_end(&a, 5);
+    if (call(f, 4, FIX(1024), warm, zero, zero) != VM_RETURNED) {
+        return 0;
+    }
+    status = call(f, 4, FIX(n), v, first, rest);
+    return th->jit_entries == entries + 2 ? status : 0;
+}
+
+/* A vector of integers takes both ends of its range from native code
+ * and refuses what lies just outside them, leaving the element as it
+ * was. A vector of floats takes floats of its format, boxed or not.
+ * Code that first met another kind of vector does the same. */
+int test_jit_stores(void)
+{
+    static const struct {
+        unsigned tag;
+        int64_t low, high;
+    } kinds[] = {
+        {MISER_WIDETAG_U8_VECTOR, 0, UINT8_MAX},
+        {MISER_WIDETAG_S8_VECTOR, INT8_MIN, INT8_MAX},
+        {MISER_WIDETAG_U16_VECTOR, 0, UINT16_MAX},
+        {MISER_WIDETAG_S16_VECTOR, INT16_MIN, INT16_MAX},
+        {MISER_WIDETAG_U32_VECTOR, 0, UINT32_MAX},
+        {MISER_WIDETAG_S32_VECTOR, INT32_MIN, INT32_MAX},
+        {MISER_WIDETAG_U64_VECTOR, 0, MISER_MOST_POSITIVE_FIXNUM},
+        {MISER_WIDETAG_S64_VECTOR, MISER_MOST_NEGATIVE_FIXNUM, MISER_MOST_POSITIVE_FIXNUM},
+    };
+    enum { KINDS = sizeof kinds / sizeof *kinds, SIMPLE = KINDS };
+    value warm[KINDS + 1], vectors[KINDS + 1], pair, doubles, singles, boxed, v, x;
+    value zero = flonum_encode(0.0), zero32 = make_single_float(0.0f);
+    int k;
+
+    boot(1 << 20);
+    exit_on_traps();
+    pair = keep(make_cons(th, vm.nil, vm.nil));
+    for (k = 0; k <= KINDS; k++) {
+        unsigned tag = k == SIMPLE ? MISER_WIDETAG_SIMPLE_VECTOR : kinds[k].tag;
+
+        warm[k] = keep(alloc_object(th, tag, 1024));
+        vectors[k] = keep(alloc_object(th, tag, 8));
+    }
+    for (k = 0; k < KINDS; k++) {
+        value w = warm[k], low = FIX(kinds[k].low), high = FIX(kinds[k].high);
+        int narrow = k < KINDS - 2;
+
+        v = vectors[k];
+        CHECK_RESULT(fill_natively(w, FIX(0), v, 4, low, high), v);
+        CHECK(element(v, 0) == low && element(v, 3) == high && element(v, 4) == FIX(0));
+        CHECK_RESULT(fill_natively(w, FIX(0), v, 8, high, low), v);
+        CHECK(element(v, 0) == high && element(v, 1) == low && element(v, 7) == low);
+        if (narrow || kinds[k].low == 0) {
+            CHECK(fill_natively(w, FIX(0), v, 4, high, FIX(kinds[k].low - 1)) ==
+                  100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+        }
+        if (narrow) {
+            CHECK(fill_natively(w, FIX(0), v, 4, high, FIX(kinds[k].high + 1)) ==
+                  100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+        }
+        CHECK(fill_natively(w, FIX(0), v, 4, high, pair) == 100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+        CHECK(element(v, 1) == low);
+        CHECK(fill_natively(w, FIX(0), v, 9, high, high) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+        CHECK(element(v, 7) == high);
+    }
+    CHECK_RESULT(fill_natively(warm[SIMPLE], FIX(0), vectors[SIMPLE], 4, FIX(1), pair),
+                 vectors[SIMPLE]);
+    CHECK(element(vectors[SIMPLE], 0) == FIX(1) && element(vectors[SIMPLE], 3) == pair &&
+          element(vectors[SIMPLE], 4) == vm.nil);
+    CHECK(fill_natively(warm[SIMPLE], FIX(0), vectors[SIMPLE], 9, vm.t, vm.t) ==
+          100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(element(vectors[SIMPLE], 7) == vm.t);
+
+    doubles = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 1024));
+    v = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 8));
+    boxed = keep(make_double(th, 0x1p-255));
+    CHECK(is_type(boxed, MISER_WIDETAG_DOUBLE_FLOAT));
+    CHECK_RESULT(fill_natively(doubles, zero, v, 4, flonum_encode(1.5), flonum_encode(-0.0)), v);
+    CHECK(element(v, 0) == flonum_encode(1.5) && element(v, 3) == flonum_encode(-0.0) &&
+          element(v, 4) == zero);
+    CHECK_RESULT(fill_natively(doubles, zero, v, 4, flonum_encode(1.5), boxed), v);
+    x = element(v, 3);
+    CHECK(is_type(x, MISER_WIDETAG_DOUBLE_FLOAT) &&
+          bits_double(obj(x)[MISER_DOUBLE_FLOAT_BITS]) == 0x1p-255);
+    CHECK(fill_natively(doubles, zero, v, 4, flonum_encode(2.5), FIX(1)) ==
+          100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+    CHECK(fill_natively(doubles, zero, v, 4, flonum_encode(2.5), make_single_float(1.0f)) ==
+          100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+    x = element(v, 1);
+    CHECK(element(v, 0) == flonum_encode(2.5) && is_type(x, MISER_WIDETAG_DOUBLE_FLOAT));
+    singles = keep(alloc_object(th, MISER_WIDETAG_SINGLE_FLOAT_VECTOR, 1024));
+    v = keep(alloc_object(th, MISER_WIDETAG_SINGLE_FLOAT_VECTOR, 8));
+    CHECK_RESULT(fill_natively(singles, zero32, v, 4, make_single_float(1.25f),
+                               make_single_float(-2.5f)), v);
+    CHECK(element(v, 0) == make_single_float(1.25f) && element(v, 3) == make_single_float(-2.5f) &&
+          element(v, 4) == zero32);
+    CHECK(fill_natively(singles, zero32, v, 4, make_single_float(1.0f), flonum_encode(1.0)) ==
+          100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+    CHECK(element(v, 0) == make_single_float(1.0f) && element(v, 1) == make_single_float(-2.5f));
+
+    /* Code that expects one kind of vector still serves the next. */
+    for (k = 0; k <= KINDS; k++) {
+        v = vectors[(k + 1) % (KINDS + 1)];
+        CHECK_RESULT(fill_natively(warm[k], FIX(0), v, 8, FIX(1), FIX(2)), v);
+        CHECK(element(v, 0) == FIX(1) && element(v, 7) == FIX(2));
+    }
+    CHECK(fill_natively(warm[SIMPLE], FIX(0), vectors[0], 4, FIX(1), FIX(256)) ==
+          100 + MISER_TRAP_ELEMENT_TYPE_ERROR);
+    CHECK(element(vectors[0], 1) == FIX(2));
     end();
     return 0;
 }
@@ -4864,6 +5128,27 @@ static value struct_typep(value name)
     return asm_end(&a, 1);
 }
 
+/* A function that returns INSTANCE-REF of its argument. */
+static value instance_ref(int slot)
+{
+    struct assembler a;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(INSTANCE_REF, 0, slot); I(RETURN);
+    return asm_end(&a, 1);
+}
+
+/* A function that stores its second argument with INSTANCE-SET into its
+ * first, and returns acc after it. */
+static value instance_set(int slot)
+{
+    struct assembler a;
+
+    asm_begin(&a);
+    I(ENTRY_EXACT, 2); I(LDA, 1); I(INSTANCE_SET, 0, slot); I(RETURN);
+    return asm_end(&a, 2);
+}
+
 /* Whether the call returned what the handler of STRUCTURE-TYPE-ERROR
  * returns, (datum . name). */
 static int structure_trap(int status, value datum, value name)
@@ -4871,6 +5156,45 @@ static int structure_trap(int status, value datum, value name)
     return status == VM_RETURNED && is_cons(th->acc) && car(th->acc) == datum &&
            cdr(th->acc) == name;
 }
+
+#ifdef MISER_JIT
+/* Apply a structure instruction to x in native code that has only met
+ * the instance hot, which it accepts. A store is of 42, and only the
+ * STRUCT instructions use the name. The status is that of the call,
+ * whose result is acc after the instruction, or 0 if native code did
+ * not run. */
+static int natively(unsigned op, value name, int slot, value hot, value x)
+{
+    struct assembler a;
+    uint64_t entries = th->jit_entries;
+    value f;
+    int loop, status;
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    I(ENTRY_EXACT, 3);
+    LABEL(loop);
+    if (op == MISER_OP_STRUCT_REF) {
+        I(LDA, 0); I(STRUCT_REF, K(name), slot);
+    } else if (op == MISER_OP_STRUCT_SET) {
+        I(LDA_FIXNUM, 42); I(STRUCT_SET, 0, K(name), slot);
+    } else if (op == MISER_OP_INSTANCE_REF) {
+        I(INSTANCE_REF, 0, slot);
+    } else if (op == MISER_OP_INSTANCE_SET) {
+        I(LDA_FIXNUM, 42); I(INSTANCE_SET, 0, slot);
+    } else {
+        I(LDA, 0); I(STRUCT_TYPEP, K(name));
+    }
+    I(STA_3); I(MOVE, 1, 0); I(LD_ADDI, 2, -1); I(STA_2);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop); I(LD_RETURN, 3);
+    f = asm_end(&a, 4);
+    if (call(f, 3, hot, hot, FIX(1024)) != VM_RETURNED) {
+        return 0;
+    }
+    status = call(f, 3, hot, x, FIX(2));
+    return th->jit_entries == entries + 2 ? status : 0;
+}
+#endif
 
 /* STRUCT-REF, STRUCT-SET, and STRUCT-TYPEP accept an instance of the
  * named structure or of one that includes it, and the slots below the
@@ -4925,30 +5249,87 @@ int test_structures(void)
     CHECK_RESULT(call(struct_typep(point), 1, vm.nil), vm.nil);
     CHECK_RESULT(call(struct_typep(point), 1, odd), vm.nil);
 
-    /* A layout made obsolete by a length of 0 allows no slot. */
+    /* INSTANCE-REF and INSTANCE-SET take an instance of any structure,
+     * whatever its layout, and only the slots that it has. */
+    CHECK_RESULT(call(instance_ref(1), 1, p2), FIX(11));
+    CHECK_RESULT(call(instance_ref(2), 1, p3), FIX(12));
+    CHECK_RESULT(call(instance_ref(1), 1, odd), FIX(11));
+    CHECK(call(instance_ref(2), 1, p2) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(call(instance_ref(0), 1, e) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(call(instance_ref(0), 1, FIX(5)) == 100 + MISER_TRAP_TYPE_ERROR);
+    CHECK(call(instance_ref(0), 1, vm.nil) == 100 + MISER_TRAP_TYPE_ERROR);
+    CHECK_RESULT(call(instance_set(1), 2, odd, FIX(7)), FIX(7));
+    CHECK(obj(odd)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + 1] == FIX(7));
+    CHECK(call(instance_set(2), 2, odd, FIX(8)) == 100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+    CHECK(call(instance_set(0), 2, FIX(5), FIX(8)) == 100 + MISER_TRAP_TYPE_ERROR);
+
+#ifdef MISER_JIT
+    /* Native code agrees, whichever instance it met first. A trap still
+     * sees the instance and the name, and nothing is stored before it. */
+    {
+        value s2 = make_instance(l2, 2), s3 = make_instance(l3, 3), t2 = make_instance(l2, 2);
+        value full = make_instance(lbig, 5), pair = keep(make_cons(th, vm.nil, vm.nil));
+
+        CHECK_RESULT(natively(MISER_OP_STRUCT_REF, point, 1, s2, p2), FIX(11));
+        CHECK_RESULT(natively(MISER_OP_STRUCT_REF, point, 1, s2, p3), FIX(11));
+        CHECK_RESULT(natively(MISER_OP_STRUCT_REF, point, 1, s3, p2), FIX(11));
+        CHECK_RESULT(natively(MISER_OP_STRUCT_REF, point3, 2, s3, p3), FIX(12));
+        CHECK_RESULT(natively(MISER_OP_STRUCT_REF, big, 1, full, small), FIX(11));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, big, 2, full, small), small, big));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point3, 1, s3, p2), p2, point3));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, e), e, point));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, FIX(5)), FIX(5), point));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, pair), pair, point));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, vm.nil), vm.nil, point));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, l2), l2, point));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, s2, odd), odd, point));
+
+        CHECK_RESULT(natively(MISER_OP_STRUCT_SET, point, 1, s2, t2), FIX(42));
+        CHECK(obj(t2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + 1] == FIX(42));
+        CHECK_RESULT(natively(MISER_OP_STRUCT_SET, point, 0, s2, s3), FIX(42));
+        CHECK(obj(s3)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS] == FIX(42));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_SET, point3, 0, s3, t2), t2, point3));
+        CHECK(structure_trap(natively(MISER_OP_STRUCT_SET, big, 0, full, t2), t2, big));
+        CHECK(obj(t2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS] == FIX(10));
+
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, p2), vm.t);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, p3), vm.t);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point3, 0, s3, p2), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, e), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, FIX(5)), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, pair), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, vm.nil), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, l2), vm.nil);
+        CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, s2, odd), vm.nil);
+
+        CHECK_RESULT(natively(MISER_OP_INSTANCE_REF, vm.nil, 1, s2, p3), FIX(11));
+        CHECK_RESULT(natively(MISER_OP_INSTANCE_REF, vm.nil, 0, s2, odd), FIX(10));
+        CHECK(natively(MISER_OP_INSTANCE_REF, vm.nil, 2, s3, p2) ==
+              100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+        CHECK(natively(MISER_OP_INSTANCE_REF, vm.nil, 1, s2, FIX(5)) == 100 + MISER_TRAP_TYPE_ERROR);
+        CHECK(natively(MISER_OP_INSTANCE_REF, vm.nil, 1, s2, pair) == 100 + MISER_TRAP_TYPE_ERROR);
+        CHECK(natively(MISER_OP_INSTANCE_REF, vm.nil, 1, s2, vm.nil) == 100 + MISER_TRAP_TYPE_ERROR);
+        CHECK_RESULT(natively(MISER_OP_INSTANCE_SET, vm.nil, 0, s2, odd), FIX(42));
+        CHECK(obj(odd)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS] == FIX(42));
+        CHECK(natively(MISER_OP_INSTANCE_SET, vm.nil, 2, s3, t2) ==
+              100 + MISER_TRAP_INDEX_OUT_OF_BOUNDS);
+        CHECK(natively(MISER_OP_INSTANCE_SET, vm.nil, 0, s2, pair) == 100 + MISER_TRAP_TYPE_ERROR);
+    }
+#endif
+
+    /* A layout made obsolete by a length of 0 allows no slot, nor does
+     * one whose length is no fixnum. */
     obj(l2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_LENGTH_SLOT] = FIX(0);
     CHECK(structure_trap(call(struct_ref(point, 0), 1, p2), p2, point));
     CHECK_RESULT(call(struct_typep(point), 1, p2), vm.t);
 #ifdef MISER_JIT
-    /* Read an inherited slot, then change to an obsolete instance on
-     * the back edge. The trap must still see that instance and name. */
-    {
-        uint64_t entries = th->jit_entries;
-        value read_slot;
-        int loop;
-
-        asm_begin(&a);
-        loop = asm_label(&a);
-        I(ENTRY_EXACT, 3);
-        LABEL(loop);
-        I(LDA, 0); I(STRUCT_REF, K(point), 1); I(STA_3);
-        I(MOVE, 1, 0); I(LD_ADDI, 2, -1); I(STA_2);
-        I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop); I(LD_RETURN, 3);
-        read_slot = asm_end(&a, 4);
-        CHECK_RESULT(call(read_slot, 3, p3, p3, FIX(1024)), FIX(11));
-        CHECK(structure_trap(call(read_slot, 3, p3, p2, FIX(2)), p2, point));
-        CHECK(th->jit_entries == entries + 2);
-    }
+    CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 1, p3, p2), p2, point));
+    CHECK_RESULT(natively(MISER_OP_STRUCT_TYPEP, point, 0, p3, p2), vm.t);
+#endif
+    obj(l2)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_LENGTH_SLOT] = vm.t;
+    CHECK(structure_trap(call(struct_ref(point, 0), 1, p2), p2, point));
+#ifdef MISER_JIT
+    CHECK(structure_trap(natively(MISER_OP_STRUCT_REF, point, 0, p3, p2), p2, point));
 #endif
     end();
     return 0;

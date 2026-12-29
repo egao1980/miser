@@ -1148,7 +1148,11 @@
 #define MISER_PRIM_SEARCH_STRING 187
 /* Change the letters START to END of STRING, a simple string, to uppercase if CHANGE is 0, to lowercase if it is 1, and as STRING-CAPITALIZE does if it is 2. Return STRING, or NIL without changing it if not all its characters are ASCII. */
 #define MISER_PRIM_CHANGE_CASE 188
-#define MISER_PRIM_COUNT 189
+/* Return the index of the first byte from START to END of the string or u8-vector OBJECT that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none. */
+#define MISER_PRIM_SCAN_BYTES 189
+/* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. An end can be NIL for the end of a string. */
+#define MISER_PRIM_COMPARE_BYTES 190
+#define MISER_PRIM_COUNT 191
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1340,7 +1344,9 @@
     X(COMPARE_STRINGS, "compare-strings", 7) \
     X(ENCODE_STRING, "encode-string", 5) \
     X(SEARCH_STRING, "search-string", 7) \
-    X(CHANGE_CASE, "change-case", 4)
+    X(CHANGE_CASE, "change-case", 4) \
+    X(SCAN_BYTES, "scan-bytes", 5) \
+    X(COMPARE_BYTES, "compare-bytes", 6)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

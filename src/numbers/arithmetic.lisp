@@ -454,7 +454,8 @@ as an integer, or as a float of FLOAT's format if FLOATING; and the remainder."
          (q (if down
                 (prim:%primitive 'float-floor float)
                 (prim:%primitive 'float-ceiling float)))
-         (r (if (= q 0) float (prim:%primitive 'float-subtract float q))))
+         ;; An exact difference of two floats of one format, and no call.
+         (r (if (= q 0) float (- float q))))
     ;; Start ROUND with TRUNCATE so R is exact even for tiny negative inputs.
     ;; With a fractional part, both neighboring integers are representable.
     (when (and (eq operation 'round)
@@ -478,7 +479,9 @@ Convert a float remainder only after computing the exact rational result."
       (error 'division-by-zero :operation operation :operands (list number divisor)))
     (return-from quotient-remainder
       (%integer-quotient-remainder operation number divisor)))
-  (when (and (eql divisor 1) (floatp number) (< (rep:float-category number) 3))
+  ;; Only a finite float is between these bounds, which are immediate, so
+  ;; the test calls nothing. The floats beyond them are integers.
+  (when (and (eql divisor 1) (floatp number) (< -1d76 number 1d76))
     (return-from quotient-remainder (%float-quotient operation number floating)))
   (rep:check-real number)
   (rep:check-real divisor)

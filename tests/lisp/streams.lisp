@@ -130,6 +130,11 @@
           (let ((text (concatenate 'string (make-string count :initial-element #\a) end)))
             (%encode text format)
             (check (equal (%file-lines format) (%text-lines text))))))))
+  ;; Control characters other than those of a newline are part of a line.
+  (let ((text (%string 9 97 11 12 98 13 99 0 10 127 9 10 100)))
+    (dolist (format '(:utf-8 (:utf-8 :newline :crlf) :latin-1))
+      (%encode text format)
+      (check (equal (%file-lines format) (%text-lines text)))))
   ;; The position and the characters read singly agree with the lines.
   (%encode (concatenate 'string (make-string 4094 :initial-element #\a) (%string 8364 10 233 98 10))
            ':utf-8)
