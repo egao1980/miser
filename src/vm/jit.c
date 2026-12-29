@@ -801,6 +801,10 @@ static uintptr_t SLJIT_FUNC make_call(struct thread *th, struct call_site *site,
             if (target && target->entry &&
                 site->count - target->arity <= target->optional) {
                 add_callee(th, site, target);
+            } else if (target && target->full_entry) {
+                /* Rest and keyword calls must still go through the argument
+                 * matcher. It finds the code in the per-thread table. */
+                keep_callee(th, target);
             }
         }
         acc = vm.nil;

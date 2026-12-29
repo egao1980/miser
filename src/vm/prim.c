@@ -562,7 +562,7 @@ static int replace_bytes(struct thread *th, value *args, value *result)
 static int compare_bytes(struct thread *th, value *args, value *result)
 {
     struct string_reads r = {args[0], args[3], 0, 0, 0};
-    value holder_a, holder_b, cmp;
+    value holder_a, holder_b, cmp = make_fixnum(0);
     unsigned char *a, *b;
     size_t len_a, len_b, common;
     int status;
@@ -634,7 +634,7 @@ static int scan_bytes(struct thread *th, value *args, value *result)
     struct string_reads r = {args[0], args[0], 0, 0, 0};
     value holder;
     unsigned char *bytes;
-    size_t length, i;
+    size_t length, i = 0;
     int status;
 
     if (!is_fixnum(args[3]) || !is_fixnum(args[4])) {
