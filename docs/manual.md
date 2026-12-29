@@ -816,10 +816,15 @@ pause during collection.
 - **Frequency.** Allocation triggers collection. Miser adjusts the
   allocation threshold based on the size of the live heap and the time
   spent collecting.
-- **Pause time.** The heap has no generations. A large list built at
-  startup is traced on every collection while it remains reachable.
-  If you build the list before saving the world and leave it unchanged,
-  ordinary collections skip that traversal.
+- **Pause time.** Most collections are young: they trace only what was
+  allocated since the one before, and what old objects that changed
+  refer to. When the heap has grown enough, a collection traces all of
+  it, which takes longer the more is live. If you build a large list
+  before saving the world and leave it unchanged, ordinary collections
+  skip it altogether.
+- **Finalizers and weak pointers.** An object that has survived a
+  collection dies only in one that traces all. `(miser-ext:gc)` always
+  does.
 
 `time` reports allocation and GC time for a form. `room` reports memory
 use without forcing a collection: `(room nil)` prints dynamic heap

@@ -2060,20 +2060,17 @@ static void vector_read(struct builder *b, unsigned reg, int simple_only)
 /* ADDR holds the exact word address just written. */
 static void emit_card_mark(struct sljit_compiler *c, int addr)
 {
-    struct sljit_jump *outside;
+    struct sljit_jump *marked;
 
-    if (!vm.image.span) {
-        return;
-    }
-    sljit_emit_op2(c, SLJIT_SUB, TMP, 0, addr, 0,
-                   SLJIT_IMM, to_signed((uintptr_t)vm.image.base));
-    outside = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, TMP, 0,
-                             SLJIT_IMM, (sljit_sw)vm.image.span);
-    sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, TMP, 0, SLJIT_IMM, CARD_SHIFT);
-    sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0,
-                   SLJIT_IMM, to_signed((uintptr_t)vm.image.cards));
-    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM2(HEADER, TMP), 0, SLJIT_IMM, 1);
-    sljit_set_label(outside, sljit_emit_label(c));
+    sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, addr, 0, SLJIT_IMM, LINE_SHIFT);
+    sljit_emit_op2(c, SLJIT_AND, TMP, 0, TMP, 0, SLJIT_IMM, (1 << CARD_TABLE_BITS) - 1);
+    sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, SLJIT_IMM, to_signed((uintptr_t)card_table));
+    /* Threads that store into the same objects would fight over the card. */
+    sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, HEADER, 0, TMP, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, TMP, 0, SLJIT_MEM1(HEADER), 0);
+    marked = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(HEADER), 0, SLJIT_IMM, 1);
+    sljit_set_label(marked, sljit_emit_label(c));
 }
 
 static void emit_slot_store(struct sljit_compiler *c, int addr)
