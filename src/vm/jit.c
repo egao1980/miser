@@ -43,7 +43,7 @@ _Static_assert((JIT_DEPTH & (JIT_DEPTH - 1)) == 0 && sizeof(struct jit_return) =
 #define NON_DIRECT_CALLEE ((value)MISER_OBJECT_LOWTAG)
 
 #define JIT_MAX_BYTES ((size_t)16 * 1024 * 1024)
-#define LOOP_BYTES 4096
+#define LOOP_BYTES 8192
 #define FUNCTION_BYTES 16384
 #define JIT_RESERVE_BYTES ((size_t)16 * 1024)
 #define JIT_RESERVE_BLOCKS 16
