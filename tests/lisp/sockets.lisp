@@ -606,6 +606,18 @@ if that is not an open socket.\"
 
 (deftest socket-edge-cases-and-concurrency
   (%eval-socket-forms "
+  (defun signal-until (donep thread condition)
+    \"Interrupt THREAD to signal CONDITION until DONEP returns true. Wait for
+each interrupt to end before the next: interrupts can nest without a bound.\"
+    (let ((ended t))
+      (loop :until (funcall donep) :do
+        (when ended
+          (setq ended nil)
+          (ignore-errors
+            (th:interrupt-thread thread (lambda ()
+                                          (unwind-protect (signal condition)
+                                            (setq ended t))))))
+        (th:thread-yield))))
   (check (handler-case (progn (sock:resolve-host \"fe80::1%1\") nil)
            (sock:invalid-address-error () t)))
   (check (handler-case (progn (sock:udp-open :family ':bogus) nil)
@@ -1151,9 +1163,7 @@ if that is not an open socket.\"
                                       (error c))))
                              (when s (sock:socket-close s)))))
                     (setq done t))))))
-        (loop :until done :do
-          (ignore-errors (th:interrupt-thread worker (lambda () (signal irq))))
-          (th:thread-yield))
+        (signal-until (lambda () done) worker irq)
         (th:join-thread worker)
         (miser-ext:gc)
         (unless (member ':windows *features*)
@@ -1182,9 +1192,7 @@ if that is not an open socket.\"
                              (sock:socket-close client :abort t)
                              (sock:socket-close server :abort t))))
                     (setq done t))))))
-        (loop :until done :do
-          (ignore-errors (th:interrupt-thread worker (lambda () (signal irq))))
-          (th:thread-yield))
+        (signal-until (lambda () done) worker irq)
         (th:join-thread worker)
         (check (= wedged 0)))
       ;; Interrupting tcp-accept must not leak accepted raw OS descriptors.
@@ -1215,9 +1223,7 @@ if that is not an open socket.\"
                                       (error c))))
                              (when s (sock:socket-close s)))))
                     (setq done t))))))
-        (loop :until done :do
-          (ignore-errors (th:interrupt-thread acceptor (lambda () (signal irq))))
-          (th:thread-yield))
+        (signal-until (lambda () done) acceptor irq)
         (th:join-thread acceptor)
         (th:join-thread connector)
         (miser-ext:gc)
