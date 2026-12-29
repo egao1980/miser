@@ -414,9 +414,9 @@ static inline void add_callee(struct thread *th, struct call_site *site, struct 
 
 /* The discriminating function of a generic function that dispatches on at most
  * two classes closes over its cache cell. The CDR of that is then
- * (function code . #(unbound-marker built-in-wrappers)), with what %DISPATCH-CODE
+ * (function code . #(tag unbound-marker built-in-wrappers)), with what %DISPATCH-CODE
  * in clos/dispatch.lisp returns for CODE. */
-static const value *cache_cell(value function)
+static const value *cache_cell(value function, uint64_t *code, const value **shared)
 {
     const value *f = obj(function);
     size_t i, end = 1 + header_length(f[0]);
@@ -428,7 +428,13 @@ static const value *cache_cell(value function)
             if (is_cons(about) && car(about) == function && is_cons(cdr(about)) &&
                 is_fixnum(car(cdr(about))) &&
                 is_type(cdr(cdr(about)), MISER_WIDETAG_SIMPLE_VECTOR)) {
-                return obj(f[i]);
+                const value *v = obj(cdr(cdr(about)));
+
+                if (header_length(v[0]) == 3 && v[1] == make_fixnum(MISER_DISPATCH_TAG)) {
+                    *code = (uint64_t)fixnum_value(car(cdr(about)));
+                    *shared = v + 2;
+                    return obj(f[i]);
+                }
             }
         }
     }
@@ -446,43 +452,48 @@ static void add_methods(struct call_site *site, value generic, size_t held, size
     if (old == &refused_methods || (old->generic == generic && old->function == function)) {
         return;
     }
-    if (refills <= METHOD_REFILLS && is_type(function, MISER_WIDETAG_CLOSURE) &&
-        (cell = cache_cell(function))) {
-        value about = cdr(cell[1]);
-        uint64_t code = (uint64_t)fixnum_value(car(about));
-        const value *shared = obj(cdr(about)) + 1;
-        size_t required = code >> 6 & 7, i;
+    if (refills <= METHOD_REFILLS) {
+        enum { BITS = MISER_DISPATCH_FIELD_BITS, MASK = (1 << BITS) - 1 };
+        uint64_t code = 0;
+        const value *shared = NULL;
+        size_t required, i;
 
-        if ((count == required || (count > required && (code >> 9 & 1))) &&
-            (m = calloc(1, sizeof *m))) {
-            m->site = *site;
-            atomic_init(&m->site.target, &no_code);
-            atomic_init(&m->site.methods, m);
-            m->site.count += 3;
-            m->base = site;
-            m->generic = generic;
-            m->function = function;
+        m = calloc(1, sizeof *m);
+        if (!m) {
+            return;
+        }
+        /* Remember an ineligible function only until it changes. A NULL
+         * cell sends this pair through ordinary discriminating dispatch. */
+        m->site = *site;
+        atomic_init(&m->site.target, &no_code);
+        atomic_init(&m->site.methods, m);
+        m->site.count += 3;
+        m->base = site;
+        m->generic = generic;
+        m->function = function;
+        m->refills = refills;
+        cell = is_type(function, MISER_WIDETAG_CLOSURE)
+                   ? cache_cell(function, &code, &shared) : NULL;
+        required = code >> (2 * BITS) & MASK;
+        if (cell && (count == required || (count > required && (code & MISER_DISPATCH_KEYWORDS)))) {
             m->cell = cell;
             m->unbound = shared[0];
             m->builtins = obj(shared[1]) + 1;
             for (i = 0; i < 2; i++) {
-                size_t position = code >> 3 * i & 7;
+                size_t position = code >> (BITS * i) & MASK;
 
-                m->argument[i] = position == 7 ? NO_ARGUMENT
-                                               : (uint32_t)((first + position) * WORD_BYTES);
+                m->argument[i] = position == MASK ? NO_ARGUMENT
+                                                 : (uint32_t)((first + position) * WORD_BYTES);
             }
             m->added = (uint32_t)((first + required) * WORD_BYTES);
             m->further = (uint32_t)((count - required) * WORD_BYTES);
             m->held = held >= first + required && held < first + count + 3 ? (uint32_t)held : NO_ARGUMENT;
-            m->keys = code >> 9 & 1;
-            m->reader = code >> 10 & 1;
-            m->writer = code >> 11 & 1;
-            m->refills = refills;
-            m->next = atomic_load_explicit(&vm.method_sites, memory_order_relaxed);
-            while (!atomic_compare_exchange_weak(&vm.method_sites, &m->next, m)) {
-            }
-        } else {
-            m = &refused_methods;
+            m->keys = code & MISER_DISPATCH_KEYWORDS;
+            m->reader = code & MISER_DISPATCH_READER;
+            m->writer = code & MISER_DISPATCH_WRITER;
+        }
+        m->next = atomic_load_explicit(&vm.method_sites, memory_order_relaxed);
+        while (!atomic_compare_exchange_weak(&vm.method_sites, &m->next, m)) {
         }
     }
     old = atomic_exchange(&site->methods, m);
@@ -1297,12 +1308,17 @@ static void emit_slot_store(struct sljit_compiler *c, int addr);
 
 /* Jumps to one label that comes later. */
 struct jumps {
+    struct sljit_compiler *compiler;
     struct sljit_jump *jump[56];
     size_t count;
 };
 
 static void add_jump(struct jumps *list, struct sljit_jump *jump)
 {
+    if (list->count == sizeof list->jump / sizeof *list->jump) {
+        sljit_set_compiler_memory_error(list->compiler);
+        return;
+    }
     list->jump[list->count++] = jump;
 }
 
@@ -1387,8 +1403,8 @@ static struct sljit_jump *emit_match_keys(struct sljit_compiler *c, int two, str
     return sljit_emit_cmp(c, SLJIT_EQUAL, KEY2, 0, SLJIT_MEM1(TEMP), -MISER_CONS_LOWTAG);
 }
 
-/* Look in the cache TMP for the wrapper in T_REG, or for that and the one in
- * ACC, and leave the entry in TMP. */
+/* The discriminator publishes only wrappers with fixnum hashes here. Probe
+ * at most four slots and let Lisp handle longer chains and cache misses. */
 static void emit_probe(struct sljit_compiler *c, int two, struct jumps *fail, struct jumps *found)
 {
     struct sljit_jump *vector, *other = NULL;
@@ -1446,10 +1462,10 @@ static void emit_probe(struct sljit_compiler *c, int two, struct jumps *fail, st
  * list T_REG, or symbols if that is T. Leave the values to the method. */
 static void emit_check_names(struct sljit_compiler *c, struct jumps *fail)
 {
-    struct sljit_jump *any, *found, *none, *done;
+    struct sljit_jump *any, *found, *done;
     struct sljit_label *next, *match;
 
-    none = sljit_emit_cmp(c, SLJIT_EQUAL, T_REG, 0, SLJIT_IMM, to_signed(vm.nil));
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_EQUAL, T_REG, 0, SLJIT_IMM, to_signed(vm.nil)));
     sljit_emit_op2(c, SLJIT_SUB, ACC, 0, NIL_REG, 0, X, 0);
     sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM, WORD_BYTES);
     add_jump(fail, sljit_emit_jump(c, SLJIT_NOT_ZERO));
@@ -1472,7 +1488,6 @@ static void emit_check_names(struct sljit_compiler *c, struct jumps *fail)
     add_jump(fail, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, ACC, 0, SLJIT_IMM, MISER_WIDETAG_SYMBOL));
     jump_to(c, next);
     match = sljit_emit_label(c);
-    sljit_set_label(none, match);
     sljit_set_label(done, match);
 }
 
@@ -1530,7 +1545,7 @@ static void emit_access_slot(struct sljit_compiler *c, struct shared_labels *sha
 static void emit_find_method(struct sljit_compiler *c, struct shared_labels *shared,
                              struct sljit_label **declined, struct sljit_jump *unknown[2])
 {
-    struct jumps fail = {0}, found = {0};
+    struct jumps fail = {.compiler = c}, found = {.compiler = c};
     struct sljit_jump *any, *one = NULL, *access, *plain, *none;
     struct sljit_label *loop, *label;
     int i;
@@ -1545,6 +1560,7 @@ static void emit_find_method(struct sljit_compiler *c, struct shared_labels *sha
     sljit_emit_op1(c, SLJIT_MOV_P, B, 0, HEADER, 0);
 
     sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, METHODS(cell));
+    add_jump(&fail, sljit_emit_cmp(c, SLJIT_EQUAL, TMP, 0, SLJIT_IMM, 0));
     sljit_emit_op1(c, SLJIT_MOV, TMP, 0, WORD(TMP, 0));
     sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, METHODS(argument[0]));
     any = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, X, 0, SLJIT_IMM, (sljit_s32)NO_ARGUMENT);
@@ -3696,6 +3712,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
     case MISER_OP_LD_CDR:
     case MISER_OP_CAR:
     case MISER_OP_CDR:
+        /* link_exits expects every guard here to leave the operand in A. */
         if (op == MISER_OP_LD_CAR || op == MISER_OP_LD_CDR) {
             sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
         } else {
@@ -4684,7 +4701,11 @@ static void free_block(struct native_code *block)
     size_t i;
 
     for (i = 0; i < block->nsites; i++) {
-        site_methods(&block->sites[i])->stale = 1;
+        struct method_site *m = site_methods(&block->sites[i]);
+
+        if (m != &no_methods && m != &refused_methods) {
+            m->stale = 1;
+        }
     }
     sljit_free_code(block->code, NULL);
     free(block->sites);
@@ -5055,100 +5076,46 @@ static int retry_later(struct thread *th, const unsigned char *key, size_t bytes
            (!bytes || (uintptr_t)th->pc - (uintptr_t)key < bytes);
 }
 
-static void push_resume(struct thread *th, struct jit_continuation next)
-{
-    jit_leave_frames(th, next.fp);
-    if (th->jit_resume.fp) {
-        th->jit_waiting[th->jit_next_waiting++ % JIT_DEPTH] = th->jit_resume;
-        if (th->jit_nwaiting < JIT_DEPTH) {
-            th->jit_nwaiting++;
-        }
-    }
-    th->jit_resume = next;
-}
-
-/* The continuation of the caller of the frame fp, without an address. */
-static struct jit_continuation caller_of(struct thread *th, const value *fp)
-{
-    struct jit_continuation caller = {0};
-
-    if (fp[MISER_FRAME_CALLER_FUNCTION] != vm.nil) {
-        caller.pc = template_code(template_of(fp[MISER_FRAME_CALLER_FUNCTION])) +
-                    fixnum_value(fp[MISER_FRAME_RETURN_PC]);
-        caller.fp = th->regs.base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
-    }
-    return caller;
-}
-
 /* All fragments have the same entry prologue. On falling back inside a
- * callee, we can still pick up its callers when the interpreter returns,
- * so the returns that native code was waiting for become continuations.
- * If the caller of this frame has one, it is made a return again.
- * The actual call chain and all its return PCs remain ordinary Lisp data.
- * Return whether native code will go on after the exit. */
+ * callee, we can still pick up its caller when the interpreter returns.
+ * The actual call chain and all its return PCs remain ordinary Lisp data. */
 static int execute(struct thread *th, void *code, uintptr_t address)
 {
     native_fn run;
-    struct jit_continuation next = {0};
-    const value *frames[JIT_DEPTH];
-    uintptr_t addresses[JIT_DEPTH];
-    const value *fp;
-    unsigned n = 0;
-    int resumes;
+    struct jit_continuation next;
 
-    th->jit_head = 0;
-    if (th->jit_resume.fp) {
-        next = caller_of(th, th->fp);
-    }
-    if (next.pc && next.pc == th->jit_resume.pc && next.fp == th->jit_resume.fp) {
-        /* The entry below the first one names no frame. */
-        newest_return(th)->fp = NULL;
-        th->jit_head = sizeof(struct jit_return);
-        *newest_return(th) = (struct jit_return){th->jit_resume.address, th->fp, next.fp, 0};
-        jit_drop_resume(th);
-    } else {
-        newest_return(th)->fp = NULL;
-    }
     memcpy(&run, &code, sizeof run);
     th->jit_entries++;
     th->pc = run(th, address);
-    fp = th->fp;
-    while (n < JIT_DEPTH && newest_return(th)->fp == fp) {
-        const struct jit_return *newest = newest_return(th);
-
-        frames[n] = fp;
-        addresses[n++] = newest->address;
-        fp = newest->caller_fp;
-        th->jit_head = (th->jit_head - (unsigned)sizeof *newest) & RETURN_MASK;
-    }
-    newest_return(th)->fp = NULL;
-    resumes = n > 0 || th->jit_next != 0;
-    while (n > 0) {
-        n--;
-        next = caller_of(th, frames[n]);
-        next.code = code;
-        next.address = addresses[n];
-        push_resume(th, next);
-    }
     if (th->jit_next) {
         next.pc = th->pc + instructions[*th->pc].length;
         next.fp = th->fp;
-        next.code = code;
         next.address = th->jit_next;
         th->jit_next = 0;
-        push_resume(th, next);
+    } else {
+        const value *fp = th->fp;
+        const struct jit_return *newest = newest_return(th);
+
+        if (newest->fp != fp) {
+            return 0;
+        }
+        next.pc = template_code(template_of(fp[MISER_FRAME_CALLER_FUNCTION])) +
+                  fixnum_value(fp[MISER_FRAME_RETURN_PC]);
+        next.fp = newest->caller_fp;
+        next.address = newest->address;
+        th->jit_head = (th->jit_head - (unsigned)sizeof *newest) & RETURN_MASK;
     }
-    return resumes;
+    next.code = code;
+    th->jit_resume = next;
+    return 1;
 }
 
 void jit_resume(struct thread *th)
 {
-    struct jit_continuation next = th->jit_resume;
-
-    jit_drop_resume(th);
+    th->jit_resume.pc = NULL;
     if (jit_enabled(th) && !th->nread_deadlines &&
         !atomic_load_explicit(&th->pending, memory_order_relaxed)) {
-        execute(th, next.code, next.address);
+        execute(th, th->jit_resume.code, th->jit_resume.address);
     }
 }
 
@@ -5198,7 +5165,7 @@ void jit_return_to(struct thread *th, const value *fp)
 {
     unsigned n;
 
-    for (n = 0; newest_return(th)->fp > fp; n++) {
+    for (n = 0; newest_return(th)->fp && newest_return(th)->fp > fp; n++) {
         if (n == JIT_DEPTH) {
             newest_return(th)->fp = NULL;
             return;
@@ -5221,6 +5188,9 @@ void jit_run(struct thread *th, value *tp, size_t bytes)
             return;
         }
     }
+    /* This frame returns to the interpreter. The one that is waiting for
+     * it may still continue in native code: see jit_resume. */
+    newest_return(th)->fp = NULL;
     if (!execute(th, block->code, block->body) && retry_later(th, key, block->loop_bytes) &&
         site->pc == key) {
         site->countdown = JIT_THRESHOLD;

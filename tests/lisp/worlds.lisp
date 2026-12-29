@@ -61,6 +61,15 @@ arguments are --x and y, 5 if there are none, and 6 otherwise."
                           ((null arguments) 5)
                           (t 6)))))
 
+(defun %socket-toplevel ()
+  "The toplevel of a saved world: exit with status 0 if it can open a socket,
+and 7 otherwise."
+  (sys:exit :code (handler-case
+                      (let ((socket (funcall (find-symbol "UDP-OPEN" "MISER-SOCKET"))))
+                        (funcall (find-symbol "SOCKET-CLOSE" "MISER-SOCKET") socket)
+                        0)
+                    (error () 7))))
+
 (defun %run (program &rest arguments)
   "Run PROGRAM, a native namestring, with the strings ARGUMENTS, and return
 its exit status."
@@ -177,6 +186,14 @@ exit status."
        (check (null *events*))
        (check (eql (%run-world world) 1))
        (delete-file world)))))
+
+(deftest saved-worlds-open-sockets
+  ;; A world saved with MISER-SOCKET in it can open a socket when it starts. On
+  ;; Windows the new process has to start Winsock for itself.
+  (require "miser-socket")
+  (let ((world (exe:save-the-world (%file "sockets") :toplevel '%socket-toplevel)))
+    (check (eql (%run-world world) 0))
+    (delete-file world)))
 
 (deftest save-with-a-type-and-a-report
   (let ((world nil))

@@ -547,6 +547,10 @@ port the operating system assigned:
 `miser-socket:tcp-accept` returns a socket with a character stream
 attached by default. Use `miser-socket:socket-stream` to get the stream.
 
+On Windows, loading `miser-socket` loads `ws2_32.dll` and starts Winsock,
+as does starting a program that contains it. A program without
+`miser-socket` does neither.
+
 `miser-socket:with-socket-descriptor` binds the operating system's
 descriptor of a socket during its body, as a non-negative integer: the
 file descriptor on POSIX, the `SOCKET` on Windows. Use it to call system

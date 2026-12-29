@@ -11,6 +11,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
+#include <shellapi.h>
 #else
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -437,6 +438,93 @@ int test_os_processes(void)
     return 0;
 }
 
+#ifdef _WIN32
+#define COMPARE_ARGUMENTS "MISER_TEST_COMPARE_ARGUMENTS"
+
+/* Run as a child by test_os_command_lines, which sets COMPARE_ARGUMENTS:
+ * return 0 if the arguments are those that CommandLineToArgvW finds in
+ * the command line. */
+int os_test_arguments(int argc, char **argv)
+{
+    int n, i;
+    wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+
+    CHECK(w && n == argc);
+    for (i = 0; i < n; i++) {
+        char utf8[128];
+
+        CHECK(WideCharToMultiByte(CP_UTF8, 0, w[i], -1, utf8, sizeof utf8, 0, 0) > 0);
+        CHECK(strcmp(utf8, argv[i]) == 0);
+    }
+    return 0;
+}
+
+/* The VM splits its command line itself, so as not to load shell32.dll,
+ * and must find the arguments that CommandLineToArgvW finds. Run this
+ * program with awkward command lines, which need not begin with its
+ * name, for each child to compare the two. */
+int test_os_command_lines(void)
+{
+    static const wchar_t *const lines[] = {
+        L"miser-test",
+        /* The name: quoted, with an argument right after the quote, with
+         * no closing quote, with quotes inside, empty, and ended by a
+         * control character, which separates no other arguments. */
+        L"\"C:\\Program Files\\miser test\" a b",
+        L"\"C:\\Program Files\\miser\"test a",
+        L"\"miser test a",
+        L"mi\"ser te\"st a",
+        L"  a",
+        L"miser\na\nb c",
+        /* Spaces, tabs, empty arguments, and quoted parts. */
+        L"miser\ta\t \tb  ",
+        L"miser \"\" a \"\"",
+        L"miser \"a b\" c\"d e\"f \"g h",
+        /* Backslashes: alone, and 1, 2, 3, and 4 before a quote. */
+        L"miser a\\b c:\\d\\ \\\\ \"e\\\\f\" \\",
+        L"miser \"a b\\\" c",
+        L"miser \"a b\\\\\" c",
+        L"miser a\\\\\\\"b c",
+        L"miser a\\\\\\\\\"b c\" d",
+        L"miser \"c:\\a b\\\" d",
+        /* Two quotes in a quoted part give one and end the part. */
+        L"miser \"a\"\"b\" c",
+        L"miser \"\"\"a b\"\"\" c",
+        L"miser \"\"\"\" a",
+        L"miser \"\"\"\"\" a \"\"\"\"\"\"",
+        L"miser caf\u00e9 \"\u00e9 \U0001F600\"",
+    };
+    static wchar_t self[32768], line[64];
+    int differ = 0;
+    size_t i;
+
+    CHECK(GetModuleFileNameW(0, self, sizeof self / sizeof self[0]) > 0);
+    CHECK(os_setenv(COMPARE_ARGUMENTS, "1") == 0);
+    for (i = 0; i < sizeof lines / sizeof lines[0]; i++) {
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        DWORD code = 1;
+
+        memset(&si, 0, sizeof si);
+        si.cb = sizeof si;
+        wcscpy_s(line, sizeof line / sizeof line[0], lines[i]);
+        if (CreateProcessW(self, line, 0, 0, TRUE, 0, 0, 0, &si, &pi)) {
+            WaitForSingleObject(pi.hProcess, INFINITE);
+            GetExitCodeProcess(pi.hProcess, &code);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        }
+        if (code != 0) {
+            fprintf(stderr, "command line %u differs\n", (unsigned)i);
+            differ = 1;
+        }
+    }
+    CHECK(os_setenv(COMPARE_ARGUMENTS, 0) == 0);
+    CHECK(!differ);
+    return 0;
+}
+#endif
+
 #define TREE "miser-test-tree"
 #define OUTSIDE "miser-test-outside"
 #define LINK "miser-test-link"
@@ -591,6 +679,15 @@ int test_os_long_paths(void)
     return 0;
 }
 
+void test_start_sockets(void)
+{
+#ifdef _WIN32
+    WSADATA data;
+
+    WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+}
+
 /* The port of the socket fd. */
 static value port_of(value fd)
 {
@@ -613,6 +710,7 @@ int test_os_sockets(void)
     handle_push(&th, fds);
     buffer = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 16);
     handle_push(&th, buffer);
+    test_start_sockets();
     v = P(MISER_PRIM_OS_LOOKUP, 1, S("127.0.0.1"));
     CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && header_info(obj(v)[0]) == 1);
     CHECK(memcmp(obj(obj(v)[1]) + 1, obj(here) + 1, 4) == 0);
@@ -745,6 +843,7 @@ int test_os_socket_descriptors(void)
     here = alloc_object(&th, MISER_WIDETAG_U8_VECTOR, 4);
     handle_push(&th, here);
     memcpy(obj(here) + 1, "\x7f\0\0\x01", 4);
+    test_start_sockets();
     server = P(MISER_PRIM_OS_SOCKET, 2, FIX(4), vm.nil);
     CHECK(P(MISER_PRIM_OS_BIND, 3, server, here, FIX(0)) == FIX(0));
     fd = (long)fixnum_value(server);

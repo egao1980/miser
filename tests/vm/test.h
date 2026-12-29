@@ -18,5 +18,7 @@
 struct thread;
 void test_vm_init(struct thread *th, size_t stack_bytes);
 void test_vm_free(struct thread *th);
+/* Start Winsock on Windows, which the VM leaves to the socket module. */
+void test_start_sockets(void);
 
 #endif

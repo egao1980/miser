@@ -91,7 +91,7 @@ this file."
     (flonum-positive-zero #x8000000000000002 "The flonum for +0.0d0.")
     (flonum-negative-zero #x8000000000000006 "The flonum for -0.0d0.")
     (flonum-excluded-bits #x3000000000000000
-     "Bits, ignoring the sign, of the two doubles that are always boxed so their codes can serve the zeros.")
+                          "Bits, ignoring the sign, of the two doubles that are always boxed so their codes can serve the zeros.")
 
     ;; Headers.
     (header-widetag-mask #xFF "Mask selecting the widetag of a header.")
@@ -118,7 +118,7 @@ this file."
     (multiple-values-limit 4096 "Exclusive upper bound on the number of values.")
     (call-arguments-limit 65536 "Exclusive upper bound on the number of arguments.")
     (lambda-parameters-limit 4096
-     "Exclusive upper bound on the number of parameters of a lambda list. A function keeps its
+                             "Exclusive upper bound on the number of parameters of a lambda list. A function keeps its
 parameters in its frame's registers, which a wide register operand numbers below 65536, with
 room left for the others its body needs.")
 
@@ -129,22 +129,22 @@ room left for the others its body needs.")
     (card-bytes 512 "Bytes of image covered by one card byte.")
     (segment-alignment 65536 "Alignment of the image mapping in the file and in memory.")
     (image-base #x1000000000
-     "The default preferred base of images, 64 GB, used by genesis and by executables other than
+                "The default preferred base of images, 64 GB, used by genesis and by executables other than
 Mach-O. Saving a running world keeps the loaded image's preferred base.")
     (macos-image-base #x10000000000
-     "The preferred base of images in Mach-O executables, 1 TB. macOS reserves 64 GB to 448 GB for
+                      "The preferred base of images in Mach-O executables, 1 TB. macOS reserves 64 GB to 448 GB for
 the GPU and often uses the addresses just above for itself.")
 
     ;; Image files.
     (image-magic #.(%little-endian-word "MISERIMG")
-     "The first word of an image file: the bytes \"MISERIMG\" read as a little-endian word.")
+                 "The first word of an image file: the bytes \"MISERIMG\" read as a little-endian word.")
     (image-header-words 64 "Words reserved for the image header at the start of the file.")
 
     ;; Programs: a VM's executable with an image in it.
     (program-magic #.(%little-endian-word "MISERPRG")
-     "The first word of a program's trailer: the bytes \"MISERPRG\" read as a little-endian word.")
+                   "The first word of a program's trailer: the bytes \"MISERPRG\" read as a little-endian word.")
     (program-trailer-words 2
-     "Words of a program's trailer: PROGRAM-MAGIC, and the distance in bytes from the start of
+                           "Words of a program's trailer: PROGRAM-MAGIC, and the distance in bytes from the start of
 the image to the trailer.")
 
     ;; Opening files.
@@ -201,10 +201,10 @@ the image to the trailer.")
 
     ;; Threads.
     (tls-index-shift 32
-     "Shift, within a symbol's info field, of its 16-bit thread-local index, 0 if it has none.")
+                     "Shift, within a symbol's info field, of its 16-bit thread-local index, 0 if it has none.")
     (tls-index-limit 65536 "One more than the largest thread-local index.")
     (no-binding-marker #x25
-     "The word in a thread's slot for a special variable that the thread has not bound.")
+                       "The word in a thread's slot for a special variable that the thread has not bound.")
 
     ;; Fiber stack states returned by STACK-STATE.
     (stack-state-new 0 "STACK-STATE: the stack holds an entry function and has not run yet.")
@@ -238,27 +238,36 @@ the image to the trailer.")
     ;; Float traps.
     (float-trap-overflow 1 "FLOAT-TRAPS bit: a float result too large traps FLOATING-POINT-OVERFLOW.")
     (float-trap-invalid 2
-     "FLOAT-TRAPS bit: a NaN from operands that are not NaNs traps FLOATING-POINT-INVALID-OPERATION.")
+                        "FLOAT-TRAPS bit: a NaN from operands that are not NaNs traps FLOATING-POINT-INVALID-OPERATION.")
     (float-trap-division-by-zero 4 "FLOAT-TRAPS bit: a float division by zero traps DIVISION-BY-ZERO.")
 
     ;; Slots of a layout that the structure instructions read, numbered
     ;; as STRUCTURE-REF numbers them.
     (layout-name-slot 0 "The slot of a structure's layout that holds the structure's name.")
     (layout-inherits-slot 2
-     "The slot of a structure's layout that holds a simple vector of the layouts of the structures it
+                          "The slot of a structure's layout that holds a simple vector of the layouts of the structures it
 includes, and itself.")
     (layout-length-slot 4
-     "The slot of a structure's layout that holds the number of slots of the structure's instances.")
+                        "The slot of a structure's layout that holds the number of slots of the structure's instances.")
     (layout-wrapper-slot 9
-     "The slot of a structure's layout that holds its CLOS wrapper, or NIL.")
+                         "The slot of a structure's layout that holds its CLOS wrapper, or NIL.")
     (wrapper-successor-slot 3
-     "The slot of a CLOS wrapper that holds its replacement wrapper, or NIL.")
+                            "The slot of a CLOS wrapper that holds its replacement wrapper, or NIL.")
     (wrapper-hash-slot 4
-     "The slot of a CLOS wrapper that holds its dispatch hash fixnum.")
+                       "The slot of a CLOS wrapper that holds its dispatch hash fixnum.")
 
     ;; ROOM-STATISTICS census start index.
     (room-census-offset 65
-     "Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start."))
+                        "Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start.")
+    ;; The discriminator closes over (cache function code . shared).
+    ;; Shared holds the unbound marker and the vector of built-in wrappers.
+    ;; A direct cache hit is (entry . context) or (entry keys . context).
+    ;; The context is (generic-function method . next-methods).
+    (dispatch-field-bits 3 "Width of each argument position and of the required argument count.")
+    (dispatch-keywords 512 "Entries include the accepted keyword names.")
+    (dispatch-reader 1024 "A hit may be a reader slot number.")
+    (dispatch-writer 2048 "A hit may be a writer slot number.")
+    (dispatch-tag #x434C4F53 "First word of the shared CLOS dispatch vector, before the unbound marker and wrappers."))
   "Named integer constants, in order, as (name value docstring).")
 
 ;;;; Widetags and object layouts

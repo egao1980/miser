@@ -6,7 +6,8 @@
  * "bench", it runs the benchmark in test_vm.c instead, with "child",
  * the child process of test_os.c, and with "mapped", it checks that a
  * saved executable's image maps without copying or, on 64-bit native
- * platforms, relocating.
+ * platforms, relocating. On Windows, with MISER_TEST_COMPARE_ARGUMENTS
+ * in the environment, it only checks its own arguments, for test_os.c.
  */
 
 #include <stdio.h>
@@ -61,6 +62,7 @@ static int test_platform(void)
 
 int run_benchmarks(void);
 int os_test_child(int argc, char **argv);
+int os_test_arguments(int argc, char **argv);
 
 static const struct {
     const char *name;
@@ -79,6 +81,16 @@ int main(int argc, char **argv)
     int count = (int)(sizeof TESTS / sizeof TESTS[0]);
 
     argv = os_arguments(&argc, argv);
+#ifdef _WIN32
+    {
+        char *compare = os_getenv("MISER_TEST_COMPARE_ARGUMENTS");
+
+        if (compare) {
+            free(compare);
+            return os_test_arguments(argc, argv);
+        }
+    }
+#endif
     if (argc > 1 && strcmp(argv[1], "bench") == 0) {
         return run_benchmarks();
     }

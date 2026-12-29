@@ -1418,19 +1418,27 @@ so that a saved world does not keep it."
 #-miser-xc-host
 (defun %find-executable-modules ()
   "Put the directory modules/ next to the running executable, if there is one,
-first in *MODULE-DIRECTORIES*, instead of the one that it held before."
+first in *MODULE-DIRECTORIES*, instead of the one that it held before. Every
+program does this when it starts, and few have that directory, so ask the
+system for it by its native name before making a pathname."
   (%forget-executable-modules)
   (let* ((name (prim:%primitive 'os-executable-path))
-         (executable (and (stringp name)
-                          (miser-internal/pathnames/pathnames:parse-native-namestring name)))
-         (directory (and executable
-                         (probe-file (merge-pathnames
-                                      (make-pathname :directory '(:relative "modules"))
-                                      (make-pathname :name nil :type nil :version nil
-                                                     :defaults executable))))))
-    (when (and directory (null (pathname-name directory)))
-      (setq *executable-modules* directory)
-      (push directory *module-directories*))))
+         (windows (member ':win32 *features*))
+         (separator (and (stringp name)
+                         (position-if (lambda (character)
+                                        (or (char= character #\/)
+                                            (and windows (char= character #\\))))
+                                      name :from-end t)))
+         (modules (and separator
+                       (concatenate 'string (subseq name 0 (+ separator 1)) "modules")))
+         (stat (and modules (prim:%primitive 'os-stat modules))))
+    (when (and (vectorp stat) (= (svref stat 0) 1))
+      ;; The executable's name is absolute, so this one is too, and its
+      ;; final separator makes it a directory's.
+      (let ((directory (miser-internal/pathnames/pathnames:parse-native-namestring
+                        (concatenate 'string modules "/"))))
+        (setq *executable-modules* directory)
+        (push directory *module-directories*)))))
 
 #-miser-xc-host
 (progn

@@ -51,6 +51,31 @@ attached stream, shallow structure copies, and garbage-collector finalization.")
 (defconstant +opt-send-buffer+ 9)
 (defconstant +opt-exclusive-address+ 10)
 
+;;;; Starting Winsock
+
+;;; On Windows the socket and lookup primitives need Winsock started. The VM
+;;; leaves that to this file, so that a program without MISER-SOCKET never
+;;; loads ws2_32.dll: it is loaded and started when this file is loaded and
+;;; when a world that holds it starts, and at no other time. The library is
+;;; never closed, which would unload it and undo the start. If Winsock does
+;;; not start, the socket functions signal errors of WSANOTINITIALISED.
+(defun %start-winsock ()
+  (when (member ':windows *features*)
+    (let* ((library (%primitive 'foreign-library-open "ws2_32.dll"))
+           (startup (%primitive 'foreign-library-symbol library "WSAStartup"))
+           ;; int WSAStartup(WORD version, WSADATA *data), in the FOREIGN-TYPE-
+           ;; codes of src/layout.lisp: S32, then U16 and POINTER.
+           (signature (make-array 3 :element-type '(unsigned-byte 8)
+                                    :initial-contents '(5 2 10)))
+           ;; A WSADATA is 408 bytes at most.
+           (data (%primitive 'foreign-alloc 408)))
+      ;; Version 2.2.
+      (%primitive 'foreign-call startup signature (vector #x0202 data))
+      (%primitive 'foreign-free data))))
+
+(%start-winsock)
+(pushnew '%start-winsock miser-internal/kernel/system:*system-init-functions*)
+
 ;;;; World generation tracking
 
 ;;; Every saved world restart increments *GENERATION* via *SYSTEM-INIT-FUNCTIONS*.

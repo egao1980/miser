@@ -81,6 +81,9 @@ TEST(test_string_mutation)
 TEST(test_os_files)
 TEST(test_os_environment)
 TEST(test_os_processes)
+#ifdef _WIN32
+TEST(test_os_command_lines)
+#endif
 TEST(test_os_delete_tree)
 TEST(test_os_long_paths)
 TEST(test_os_sockets)
