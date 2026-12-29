@@ -3873,8 +3873,7 @@ int vm_call(struct thread *th, value f, unsigned nargs, const value *args)
     th->nargs = nargs;
     atomic_store_explicit(&th->fn, callee, memory_order_relaxed);
     for (;;) {
-        int status = run(th, callee);
-
+        status = run(th, callee);
         if (status != VM_SWITCH) {
             return status;
         }
