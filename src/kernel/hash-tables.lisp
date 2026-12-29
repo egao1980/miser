@@ -50,11 +50,11 @@ added; removing an entry leaves a hole. Its index, a vector of 8-, 16-, or
 with linear probing, to the number of its pair plus one, or 0. When the pairs
 fill the vector, the table rebuilds both vectors with its entries in order, at
 twice the size unless half the pairs are holes. They are made when the table
-gets its first entry. GETHASH and its setf find the keys of EQ tables, and of
-EQL tables other than numbers, with an inline probe. A weak table keeps its
-pairs in a weak vector, in which the collector replaces dead pairs with
-tombstones and counts them; the next operation on the table rebuilds it if it
-has any.
+gets its first entry. GETHASH and its setf find the keys of EQ tables, those of
+EQL tables other than numbers, and symbols, fixnums and characters in EQUAL
+tables with an inline probe. A weak table keeps its pairs in a weak vector, in
+which the collector replaces dead pairs with tombstones and counts them; the
+next operation on the table rebuilds it if it has any.
 
 EQ and EQL tables hash most objects by address, which does not change while
 the program runs. A table that has hashed a key by address records the
@@ -794,14 +794,17 @@ depends on addresses and is out of date."
 
 (declaim (inline %eq-key-p))
 (defun %eq-key-p (table key)
-  "True if KEY is found in TABLE by %EQ-PROBE: TABLE is not weak and compares
-with EQ, or with EQL and KEY is not a number other than a fixnum."
+  "True if KEY is compared by address in TABLE, so that %EQ-PROBE finds it: TABLE
+is not weak and compares with EQ; or with EQL and KEY is not a number other than
+a fixnum; or with EQUAL and KEY is a symbol, a fixnum or a character."
   (and (null (%slot table weakness))
        (let ((kind (%slot table kind)))
          (or (eq kind ':eq)
              (and (eq kind ':eql)
                   (or (symbolp key) (consp key) (%typep key ':fixnum)
-                      (%typep key ':structure) (not (numberp key))))))))
+                      (%typep key ':structure) (not (numberp key))))
+             (and (eq kind ':equal)
+                  (or (symbolp key) (%typep key ':fixnum) (characterp key)))))))
 
 (declaim (inline %eq-probe))
 (defun %eq-probe (vector index mask key hash)

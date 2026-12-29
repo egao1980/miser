@@ -164,6 +164,35 @@
     (check (= (gethash #x100005 table) #x100005))
     (check (< (- (get-internal-real-time) start) (* 20 internal-time-units-per-second)))))
 
+(deftest tables-against-lists
+  ;; Every kind of key in every kind of table, as the same operations on a list.
+  (let* ((point (make-hashed-point))
+         (text (make-array 3 :element-type 'character :initial-element #\a :fill-pointer 2))
+         (keys (vector nil t 'a :a 'b "a" (copy-seq "a") "b" "" "é" text (copy-seq text) 0 1 -1 1
+                       most-positive-fixnum most-negative-fixnum (expt 10 30) (expt 10 30) 1/3 2/6
+                       0d0 -0d0 1.5d0 (/ 3d0 2) 1f0 1f0 #c(1 2) (complex 1 2) #\a #\A (code-char 233)
+                       '(1 "a") (list 1 "a") (list 'x) point (copy-hashed-point point) #'car
+                       (find-class 'class) #*101 (copy-seq #*101) (vector 1) (make-hash-table)))
+         (seed 7))
+    (flet ((next (n)
+             (setq seed (mod (+ (* seed 1103515245) 12345) 2147483648))
+             (mod (floor seed 65536) n)))
+      (dolist (test '(eq eql equal equalp))
+        (dolist (options '(() (:weakness :key) (:synchronized t)))
+          (let ((table (apply #'make-hash-table :test test options))
+                (pairs '()))
+            (dotimes (i 2000)
+              (let* ((key (aref keys (next (length keys))))
+                     (pair (assoc key pairs :test test)))
+                (case (next 4)
+                  (0 (check (eq (remhash key table) (and pair t)))
+                   (setq pairs (remove pair pairs)))
+                  (1 (setf (gethash key table) i)
+                   (if pair (setf (cdr pair) i) (push (cons key i) pairs)))
+                  (t (check (equal (multiple-value-list (gethash key table 'none))
+                                   (if pair (list (cdr pair) t) '(none nil))))))))
+            (check (= (hash-table-count table) (length pairs)))))))))
+
 (defun mod-3-equal (a b) (= (mod a 3) (mod b 3)))
 (miser-ext:define-hash-table-test mod-3-equal (lambda (x) (mod x 3)))
 
