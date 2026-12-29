@@ -22,6 +22,10 @@ void test_vm_init(struct thread *th, size_t stack_bytes)
 
     vm_init();
     vm.heap.stress = 0;
+#ifdef MISER_JIT
+    /* Tests count compilations. */
+    vm.jit_callee_threshold = 0;
+#endif
     if (thread_init(th, stack_bytes) != 0) {
         abort();
     }

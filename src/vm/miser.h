@@ -118,11 +118,14 @@ struct call_site {
     int resumable;              /* whether to come back after interpreting */
 };
 
-#define JIT_CALLEES 256
-#define JIT_SETS 128
-#define JIT_MIN_BYTES ((size_t)768 * 1024)
-#define JIT_MAX_BLOCKS 1024
-#define JIT_THRESHOLD 256
+#define JIT_CALLEES 2048
+#define JIT_SETS 1024
+#define JIT_MIN_BYTES ((size_t)4 * 1024 * 1024)
+#define JIT_MAX_BLOCKS 8192
+#define JIT_THRESHOLD 128
+/* Calls from native code before the callee is compiled too, or 0 to
+ * compile it at the first one. */
+#define JIT_CALLEE_THRESHOLD 8
 #define JIT_DEPTH 64
 
 struct jit_site {
@@ -458,6 +461,7 @@ struct vm {
     struct dx_arena dx_arena;     /* contiguous reservation for all DX stacks */
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
+    unsigned jit_callee_threshold;  /* JIT_CALLEE_THRESHOLD but for the C tests */
     struct native_code **jit;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;
     /* The code for calls and returns, shared by all blocks. */

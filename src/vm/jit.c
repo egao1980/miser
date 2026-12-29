@@ -42,7 +42,7 @@ _Static_assert((JIT_DEPTH & (JIT_DEPTH - 1)) == 0 && sizeof(struct jit_return) =
 #define NO_CALLEE ((value)MISER_CONS_LOWTAG)
 #define NON_DIRECT_CALLEE ((value)MISER_OBJECT_LOWTAG)
 
-#define JIT_MAX_BYTES ((size_t)2 * 1024 * 1024)
+#define JIT_MAX_BYTES ((size_t)16 * 1024 * 1024)
 #define LOOP_BYTES 4096
 #define FUNCTION_BYTES 16384
 #define JIT_RESERVE_BYTES ((size_t)16 * 1024)
@@ -4023,10 +4023,11 @@ static struct native_code *find_or_compile(struct thread *at_poll, struct jit_si
         int full = vm.njit >= JIT_MAX_BLOCKS || vm.jit_code_bytes >= limit;
         struct native_code fresh = {0};
 
-        /* Near capacity, count calls instead of compiling every callee.
-         * Don't evict anything for a body the emitter cannot handle. */
-        if (!at_poll && jit_crowded(limit) && site->pc != pc) {
-            countdown = JIT_THRESHOLD;
+        /* Count the calls from native code too: the forms that a program
+         * loads run once. Don't evict anything for a body the emitter
+         * cannot handle. */
+        if (!at_poll && (vm.jit_callee_threshold || jit_crowded(limit)) && site->pc != pc) {
+            countdown = jit_crowded(limit) ? JIT_THRESHOLD : vm.jit_callee_threshold;
         } else if (full && (!at_poll || vm.stopping)) {
             countdown = site->pc == pc && site->countdown == 1 ? 1 : JIT_THRESHOLD;
         } else if (compile(tp, pc, bytes, sample, &fresh)) {
