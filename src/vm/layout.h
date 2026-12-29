@@ -281,6 +281,12 @@
 #define MISER_WRAPPER_HASH_SLOT 4
 /* Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start. */
 #define MISER_ROOM_CENSUS_OFFSET 65
+/* The slot of a hash table that holds the number of entries of its index. */
+#define MISER_HASH_TABLE_SIZE_SLOT 5
+/* The slot of a hash table that holds its index. */
+#define MISER_HASH_TABLE_INDEX_SLOT 11
+/* The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL, 3 with EQUAL, or 0 if only Lisp code can. */
+#define MISER_HASH_TABLE_PROBE_SLOT 17
 
 /* Widetags. */
 #define MISER_WIDETAG_SYMBOL 1
@@ -1127,7 +1133,9 @@
 #define MISER_PRIM_MIGRATE_STACK 184
 /* Debugger helper for cleanup-sourced fiber interrupt holds. When RESTORE is NIL, increment the current fiber's debugger lift depth (masking a cleanup-sourced hold while leaving WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decrement the lift depth and recompute the effective hold, returning T. */
 #define MISER_PRIM_FIBER_CLEANUP_HOLD 185
-#define MISER_PRIM_COUNT 186
+/* Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell. */
+#define MISER_PRIM_PROBE_TABLE 186
+#define MISER_PRIM_COUNT 187
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1316,7 +1324,8 @@
     X(RELEASE_STACK, "release-stack", 1) \
     X(STACK_STATE, "stack-state", 1) \
     X(MIGRATE_STACK, "migrate-stack", 2) \
-    X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1)
+    X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1) \
+    X(PROBE_TABLE, "probe-table", 3)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

@@ -50,11 +50,12 @@ added; removing an entry leaves a hole. Its index, a vector of 8-, 16-, or
 with linear probing, to the number of its pair plus one, or 0. When the pairs
 fill the vector, the table rebuilds both vectors with its entries in order, at
 twice the size unless half the pairs are holes. They are made when the table
-gets its first entry. GETHASH and its setf find the keys of EQ tables, and of
-EQL tables other than numbers, with an inline probe. A weak table keeps its
-pairs in a weak vector, in which the collector replaces dead pairs with
-tombstones and counts them; the next operation on the table rebuilds it if it
-has any.
+gets its first entry. GETHASH and its setf find the keys of EQ tables, of EQL
+tables other than numbers, and the symbols, fixnums and characters of EQUAL
+tables with the primitive PROBE-TABLE, and leave the rest to Lisp code. A weak
+table keeps its pairs in a weak vector, in which the collector replaces dead
+pairs with tombstones and counts them; the next operation on the table rebuilds
+it if it has any.
 
 EQ and EQL tables hash most objects by address, which does not change while
 the program runs. A table that has hashed a key by address records the
@@ -447,7 +448,7 @@ elements of ARRAY, and return the hash and true if one depends on an address."
 
 (defstruct (hash-table (:constructor %make-hash-table
                            (test test-function hash-function kind weakness size
-                            rehash-size rehash-threshold offset lock))
+                            rehash-size rehash-threshold offset lock probe))
                        (:predicate hash-table-p) (:copier nil) (:conc-name %table-)
                        (:print-object %print-hash-table))
   (test nil :read-only t)
@@ -466,7 +467,8 @@ elements of ARRAY, and return the hash and true if one depends on an address."
   (epoch 0 :read-only t)
   (address-p nil :read-only t)
   (lock nil :read-only t)
-  (generation 0 :read-only t))
+  (generation 0 :read-only t)
+  (probe 0 :read-only t))
 
 ;;; SIZE is the number of entries of the index, and FILL the number of pairs in
 ;;; use, holes included. A table's offset is the word of its vector that holds
@@ -478,10 +480,11 @@ elements of ARRAY, and return the hash and true if one depends on an address."
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %slot-word (slot)
     "Return the word of a hash table that holds SLOT, in the order of the
-DEFSTRUCT above."
+DEFSTRUCT above. C code knows some of them: HASH-TABLE-SIZE-SLOT and so on in
+src/layout.lisp."
     (+ 2 (position slot '(test test-function hash-function kind weakness size rehash-size
                           rehash-threshold count fill vector index offset epoch address-p
-                          lock generation)))))
+                          lock generation probe)))))
 
 (defmacro %slot (table slot)
   "Read SLOT of TABLE, a hash table."
@@ -740,7 +743,13 @@ of pairs is made when it gets its first entry."
                             (custom (cdr (cdr custom))))
                       kind weakness (%capacity size) rehash-size rehash-threshold
                       (cond ((%weakness-kind weakness) 3) (t 1))
-                      (and synchronized (make-lock t)))))
+                      (and synchronized (make-lock t))
+                      (cond (weakness 0)
+                            (t (case kind
+                                 ((:eq) 1)
+                                 ((:eql) 2)
+                                 ((:equal) 3)
+                                 (otherwise 0)))))))
 
 (defun hash-table-size (table)
   "Return the number of entries TABLE can hold before it grows."
@@ -788,32 +797,6 @@ depends on addresses and is out of date."
     (return-from hash-table-count (%call-locked table (lambda () (hash-table-count table)))))
   (%prepare table)
   (%slot table count))
-
-(declaim (inline %eq-key-p))
-(defun %eq-key-p (table key)
-  "True if KEY is found in TABLE by %EQ-PROBE: TABLE is not weak and compares
-with EQ, or with EQL and KEY is not a number other than a fixnum."
-  (and (null (%slot table weakness))
-       (let ((kind (%slot table kind)))
-         (or (eq kind ':eq)
-             (and (eq kind ':eql)
-                  (or (symbolp key) (consp key) (%typep key ':fixnum)
-                      (%typep key ':structure) (not (numberp key))))))))
-
-(declaim (inline %eq-probe))
-(defun %eq-probe (vector index mask key hash)
-  "Return the word of VECTOR, the simple vector of pairs of a table for which
-%EQ-KEY-P is true of KEY, that holds KEY, or NIL, and the index slot. INDEX is
-the table's index, of MASK + 1 entries, and HASH is KEY's."
-  (let ((slot (%home hash mask)))
-    (loop
-      (let ((entry (%aref1 index slot)))
-        (when (eql entry 0)
-          (return (values nil slot)))
-        (let ((word (- (* 2 entry) 1)))
-          (when (eq (%object-ref-x vector word) key)
-            (return (values word slot)))))
-      (setq slot (logand (+ slot 1) mask)))))
 
 (defun %find (table gen vector key hash)
   "Return the word of VECTOR, TABLE's vector of pairs at generation GEN, that
@@ -890,19 +873,7 @@ the empty slot for it."
   (%check-table table)
   (when (%must-lock-p table)
     (return-from gethash (%call-locked table (lambda () (gethash key table default)))))
-  (cond ((%eq-key-p table key)
-         (let ((hash (%eq-hash key)))
-           (loop
-             (let ((vector (%prepare table)))
-               (unless vector
-                 (return (values default nil)))
-               (let* ((gen (%slot table generation))
-                      (word (%eq-probe vector (%slot table index) (- (%slot table size) 1)
-                                       key hash)))
-                 (when (eql (%slot table generation) gen)
-                   (return (cond (word (values (%object-ref-x vector (+ word 1)) t))
-                                 (t (values default nil))))))))))
-        ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
+  (cond ((and (eq (%slot table probe) 3) (simple-string-p key))
          (let ((hash (logand (%primitive 'fnv1a-bytes key 0 (%byte-length key)) #xFFFFFFF)))
            (loop
              (let ((vector (%prepare table)))
@@ -914,39 +885,29 @@ the empty slot for it."
                  (when (eql (%slot table generation) gen)
                    (return (cond (word (values (%object-ref-x vector (+ word 1)) t))
                                  (t (values default nil))))))))))
-        (t (let ((hash (%hash table key)))
+        (t (let ((hash nil))
              (loop
                (let ((vector (%prepare table)))
                  (unless vector
                    (return (values default nil)))
                  (let* ((gen (%slot table generation))
-                        (word (%find table gen vector key hash)))
+                        (word (%primitive 'probe-table table vector key)))
+                   (when (null word)
+                     (unless hash
+                       (setq hash (%hash table key)))
+                     (setq word (or (%find table gen vector key hash) -1)))
                    (when (eql (%slot table generation) gen)
-                     (let ((value (and word (%object-ref-x vector (+ word 1)))))
-                       (return (cond ((or (null word) (%tombstone-p value))
-                                      (values default nil))
+                     (when (< word 0)
+                       (return (values default nil)))
+                     (let ((value (%object-ref-x vector (+ word 1))))
+                       (return (cond ((%tombstone-p value) (values default nil))
                                      (t (values value t)))))))))))))
 
 (defun %puthash (key table value)
   (%check-table table)
   (when (%must-lock-p table)
     (return-from %puthash (%call-locked table (lambda () (%puthash key table value)))))
-  (cond ((%eq-key-p table key)
-         (multiple-value-bind (hash address) (%eq-hash key)
-           (loop
-             (let* ((vector (%prepare table))
-                    (gen (%slot table generation)))
-               (multiple-value-bind (word slot)
-                   (and vector (%eq-probe vector (%slot table index) (- (%slot table size) 1)
-                                          key hash))
-                 (when (eql (%slot table generation) gen)
-                   (cond (word
-                          (%object-set-x vector (+ word 1) value)
-                          (%bump-generation table)
-                          (return value))
-                         ((%try-insert table gen key value hash address slot)
-                          (return value)))))))))
-        ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
+  (cond ((and (eq (%slot table probe) 3) (simple-string-p key))
          (let ((hash (logand (%primitive 'fnv1a-bytes key 0 (%byte-length key)) #xFFFFFFF)))
            (loop
              (let* ((vector (%prepare table))
@@ -961,22 +922,29 @@ the empty slot for it."
                           (return value))
                          ((%try-insert table gen key value hash nil slot)
                           (return value)))))))))
-        (t (multiple-value-bind (hash address) (%hash table key)
+        (t (let ((hash nil) (address nil))
              (loop
                (let* ((vector (%prepare table))
-                      (gen (%slot table generation)))
-                 (multiple-value-bind (word slot) (and vector (%find table gen vector key hash))
-                   (when (eql (%slot table generation) gen)
-                     (cond (word
-                            ;; A collection during %SAME-KEY-P can tombstone both words
-                            ;; when an old weak value or non-EQ key dies.
-                            (when (%tombstone-p (%object-ref-x vector word))
-                              (%object-set-x vector word key))
-                            (%object-set-x vector (+ word 1) value)
-                            (%bump-generation table)
-                            (return value))
-                           ((%try-insert table gen key value hash address slot)
-                            (return value)))))))))))
+                      (gen (%slot table generation))
+                      (word (and vector (%primitive 'probe-table table vector key)))
+                      (slot nil))
+                 (when (or (null word) (< word 0))
+                   (unless hash
+                     (multiple-value-setq (hash address) (%hash table key)))
+                   (cond (word (setq slot (- -1 word) word nil))
+                         (vector
+                          (multiple-value-setq (word slot) (%find table gen vector key hash)))))
+                 (when (eql (%slot table generation) gen)
+                   (cond (word
+                          ;; A collection during %SAME-KEY-P can tombstone both words
+                          ;; when an old weak value or non-EQ key dies.
+                          (when (%tombstone-p (%object-ref-x vector word))
+                            (%object-set-x vector word key))
+                          (%object-set-x vector (+ word 1) value)
+                          (%bump-generation table)
+                          (return value))
+                         ((%try-insert table gen key value hash address slot)
+                          (return value))))))))))
 
 (defsetf gethash (key table &optional default) (value)
   (declare (ignore default))
@@ -993,32 +961,18 @@ expander above."
   (%check-table table)
   (when (%must-lock-p table)
     (return-from remhash (%call-locked table (lambda () (remhash key table)))))
-  (cond ((%eq-key-p table key)
-         (let ((hash (%eq-hash key)))
-           (loop
-             (let* ((vector (%prepare table))
-                    (gen (%slot table generation)))
-               (unless vector
-                 (return nil))
-               (multiple-value-bind (word slot)
-                   (%eq-probe vector (%slot table index) (- (%slot table size) 1) key hash)
-                 (when (eql (%slot table generation) gen)
-                   (unless word
-                     (return nil))
-                   (when (%try-remove table gen vector word slot)
-                     (return t))))))))
-        (t (let ((hash (%hash table key)))
-             (loop
-               (let* ((vector (%prepare table))
-                      (gen (%slot table generation)))
-                 (unless vector
-                   (return nil))
-                 (multiple-value-bind (word slot) (%find table gen vector key hash)
-                   (when (eql (%slot table generation) gen)
-                     (unless word
-                       (return nil))
-                     (when (%try-remove table gen vector word slot)
-                       (return t))))))))))
+  (let ((hash (%hash table key)))
+    (loop
+      (let* ((vector (%prepare table))
+             (gen (%slot table generation)))
+        (unless vector
+          (return nil))
+        (multiple-value-bind (word slot) (%find table gen vector key hash)
+          (when (eql (%slot table generation) gen)
+            (unless word
+              (return nil))
+            (when (%try-remove table gen vector word slot)
+              (return t))))))))
 
 (declaim (inline %shift-hole))
 (defun %shift-hole (index hole pos home)

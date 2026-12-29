@@ -257,7 +257,14 @@ includes, and itself.")
 
     ;; ROOM-STATISTICS census start index.
     (room-census-offset 65
-     "Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start."))
+     "Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start.")
+    (hash-table-size-slot 5
+     "The slot of a hash table that holds the number of entries of its index.")
+    (hash-table-index-slot 11
+     "The slot of a hash table that holds its index.")
+    (hash-table-probe-slot 17
+     "The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL,
+3 with EQUAL, or 0 if only Lisp code can."))
   "Named integer constants, in order, as (name value docstring).")
 
 ;;;; Widetags and object layouts
@@ -1249,7 +1256,10 @@ thread's active call chain.")
      "Debugger helper for cleanup-sourced fiber interrupt holds. When RESTORE is NIL, increment
 the current fiber's debugger lift depth (masking a cleanup-sourced hold while leaving
 WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decrement the lift depth
-and recompute the effective hold, returning T."))
+and recompute the effective hold, returning T.")
+    (probe-table (table vector key)
+     "Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative
+fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
