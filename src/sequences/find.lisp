@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/sequences/find
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/arrays/storage #:miser-internal/sequences/common)
   (:import-from #:miser-internal/kernel/lists #:simplest-test)
+  (:import-from #:miser-internal/kernel/strings #:search-strings)
   (:documentation
    "Searching sequences (CLHS 17): FIND, POSITION, and COUNT with their -IF and
 -IF-NOT forms, SEARCH, and MISMATCH."))
@@ -194,18 +195,26 @@ element that does not match."
   "Return the index in SEQUENCE-2 of the first subsequence, from START2 to END2, that
 matches the elements of SEQUENCE-1 from START1 to END1, or of the last if
 FROM-END, or NIL if there is none."
-  (with-two-argument-test (test test test-not)
+  (with-two-argument-test (test-fn test test-not)
     (with-random-access (data-1 offset-1 end1) (sequence-1 start1 end1)
       (with-random-access (data-2 offset-2 end2) (sequence-2 start2 end2)
         (let ((length (- end1 start1))
-              (last (- end2 (- end1 start1))))
+              (last (- end2 (- end1 start1)))
+              (same-p (and (null test-not) (null key)
+                           (or (null test) (eq test 'eql) (eq test #'eql)
+                               (eq test 'char=) (eq test #'char=)))))
           (flet ((match-at-p (position)
                    (dotimes (i length t)
-                     (unless (funcall test
+                     (unless (funcall test-fn
                                       (apply-key key (%aref1 data-1 (+ offset-1 start1 i)))
                                       (apply-key key (%aref1 data-2 (+ offset-2 position i))))
                        (return nil)))))
-            (cond (from-end
+            (cond ((and same-p (simple-string-p data-1) (simple-string-p data-2))
+                   (let ((index (search-strings data-1 (+ offset-1 start1) (+ offset-1 end1)
+                                                data-2 (+ offset-2 start2) (+ offset-2 end2)
+                                                from-end)))
+                     (and index (- index offset-2))))
+                  (from-end
                    (do ((position last (1- position)))
                        ((< position start2) nil)
                      (when (match-at-p position)

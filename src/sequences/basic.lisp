@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/sequences/basic
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags
         #:miser-internal/arrays/storage #:miser-internal/sequences/common)
-  (:import-from #:miser-internal/kernel/strings #:make-builder #:builder-add-bytes #:builder-string)
+  (:import-from #:miser-internal/kernel/strings #:make-builder #:builder-add-string #:builder-string)
   (:documentation
    "The basic sequence functions (CLHS 17): LENGTH, ELT, SUBSEQ, COPY-SEQ, FILL,
 REPLACE, REVERSE, NREVERSE, MAKE-SEQUENCE, and CONCATENATE."))
@@ -157,16 +157,27 @@ INITIAL-ELEMENT if it is given."
       (check-result result result-type))))
 
 (defun %concatenate-strings (sequences)
-  "Concatenate simple strings by copying their UTF-8 bytes, or return NIL
-if a sequence is not a simple string."
-  (let ((size 0))
+  "Concatenate simple strings, or return NIL if a sequence is not a simple
+string."
+  (let ((length 0)
+        (bytes 0))
     (dolist (string sequences)
       (unless (simple-string-p string)
         (return-from %concatenate-strings nil))
-      (incf size (%byte-length string)))
-    (let ((builder (make-builder size)))
-      (dolist (string sequences (builder-string builder))
-        (builder-add-bytes builder string 0 (%byte-length string))))))
+      (incf length (%header-info string))
+      (incf bytes (%byte-length string)))
+    (cond ((= bytes length)
+           ;; They are all ASCII. The result is right even if another thread
+           ;; stores other characters in them now.
+           (let ((result (%allocate-vector ':string length))
+                 (index 0))
+             (dolist (string sequences result)
+               (let ((count (%header-info string)))
+                 (%primitive 'replace-vector result index string 0 count)
+                 (incf index count)))))
+          (t (let ((builder (make-builder bytes)))
+               (dolist (string sequences (builder-string builder))
+                 (builder-add-string builder string)))))))
 
 (defun concatenate (result-type &rest sequences)
   "Return a new sequence of type RESULT-TYPE with the elements of SEQUENCES in order."

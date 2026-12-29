@@ -417,7 +417,8 @@ static int heap_exhausted(struct thread *th, size_t words)
 /* STRING-FROM-BYTES: (object start end). The bytes must be WTF-8 in its
  * canonical form, so that equal strings have equal bytes. Copy the slice
  * before validating and allocating: another thread can mutate object, and
- * allocating can collect an old string buffer. */
+ * allocating can collect an old string buffer. END can be NIL, as in
+ * byte_range. */
 static int string_from_bytes(struct thread *th, value *args, value *result)
 {
     value object = args[0], start = args[1], end = args[2], s;
@@ -440,22 +441,27 @@ static int string_from_bytes(struct thread *th, value *args, value *result)
             memcpy(copy, (const unsigned char *)(obj(object) + 1) + from, n);
         }
     } else if (is_type(object, MISER_WIDETAG_STRING)) {
-        void *mutex = string_mutex(object);
-        struct string_view view;
+        struct string_reads r = {object, object, 0, 0, 0};
+        unsigned char *bytes;
+        value holder;
+        int status;
 
-        os_mutex_lock(mutex);
-        string_snapshot(object, &view);
-        if (prim_check_range(th, object, start, end, view.length) != PRIM_OK) {
-            os_mutex_unlock(mutex);
-            return MISER_TRAP_INDEX_OUT_OF_BOUNDS;
+        do {
+            free(copy);
+            copy = 0;
+            start_reading(&r);
+            status = byte_range(th, object, start, end, 0, &bytes, &n, &holder);
+            if (status == PRIM_OK) {
+                copy = malloc(n + 1);
+                if (copy && n) {
+                    memcpy(copy, bytes, n);
+                }
+            }
+        } while (!finish_reading(&r));
+        if (status != PRIM_OK) {
+            free(copy);
+            return status;
         }
-        from = (size_t)fixnum_value(start);
-        n = (size_t)fixnum_value(end) - from;
-        copy = malloc(n + 1);
-        if (copy && n) {
-            memcpy(copy, view.bytes + from, n);
-        }
-        os_mutex_unlock(mutex);
         if (!copy) {
             return prim_heap_error(th, n);
         }
@@ -496,7 +502,9 @@ static int string_from_bytes(struct thread *th, value *args, value *result)
 }
 
 /* WRITE-BYTES and READ-BYTES: (fd object start end). The bytes are in
- * *holder: object, or the buffer of the string object. */
+ * *holder: object, or the buffer of the string object. If END is NIL, they
+ * go to the end of the string as it is now: another thread can change its
+ * byte length after Lisp reads it. */
 int byte_range(struct thread *th, value object, value start, value end, int into,
                unsigned char **bytes, size_t *length, value *holder)
 {
@@ -508,6 +516,9 @@ int byte_range(struct thread *th, value object, value start, value end, int into
         n = header_length(obj(object)[0]);
     } else if (!into && is_type(object, MISER_WIDETAG_STRING)) {
         *bytes = (unsigned char *)held_string_bytes(object, &n, holder);
+        if (end == vm.nil) {
+            end = make_fixnum((int64_t)n);
+        }
     } else {
         return prim_type_error(th, object, into ? MISER_CLASS_U8_VECTOR
                                                 : MISER_CLASS_SIMPLE_STRING);
@@ -547,65 +558,27 @@ static int replace_bytes(struct thread *th, value *args, value *result)
     return PRIM_OK;
 }
 
-/* COMPARE-BYTES: (a a-start a-end b b-start b-end). */
-static int compare_bytes(struct thread *th, value *args, value *result)
-{
-    value holder_a, holder_b, cmp;
-    unsigned char *a, *b;
-    size_t len_a, len_b, common;
-    int status;
-
-    do {
-        status = byte_range(th, args[0], args[1], args[2], 0, &a, &len_a, &holder_a);
-        if (status != PRIM_OK) {
-            return status;
-        }
-        status = byte_range(th, args[3], args[4], args[5], 0, &b, &len_b, &holder_b);
-        if (status != PRIM_OK) {
-            return status;
-        }
-        common = len_a < len_b ? len_a : len_b;
-        cmp = make_fixnum(0);
-        if (common > 0 && memcmp(a, b, common) != 0) {
-            size_t i;
-
-            for (i = 0; i < common; i++) {
-                if (a[i] != b[i]) {
-                    int64_t k = (int64_t)i + 1;
-
-                    cmp = make_fixnum(a[i] < b[i] ? -k : k);
-                    break;
-                }
-            }
-        } else if (len_a != len_b) {
-            int64_t k = (int64_t)common + 1;
-
-            cmp = make_fixnum(len_a < len_b ? -k : k);
-        }
-    } while (inline_string_moved(args[0], holder_a) || inline_string_moved(args[3], holder_b));
-    *result = cmp;
-    return PRIM_OK;
-}
-
 /* FNV1A-BYTES: (object start end). */
 static int fnv1a_bytes(struct thread *th, value *args, value *result)
 {
+    struct string_reads r = {args[0], args[0], 0, 0, 0};
     value holder;
     unsigned char *bytes;
-    size_t length, i;
+    size_t length = 0, i;
     uint32_t hash;
     int status;
 
     do {
+        start_reading(&r);
         status = byte_range(th, args[0], args[1], args[2], 0, &bytes, &length, &holder);
-        if (status != PRIM_OK) {
-            return status;
-        }
         hash = 2166136261u;
-        for (i = 0; i < length; i++) {
+        for (i = 0; status == PRIM_OK && i < length; i++) {
             hash = (hash ^ bytes[i]) * 16777619u;
         }
-    } while (inline_string_moved(args[0], holder));
+    } while (!finish_reading(&r));
+    if (status != PRIM_OK) {
+        return status;
+    }
     *result = make_fixnum((int64_t)hash);
     return PRIM_OK;
 }
@@ -1461,10 +1434,14 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return transfer(th, prim == MISER_PRIM_READ_BYTES, args, result);
     case MISER_PRIM_REPLACE_BYTES:
         return replace_bytes(th, args, result);
-    case MISER_PRIM_COMPARE_BYTES:
-        return compare_bytes(th, args, result);
     case MISER_PRIM_FNV1A_BYTES:
         return fnv1a_bytes(th, args, result);
+    case MISER_PRIM_COMPARE_STRINGS:
+        return compare_strings(th, args, result);
+    case MISER_PRIM_SEARCH_STRING:
+        return search_string(th, args, result);
+    case MISER_PRIM_ENCODE_STRING:
+        return encode_string(th, args, result);
     case MISER_PRIM_CLOS_LOOKUP_1:
         return clos_lookup(args, 1, result);
     case MISER_PRIM_CLOS_LOOKUP_2:

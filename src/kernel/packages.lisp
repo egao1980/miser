@@ -780,7 +780,7 @@ its status, or NIL if it was made."
 (defun %copy-string (string)
   "Return a new simple string of the characters of STRING."
   (let ((simple (ensure-simple-string string)))
-    (cond ((eq simple string) (%primitive 'string-from-bytes string 0 (%byte-length string)))
+    (cond ((eq simple string) (%primitive 'string-from-bytes string 0 nil))
           (t simple))))
 
 (defun %symbols (designator)

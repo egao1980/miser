@@ -84,7 +84,7 @@ The exit status is 0 if every test passes and 1 otherwise."))
 
 (defpackage #:miser-internal/kernel/strings
   (:use)
-  (:export #:make-builder #:builder-add-bytes #:builder-string))
+  (:export #:make-builder #:builder-add-string #:builder-string #:search-strings))
 
 ;; The sequence library copies whole strings. Use the host's character units
 ;; for both the lengths and the ranges, rather than encoding them as UTF-8.
@@ -95,12 +95,16 @@ The exit status is 0 if every test passes and 1 otherwise."))
   (declare (ignore capacity))
   (make-string-output-stream))
 
-(defun miser-internal/kernel/strings:builder-add-bytes (builder string start end)
-  (write-string string builder :start start :end end)
-  builder)
+(defun miser-internal/kernel/strings:builder-add-string (builder string)
+  (write-string string builder))
 
 (defun miser-internal/kernel/strings:builder-string (builder)
   (get-output-stream-string builder))
+
+(defun miser-internal/kernel/strings:search-strings (string-1 start-1 end-1 string-2 start-2 end-2
+                                                     from-end)
+  (search string-1 string-2 :start1 start-1 :end1 end-1 :start2 start-2 :end2 end-2
+                            :from-end from-end))
 
 
 ;;;; The emulated primitives

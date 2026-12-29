@@ -88,6 +88,35 @@
   (check (not (equal "A" #(#\A))))
   (check (not (equal "A" 'a))))
 
+(deftest characters-of-several-bytes
+  (let* ((e (string (code-char #xE9)))
+         (e-grave (string (code-char #xE8)))
+         (han (string (code-char #x4E2D)))
+         (s (concatenate 'string han "ab" e "ab")))
+    ;; These differ in the second byte of the second character.
+    (check (eql (string/= (concatenate 'string han e "a") (concatenate 'string han e-grave "a")) 1))
+    (check (string= (concatenate 'string e han) han :start1 1))
+    (check (eql (string< (concatenate 'string e han) (concatenate 'string e han) :end1 1) 1))
+    (check (eql (string-not-equal "abcdefghi[" "ABCdefghij") 9))
+    (check (eql (string-not-equal (concatenate 'string "a" e) (concatenate 'string "A" e-grave)) 1))
+    (check (string-equal (concatenate 'string han e) (concatenate 'string han (string-upcase e))))
+    ;; These have no uppercase counterparts in Latin-1.
+    (check (not (string-equal (string (code-char #xF7)) (string (code-char #xD7)))))
+    (check (not (string-equal (string (code-char #xFF)) (string (code-char #xDF)))))
+    (check (= (search "ab" s) 1))
+    (check (= (search "ab" s :from-end t) 4))
+    (check (= (search e s :start2 2) 3))
+    (check (= (search "xab" s :start1 1 :start2 2) 4))
+    (check (null (search "ab" s :start2 2 :end2 5)))
+    (check (null (search e-grave s)))
+    (check (= (search "" s :start2 3) 3))
+    (check (= (search "" s :from-end t) 6))
+    (check (= (search "ab" (make-array 3 :element-type 'character :displaced-to s
+                                         :displaced-index-offset 3))
+              1))
+    (check (equalp (miser-ext:string-to-octets (concatenate 'string "a" han "b") :start 1)
+                   #(#xE4 #xB8 #xAD 98)))))
+
 (deftest string-streams
   (check (string= (with-output-to-string (stream)
                     (write-string "a" stream)

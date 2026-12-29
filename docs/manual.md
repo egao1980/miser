@@ -466,6 +466,24 @@ can't run between a successful wait and removing the message.
 `miser-ext:defglobal`. You can't bind it locally or dynamically, declare
 it special, redefine it as a constant or symbol macro, or make it unbound.
 
+**Strings.** Threads can read and change the same string without
+damaging it or causing errors. Some functions also see each simple string
+as it is at one moment, with all of another thread's `fill` or none of it:
+
+- `string=`, `string<`, `string-equal`, and the other string comparisons,
+  and `equal`, `equalp`, and `sxhash` of strings
+- `copy-seq`, `subseq`, and `concatenate`
+- `string-upcase`, `string-downcase`, and `string-capitalize`
+- `search` for a string in a string, if the test is `eql` or `char=` and
+  there is no key
+
+Other functions may see some of the changes and not others. Examples are
+`position`, `count`, `search` with another test, `prin1`, and reading from
+a string stream, which take one character at a time. `gethash` and
+`find-symbol` hash a string and then compare it, so they can miss one that
+changes between the two. If you need a consistent value in several steps,
+use a lock.
+
 **Atomic updates.** These three macros return the value the place held
 before the operation:
 
