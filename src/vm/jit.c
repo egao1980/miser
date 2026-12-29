@@ -1472,18 +1472,29 @@ static void pack_double(struct sljit_compiler *c, struct sljit_jump *zero)
     sljit_set_label(done, sljit_emit_label(c));
 }
 
+/* Jump to *BOXED if the double whose bits are in TMP is not immediate, and
+ * through the returned jump if it is a zero. */
+static struct sljit_jump *unless_flonum(struct sljit_compiler *c, struct sljit_jump **boxed)
+{
+    struct sljit_jump *zero;
+
+    sljit_emit_op2(c, SLJIT_AND | SLJIT_SET_Z, HEADER, 0, TMP, 0, SLJIT_IMM, INT64_MAX);
+    zero = sljit_emit_jump(c, SLJIT_ZERO);
+    /* Only magnitudes strictly between 0x3000... and 0x5000... fit. */
+    sljit_emit_op2(c, SLJIT_SUB, HEADER, 0, HEADER, 0, SLJIT_IMM, MISER_FLONUM_EXCLUDED_BITS + 1);
+    *boxed = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, HEADER, 0, SLJIT_IMM, (INT64_C(1) << 61) - 1);
+    return zero;
+}
+
 static void double_result(struct builder *b, int pack)
 {
     struct sljit_compiler *c = b->c;
-    struct sljit_jump *zero;
+    struct sljit_jump *zero, *boxed;
 
     sljit_emit_fcopy(c, SLJIT_COPY_FROM_F64, SLJIT_FR0, TMP);
-    sljit_emit_op2(c, SLJIT_AND | SLJIT_SET_Z, HEADER, 0, TMP, 0, SLJIT_IMM, INT64_MAX);
-    zero = sljit_emit_jump(c, SLJIT_ZERO);
-    /* Only magnitudes strictly between 0x3000... and 0x5000... fit.
-     * On a miss the interpreter boxes or traps, with the original inputs. */
-    sljit_emit_op2(c, SLJIT_SUB, HEADER, 0, HEADER, 0, SLJIT_IMM, MISER_FLONUM_EXCLUDED_BITS + 1);
-    guard(b, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, HEADER, 0, SLJIT_IMM, (INT64_C(1) << 61) - 1));
+    zero = unless_flonum(c, &boxed);
+    /* The interpreter boxes or traps, with the original inputs. */
+    guard(b, boxed);
     if (!pack) {
         sljit_set_label(zero, sljit_emit_label(c));
         return;
@@ -3483,14 +3494,14 @@ static void emit_shared_vector_ref(struct sljit_compiler *c, struct shared_label
         {MISER_WIDETAG_S32_VECTOR, 2, SLJIT_MOV_S32}, {MISER_WIDETAG_U64_VECTOR, 3, SLJIT_MOV},
         {MISER_WIDETAG_S8_VECTOR, 0, SLJIT_MOV_S8}, {MISER_WIDETAG_S16_VECTOR, 1, SLJIT_MOV_S16}};
     enum { KINDS = sizeof kinds / sizeof *kinds };
-    struct sljit_jump *below, *above, *outside, *wide[2], *next;
+    struct sljit_jump *below, *above, *outside, *wide[3], *next, *zero;
     struct sljit_label *label;
     unsigned i, nwide = 0;
 
     shared->vector_ref = sljit_emit_label(c);
     sljit_emit_op_dst(c, SLJIT_FAST_ENTER, X, 0);
     below = sljit_emit_cmp(c, SLJIT_LESS, TMP, 0, SLJIT_IMM, MISER_WIDETAG_BIT_VECTOR);
-    above = sljit_emit_cmp(c, SLJIT_GREATER, TMP, 0, SLJIT_IMM, MISER_WIDETAG_SINGLE_FLOAT_VECTOR);
+    above = sljit_emit_cmp(c, SLJIT_GREATER, TMP, 0, SLJIT_IMM, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR);
     sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, HEADER, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
     sljit_emit_op2(c, SLJIT_LSHR, B, 0, B, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
     outside = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, HEADER, 0);
@@ -3508,6 +3519,13 @@ static void emit_shared_vector_ref(struct sljit_compiler *c, struct shared_label
         emit_element_found(c);
         sljit_set_label(next, sljit_emit_label(c));
     }
+    next = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM2(A, B), 3);
+    zero = unless_flonum(c, &wide[nwide]);
+    pack_double(c, zero);
+    emit_element_found(c);
+
+    sljit_set_label(next, sljit_emit_label(c));
     next = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_WIDETAG_SINGLE_FLOAT_VECTOR);
     sljit_emit_op1(c, SLJIT_MOV_U32, TMP, 0, SLJIT_MEM2(A, B), 2);
     pack_single(c);
@@ -3525,6 +3543,7 @@ static void emit_shared_vector_ref(struct sljit_compiler *c, struct shared_label
     sljit_set_label(outside, label);
     sljit_set_label(wide[0], label);
     sljit_set_label(wide[1], label);
+    sljit_set_label(wide[2], label);
     sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 0);
     sljit_emit_op_src(c, SLJIT_FAST_RETURN, X, 0);
 
