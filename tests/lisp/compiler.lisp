@@ -868,6 +868,37 @@ return the values and what the cleanups added to LOG."
       (setf (symbol-function '%entry-target) old)))
   (check (equal '(3 2) (%entry-caller 2))))
 
+(defun %entry-target-now (n)
+  "Return the last of N readings of the function %ENTRY-TARGET."
+  (let ((function nil))
+    (dotimes (i n function)
+      (setq function #'%entry-target))))
+
+(defun %setf-entry-target-now (n)
+  "As %ENTRY-TARGET-NOW, of the function (SETF %ENTRY-TARGET)."
+  (let ((function nil))
+    (dotimes (i n function)
+      (setq function #'(setf %entry-target)))))
+
+(deftest function-names-in-native-code
+  (let ((old #'%entry-target)
+        (closure (let ((n 7)) (lambda (x) (incf n x)))))
+    (flet ((undefined-name (reader)
+             (handler-case (progn (funcall reader 4000) nil)
+               (undefined-function (e) (cell-error-name e)))))
+      (unwind-protect
+           (dolist (reader (list #'%entry-target-now #'%setf-entry-target-now))
+             (let ((name (if (eq reader #'%entry-target-now) '%entry-target '(setf %entry-target))))
+               (dolist (function (list #'cdr closure #'print-object))
+                 (setf (fdefinition name) function)
+                 (check (eq function (funcall reader 4000))))
+               (fmakunbound name)
+               (check (equal name (undefined-name reader)))
+               (setf (fdefinition name) closure)
+               (check (eq closure (funcall reader 4000)))))
+        (fmakunbound '(setf %entry-target))
+        (setf (symbol-function '%entry-target) old)))))
+
 ;; Native code calls these with more arguments than they have positional
 ;; parameters, or fewer.
 (defun %rest-only (&rest r) r)
