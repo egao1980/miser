@@ -4011,6 +4011,12 @@ static int can_resume(const unsigned char *start, unsigned pc, unsigned bytes)
            op == MISER_OP_DX_ALLOCATE_VECTOR || op == MISER_OP_DX_MV_LIST;
 }
 
+static int takes_list(unsigned op)
+{
+    return op == MISER_OP_CAR || op == MISER_OP_CDR || op == MISER_OP_LD_CAR ||
+           op == MISER_OP_LD_CDR;
+}
+
 static void link_exits(struct builder *b, unsigned bytes)
 {
     struct patch *p;
@@ -4024,6 +4030,16 @@ static void link_exits(struct builder *b, unsigned bytes)
 
             exit = sljit_emit_label(b->c);
             last = p->target;
+            if (last < bytes && takes_list(b->start[last]) &&
+                last + b->points[last].length < bytes) {
+                /* The object, in A, is not a cons. The end of a list is
+                 * too common to leave for. */
+                struct sljit_jump *other = sljit_emit_cmp(b->c, SLJIT_NOT_EQUAL, A, 0, NIL_REG, 0);
+
+                sljit_emit_op1(b->c, SLJIT_MOV, ACC, 0, NIL_REG, 0);
+                jump_to(b->c, b->points[last + b->points[last].length].label);
+                sljit_set_label(other, sljit_emit_label(b->c));
+            }
             resumable = last < bytes && can_resume(b->start, last, bytes);
             if (resumable) {
                 sljit_set_label(sljit_emit_op_addr(b->c, SLJIT_MOV_ADDR, HEADER, 0),
@@ -4894,46 +4910,100 @@ static int retry_later(struct thread *th, const unsigned char *key, size_t bytes
            (!bytes || (uintptr_t)th->pc - (uintptr_t)key < bytes);
 }
 
+static void push_resume(struct thread *th, struct jit_continuation next)
+{
+    jit_leave_frames(th, next.fp);
+    if (th->jit_resume.fp) {
+        th->jit_waiting[th->jit_next_waiting++ % JIT_DEPTH] = th->jit_resume;
+        if (th->jit_nwaiting < JIT_DEPTH) {
+            th->jit_nwaiting++;
+        }
+    }
+    th->jit_resume = next;
+}
+
+/* The continuation of the caller of the frame fp, without an address. */
+static struct jit_continuation caller_of(struct thread *th, const value *fp)
+{
+    struct jit_continuation caller = {0};
+
+    if (fp[MISER_FRAME_CALLER_FUNCTION] != vm.nil) {
+        caller.pc = template_code(template_of(fp[MISER_FRAME_CALLER_FUNCTION])) +
+                    fixnum_value(fp[MISER_FRAME_RETURN_PC]);
+        caller.fp = th->regs.base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
+    }
+    return caller;
+}
+
 /* All fragments have the same entry prologue. On falling back inside a
- * callee, we can still pick up its caller when the interpreter returns.
- * The actual call chain and all its return PCs remain ordinary Lisp data. */
+ * callee, we can still pick up its callers when the interpreter returns,
+ * so the returns that native code was waiting for become continuations.
+ * If the caller of this frame has one, it is made a return again.
+ * The actual call chain and all its return PCs remain ordinary Lisp data.
+ * Return whether native code will go on after the exit. */
 static int execute(struct thread *th, void *code, uintptr_t address)
 {
     native_fn run;
-    struct jit_continuation next;
+    struct jit_continuation next = {0};
+    const value *frames[JIT_DEPTH];
+    uintptr_t addresses[JIT_DEPTH];
+    const value *fp;
+    unsigned n = 0;
+    int resumes;
 
+    th->jit_head = 0;
+    if (th->jit_resume.fp) {
+        next = caller_of(th, th->fp);
+    }
+    if (next.pc && next.pc == th->jit_resume.pc && next.fp == th->jit_resume.fp) {
+        /* The entry below the first one names no frame. */
+        newest_return(th)->fp = NULL;
+        th->jit_head = sizeof(struct jit_return);
+        *newest_return(th) = (struct jit_return){th->jit_resume.address, th->fp, next.fp, 0};
+        jit_drop_resume(th);
+    } else {
+        newest_return(th)->fp = NULL;
+    }
     memcpy(&run, &code, sizeof run);
     th->jit_entries++;
     th->pc = run(th, address);
+    fp = th->fp;
+    while (n < JIT_DEPTH && newest_return(th)->fp == fp) {
+        const struct jit_return *newest = newest_return(th);
+
+        frames[n] = fp;
+        addresses[n++] = newest->address;
+        fp = newest->caller_fp;
+        th->jit_head = (th->jit_head - (unsigned)sizeof *newest) & RETURN_MASK;
+    }
+    newest_return(th)->fp = NULL;
+    resumes = n > 0 || th->jit_next != 0;
+    while (n > 0) {
+        n--;
+        next = caller_of(th, frames[n]);
+        next.code = code;
+        next.address = addresses[n];
+        push_resume(th, next);
+    }
     if (th->jit_next) {
         next.pc = th->pc + instructions[*th->pc].length;
         next.fp = th->fp;
+        next.code = code;
         next.address = th->jit_next;
         th->jit_next = 0;
-    } else {
-        const value *fp = th->fp;
-        const struct jit_return *newest = newest_return(th);
-
-        if (newest->fp != fp) {
-            return 0;
-        }
-        next.pc = template_code(template_of(fp[MISER_FRAME_CALLER_FUNCTION])) +
-                  fixnum_value(fp[MISER_FRAME_RETURN_PC]);
-        next.fp = newest->caller_fp;
-        next.address = newest->address;
-        th->jit_head = (th->jit_head - (unsigned)sizeof *newest) & RETURN_MASK;
+        push_resume(th, next);
     }
-    next.code = code;
-    th->jit_resume = next;
-    return 1;
+    return resumes;
 }
 
 void jit_resume(struct thread *th)
 {
-    th->jit_resume.pc = NULL;
+    struct jit_continuation next = th->jit_resume;
+
+    jit_drop_resume(th);
     if (jit_enabled(th) && !th->nread_deadlines &&
         !atomic_load_explicit(&th->pending, memory_order_relaxed)) {
-        execute(th, th->jit_resume.code, th->jit_resume.address);
+        execute(th, next.code, next.address);
     }
 }
 
@@ -4951,9 +5021,6 @@ void jit_run(struct thread *th, value *tp, size_t bytes)
             return;
         }
     }
-    /* This frame returns to the interpreter. The one that is waiting for
-     * it may still continue in native code: see jit_resume. */
-    newest_return(th)->fp = NULL;
     if (!execute(th, block->code, block->body) && retry_later(th, key, block->loop_bytes) &&
         site->pc == key) {
         site->countdown = JIT_THRESHOLD;

@@ -143,8 +143,8 @@ struct jit_site {
     unsigned countdown;
 };
 
-/* A single optional continuation, invalidated when code is retired.
- * Losing it (including to a nested exit) just means interpreting. */
+/* Where native code goes on when the interpreter gets to pc in the frame
+ * fp. Losing a continuation just means interpreting. */
 struct jit_continuation {
     const unsigned char *pc;
     value *fp;
@@ -215,7 +215,13 @@ struct thread {
     struct jit_site sites[JIT_SETS][2];
     /* Direct callees by template, for call sites that have several. */
     struct native_code *jit_callees[JIT_CALLEES];
+    /* Continuations of the frames on the stack, the newest in jit_resume
+     * and the next newest JIT_DEPTH in jit_waiting, which is circular.
+     * Those left behind by a nonlocal exit, and all of them when code is
+     * retired, are dropped. */
     struct jit_continuation jit_resume;
+    struct jit_continuation jit_waiting[JIT_DEPTH];
+    unsigned jit_next_waiting, jit_nwaiting;
     uintptr_t jit_next;         /* a side exit's successor, or zero */
     /* Recent native returns, the newest at the byte offset jit_head. If
      * that isn't for the current frame, it returns by way of the ordinary
@@ -901,6 +907,29 @@ static inline void jit_forget_returns(struct thread *th)
 {
     newest_return(th)->fp = NULL;
     th->jit_resume.pc = NULL;
+    th->jit_resume.fp = NULL;
+    th->jit_nwaiting = 0;
+}
+
+/* Remove the newest continuation. */
+static inline void jit_drop_resume(struct thread *th)
+{
+    if (th->jit_nwaiting) {
+        th->jit_nwaiting--;
+        th->jit_resume = th->jit_waiting[--th->jit_next_waiting % JIT_DEPTH];
+    } else {
+        th->jit_resume.pc = NULL;
+        th->jit_resume.fp = NULL;
+    }
+}
+
+/* Control leaves the frame at fp and those above it. A later activation
+ * can reuse the frame and pc of a continuation. */
+static inline void jit_leave_frames(struct thread *th, const value *fp)
+{
+    while (th->jit_resume.fp >= fp) {
+        jit_drop_resume(th);
+    }
 }
 
 /* A zero span selects a function body after argument setup, not a loop. */

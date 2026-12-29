@@ -570,6 +570,119 @@ build/lisp-test-compiler/."))
            (check (not (miser-jit:compiled-p sum))))
       (if enabled (miser-jit:enable-jit) (miser-jit:disable-jit)))))
 
+(defun %leave-native (string index)
+  "Store a character that native code leaves to the interpreter. Return 1 and INDEX."
+  (setf (char string index) (code-char (+ 955 index)))
+  (values 1 index))
+
+(defun %leave-twice (string n)
+  (multiple-value-bind (a b) (%leave-native string 1)
+    (let ((c (%leave-native string 2)))
+      (+ n a b c))))
+
+(defun %leave-below (string n)
+  "Return N + 3, from under N frames that each wait for the next."
+  (if (= n 0)
+      (%leave-twice string 0)
+      (let ((below (%leave-below string (- n 1))))
+        (when (= 0 (logand n 15))
+          (%leave-native string 0))
+        (+ below 1))))
+
+(defun %leave-and-throw (string n)
+  (if (= n 0)
+      (throw 'left (%leave-twice string 0))
+      (unwind-protect (+ 1 (%leave-and-throw string (- n 1)))
+        (when (= n 2)
+          (%leave-twice string n)))))
+
+(defun %leave-by-block (string list)
+  "Return the first number above 2 in LIST, by a nonlocal exit."
+  (block nil
+    (mapc (lambda (x)
+            (%leave-native string 0)
+            (when (> x 2)
+              (return x)))
+          list)
+    0))
+
+(defun %leave-everywhere (string n)
+  (let ((sum 0))
+    (dotimes (i n sum)
+      (incf sum (%leave-twice string i))
+      (incf sum (catch 'left (%leave-and-throw string 5)))
+      (incf sum (%leave-by-block string '(1 2 3 4)))
+      (incf sum (%leave-below string (mod i 9))))))
+
+(deftest leaving-and-entering-native-code
+  ;; Every caller goes on with its own variables after its callees leave
+  ;; native code, return, or exit through it, and past the bound on callers
+  ;; that can go on natively.
+  (let ((string (make-string 3 :initial-element #\a)))
+    (dolist (n '(1 10 1000))
+      (check (= (%leave-everywhere string n)
+                (loop for i below n sum (+ i 3 3 3 3 (mod i 9))))))
+    (dotimes (i 50)
+      (check (= (%leave-below string 300) 303)))
+    (check (equal string (map 'string #'code-char '(955 956 957))))))
+
+(deftest ends-of-lists-in-native-code
+  (labels ((outcome (function object)
+             ;; The value, or what a handler and a debugger see of the error.
+             (block nil
+               (handler-bind
+                   ((error (lambda (e)
+                             (return (list ':error (type-of e) (type-error-datum e)
+                                           (type-error-expected-type e)
+                                           (mapcar #'restart-name (compute-restarts e))
+                                           (miser-debug:call-with-debugging-environment
+                                            (lambda ()
+                                              (mapcar (lambda (frame)
+                                                        (list (miser-debug:frame-name frame)
+                                                              (miser-debug:frame-pc frame)))
+                                                      (miser-debug:compute-backtrace)))))))))
+                 (funcall function object))))
+           (outcomes (function objects)
+             (mapcar (lambda (object) (outcome function object)) objects)))
+    (dolist (body '((car x)
+                    (cdr x)
+                    (cddr x)
+                    (let ((y (car x))) (list y (cdr x) y))
+                    (loop :for y :on x :count (car y))
+                    (progn (setf (car x) 1) x)
+                    (progn (setf (cdr x) 1) x)
+                    (handler-case (dotimes (j 3 (list (car x) (cdr x))) (car x))
+                      (type-error (e) (list ':handled (type-error-datum e))))
+                    (let ((y (cons x nil)))
+                      (declare (dynamic-extent y))
+                      (list (car (cdr y)) (cdr (car y)) (null (car y))))
+                    (let ((y (list 1 x)))
+                      (declare (dynamic-extent y))
+                      (list (car (cddr y)) (cdr (cddr y)) (caadr y)))))
+      (let* ((function (compile nil `(lambda (x &aux value)
+                                        (dotimes (i 3 value) (setq value ,body)))))
+             (objects (list '() 1 'a "s" 2.5 #'car))
+             (setter (eq (car body) 'progn))
+             (results (loop :repeat 3
+                            :collect (outcomes function objects)
+                            :do (dotimes (i 3000)
+                                  (funcall function (list nil i))
+                                  (unless setter
+                                    (funcall function '()))))))
+        ;; The first results are from before there was native code, which a
+        ;; loop gets however short it is.
+        (when (miser-jit:jit-enabled-p)
+          (check (miser-jit:compiled-p function)))
+        (check (equal (first results) (second results)))
+        (check (equal (first results) (third results)))
+        (check (eq setter (and (consp (caar results)) (eq ':error (caaar results)))))))
+    (let ((unsafe (compile nil '(lambda (x)
+                                  (declare (list x) (optimize (safety 0) (speed 3)))
+                                  (list (car x) (cdr x))))))
+      (dotimes (i 3000)
+        (unless (equal '(nil nil) (funcall unsafe '()))
+          (check (null i)))))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect
