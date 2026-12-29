@@ -2,6 +2,7 @@
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/traps #:trap-handler #:set-trap-handler)
   (:import-from #:miser-internal/kernel/system #:*other-threads-hook* #:*system-init-functions*)
+  (:import-from #:miser-internal/conditions/debugger #:*abandon-callback*)
   (:import-from #:miser-internal/kernel/setf #:vm-root)
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-parent #:layout-slots
@@ -444,6 +445,54 @@ evaluating BODY. Otherwise leave interrupts deferred. Return BODY's values."
      ,@body))
 
 (set-trap-handler 'interrupt '%interrupt)
+
+;;;; Foreign threads
+
+;;; C can call a callback on a thread that it made. The VM gives such a thread
+;;; what Lisp needs at its first callback, and takes it back when the thread
+;;; ends. In between it is among the threads that have not ended.
+
+(defun %finish-foreign-thread (thread)
+  "Record that THREAD, which C made, has ended."
+  (%remove-thread thread)
+  (%primitive 'compare-and-swap thread +thread-state+ ':running ':finished)
+  (%primitive 'unpark thread +thread-state+))
+
+(defun %call-on-foreign-thread (thread function arguments)
+  "Return the value of (APPLY FUNCTION ARGUMENTS), or no value if THREAD, the
+current one, is aborted or has an error that nothing handles. THREAD is ready
+for interrupts only during its outermost callback."
+  (let ((outermost (not (thread-ready thread)))
+        (*current-thread* thread)
+        (*abandon-callback* (lambda () (throw '%abort-thread nil))))
+    (unwind-protect
+         (block nil
+           (catch '%abort-thread
+             (with-simple-restart (abort "Return zero from the callback on ~S." thread)
+               (when outermost
+                 (setf (thread-ready thread) t)
+                 (%run-interrupts thread)
+                 (%run-due-finalizers))
+               (return (values (apply function arguments)))))
+           (values))
+      (when outermost
+        (setf (thread-ready thread) nil)))))
+
+(defun %foreign-thread (function &rest arguments)
+  "Handle the FOREIGN-THREAD trap: call FUNCTION, that of a callback, on
+ARGUMENTS, or if it is NIL, record that the current thread ends."
+  (let* ((id (%primitive 'current-thread))
+         (thread (find id (published *all-threads*) :key 'thread-id)))
+    (cond (function
+           (unless thread
+             (setq thread (%make-thread nil id))
+             ;; Only C can join it.
+             (setf (thread-joined thread) t)
+             (%push-atomically thread *all-threads*))
+           (%call-on-foreign-thread thread function arguments))
+          (thread (%finish-foreign-thread thread)))))
+
+(set-trap-handler 'foreign-thread '%foreign-thread)
 
 ;;;; Mutexes
 

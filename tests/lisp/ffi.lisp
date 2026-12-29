@@ -378,6 +378,108 @@ callbacks, and world-save invalidation."))
              (miser-ffi:foreign-library-error () t)))))
 "))
 
+;;; Threads that C makes: the system's own function for that calls a callback.
+
+(deftest ffi-foreign-threads
+  (require "miser-ffi")
+  (require "miser-thread")
+  ;; Threads of 32-bit Windows call with another convention.
+  (%eval-in-package "
+(when (and (member ':miser-ffi-full *features*)
+           (not (and (member ':win32 *features*) (member ':x86 *features*))))
+  (let* ((windows (member ':win32 *features*))
+         (lib (miser-ffi:open-foreign-library (if windows \"kernel32.dll\" nil)))
+         (result (if windows ':uint32 ':intptr-t))
+         (signature (miser-ffi:make-foreign-signature result '(:pointer))))
+    (labels ((foreign (name result types &rest arguments)
+               (apply #'miser-ffi:foreign-call (miser-ffi:foreign-symbol-pointer name :library lib)
+                      (miser-ffi:make-foreign-signature result types) arguments))
+             (start (callback argument)
+               ;; Return the handle of a thread that calls CALLBACK.
+               (let ((cell (miser-ffi:foreign-alloc 8))
+                     (p (miser-ffi:make-foreign-pointer argument))
+                     (null (miser-ffi:null-pointer)))
+                 (unwind-protect
+                      (cond (windows
+                             (foreign \"CreateThread\" ':pointer
+                                      '(:pointer :size-t :pointer :pointer :uint32 :pointer)
+                                      null 0 callback p 0 null))
+                            (t (check (eql 0 (foreign \"pthread_create\" ':int
+                                                      '(:pointer :pointer :pointer :pointer)
+                                                      cell null callback p)))
+                               (miser-ffi:foreign-ref cell ':pointer)))
+                   (miser-ffi:foreign-free cell))))
+             (finish (handle)
+               ;; Wait for the thread's end in a foreign call; return its result.
+               (let ((cell (miser-ffi:foreign-alloc 8)))
+                 (unwind-protect
+                      (cond (windows
+                             (foreign \"WaitForSingleObject\" ':uint32 '(:pointer :uint32)
+                                      handle #xFFFFFFFF)
+                             (foreign \"GetExitCodeThread\" ':int '(:pointer :pointer) handle cell)
+                             (foreign \"CloseHandle\" ':int '(:pointer) handle))
+                            (t (foreign \"pthread_join\" ':int '(:pointer :pointer) handle cell)))
+                   (setq handle (miser-ffi:foreign-ref cell result))
+                   (miser-ffi:foreign-free cell))
+                 handle))
+             (call (function &optional (argument 0))
+               (finish (start (miser-ffi:make-foreign-callback function signature) argument))))
+      ;; The value, the arguments, and the thread that Lisp sees.
+      (let ((before (miser-thread:list-all-threads)) thread listed main)
+        (check (eql 42 (call (lambda (p)
+                               (setq thread miser-thread:*current-thread*
+                                     main (miser-thread:main-thread-p)
+                                     listed (member thread (miser-thread:list-all-threads)))
+                               (* 2 (miser-ffi:foreign-pointer-address p)))
+                             21)))
+        (check (miser-thread:threadp thread))
+        (check (not main))
+        (check listed)
+        (check (not (member thread before)))
+        (check (not (miser-thread:thread-alive-p thread)))
+        (check (null (miser-thread:join-thread thread)))
+        (check (equal before (miser-thread:list-all-threads))))
+      ;; It has its own bindings, and a mutex of the main thread is not its own.
+      (let ((mutex (miser-thread:make-mutex)) (seen '()))
+        (let ((*saved-pointer* ':bound))
+          (miser-thread:with-mutex (mutex)
+            (check (eql 1 (call (lambda (p) (declare (ignore p))
+                                  (push *saved-pointer* seen)
+                                  (push (miser-thread:holding-mutex-p mutex) seen)
+                                  (push (miser-thread:grab-mutex mutex :waitp nil) seen)
+                                  1))))))
+        (check (equal (list nil nil *saved-pointer*) seen)))
+      ;; What would leave the callback returns zero to C.
+      (let ((*error-output* (make-broadcast-stream)))
+        (check (eql 0 (call (lambda (p) (declare (ignore p)) (miser-thread:abort-thread) 5)))))
+      (check (eql 0 (call (lambda (p) (declare (ignore p))
+                            (handler-bind ((error #'abort)) (error \"no\")) 5))))
+      (check (equal '(:caught) (let ((seen '()))
+                                 (catch 'outside
+                                   (call (lambda (p) (declare (ignore p))
+                                           (handler-case (throw 'outside 1)
+                                             (error () (push ':caught seen)))
+                                           0)))
+                                 seen)))
+      ;; New threads at once, which allocate while others collect.
+      (let ((callback (miser-ffi:make-foreign-callback
+                       (lambda (p)
+                         (let ((n (miser-ffi:foreign-pointer-address p)) (list '()))
+                           (dotimes (i 20000) (push (list n i) list))
+                           (when (evenp n) (miser-ext:gc))
+                           (if (loop :for (m) :in list :always (eql m n)) (+ n 1) 0)))
+                       signature)))
+        (check (equal '(1 2 3 4 5 6 7 8)
+                      (mapcar #'finish (loop :for i :below 8 :collect (start callback i))))))
+      ;; A callback within a call that a callback makes.
+      (let ((inner (miser-ffi:make-foreign-callback
+                    (lambda (p) (+ 1 (miser-ffi:foreign-pointer-address p))) signature)))
+        (check (eql 11 (call (lambda (p)
+                               (miser-ffi:foreign-call inner signature (miser-ffi:inc-pointer p 5)))
+                             5)))))
+    (miser-ffi:close-foreign-library lib)))
+"))
+
 (deftest ffi-long-signatures
   (require "miser-ffi")
   (%eval-in-package "
