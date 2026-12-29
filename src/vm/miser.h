@@ -437,7 +437,7 @@ struct vm {
     /* The code for calls and returns, shared by all blocks. */
     struct {
         void *code;
-        uintptr_t call_global, call, return_one, return_values;
+        uintptr_t call_global, call, return_one, return_values, vector_ref;
     } jit_shared;
     uint32_t *jit_table;        /* open-addressed pc -> index + 1 */
     size_t jit_table_mask;
