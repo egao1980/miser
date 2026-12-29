@@ -412,7 +412,8 @@ int test_gc_release(void)
     for (n = 0; n < 200000; n++) {
         *l = make_cons(th, FIX(n), *l);
         if (n % 1000 == 0) {
-            obj(*kept)[1 + n / 1000] = make_cons(th, FIX(n), vm.nil);
+            x = make_cons(th, FIX(n), vm.nil);
+            store(&obj(*kept)[1 + n / 1000], x);
         }
     }
     *l = vm.nil;
@@ -448,7 +449,7 @@ int test_gc_release(void)
 
         obj(v)[1] = FIX(n);
         if (n % 16 == 0) {
-            obj(*kept)[1 + n / 16] = v;
+            store(&obj(*kept)[1 + n / 16], v);
         }
     }
     gc_collect(th);
