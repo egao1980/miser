@@ -1752,6 +1752,58 @@ static inline int store_structure_slot(value object, value name, size_t index, v
 }
 
 #ifdef MISER_JIT
+/* EXIT_TO in native code. Return the address to go on at, with the frame of
+ * the landing in th->fp, or 0, before anything has changed, if the
+ * interpreter must do it: to signal an error, to run a cleanup, or because
+ * the landing has no native code. */
+uintptr_t jit_exit(struct thread *th, value point)
+{
+    value *entry, *e, *tp = template_of(atomic_load_explicit(&th->fn, memory_order_relaxed));
+    size_t target;
+    uintptr_t address;
+
+    if (!is_type(point, MISER_WIDETAG_EXIT_POINT) ||
+        obj(point)[MISER_EXIT_POINT_STATE] == vm.nil || th->nread_deadlines ||
+        !jit_enabled(th) || atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+        return 0;
+    }
+    target = (size_t)fixnum_value(obj(point)[MISER_EXIT_POINT_ENTRY]);
+    entry = th->ctl.base + target * ENTRY_WORDS;
+    if (target >= (size_t)(th->csp - th->ctl.base) / ENTRY_WORDS || target < th->exit_floor ||
+        entry[ENTRY_KIND] != make_fixnum(KIND_EXIT_POINT) || entry[ENTRY_DATUM] != point) {
+        return 0;
+    }
+    for (e = entry + ENTRY_WORDS; e < th->csp; e += ENTRY_WORDS) {
+        if (e[ENTRY_KIND] == make_fixnum(KIND_PROTECT)) {
+            return 0;
+        }
+    }
+    address = jit_landing(th, entry[ENTRY_FN], (size_t)fixnum_value(entry[ENTRY_PC]));
+    if (!address) {
+        return 0;
+    }
+    /* The entry stays; the code at the landing removes it. */
+    for (e = entry + ENTRY_WORDS; e < th->csp; e += ENTRY_WORDS) {
+        if (e[ENTRY_KIND] == make_fixnum(KIND_EXIT_POINT)) {
+            store(&obj(e[ENTRY_DATUM])[MISER_EXIT_POINT_STATE], vm.nil);
+        }
+    }
+    th->csp = entry + ENTRY_WORDS;
+    th->sp = th->fp + template_frame_size(tp);
+    th->fp = th->regs.base + fixnum_value(entry[ENTRY_FP]);
+    atomic_store_explicit(&th->fn, entry[ENTRY_FN], memory_order_relaxed);
+    jit_leave_frames(th, th->fp);
+    jit_return_to(th, th->fp);
+    unbind_to(th, th->binds.base + 2 * fixnum_value(entry[ENTRY_BINDINGS]));
+    dx_restore(th, th->dx.base + fixnum_value(entry[ENTRY_DX]));
+    th->cleanup_depth = (size_t)fixnum_value(entry[ENTRY_DEPTH]);
+    raise_sp(th, th->fp + template_frame_size(template_of(entry[ENTRY_FN])), vm.nil);
+    stack_rearm(&th->regs, th->sp);
+    stack_rearm(&th->binds, th->bsp);
+    stack_rearm(&th->ctl, th->csp);
+    return address;
+}
+
 /* A miss must precede any store. Leave traps, assigning a TLS index and
  * growing a stack or allocation region to the interpreter at this PC. */
 int jit_step(struct thread *th, const unsigned char *pc, value acc)
@@ -3650,6 +3702,12 @@ static int run(struct thread *th, value fn)
         stack_rearm(&th->regs, th->sp);
         stack_rearm(&th->binds, th->bsp);
         stack_rearm(&th->ctl, th->csp);
+#ifdef MISER_JIT
+        SAVE();
+        if (jit_land(th)) {
+            goto native_exit;
+        }
+#endif
         continue;
 
     cleanup:

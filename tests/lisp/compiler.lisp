@@ -683,6 +683,164 @@ build/lisp-test-compiler/."))
         (unless (equal '(nil nil) (funcall unsafe '()))
           (check (null i)))))))
 
+(defun %optional-arguments (a &optional (b 2) (c 'three c-p) d)
+  (declare (notinline %optional-arguments))
+  (list a b c c-p d))
+
+(defun %optional-and-rest (a &optional (b a) &rest more)
+  (list a b more))
+
+(defun %optional-loop (n &optional (step 1) (sum 0))
+  "Call itself in tail position with one, two or three arguments."
+  (declare (notinline %optional-loop))
+  (cond ((<= n 0) (list n step sum))
+        ((= n 7) (%optional-loop (- n step)))
+        ((= n 5) (%optional-loop (- n step) 2))
+        (t (%optional-loop (- n step) step (+ sum n)))))
+
+(deftest optional-arguments-in-native-code
+  (dotimes (i 1500)
+    (check (equal (%optional-arguments i) (list i 2 'three nil nil)))
+    (check (equal (%optional-arguments i nil) (list i nil 'three nil nil)))
+    (check (equal (%optional-arguments i 1 i) (list i 1 i t nil)))
+    (check (equal (%optional-arguments i 1 2 3) (list i 1 2 t 3)))
+    (check (equal (%optional-and-rest i) (list i i nil)))
+    (check (equal (%optional-and-rest i 1) (list i 1 nil)))
+    (check (equal (%optional-and-rest i 1 2 3) (list i 1 '(2 3))))
+    (check (equal (%optional-loop 10) '(0 2 6)))
+    (check (equal (%optional-loop 3 1 i) (list 0 1 (+ i 6)))))
+  (check (eq ':wrong (handler-case (funcall '%optional-arguments)
+                       (program-error () ':wrong))))
+  (check (eq ':wrong (handler-case (funcall '%optional-arguments 1 2 3 4 5)
+                       (program-error () ':wrong)))))
+
+(defun %exits-and-cleanups (i log)
+  "Leave a block, a CATCH and an UNWIND-PROTECT in ways that depend on I, and
+return the values and what the cleanups added to LOG."
+  (let ((value (block outer
+                 (catch 'tag
+                   (unwind-protect
+                        (mapc (lambda (x)
+                                (case x
+                                  (0 (return-from outer (list ':outer i)))
+                                  (1 (throw 'tag (list ':thrown i)))
+                                  (2 (push (block inner
+                                             (mapc (lambda (y) (return-from inner y)) '(:inner)))
+                                           log))))
+                              (list 3 (mod i 4)))
+                     (push (unwind-protect ':cleanup (push ':nested log)) log))))))
+    (list (if (eql (mod i 4) 3) (length value) value) log)))
+
+(deftest exits-and-cleanups-in-native-code
+  (dotimes (i 3000)
+    (check (equal (%exits-and-cleanups i '())
+                  (case (mod i 4)
+                    (0 (list (list ':outer i) '(:cleanup :nested)))
+                    (1 (list (list ':thrown i) '(:cleanup :nested)))
+                    (2 '((3 2) (:cleanup :nested :inner)))
+                    (t '(2 (:cleanup :nested)))))))
+  ;; An exit point is of no use after its block, also when it ends natively.
+  (let ((escape nil))
+    (flet ((leave-one ()
+             (block nil
+               (setq escape (lambda () (return ':late)))
+               ':done)))
+      (dotimes (i 1000)
+        (check (eq (leave-one) ':done))))
+    (check (eq ':invalid (handler-case (funcall escape)
+                           (error () ':invalid)))))
+  ;; Handlers find their restarts and values through native frames.
+  (dotimes (i 1000)
+    (check (equal (list i ':used)
+                  (handler-bind ((simple-error (lambda (condition)
+                                                 (declare (ignore condition))
+                                                 (use-value ':used))))
+                    (list i (restart-case (error "Error ~D." i)
+                              (use-value (value) value))))))))
+
+(defun %scan (step count)
+  "Call STEP until it leaves this function, which has no other way out."
+  (let ((sum 0))
+    (loop
+      (incf sum count)
+      (funcall step sum)
+      (dotimes (i 3)
+        (decf sum)))))
+
+(deftest functions-left-by-an-exit-in-native-code
+  (dotimes (i 2000)
+    (check (eql 13 (block nil
+                     (%scan (lambda (sum) (when (> sum 12) (return sum))) 5))))
+    (check (eql 13 (catch 'found
+                     (%scan (lambda (sum) (when (> sum 12) (throw 'found sum))) 5))))
+    (check (eq ':stopped (handler-case (%scan (lambda (sum) (when (> sum 12) (error "Stop."))) 5)
+                           (error () ':stopped))))))
+
+(defun %call-below (n function)
+  "Call FUNCTION under N frames that each wait for the next."
+  (if (eql n 0)
+      (funcall function)
+      (let ((value (%call-below (- n 1) function)))
+        (if value value n))))
+
+(defun %exit-from-below (n *a*)
+  "Leave N frames in several ways, and return what each brought."
+  (let ((count 0)
+        (log '()))
+    (push (multiple-value-list (block nil (%call-below n (lambda () (return (values n *a* 'c)))))) log)
+    (push (multiple-value-list (block nil (%call-below n (lambda () (return (values)))))) log)
+    (push (block nil (%call-below n (lambda () (let ((*a* (list *a* n))) (return *a*))))) log)
+    (push *a* log)
+    (tagbody
+      again
+      (%call-below n (lambda () (when (< (incf count) 4) (go again)))))
+    (push count log)
+    (push (block outer
+            (block inner
+              (%call-below n (lambda ()
+                               (if (oddp n) (return-from outer 'outer) (return-from inner 'inner)))))
+            'past-inner)
+          log)
+    (push (block nil
+            (%call-below n (lambda ()
+                             (unwind-protect (%call-below n (lambda () (return count)))
+                               (setq count (+ count n))))))
+          log)
+    (push count log)
+    (push (catch 'tag (%call-below n (lambda () (throw 'tag (- n))))) log)
+    (push (handler-case (%call-below n (lambda () (error 'program-error)))
+            (program-error () 'handled))
+          log)
+    (nreverse log)))
+
+(defun %dead-exit ()
+  "Return a function whose exit no longer has a place to go."
+  (block nil (%call-below 1 (lambda () (lambda () (return 1))))))
+
+(deftest exits-over-many-frames-in-native-code
+  (labels ((run (n)
+             (equal (%exit-from-below n 'a)
+                    `((,n a c) () (a ,n) a 4 ,(if (oddp n) 'outer 'past-inner) 4 ,(+ 4 n) ,(- n) handled)))
+           (run-often (times)
+             (dotimes (i times t)
+               (unless (run (mod i 40))
+                 (return nil)))))
+    (check (run-often 600))
+    ;; Deeper than the native code remembers its callers.
+    (dolist (n '(15 16 17 63 64 65 127 128 129 255 256 257 1000))
+      (check (run n)))
+    (let ((threads '()))
+      (require "miser-thread")
+      (dotimes (i 4)
+        (push (funcall (find-symbol "MAKE-THREAD" "MISER-THREAD") (lambda () (run-often 300)))
+              threads))
+      (dolist (thread threads)
+        (check (funcall (find-symbol "JOIN-THREAD" "MISER-THREAD") thread))))
+    (dotimes (i 300)
+      (check (eq (handler-case (funcall (%dead-exit))
+                   (control-error () 'dead))
+                 'dead)))))
+
 (deftest global-call-redefinition
   (let ((old #'%entry-target))
     (unwind-protect
