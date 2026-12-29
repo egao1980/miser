@@ -146,7 +146,7 @@ static inline int is_inline_ascii(value s)
     return (word_load_acquire(obj(s)) & mask) == HEADER_FLAG(MISER_FLAG_ASCII);
 }
 
-static void lock_string_pair(value a, value b)
+void lock_string_pair(value a, value b)
 {
     unsigned ia = string_lock_index(a), ib = string_lock_index(b);
 
@@ -161,7 +161,7 @@ static void lock_string_pair(value a, value b)
     }
 }
 
-static void unlock_string_pair(value a, value b)
+void unlock_string_pair(value a, value b)
 {
     unsigned ia = string_lock_index(a), ib = string_lock_index(b);
 
@@ -169,40 +169,6 @@ static void unlock_string_pair(value a, value b)
     if (ia != ib) {
         os_mutex_unlock(vm.string_locks[ib]);
     }
-}
-
-/* How often a thread reads strings without their mutexes before it takes them. */
-#define STRING_READS 4
-
-static value string_version(value s)
-{
-    return word_load_acquire(&vm.string_versions[string_lock_index(s)].number);
-}
-
-/* Between these, a thread reads the strings r->a and r->b, which others may
- * change meanwhile. If finish_reading returns zero, one has changed: what
- * the thread read is of no use, and it starts again. After some tries it
- * holds the mutexes, so that writers can't keep it from finishing. */
-void start_reading(struct string_reads *r)
-{
-    if (r->tries++ == STRING_READS) {
-        lock_string_pair(r->a, r->b);
-        return;
-    }
-    r->version_a = string_version(r->a);
-    r->version_b = string_version(r->b);
-}
-
-int finish_reading(struct string_reads *r)
-{
-    if (r->tries > STRING_READS) {
-        unlock_string_pair(r->a, r->b);
-        return 1;
-    }
-    atomic_thread_fence(memory_order_acquire);
-    /* A version is odd while a thread changes the string. */
-    return !((r->version_a | r->version_b) & 1) && string_version(r->a) == r->version_a &&
-           string_version(r->b) == r->version_b;
 }
 
 static value next_string_layout(const struct string_view *view, int moved)
@@ -784,7 +750,7 @@ static const unsigned char *string_slice(struct thread *th, value s, size_t star
     size_t from, to;
 
     string_snapshot(s, &view);
-    from = string_view_offset(th, s, &view, start);
+    from = start == 0 ? 0 : string_view_offset(th, s, &view, start);
     to = end == header_length(word_load(obj(s))) ? view.length
                                                  : string_view_offset(th, s, &view, end);
     *bytes = to > from ? to - from : 0;

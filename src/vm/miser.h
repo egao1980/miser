@@ -1117,6 +1117,9 @@ static inline void string_write_end(value s)
     word_store(version, word_load(version) + 1);
 }
 
+void lock_string_pair(value a, value b);
+void unlock_string_pair(value a, value b);
+
 /* One or two strings that a thread reads while others may change them, the
  * versions of their mutexes, and how often it has tried. */
 struct string_reads {
@@ -1124,8 +1127,39 @@ struct string_reads {
     unsigned tries;
 };
 
-void start_reading(struct string_reads *r);
-int finish_reading(struct string_reads *r);
+/* How often a thread reads strings without their mutexes before it takes them. */
+#define STRING_READS 4
+
+static inline value string_version(value s)
+{
+    return word_load_acquire(&vm.string_versions[string_lock_index(s)].number);
+}
+
+/* Between these, a thread reads the strings r->a and r->b, which others may
+ * change meanwhile. If finish_reading returns zero, one has changed: what
+ * the thread read is of no use, and it starts again. After some tries it
+ * holds the mutexes, so that writers can't keep it from finishing. */
+static inline void start_reading(struct string_reads *r)
+{
+    if (r->tries++ == STRING_READS) {
+        lock_string_pair(r->a, r->b);
+        return;
+    }
+    r->version_a = string_version(r->a);
+    r->version_b = r->b == r->a ? r->version_a : string_version(r->b);
+}
+
+static inline int finish_reading(struct string_reads *r)
+{
+    if (r->tries > STRING_READS) {
+        unlock_string_pair(r->a, r->b);
+        return 1;
+    }
+    atomic_thread_fence(memory_order_acquire);
+    /* A version is odd while a thread changes the string. */
+    return !((r->version_a | r->version_b) & 1) && string_version(r->a) == r->version_a &&
+           (r->b == r->a || string_version(r->b) == r->version_b);
+}
 
 /* Bits 0..29 of a string's layout fixnum count same-width writes; bits 30..60
  * count character-boundary changes. Cached offsets depend only on the latter. */
