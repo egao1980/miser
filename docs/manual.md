@@ -260,6 +260,11 @@ commands. Invoke a restart by number or by name, as in `:abort`. You can
 also enter Lisp forms to evaluate. An error in a command opens a nested
 debugger. Use `:abort` to return to the previous level.
 
+**Restart arguments.** Given a restart object, `miser-ext:restart-interactive-p`
+returns true if the restart has an interactive function. The query does
+not call the function. If it returns false, the restart may still require
+arguments. Supply them explicitly with `invoke-restart`.
+
 **Changing a local variable.** Compile the function at `debug` 3 to
 inspect and change its lexical variables. Try this at the REPL:
 

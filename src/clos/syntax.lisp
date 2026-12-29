@@ -329,12 +329,14 @@ name SPEC names: a class name, (EQL form), or a class itself."
   #-miser (declare (ignore name env))
   #-miser (%method-entry-form (standard-method-lambda nil nil expression nil))
   #+miser
-  (let* ((existing (and (fboundp name) (ensure-generic-function name)))
+  ;; A preceding form may remove an ordinary function before INSTALL-METHOD runs.
+  (let* ((definition (and (fboundp name) (fdefinition name)))
+         (existing (and (typep definition 'generic-function) definition))
          (gf (or existing (mop:class-prototype (find-class 'standard-generic-function))))
          (class (if existing (mop:generic-function-method-class gf) (find-class 'standard-method))))
     (when (and (not existing) (macroexpand 'mop:warn-on-defmethod-without-generic-function env))
       (warn 'implicit-generic-function-warning :format-control "DEFMETHOD implicitly defines ~S."
-            :format-arguments (list name)))
+                                               :format-arguments (list name)))
     (mop:make-method-lambda gf (mop:class-prototype class) expression env)))
 
 (defun %method-expansion (name definition env)
