@@ -6830,8 +6830,8 @@ static int others_wait(void)
 
 /* A thread blocked writing a string (either inline ASCII or already in a
  * buffer) to a socket that nothing reads yet delivers the original bytes,
- * though meanwhile a store moves or replaces the string's storage and a
- * full collection runs. */
+ * though meanwhile stores change them, and move or replace the string's
+ * storage, and a full collection runs. */
 int test_blocked_write(void)
 {
     const size_t n = (size_t)1 << 22;
@@ -6882,6 +6882,9 @@ int test_blocked_write(void)
             os_sleep(1000);
         }
         os_sleep(50000);
+        /* Characters of as many bytes as before go into the same storage. */
+        CHECK(primitive(MISER_PRIM_FILL_VECTOR, s, make_character('b'), FIX(1),
+                        FIX((int64_t)n)) == s);
         /* Characters of four bytes move inline bytes or replace the buffer. */
         CHECK(primitive(MISER_PRIM_FILL_VECTOR, s, make_character(0x10000), FIX(0),
                         FIX((int64_t)n / 4)) == s);

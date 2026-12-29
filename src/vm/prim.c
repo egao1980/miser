@@ -799,13 +799,6 @@ int prepare_safe_bytes(struct thread *th, value object, value start, value end, 
         if (n > max_length) {
             n = max_length;
         }
-        if (view.holder != object) {
-            os_mutex_unlock(mutex);
-            *bytes = (unsigned char *)view.bytes + fixnum_value(start);
-            *length = n;
-            *holder = view.holder;
-            return PRIM_OK;
-        }
         if (n <= SAFE_BYTES_LOCAL) {
             buf = local;
         } else {

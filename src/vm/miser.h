@@ -1371,9 +1371,9 @@ int byte_range(struct thread *th, value object, value start, value end, int into
 int enter_safe_holding(struct thread *th, value holder);
 void leave_safe_holding(struct thread *th);
 #define SAFE_BYTES_LOCAL 4096
-/* Like byte_range, for a call that enters the safe state: copy inline
- * strings into local or *copied first so concurrent mutation cannot
- * shrink or overwrite their storage during a collection. */
+/* Like byte_range, for a call that enters the safe state: copy the
+ * bytes of a string into local or *copied first, since other threads can
+ * store into it meanwhile. */
 int prepare_safe_bytes(struct thread *th, value object, value start, value end, int into,
                        size_t max_length, unsigned char local[SAFE_BYTES_LOCAL],
                        unsigned char **bytes, size_t *length, value *holder,
