@@ -401,6 +401,21 @@
     (mt:compare-and-swap (car go) nil t)
     (mapcar 'mt:join-thread threads)))
 
+;; Threads that share an ordinary table without a lock may lose entries or get an
+;; error, but must not write past the end of its vectors.
+(defun %check-table-growing-in-threads ()
+  (check (loop :repeat 1500
+               :always (let ((table (make-hash-table)))
+                         ;; The table grows when it gets its 385th entry.
+                         (dotimes (i 380)
+                           (setf (gethash i table) i))
+                         (%in-parallel 4 (lambda (index)
+                                           (loop :for i :from (* 1000 (+ index 1))
+                                                 :repeat 8
+                                                 :do (ignore-errors
+                                                       (setf (gethash i table) i)))))
+                         (eql (gethash 0 table) 0)))))
+
 (defun %check-package-concurrency ()
   ;; Concurrent INTERN of new symbols and keywords across table growths.
   (let ((package (make-package "MISER-TEST-CONCURRENT-INTERN" :use '()))
@@ -689,6 +704,7 @@
     (check (miser-ext:hash-table-synchronized-p table))
     (check (= (hash-table-count table) 8000))
     (check (loop :for k :below 8000 :always (eql (gethash k table) (mod k 2000)))))
+  (%check-table-growing-in-threads)
   (let* ((table (make-hash-table))
          (threads (loop :repeat 4
                         :collect (mt:make-thread (lambda ()
