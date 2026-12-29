@@ -157,10 +157,15 @@ void dx_stack_alloc_locked(struct stack *s, size_t step, struct thread *th, stru
     } else {
         return;
     }
+    base = (value *)(vm.dx_arena.base + ((size_t)idx << DX_SLOT_SHIFT));
+    if (add_cards(base, DX_SLOT_BYTES) != 0) {
+        vm.dx_arena.slots[idx].next_free = vm.dx_arena.free_head;
+        vm.dx_arena.free_head = idx;
+        return;
+    }
     vm.dx_arena.slots[idx].thread = th;
     vm.dx_arena.slots[idx].fiber = f;
     vm.dx_arena.slots[idx].next_free = -1;
-    base = (value *)(vm.dx_arena.base + ((size_t)idx << DX_SLOT_SHIFT));
     s->base = s->committed = base;
     s->end = s->limit = base + DX_SLOT_BYTES / WORD_BYTES;
     s->reserve = 0;
@@ -472,7 +477,8 @@ static int tls_commit(struct thread *th, size_t words)
     if (th->tls_words >= words) {
         return 0;
     }
-    if (os_commit(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0) {
+    if (os_commit(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0 ||
+        add_cards(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0) {
         return -1;
     }
     for (i = th->tls_words; i < words; i++) {
@@ -590,6 +596,7 @@ void thread_free(struct thread *th)
     }
     if (*link) {
         *link = th->next;
+        count_taken(th);
         vm.running -= th->state == THREAD_RUNNING;
     }
     world_unlock();

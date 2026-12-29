@@ -182,6 +182,8 @@ static struct {
     size_t live;
     uint64_t *image_marks;    /* a bit per word of the image, in a full collection */
     int weakening;            /* true during gc_weaken_from_roots pass */
+    int young;                /* what is marked is old and stays */
+    int weak_dx;              /* a weak object refers to a DX stack */
 } gc;
 
 /* Ephemeron pairs waiting for an unmarked key or value to become live. */
@@ -230,11 +232,16 @@ static int image_marked(const value *p)
     return gc.image_marks[i / 64] >> (i % 64) & 1;
 }
 
+static int marked(const struct block *b, const void *p)
+{
+    size_t g = granule(b, p);
+
+    return b->marks[g / 64] >> (g % 64) & 1;
+}
+
 int gc_is_live(value v)
 {
     value *p;
-    struct block *b;
-    size_t g;
 
     if (!is_pointer(v)) {
         return 1;
@@ -261,9 +268,7 @@ int gc_is_live(value v)
     if (!is_cons(v) && (p[0] & HEADER_FLAG(MISER_FLAG_LARGE))) {
         return ((struct large *)p - 1)->mark != 0;
     }
-    b = block_of(p);
-    g = granule(b, p);
-    return b->marks[g / 64] >> (g % 64) & 1;
+    return marked(block_of(p), p);
 }
 
 static void push(value v)
@@ -608,22 +613,177 @@ static int scan_card(size_t card)
     return refs;
 }
 
+atomic_uchar *card_table;
+
+#define CARD_PART ((size_t)64 * 1024)    /* cards committed at once: 8 MB of memory */
+_Static_assert(CARD_PART % 8 == 0, "scan_old reads 8 cards at once");
+
+int add_cards(const void *base, size_t bytes)
+{
+    static atomic_uchar committed[((size_t)1 << 25) / CARD_PART];
+    size_t size = (size_t)1 << CARD_TABLE_BITS;
+    size_t i = card_index(base) / CARD_PART;
+    size_t n = (card_index(base) % CARD_PART + (bytes >> LINE_SHIFT)) / CARD_PART + 1;
+
+    if (!card_table && !(card_table = os_reserve(size, os_page_size()))) {
+        return -1;
+    }
+    n = n < size / CARD_PART ? n : size / CARD_PART;
+    for (; n > 0; n--, i = (i + 1) % (size / CARD_PART)) {
+        if (!atomic_load(&committed[i])) {
+            if (os_commit((void *)(card_table + i * CARD_PART), CARD_PART) != 0) {
+                return -1;
+            }
+            atomic_store(&committed[i], 1);
+        }
+    }
+    return 0;
+}
+
+static int stored(const void *p)
+{
+    return atomic_load_explicit(&card_table[card_index(p)], memory_order_relaxed);
+}
+
+/* The image's cards hold whether they refer to the heap; those that no
+ * store has touched since refer to old objects only. */
 static void scan_cards(void)
 {
-    const unsigned char *cards = (const unsigned char *)vm.image.cards;
-    const unsigned char *at = cards, *end;
+    size_t i;
 
-    if (!cards) {
-        return;
-    }
-    end = cards + vm.image.cards_count;
-    while (at < end && (at = memchr(at, 1, (size_t)(end - at))) != 0) {
-        size_t i = (size_t)(at - cards);
+    for (i = 0; i < vm.image.cards_count; i++) {
+        const char *card = vm.image.base + (i << CARD_SHIFT);
+        int fresh = stored(card) | stored(card + LINE_BYTES) | stored(card + 2 * LINE_BYTES) |
+                    stored(card + 3 * LINE_BYTES);
 
-        if (!scan_card(i)) {
-            atomic_store_explicit(&vm.image.cards[i], 0, memory_order_relaxed);
+        if (fresh || (vm.image.cards[i] && !gc.young)) {
+            vm.image.cards[i] = (unsigned char)scan_card(i);
         }
-        at++;
+    }
+}
+
+/* Mark what the words of the old object at p in [lo, hi) refer to. */
+static void scan_part(value *p, const value *lo, const value *hi)
+{
+    struct shape s;
+    size_t i, to;
+
+    object_shape(p, &s);
+    to = p + s.words > hi ? (size_t)(hi - p) : s.words;
+    i = p < lo ? (size_t)(lo - p) : 1;
+    if (i < to) {
+        scan_special(p);
+    }
+    for (; i < to && (i < 32 || i < s.tail_end); i++) {
+        if (strong_word(&s, i)) {
+            mark(p[i]);
+        }
+    }
+}
+
+#define LINE_WORDS (LINE_BYTES / WORD_BYTES)
+
+/* Scan the old objects on line j of the block, which has some. */
+static void scan_line(struct block *b, unsigned j)
+{
+    value *lo = (value *)b + j * LINE_WORDS, *p = lo;
+
+    /* An object may start on an earlier line. */
+    if (b->kind == BLOCK_OBJECTS && b->lines[j - 1] && !marked(b, p)) {
+        while (!marked(b, p)) {
+            p--;
+        }
+        if (p + object_words(p) > lo) {
+            scan_part(p, lo, lo + LINE_WORDS);
+        }
+    }
+    for (p = lo; p < lo + LINE_WORDS; p++) {
+        if (!marked(b, p)) {
+            continue;
+        }
+        if (b->kind == BLOCK_CONSES) {
+            mark(p[1]);
+            mark(p[0]);
+        } else {
+            scan_part(p, lo, lo + LINE_WORDS);
+        }
+    }
+}
+
+/* Mark what the old objects refer to that were stored into since the last
+ * collection. */
+static void scan_old(void)
+{
+    struct chunk *c;
+    struct large *l;
+    unsigned i, j, k;
+
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++) {
+            struct block *b = (struct block *)(c->base + (size_t)i * BLOCK_BYTES);
+            const atomic_uchar *cards = &card_table[card_index(b)];
+
+            for (j = 0; !(c->free >> i & 1) && j < LINES_PER_BLOCK; j += 8) {
+                uint64_t eight;
+
+                memcpy(&eight, (const void *)(cards + j), 8);
+                for (k = j; eight && k < j + 8; k++) {
+                    if (b->lines[k] && stored((value *)b + k * LINE_WORDS)) {
+                        scan_line(b, k);
+                    }
+                }
+            }
+        }
+    }
+    for (l = vm.heap.large; l; l = l->next) {
+        value *p = (value *)(l + 1), *end = (value *)((char *)l + l->bytes);
+        value *lo = (value *)l;
+
+        for (; l->mark && lo < end; lo += LINE_WORDS) {
+            if (stored(lo)) {
+                scan_part(p, lo, lo + LINE_WORDS);
+            }
+        }
+    }
+}
+
+void clear_cards(const char *base, size_t bytes)
+{
+    size_t i;
+
+    for (i = 0; i < bytes; i += 8 * LINE_BYTES) {
+        atomic_uchar *cards = &card_table[card_index(base + i) & ~(size_t)7];
+        uint64_t eight;
+
+        memcpy(&eight, (const void *)cards, 8);
+        if (eight) {
+            memset((void *)cards, 0, 8);
+        }
+    }
+}
+
+/* What a collection leaves is old, so no store is of interest now. */
+static void clear_card_table(void)
+{
+    const struct fiber *f;
+    struct chunk *c;
+    struct large *l;
+    unsigned i;
+
+    clear_cards(vm.image.base, vm.image.span);
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++) {
+            if (!(c->free >> i & 1)) {
+                clear_cards(c->base + (size_t)i * BLOCK_BYTES, BLOCK_BYTES);
+            }
+        }
+    }
+    for (l = vm.heap.large; l; l = l->next) {
+        clear_cards((char *)l, l->bytes);
+    }
+    for (f = vm.fibers; f; f = f->next) {
+        clear_cards((char *)f->context.dx.base,
+                    (size_t)(f->context.dxp - f->context.dx.base) * WORD_BYTES);
     }
 }
 
@@ -863,6 +1023,15 @@ int weak_clear(value *p, int (*live)(value))
     return 0;
 }
 
+/* gc_is_live for what a weak object refers to. An object on a DX stack can
+ * die without a store into the weak object, so only a full collection, which
+ * looks at all of them, may follow. */
+static int weak_is_live(value v)
+{
+    gc.weak_dx |= is_pointer(v) && in_dx_arena(object_address(v));
+    return gc_is_live(v);
+}
+
 /* Phase 4: clear what died, and return 1 if a weak pointer's object
  * died. */
 static int clear_weak(void)
@@ -871,12 +1040,13 @@ static int clear_weak(void)
     value *p, *next;
     int k, died = 0;
 
+    gc.weak_dx = 0;
     lists[0] = gc.weak_pointers;
     lists[1] = gc.weak_vectors;
     for (k = 0; k < 2; k++) {
         for (p = lists[k]; p; p = next) {
             next = chained_next(p);
-            died |= weak_clear(p, gc_is_live);
+            died |= weak_clear(p, weak_is_live);
         }
     }
     gc.weak_pointers = gc.weak_vectors = 0;
@@ -903,8 +1073,12 @@ static struct block *chunk_block(const struct chunk *c, unsigned i)
 static void clear_marks(void)
 {
     struct chunk *c;
+    struct large *l;
     unsigned i;
 
+    for (l = vm.heap.large; l; l = l->next) {
+        l->mark = 0;
+    }
     for (c = vm.heap.chunks; c; c = c->next) {
         for (i = 0; i < c->nblocks; i++) {
             if (!(c->free >> i & 1)) {
@@ -1061,7 +1235,6 @@ static void sweep(int trim)
         struct large *l = *next;
 
         if (l->mark) {
-            l->mark = 0;
             next = &l->next;
         } else {
             *next = l->next;
@@ -1103,6 +1276,35 @@ static void trace_vm_roots(int (*keep)(value))
     for (t = vm.threads; t; t = t->next) {
         if (t->state != THREAD_EXITED) {
             trace_thread_roots(t, keep);
+        }
+    }
+}
+
+/* Whether a thread has stored into the DX stack of the parked fiber f since
+ * the last collection. */
+static int stored_dx(const struct fiber *f)
+{
+    const value *p = f->context.dx.base;
+
+    for (; p < f->context.dxp; p += LINE_WORDS) {
+        if (stored(p)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* A switch stores into a parked stack without marking a card, so a young
+ * collection traces those of the old fibers that have parked since the last
+ * collection. The others hold nothing young, unless another fiber has
+ * stored it into an object on their DX stack. */
+static void trace_fibers(int (*keep)(value))
+{
+    const struct fiber *f;
+
+    for (f = vm.fibers; f; f = f->next) {
+        if ((!f->settled || stored_dx(f)) && gc_is_live(f->object)) {
+            trace_stack(obj(f->object), keep);
         }
     }
 }
@@ -1149,7 +1351,7 @@ static void sweep_fibers(void)
                 f->next->prev = f->prev;
             }
             free(f);
-        } else if (st == MISER_STACK_STATE_SUSPENDED) {
+        } else if (st == MISER_STACK_STATE_SUSPENDED && !f->settled) {
             value *high = stack_high_water(&f->context.regs, f->context.fp, f->context.sp);
 
             stack_trim(&f->context.regs, high);
@@ -1162,6 +1364,7 @@ static void sweep_fibers(void)
 #ifdef MISER_JIT
             jit_clear_context(&f->context, high);
 #endif
+            f->settled = 1;
         }
         f = next;
     }
@@ -1184,7 +1387,7 @@ static void verify_cards(void)
         }
         for (i = 1; i < s.words && (i < 32 || i < s.tail_end) && !bad; i++) {
             if ((strong_word(&s, i) || weak_word(&s, i)) && heap_pointer(p[i]) &&
-                !atomic_load(&im->cards[image_offset(&p[i]) >> CARD_SHIFT])) {
+                !atomic_load(&im->cards[image_offset(&p[i]) >> CARD_SHIFT]) && !stored(&p[i])) {
                 bad = &p[i];
                 fprintf(stderr, "miser: word %zu of an object of widetag %u at image offset "
                                 "%#zx refers to the heap from a clean card\n",
@@ -1193,7 +1396,7 @@ static void verify_cards(void)
         }
     }
     for (end = (value *)((char *)q + im->conses_bytes); q < end && !bad; q++) {
-        if (heap_pointer(*q) && !atomic_load(&im->cards[image_offset(q) >> CARD_SHIFT])) {
+        if (heap_pointer(*q) && !atomic_load(&im->cards[image_offset(q) >> CARD_SHIFT]) && !stored(q)) {
             bad = q;
             fprintf(stderr, "miser: the cons word at image offset %#zx refers to the heap "
                             "from a clean card\n", image_offset(q));
@@ -1204,19 +1407,121 @@ static void verify_cards(void)
     }
 }
 
+/* MISER_GC_VERIFY: before a young collection, a store must have noted each
+ * reference from an old object, or from a fiber parked since the last
+ * collection, to a young one. References into DX stacks, which each
+ * collection traces, may be stale. */
+static int verify_old(value v)
+{
+    if (heap_pointer(v) && !in_dx_arena(object_address(v)) && !gc_is_live(v)) {
+        vm_fatal("the write barrier missed a store into the heap");
+    }
+    return 0;
+}
+
+static void verify_word(const value *p)
+{
+    if (!stored(p)) {
+        verify_old(*p);
+    }
+}
+
+static void verify_object(const value *p)
+{
+    struct shape s;
+    size_t i;
+
+    object_shape(p, &s);
+    for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
+        if (strong_word(&s, i) || weak_word(&s, i)) {
+            verify_word(&p[i]);
+        }
+    }
+}
+
+static void verify_heap(void)
+{
+    const struct fiber *f;
+    struct chunk *c;
+    struct large *l;
+    unsigned i, g;
+
+    for (c = vm.heap.chunks; c; c = c->next) {
+        for (i = 0; i < c->nblocks; i++) {
+            const struct block *b = chunk_block(c, i);
+
+            for (g = 0; !(c->free >> i & 1) && g < GRANULES_PER_BLOCK; g++) {
+                const value *p = (const value *)b + g;
+
+                if (!marked(b, p)) {
+                    continue;
+                }
+                if (b->kind == BLOCK_CONSES) {
+                    verify_word(p);
+                    verify_word(p + 1);
+                } else {
+                    verify_object(p);
+                }
+            }
+        }
+    }
+    for (l = vm.heap.large; l; l = l->next) {
+        if (l->mark) {
+            verify_object((value *)(l + 1));
+        }
+    }
+    for (f = vm.fibers; f; f = f->next) {
+        if (f->settled && !stored_dx(f) && gc_is_live(f->object)) {
+            trace_stack(obj(f->object), verify_old);
+        }
+    }
+}
+
+/* Choose when the next collection is due, and whether it is a young one. The
+ * heap may grow by half or all of what the last full one left; two young ones
+ * share that, and when less than one's allocation is left, all objects are
+ * due. Debugging has seven young ones for each full one. */
+static void set_threshold(void)
+{
+    size_t target = vm.heap.old_live / 2 * vm.heap.scale, share, left;
+
+    if (vm.heap.fixed_threshold || vm.heap.stress) {
+        vm.heap.young = vm.heap.collections % 8 != 0 && !gc.weak_dx;
+        vm.heap.threshold = vm.heap.fixed_threshold;
+        return;
+    }
+    target = target < GC_MIN_THRESHOLD ? GC_MIN_THRESHOLD : target;
+    share = target / 2 < GC_MIN_THRESHOLD ? GC_MIN_THRESHOLD : target / 2;
+    left = vm.heap.old_live + target > vm.heap.live ? vm.heap.old_live + target - vm.heap.live : 0;
+    vm.heap.young = left >= share + share / 2 && !gc.weak_dx;
+    vm.heap.threshold = vm.heap.young ? share : left < GC_MIN_THRESHOLD ? GC_MIN_THRESHOLD : left;
+}
+
 static void collect(struct thread *th, int trim)
 {
     struct thread *t;
     int64_t start = os_real_time(), now, cycle, elapsed;
-    size_t allocated = vm.heap.allocated, before = vm.heap.live + vm.heap.allocated;
-    size_t target;
+    size_t allocated, before;
     int died;
 
+    for (t = vm.threads; t; t = t->next) {
+        count_taken(t);
+    }
+    allocated = vm.heap.allocated;
+    before = vm.heap.live + allocated;
     if (vm.heap.verify) {
         verify_cards();
     }
-    clear_marks();
-    gc.live = 0;
+    gc.young = vm.heap.young && !gc.image_marks && !trim;
+    gc.live = gc.young ? vm.heap.live : 0;
+    if (gc.young) {
+        if (vm.heap.verify) {
+            verify_heap();
+        }
+        scan_old();
+    } else {
+        clear_marks();
+    }
 
     /* Mark from the roots and, unless tracing the image, its dirty cards. */
     for (t = vm.threads; t; t = t->next) {
@@ -1227,6 +1532,9 @@ static void collect(struct thread *th, int trim)
         }
     }
     trace_vm_roots(mark);
+    if (gc.young) {
+        trace_fibers(mark);
+    }
     if (!gc.image_marks) {
         scan_cards();
     }
@@ -1245,6 +1553,7 @@ static void collect(struct thread *th, int trim)
     if (gc.image_marks) {
         scan_cards();
     }
+    clear_card_table();
     /* The thread that collects runs Lisp, so it soon reaches a safepoint,
      * where it runs the finalizers of the objects that died. */
     if (died && finalizers_handled()) {
@@ -1253,9 +1562,12 @@ static void collect(struct thread *th, int trim)
 
     /* A steady heap can reuse its holes. Explicit collections, including
      * the idle REPL's, still give unused pages back immediately. */
-    sweep(trim || gc.live < vm.heap.live);
+    sweep(trim || gc.live < vm.heap.old_live);
     dx_arena_recycle();
     vm.heap.live = gc.live;
+    if (!gc.young) {
+        vm.heap.old_live = gc.live;
+    }
     vm.heap.total_allocated += vm.heap.allocated;
     vm.heap.allocated = 0;
     vm.heap.collections++;
@@ -1289,10 +1601,8 @@ static void collect(struct thread *th, int trim)
         vm.heap.scale--;
     }
     vm.heap.last_gc = now;
-    target = gc.live / 2 * vm.heap.scale;
-    vm.heap.threshold = vm.heap.fixed_threshold ? vm.heap.fixed_threshold
-                        : target > GC_MIN_THRESHOLD ? target : GC_MIN_THRESHOLD;
-    {
+    set_threshold();
+    if (!gc.young) {
         size_t parked = vm.heap.parked_stack_bytes;
         size_t growth = parked / 2 > GC_MIN_THRESHOLD ? parked / 2 : GC_MIN_THRESHOLD;
 
@@ -1301,8 +1611,9 @@ static void collect(struct thread *th, int trim)
                                              : parked + growth;
     }
     if (vm.heap.verbose) {
-        fprintf(stderr, "; GC %lu: %.3f ms, %zu KB allocated, %zu KB freed, %zu KB live, heap %zu KB\n",
-                vm.heap.collections, (double)elapsed / 1000.0, allocated / 1024,
+        fprintf(stderr, "; GC %lu%s: %.3f ms, %zu KB allocated, %zu KB freed, %zu KB live, heap %zu KB\n",
+                vm.heap.collections, gc.young ? " (young)" : "", (double)elapsed / 1000.0,
+                allocated / 1024,
                 (before > gc.live ? before - gc.live : 0) / 1024, gc.live / 1024,
                 heap_committed() / 1024);
     }
@@ -1337,7 +1648,6 @@ int gc_weaken_from_roots(struct thread *th, value initial)
 {
     size_t words = vm.image.span / WORD_BYTES;
     size_t bytes = (words + 63) / 64 * sizeof *gc.image_marks;
-    struct large *l;
     value *p, *next;
     size_t i;
 
@@ -1351,9 +1661,8 @@ int gc_weaken_from_roots(struct thread *th, value initial)
     }
     /* Mark as a full collection does, from the roots alone, and clear
      * what weak vectors hold of the rest. Sweeping after that would free
-     * what only the threads refer to, so the marks, those of large
-     * objects too, which only a sweep clears otherwise, start again for
-     * an ordinary full collection. */
+     * what only the threads refer to, so the marks start again for an
+     * ordinary full collection. */
     clear_marks();
     gc.weakening = 1;
     for (i = 0; i < MISER_ROOT_COUNT; i++) {
@@ -1374,9 +1683,6 @@ int gc_weaken_from_roots(struct thread *th, value initial)
         p[MISER_WEAK_POINTER_LINK] = 0;
     }
     gc.weak_pointers = gc.weak_vectors = 0;
-    for (l = vm.heap.large; l; l = l->next) {
-        l->mark = 0;
-    }
     if (gc.image_marks) {
         memset(gc.image_marks, 0, bytes);
     }

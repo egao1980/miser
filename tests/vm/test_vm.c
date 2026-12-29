@@ -330,12 +330,12 @@ int test_gc_stress(void)
     for (i = 0; i < 400; i++) {
         v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5);
         handle_push(th, v);
-        obj(v)[1] = FIX(i);
-        obj(v)[2] = make_double(th, 1e300 * (i + 1));
-        obj(v)[3] = alloc_object(th, MISER_WIDETAG_STRING, (uint64_t)(i % 40));
+        store(&obj(v)[1], FIX(i));
+        store(&obj(v)[2], make_double(th, 1e300 * (i + 1)));
+        store(&obj(v)[3], alloc_object(th, MISER_WIDETAG_STRING, (uint64_t)(i % 40)));
         memset(obj(obj(v)[3]) + 1, 'a', (size_t)(i % 40));
-        obj(v)[4] = make_cons(th, FIX(-i), *chain);
-        obj(v)[5] = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, (uint64_t)(i * 7 % 1300));
+        store(&obj(v)[4], make_cons(th, FIX(-i), *chain));
+        store(&obj(v)[5], alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, (uint64_t)(i * 7 % 1300)));
         *chain = v;
         handle_pop(th, 1);
     }
@@ -412,7 +412,8 @@ int test_gc_release(void)
     for (n = 0; n < 200000; n++) {
         *l = make_cons(th, FIX(n), *l);
         if (n % 1000 == 0) {
-            obj(*kept)[1 + n / 1000] = make_cons(th, FIX(n), vm.nil);
+            x = make_cons(th, FIX(n), vm.nil);
+            store(&obj(*kept)[1 + n / 1000], x);
         }
     }
     *l = vm.nil;
@@ -448,7 +449,7 @@ int test_gc_release(void)
 
         obj(v)[1] = FIX(n);
         if (n % 16 == 0) {
-            obj(*kept)[1 + n / 16] = v;
+            store(&obj(*kept)[1 + n / 16], v);
         }
     }
     gc_collect(th);
@@ -505,9 +506,122 @@ static value weak_pointer(value x)
 static void collect(void)
 {
     vm.heap.stress = 1;
+    vm.heap.young = 0;
     gc_collect(th);
     vm.heap.stress = 0;
     vm.heap.threshold = (size_t)-1;
+}
+
+/* A collection that leaves what the last one marked alone. It poisons what
+ * it frees, and checks the barrier and what it marked. */
+static void collect_young(void)
+{
+    vm.heap.stress = 1;
+    vm.heap.verify = 1;
+    vm.heap.young = 1;
+    gc_collect(th);
+    vm.heap.verify = vm.heap.stress = 0;
+    vm.heap.threshold = (size_t)-1;
+}
+
+/* What only an old object refers to lives, whether it is young or old and
+ * wherever the old object is; young garbage goes at once, and old garbage
+ * with the next collection of all objects. */
+int test_young_collections(void)
+{
+    enum { N = 300, LARGE = 20000 };
+    value *all, *large, *pair, old, wp, table, dead;
+    size_t live;
+    int i, k;
+
+    boot(1 << 20);
+    vm.heap.threshold = (size_t)-1;
+    all = root();
+    large = root();
+    pair = root();
+    *all = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, N);
+    *large = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, LARGE);
+    CHECK(obj(*large)[0] & HEADER_FLAG(MISER_FLAG_LARGE));
+    /* Every third object dies, which leaves holes between old ones. */
+    for (i = 0; i < 3 * N; i++) {
+        value v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 40);
+
+        if (i % 3 == 0) {
+            store(&obj(*all)[1 + i / 3], v);
+        }
+    }
+    collect();
+    for (k = 0; k < 20; k++) {
+        for (i = 0; i < N; i++) {
+            /* Only the last word of an old object holds the new one. */
+            store(&obj(obj(*all)[1 + i])[40], make_cons(th, FIX(i), fresh(k)));
+        }
+        store(&obj(*large)[1 + k * 977], fresh(k));
+        collect_young();
+    }
+    for (i = 0; i < N; i++) {
+        old = obj(obj(*all)[1 + i])[40];
+        CHECK(is_cons(old) && car(old) == FIX(i) && intact(cdr(old), 19));
+    }
+    for (k = 0; k < 20; k++) {
+        CHECK(intact(obj(*large)[1 + k * 977], k));
+    }
+
+    /* An old object whose only reference moves to another old object. */
+    *pair = make_cons(th, fresh(7), vm.nil);
+    collect_young();
+    old = car(*pair);
+    store(&obj(obj(*all)[1])[3], old);
+    store(&obj(*pair)[0], vm.nil);
+    for (k = 0; k < 20; k++) {
+        for (i = 0; i < 3000; i++) {
+            fresh(i);
+        }
+        collect_young();
+        CHECK(obj(obj(*all)[1])[3] == old && intact(old, 7));
+    }
+
+    /* Old weak objects that refer to young ones, alive and dead. */
+    wp = weak_pointer(vm.nil);
+    table = weak_vector(MISER_WEAKNESS_KEY, 6);
+    collect_young();
+    store(&obj(wp)[MISER_WEAK_POINTER_VALUE], fresh(1));
+    dead = fresh(2);
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS], *all);
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 1], fresh(3));
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 2], dead);
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 3], fresh(4));
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 4],
+          obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 1]);
+    store(&obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 5], fresh(5));
+    collect_young();
+    CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == MISER_UNBOUND_MARKER);
+    CHECK(intact(obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 1], 3));
+    CHECK(obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 2] == MISER_TOMBSTONE_MARKER);
+    CHECK(obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 3] == MISER_TOMBSTONE_MARKER);
+    CHECK(intact(obj(table)[MISER_WEAK_VECTOR_FIXED_WORDS + 5], 5));
+    store(&obj(wp)[MISER_WEAK_POINTER_VALUE], old);
+    collect_young();
+    CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == old);
+
+    /* Garbage. */
+    collect_young();
+    live = vm.heap.live;
+    for (i = 0; i < 1000; i++) {
+        fresh(i);
+    }
+    collect_young();
+    CHECK(vm.heap.live == live);
+    *all = vm.nil;
+    collect_young();
+    CHECK(vm.heap.live == live);
+    CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == old);
+    *large = vm.nil;
+    collect();
+    CHECK(vm.heap.live < live / 4);
+    CHECK(obj(wp)[MISER_WEAK_POINTER_VALUE] == MISER_UNBOUND_MARKER);
+    end();
+    return 0;
 }
 
 /* Weak pointers, weak elements, and each kind of weak pair with every
@@ -5383,7 +5497,8 @@ static int finds(const char *program, const char *image, char format)
 
 static int card_dirty(value *slot)
 {
-    return atomic_load(&vm.image.cards[((char *)slot - vm.image.base) >> CARD_SHIFT]) != 0;
+    return atomic_load(&vm.image.cards[((char *)slot - vm.image.base) >> CARD_SHIFT]) != 0 ||
+           atomic_load(&card_table[card_index(slot)]) != 0;
 }
 
 #define BAD_FILE "miser-test-bad.mir"

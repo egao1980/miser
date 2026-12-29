@@ -557,6 +557,55 @@
     (check ran)
     (check (not ran-under-lock))))
 
+(defun finalize-to (counts i object)
+  "Count in COUNTS how often the finalizer of OBJECT runs, and return OBJECT."
+  (miser-ext:finalize object (lambda () (incf (svref counts i)))))
+
+(defun make-garbage (megabytes)
+  "Allocate enough for collections that nobody asked for, if the heap is large
+enough also some that leave old objects alone."
+  (let ((holder (list nil)))
+    (dotimes (i (* megabytes 1024))
+      (setf (car holder) (make-array 126 :initial-element holder)))))
+
+(defun %forget-young (counts i)
+  (finalize-to counts i (list 'young))
+  nil)
+
+(defun %publish-when-dead (holder state)
+  ;; Only the finalizer knows STATE until it runs.
+  (miser-ext:finalize (list 'publisher) (lambda () (setf (svref holder 5) state)))
+  nil)
+
+(deftest finalizers-of-young-and-old-objects
+  (let ((ballast (make-array 3000000 :initial-element 0))
+        (counts (make-array 5 :initial-element 0))
+        (holder (make-array 6 :initial-element nil)))
+    (setf (svref holder 0) (finalize-to counts 0 (list 'old 0))
+          (svref holder 1) (finalize-to counts 1 (list 'old 1)))
+    (miser-ext:gc)
+    ;; From now on HOLDER and what it refers to are old. The next object is
+    ;; young, and only an old one refers to it.
+    (setf (svref holder 2) (finalize-to counts 2 (list 'young 2))
+          (svref holder 3) (list (finalize-to counts 3 (list 'young 3))))
+    (%forget-young counts 4)
+    (make-garbage 24)
+    (check (equalp counts #(0 0 0 0 1)))
+    (check (equalp holder #((old 0) (old 1) (young 2) ((young 3)) nil nil)))
+    ;; An old object that has died goes with the next collection of all.
+    (setf (svref holder 0) nil (svref holder 2) nil (car (svref holder 3)) nil)
+    (make-garbage 24)
+    (miser-ext:gc)
+    (check (equalp counts #(1 0 1 1 1)))
+    ;; What a finalizer stores in an old object lives on.
+    (%publish-when-dead holder (list 'state (list 1 2 3)))
+    (make-garbage 24)
+    (miser-ext:gc)
+    (make-garbage 24)
+    (check (equal (svref holder 5) '(state (1 2 3))))
+    (check (equal (svref holder 1) '(old 1)))
+    (check (eql (length ballast) 3000000))))
+
 (deftest bytes-consed
   ;; The count grows with allocation and does not fall when garbage is collected.
   (let ((before (miser-ext:get-bytes-consed)))
