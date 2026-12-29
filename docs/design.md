@@ -146,8 +146,9 @@ call site records the generic function, where its cache is, and which
 one or two arguments to dispatch on. If anything is unusual, such as an
 obsolete instance, a miss, or a method without native code, the
 discriminating function gets the call as if nothing had been tried.
-Generic functions with `eql` specializers, `&optional` parameters, or
-more than two arguments to dispatch on always use it.
+Generic functions with `eql` specializers, `&optional` parameters, more
+than six required arguments (three with `&rest` or `&key`), or more than
+two arguments to dispatch on always use it.
 
 A site could remember the last class instead, but would then have to be
 told of every new method and class, and would gain nothing where the

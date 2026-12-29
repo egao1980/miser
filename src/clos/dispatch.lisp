@@ -640,23 +640,24 @@ of those that lost methods or dispatched on EQL specializers."
   ;; The contextual entry is used for calls through the MOP and for
   ;; arbitrary method combinations. Preserve the actual current method,
   ;; even if it is not the first method in CONTEXT.
-  (let ((req (length (required-args ll))))
-    (cond ((not (%restp ll))
-           (ecase req
-             ((1) (lambda (args next self context)
-                    (funcall direct (car args) next self context)))
-             ((2) (lambda (args next self context)
-                    (funcall direct (car args) (cadr args) next self context)))
-             ((3) (lambda (args next self context)
-                    (funcall direct (car args) (cadr args) (third args) next self context)))))
-          (t
-           (ecase req
-             ((1) (lambda (args next self context)
-                    (apply direct (car args) next self context (cdr args))))
-             ((2) (lambda (args next self context)
-                    (apply direct (car args) (cadr args) next self context (cddr args))))
-             ((3) (lambda (args next self context)
-                    (apply direct (car args) (cadr args) (third args) next self context (cdddr args)))))))))
+  (macrolet ((adapter (count call &rest more)
+               `(lambda (args next self context)
+                  (,call direct ,@(loop :repeat count :collect '(pop args))
+                         next self context ,@more))))
+    (let ((req (length (required-args ll))))
+      (cond ((%restp ll)
+             (ecase req
+               ((1) (adapter 1 apply args))
+               ((2) (adapter 2 apply args))
+               ((3) (adapter 3 apply args))))
+            (t
+             (ecase req
+               ((1) (adapter 1 funcall))
+               ((2) (adapter 2 funcall))
+               ((3) (adapter 3 funcall))
+               ((4) (adapter 4 funcall))
+               ((5) (adapter 5 funcall))
+               ((6) (adapter 6 funcall))))))))
 
 (defun install-method-entry (gf class ll specializers entry &optional qualifiers extra)
   "Add ENTRY to GF, using raw method allocation until MAKE-INSTANCE can dispatch."
@@ -1255,6 +1256,30 @@ EQL specializers, avoiding &REST list consing on every dispatch."
         ((3) (key-body (x y z)
                        (%lookup-other gf cell pos1 pos2 x y z)))))))
 
+(defun %fixed-discriminator-6 (gf min profile cell)
+  "Pass four to six arguments on a direct hit. Which of them to dispatch on is not
+compiled in, as most calls come from native code, which finds the method itself."
+  (let ((pos1 (caar profile)) (pos2 (caadr profile)))
+    (macrolet ((fixed (&rest parameters)
+                 `(lambda ,parameters
+                    (flet ((argument (position)
+                             (case position
+                               ,@(loop :for p :in parameters :for i :from 0
+                                       :collect `((,i) ,p)))))
+                      (declare (inline argument))
+                      (let ((hit (%lookup-other gf cell (and pos1 0) (and pos2 1)
+                                                (argument pos1) (argument pos2) nil)))
+                        (cond ((consp hit)
+                               (let ((context (cdr hit)))
+                                 (funcall (car hit) ,@parameters
+                                          (cddr context) (cadr context) context)))
+                              (t (let ((args (list ,@parameters)))
+                                   (funcall (or hit (%miss gf args cell ':direct)) args)))))))))
+      (ecase min
+        ((4) (fixed a b c d))
+        ((5) (fixed a b c d e))
+        ((6) (fixed a b c d e f))))))
+
 (defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
   (let* ((ll (g-lambda-list gf)) (min (length (g-indices gf)))
@@ -1263,19 +1288,18 @@ EQL specializers, avoiding &REST list consing on every dispatch."
          (max (and (not restp) (+ min opt)))
          (profile (g-profile gf))
          (1-key-p (and (null (cdr profile)) (null (cdar profile))))
-         (2-key-p (and (or (= min 2) (= min 3))
-                       (consp profile) (consp (cdr profile)) (null (cddr profile))
+         (2-key-p (and (consp profile) (consp (cdr profile)) (null (cddr profile))
                        (null (cdar profile)) (null (cdadr profile))))
-         (directp (and (direct-method-arity-p min) (or 1-key-p 2-key-p)
+         (directp (and (direct-method-arity-p min restp) (or 1-key-p 2-key-p)
                        (some #'direct-entry (g-methods gf))))
          (cell (or (g-cache gf) (setf (g-cache gf) (list *dispatch-epoch*)))))
     (flet ((count-error (args)
              (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                     :format-arguments (list (g-name gf) (length args)))))
       (cond ((and directp (eql min max))
-             (if 1-key-p
-                 (%fixed-discriminator gf min profile cell)
-                 (%fixed-discriminator-2 gf min profile cell)))
+             (cond ((> min 3) (%fixed-discriminator-6 gf min profile cell))
+                   (1-key-p (%fixed-discriminator gf min profile cell))
+                   (t (%fixed-discriminator-2 gf min profile cell))))
             ((and directp restp (zerop opt))
              (%key-discriminator gf min profile cell))
             ;; With one required argument only the first position can contribute a key.
@@ -1321,7 +1345,7 @@ whether entries can be slot locations of readers, or of writers."
          (restp (%restp ll)))
     (when (and (null (cddr profile)) (null (cdar profile)) (null (cdadr profile))
                (null (section-parameters ll '&optional))
-               (direct-method-arity-p min)
+               (direct-method-arity-p min restp)
                (some #'direct-entry (g-methods gf)))
       (logior (or (caar profile) 7) (ash (or (caadr profile) 7) 3) (ash min 6)
               (cond (restp 512)

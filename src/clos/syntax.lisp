@@ -93,9 +93,10 @@ MAKE-METHOD-LAMBDA methods.")
                            (second *entry-candidate*))))
          (equal form (apply #'%contextual-form inner (third *entry-candidate*))))))
 
-(defun direct-method-arity-p (arity)
-  "True if the fixed discriminator and the MOP adapter support ARITY."
-  (<= 1 arity 3))
+(defun direct-method-arity-p (arity more)
+  "True if the discriminating functions and the MOP adapter can enter a method directly
+with ARITY required arguments, followed by others if MORE."
+  (<= 1 arity (if more 3 6)))
 
 (defun %mentions-p (symbol form)
   (cond ((eq form symbol) t)
@@ -106,7 +107,7 @@ MAKE-METHOD-LAMBDA methods.")
   (and (listp ll) (null (cdr (last ll)))
        (let* ((req (required-args ll))
               (tail (nthcdr (length req) ll)))
-         (and (direct-method-arity-p (length req))
+         (and (direct-method-arity-p (length req) tail)
               (cond ((null tail) t)
                     ((or (eq (car tail) '&key)
                          (and (eq (car tail) '&rest) (consp (cdr tail)) (eq (caddr tail) '&key)))
