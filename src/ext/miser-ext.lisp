@@ -35,6 +35,7 @@
    #:backtrace
    #:simple-program-error
    #:simple-control-error
+   #:restart-interactive-p
    #:simple-storage-condition
    #:simple-package-error
    #:simple-stream-error

@@ -102,6 +102,11 @@ CONTROL-ERROR if there is none."
 ARGUMENTS."
   (apply (restart-function (%active-restart restart)) arguments))
 
+(defun miser-ext:restart-interactive-p (restart)
+  "Return true if RESTART supplies a function to read its arguments for
+INVOKE-RESTART-INTERACTIVELY, without calling that function."
+  (not (null (restart-interactive restart))))
+
 (defun invoke-restart-interactively (restart)
   "Call the function of RESTART, an active restart or the name of one, with the
 arguments that its interactive function returns, or with none."

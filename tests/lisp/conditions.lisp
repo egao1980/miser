@@ -207,6 +207,21 @@
                (cerror "Go on with ~D." "Problem ~D" 2)
                :continued))))
 
+(deftest restart-interactive-p
+  (restart-case
+      (check (not (miser-ext:restart-interactive-p (find-restart 'use-value))))
+    (use-value (value) value))
+  (let ((calls 0))
+    (check (= 42 (restart-case
+                     (let ((restart (find-restart 'use-value)))
+                       (check (miser-ext:restart-interactive-p restart))
+                       (check (zerop calls))
+                       (invoke-restart-interactively restart))
+                   (use-value (value)
+                     :interactive (lambda () (incf calls) (list 42))
+                     value))))
+    (check (= 1 calls))))
+
 (deftest correctable-errors
   (let ((x 'a))
     (handler-bind ((type-error (lambda (c)
