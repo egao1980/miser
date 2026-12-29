@@ -93,7 +93,13 @@ struct native_code {
     uintptr_t entry;            /* with the arguments in place, or 0 */
     uintptr_t tail_entry;       /* with the arguments still to be moved */
     uint32_t frame;             /* bytes */
-    uint32_t arity;
+    uint32_t arity, optional;   /* a direct call passes up to OPTIONAL more */
+    /* For more arguments than that: the entries once each parameter has its
+     * value, or 0, and what the parameters after the positional ones are. */
+    uintptr_t full_entry, full_tail_entry;
+    const value *keys, *keys_end;   /* pairs of keyword and default */
+    uint32_t positional, key_bytes; /* bytes in the frame */
+    uint32_t rest, allow_other_keys;
     value template;             /* weak */
     const unsigned char *pc;
     size_t loop_bytes;          /* different back edges can share pc */
@@ -103,11 +109,14 @@ struct native_code {
     unsigned char evicted;      /* marked while sweeping dead or cold blocks */
 };
 
+struct method_site;
+
 /* What the code that makes all calls needs to know about one of them.
  * Threads can race to set the target. Any callee of the right arity will
  * do, and a single pointer cannot be torn. */
 struct call_site {
     _Atomic(struct native_code *) target;   /* the first direct callee */
+    _Atomic(struct method_site *) methods;  /* for calls of a generic function */
     const value *function;      /* the word that holds a global function */
     uintptr_t resume;           /* return address, or 0 for a tail call */
     uint32_t first;             /* the first argument, in bytes from FP */
@@ -433,6 +442,7 @@ struct vm {
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
     struct native_code **jit;
+    _Atomic(struct method_site *) method_sites;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;
     /* The code for calls and returns, shared by all blocks. */
     struct {

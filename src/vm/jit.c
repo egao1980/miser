@@ -124,6 +124,43 @@ static inline struct native_code *mark_used(struct native_code *block)
 /* The target of a call site that hasn't found one. */
 static struct native_code no_code = {.callee = NO_CALLEE};
 
+/* How a call site finds the methods of the generic function that it calls,
+ * without calling the discriminating function. It looks in the generic
+ * function's cache on every call, and jumps to the method that it finds as to
+ * any function, from a site of its own that passes three arguments more. So
+ * nothing here needs to be changed when a class or a method is. Lisp values
+ * are weak, and nothing but the target changes once other threads can see it. */
+struct method_site {
+    struct call_site site;      /* first, for a pointer to either */
+    struct call_site *base;
+    value generic, function;    /* the discriminating function that it had */
+    const value *cell;          /* whose first word is the cache */
+    value unbound;              /* the marker of an unbound slot */
+    const value *builtins;      /* the wrappers of built-in classes, by type code */
+    uint32_t argument[2];       /* those to dispatch on, in bytes from FP */
+    uint32_t added;             /* where to add arguments, in bytes from FP */
+    uint32_t keys;              /* whether entries have a list of keywords */
+    uint32_t further;           /* bytes of arguments after the required ones */
+    uint32_t held;              /* the register of the function, if they go over it */
+    uint32_t reader, writer;    /* whether an entry can be a slot location */
+    uint32_t refills;
+    int stale;
+    struct method_site *next;
+};
+
+/* For a site that has not called a generic function, and for one that should
+ * go on calling the discriminating function. */
+static struct method_site no_methods, refused_methods;
+
+#define NO_ARGUMENT UINT32_MAX
+#define METHOD_REFILLS 8
+#define METHOD_PROBES 4
+
+static inline struct method_site *site_methods(struct call_site *site)
+{
+    return atomic_load_explicit(&site->methods, memory_order_acquire);
+}
+
 /* The byte offset in a thread's jit_callees. Functions made one after
  * another are often the same distance apart, so mix in some higher bits. */
 #define CALLEE_MIX 8
@@ -175,6 +212,8 @@ static int is_float(value v)
 }
 
 #define APPLY_MAX_ARGS 64
+#define MAX_OPTIONAL 8
+#define MAX_KEYS 32
 
 struct parameters {
     const value *defaults, *keywords;
@@ -210,34 +249,41 @@ static int can_forward_rest_apply(value *tp, size_t fixed)
     return (uint64_t)threshold <= fixed ? 1 : 0;
 }
 
+/* Return the words of the parameter descriptor at INDEX of a template's
+ * constants, and count its parameters, or return NULL if it isn't one. */
+static const value *read_descriptor(value *tp, unsigned index, size_t *required,
+                                    size_t *optional, size_t *key_words)
+{
+    const value *d;
+    size_t length;
+
+    if (index >= header_info(tp[0]) ||
+        !is_type(template_constants(tp)[index], MISER_WIDETAG_SIMPLE_VECTOR)) {
+        return NULL;
+    }
+    d = obj(template_constants(tp)[index]);
+    length = header_length(d[0]);
+    if (length < 5 || !is_fixnum(d[1]) || !is_fixnum(d[2])) {
+        return NULL;
+    }
+    *required = (size_t)fixnum_value(d[1]);
+    *optional = (size_t)fixnum_value(d[2]);
+    if (*optional > length - 5) {
+        return NULL;
+    }
+    *key_words = length - 5 - *optional;
+    return *key_words % 2 || (*key_words && d[4] == vm.nil) ? NULL : d;
+}
+
 /* Check an ordinary call or APPLY before changing either frame. Leave
  * argument errors, long spread lists, and allocation refills to ENTRY. */
 static int entry_parameters(struct thread *th, value *tp, unsigned index, const value *args,
                             size_t count, value *scratch, struct parameters *params)
 {
-    value descriptor;
-    const value *d;
-    size_t length, required, optional, key_words;
+    size_t required, optional, key_words;
+    const value *d = read_descriptor(tp, index, &required, &optional, &key_words);
 
-    if (index >= header_info(tp[0])) {
-        return 0;
-    }
-    descriptor = template_constants(tp)[index];
-    if (!is_type(descriptor, MISER_WIDETAG_SIMPLE_VECTOR)) {
-        return 0;
-    }
-    d = obj(descriptor);
-    length = header_length(d[0]);
-    if (length < 5 || !is_fixnum(d[1]) || !is_fixnum(d[2])) {
-        return 0;
-    }
-    required = (size_t)fixnum_value(d[1]);
-    optional = (size_t)fixnum_value(d[2]);
-    if (required > count || optional > length - 5) {
-        return 0;
-    }
-    key_words = length - 5 - optional;
-    if (key_words % 2 || (key_words && d[4] == vm.nil)) {
+    if (!d || required > count) {
         return 0;
     }
     params->positional = required + optional;
@@ -350,6 +396,11 @@ static inline value *call_frame(struct thread *th, value caller, size_t first, s
     return dest;
 }
 
+static inline void keep_callee(struct thread *th, struct native_code *target)
+{
+    th->jit_callees[callee_offset(target->template) / sizeof target] = target;
+}
+
 /* Let the next calls go straight to the callee, from this site if it is
  * the first, and otherwise by way of the table. Another thread can then
  * read the site without a lock, so what it points to must come first. */
@@ -358,7 +409,112 @@ static inline void add_callee(struct thread *th, struct call_site *site, struct 
     if (atomic_load_explicit(&site->target, memory_order_relaxed) == &no_code) {
         atomic_store_explicit(&site->target, target, memory_order_release);
     }
-    th->jit_callees[callee_offset(target->template) / sizeof target] = target;
+    keep_callee(th, target);
+}
+
+/* The discriminating function of a generic function that dispatches on at most
+ * two classes closes over its cache cell. The CDR of that is then
+ * (function code . #(unbound-marker built-in-wrappers)), with what %DISPATCH-CODE
+ * in clos/dispatch.lisp returns for CODE. */
+static const value *cache_cell(value function)
+{
+    const value *f = obj(function);
+    size_t i, end = 1 + header_length(f[0]);
+
+    for (i = MISER_CLOSURE_FIXED_WORDS; i < end; i++) {
+        if (is_cons(f[i])) {
+            value about = word_load_acquire(&obj(f[i])[1]);
+
+            if (is_cons(about) && car(about) == function && is_cons(cdr(about)) &&
+                is_fixnum(car(cdr(about))) &&
+                is_type(cdr(cdr(about)), MISER_WIDETAG_SIMPLE_VECTOR)) {
+                return obj(f[i]);
+            }
+        }
+    }
+    return NULL;
+}
+
+/* The site calls GENERIC. Let it find the methods by itself from now on. */
+static void add_methods(struct call_site *site, value generic, size_t held, size_t first, size_t count)
+{
+    struct method_site *old = site_methods(site), *m = &refused_methods;
+    value function = word_load_acquire(&obj(generic)[MISER_FUNCALLABLE_INSTANCE_FUNCTION]);
+    const value *cell;
+    uint32_t refills = old == &no_methods ? 0 : old->refills + (old->generic != generic);
+
+    if (old == &refused_methods || (old->generic == generic && old->function == function)) {
+        return;
+    }
+    if (refills <= METHOD_REFILLS && is_type(function, MISER_WIDETAG_CLOSURE) &&
+        (cell = cache_cell(function))) {
+        value about = cdr(cell[1]);
+        uint64_t code = (uint64_t)fixnum_value(car(about));
+        const value *shared = obj(cdr(about)) + 1;
+        size_t required = code >> 6 & 7, i;
+
+        if ((count == required || (count > required && (code >> 9 & 1))) &&
+            (m = calloc(1, sizeof *m))) {
+            m->site = *site;
+            atomic_init(&m->site.target, &no_code);
+            atomic_init(&m->site.methods, m);
+            m->site.count += 3;
+            m->base = site;
+            m->generic = generic;
+            m->function = function;
+            m->cell = cell;
+            m->unbound = shared[0];
+            m->builtins = obj(shared[1]) + 1;
+            for (i = 0; i < 2; i++) {
+                size_t position = code >> 3 * i & 7;
+
+                m->argument[i] = position == 7 ? NO_ARGUMENT
+                                               : (uint32_t)((first + position) * WORD_BYTES);
+            }
+            m->added = (uint32_t)((first + required) * WORD_BYTES);
+            m->further = (uint32_t)((count - required) * WORD_BYTES);
+            m->held = held >= first + required && held < first + count + 3 ? (uint32_t)held : NO_ARGUMENT;
+            m->keys = code >> 9 & 1;
+            m->reader = code >> 10 & 1;
+            m->writer = code >> 11 & 1;
+            m->refills = refills;
+            m->next = atomic_load_explicit(&vm.method_sites, memory_order_relaxed);
+            while (!atomic_compare_exchange_weak(&vm.method_sites, &m->next, m)) {
+            }
+        } else {
+            m = &refused_methods;
+        }
+    }
+    old = atomic_exchange(&site->methods, m);
+    if (old != &no_methods && old != &refused_methods) {
+        old->stale = 1;
+    }
+}
+
+/* The world is stopped. After a collection, first find what died. */
+static void sweep_methods(int collected)
+{
+    struct method_site *m = atomic_load_explicit(&vm.method_sites, memory_order_relaxed);
+    struct method_site *kept = NULL;
+
+    while (m) {
+        struct method_site *next = m->next;
+
+        if (collected && !m->stale &&
+            (!gc_is_live(m->generic) || !gc_is_live(m->function) ||
+             obj(m->generic)[MISER_FUNCALLABLE_INSTANCE_FUNCTION] != m->function)) {
+            atomic_store_explicit(&m->base->methods, &no_methods, memory_order_relaxed);
+            m->stale = 1;
+        }
+        if (m->stale) {
+            free(m);
+        } else {
+            m->next = kept;
+            kept = m;
+        }
+        m = next;
+    }
+    atomic_store_explicit(&vm.method_sites, kept, memory_order_relaxed);
 }
 
 /* Resolve the binding on every call. Before changing any frame, check
@@ -393,6 +549,13 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
             ? template_constants(tp)[index] : fp[index];
     if (is_type(f, MISER_WIDETAG_SYMBOL)) {
         f = word_load(&obj(f)[MISER_SYMBOL_FUNCTION]);
+    } else if (is_type(f, MISER_WIDETAG_FUNCTION_CELL)) {
+        f = word_load(&obj(f)[MISER_FUNCTION_CELL_FUNCTION]);
+    }
+    if (is_type(f, MISER_WIDETAG_FUNCALLABLE_INSTANCE) && !apply) {
+        int global = op == MISER_OP_CALL_GLOBAL || op == MISER_OP_TAIL_CALL_GLOBAL;
+
+        add_methods(site, f, global ? SIZE_MAX : index, first, count);
     }
     /* A recursive call can reuse the current template, but only after
      * checking the live binding and the identity of the closure. */
@@ -483,6 +646,14 @@ static uintptr_t native_call(struct thread *th, struct call_site *site, const un
     dest = call_frame(th, caller, first, args == spread ? 0 : count, site);
     atomic_store_explicit(&th->fn, callee, memory_order_relaxed);
     if (params.defaults) {
+        if (target->entry) {
+            if (!apply && count - target->arity <= target->optional) {
+                add_callee(th, site, target);
+            } else {
+                /* After APPLY too, for a call of the method from another site. */
+                keep_callee(th, target);
+            }
+        }
         count = supply_arguments(th, dest, args == spread ? spread : dest, count, rest_tail, params);
         while (count < size) {
             dest[count++] = vm.nil;
@@ -542,6 +713,21 @@ static uintptr_t SLJIT_FUNC make_call(struct thread *th, struct call_site *site,
     const unsigned char *pc = template_code(tp) + site->pc;
     uintptr_t address;
 
+    if (site_methods(site) == (struct method_site *)site) {
+        struct method_site *m = (struct method_site *)site;
+        value *added = fp + m->added / WORD_BYTES;
+
+        /* The method has no native code yet, or the stack or a collection
+         * needs C. Call the generic function instead. All that is live and
+         * has changed are the arguments, moved up for three more, and the
+         * register of the function, which a tail call may have right after
+         * the arguments, where the three went. */
+        memmove(added, added + 3, m->further);
+        if (m->held != NO_ARGUMENT) {
+            fp[m->held] = m->generic;
+        }
+        site = m->base;
+    }
     th->fp = fp;
     address = arithmetic_trap(*pc) ? native_arithmetic(th, site, pc, acc)
                                    : native_call(th, site, pc);
@@ -764,7 +950,7 @@ struct builder {
     size_t offset;              /* of start in the template's code */
     struct call_site *sites;
     size_t nsites;
-    struct sljit_label *entry, *tail_entry;
+    struct sljit_label *entry, *tail_entry, *full_entry, *full_tail_entry;
     struct sljit_label *leave, *leave_next;     /* see emit_exit_code */
     unsigned char acc_tag, reg_tag[256];
 };
@@ -823,6 +1009,7 @@ static void emit_call(struct builder *b, int tail)
     int global = op == MISER_OP_CALL_GLOBAL || op == MISER_OP_TAIL_CALL_GLOBAL;
 
     atomic_init(&site->target, &no_code);
+    atomic_init(&site->methods, &no_methods);
     site->pc = (uint32_t)pc;
     site->return_pc = (uint32_t)make_fixnum((int64_t)(pc + b->points[b->pc].length));
     site->first = p[1] * WORD_BYTES;
@@ -879,28 +1066,24 @@ static struct sljit_jump *emit_load_widetag(struct sljit_compiler *c)
     return not_headered;
 }
 
-/* A call from the site in B, of its global function or of the value in A.
- * Change nothing before it is certain to go ahead. */
-static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *shared)
+/* NIL and T stay in registers of their own. */
+static void emit_constants(struct sljit_compiler *c)
 {
-    struct sljit_jump *other, *closure, *instance, *symbol, *tail, *slow[8], *failed;
-    struct sljit_label *after_sym, *after_inst, *hit, *label;
-    size_t i;
+    sljit_emit_op1(c, SLJIT_MOV, NIL_REG, 0, SLJIT_IMM, to_signed(vm.nil));
+    sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, SLJIT_IMM, to_signed(vm.t));
+}
 
-    shared->call_global = sljit_emit_label(c);
-    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, SITE(function));
-    sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(A, 0));
-    shared->call = sljit_emit_label(c);
-    sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, SITE(target));
-    other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, TARGET(callee));
-    hit = sljit_emit_label(c);
-    slow[0] = poll(c);
-    /* The new frame goes over the arguments. A tail call needs less. */
+/* Leave the address of the first argument of the site in B in HEADER. */
+static void emit_first_argument(struct sljit_compiler *c)
+{
     sljit_emit_op1(c, SLJIT_MOV_U32, HEADER, 0, SITE(first));
     sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, HEADER, 0, FP, 0);
-    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, TARGET(frame));
-    sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, HEADER, 0);
-    slow[1] = sljit_emit_cmp(c, SLJIT_GREATER, X, 0, FIELD(regs.fast));
+}
+
+/* Enter the callee A, whose code is TMP, with its arguments at HEADER. */
+static void emit_enter_callee(struct sljit_compiler *c, sljit_sw entry, sljit_sw tail_entry)
+{
+    struct sljit_jump *tail;
 
     sljit_emit_op1(c, SLJIT_MOV, X, 0, FIELD(fn));
     sljit_emit_op1(c, SLJIT_MOV, FIELD(fn), A, 0);
@@ -919,9 +1102,508 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     sljit_emit_op1(c, SLJIT_MOV_P, RETURN(caller_fp), FP, 0);
     sljit_emit_op1(c, SLJIT_MOV_P, RETURN(fp), HEADER, 0);
     sljit_emit_op1(c, SLJIT_MOV_P, FP, 0, HEADER, 0);
-    sljit_emit_ijump(c, SLJIT_JUMP, TARGET(entry));
+    sljit_emit_ijump(c, SLJIT_JUMP, SLJIT_MEM1(TMP), entry);
     sljit_set_label(tail, sljit_emit_label(c));
-    sljit_emit_ijump(c, SLJIT_JUMP, TARGET(tail_entry));
+    sljit_emit_ijump(c, SLJIT_JUMP, SLJIT_MEM1(TMP), tail_entry);
+}
+
+/* Copy whole words, at least one, from FROM to TO until TO is END. */
+static void emit_copy_words(struct sljit_compiler *c, int to, int from, int end, int temp)
+{
+    struct sljit_label *loop = sljit_emit_label(c);
+
+    sljit_emit_op1(c, SLJIT_MOV, temp, 0, WORD(from, 0));
+    sljit_emit_op1(c, SLJIT_MOV, WORD(to, 0), temp, 0);
+    sljit_emit_op2(c, SLJIT_ADD, from, 0, from, 0, SLJIT_IMM, WORD_BYTES);
+    sljit_emit_op2(c, SLJIT_ADD, to, 0, to, 0, SLJIT_IMM, WORD_BYTES);
+    sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, to, 0, end, 0), loop);
+}
+
+enum { EXTRA_WORDS = 16 };      /* the most that are matched with &KEY here */
+
+/* The site in B passes the callee A, whose code is TMP, more arguments than
+ * it has positional parameters, or too few. Give &REST and &KEY parameters
+ * their values here, as ENTRY would. Leave to C, before anything else has
+ * changed, what is an error, needs a collection, or is rare. */
+static void emit_extra_arguments(struct sljit_compiler *c, struct sljit_label **slow)
+{
+    /* The values that these registers hold are the same everywhere. */
+    enum { ARG = ACC, EXTRA = NIL_REG, WORD_REG = T_REG };
+    struct sljit_jump *fail[4], *undo[6], *no_keys, *no_list, *no_rest, *none, *done, *found, *known;
+    struct sljit_label *next, *match, *build, *label;
+    size_t i;
+
+    fail[0] = sljit_emit_cmp(c, SLJIT_EQUAL, TARGET(full_entry), SLJIT_IMM, 0);
+    fail[1] = poll(c);
+    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, SITE(count));
+    fail[2] = sljit_emit_cmp(c, SLJIT_LESS | SLJIT_32, X, 0, TARGET(arity));
+    fail[3] = sljit_emit_cmp(c, SLJIT_GREATER | SLJIT_32, X, 0, SLJIT_IMM, 255);
+    sljit_emit_op1(c, SLJIT_MOV, FIELD(acc), A, 0);
+
+    emit_first_argument(c);
+    sljit_emit_op2(c, SLJIT_SHL, X, 0, X, 0, SLJIT_IMM, SLJIT_WORD_SHIFT);
+    sljit_emit_op2(c, SLJIT_ADD, ARG, 0, HEADER, 0, X, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U32, EXTRA, 0, TARGET(positional));
+    sljit_emit_op2(c, SLJIT_ADD, EXTRA, 0, EXTRA, 0, HEADER, 0);
+    /* Keyword values wait above the arguments and the new frame. */
+    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, TARGET(frame));
+    sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, ARG, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, TARGET(key_bytes));
+    sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, X, 0);
+    undo[0] = sljit_emit_cmp(c, SLJIT_GREATER, A, 0, FIELD(regs.fast));
+    sljit_emit_op2(c, SLJIT_SUB, WORD_REG, 0, ARG, 0, EXTRA, 0);
+    /* Two words for each cons. */
+    no_list = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, TARGET(rest), SLJIT_IMM, 0);
+    sljit_emit_op2(c, SLJIT_SHL, HEADER, 0, WORD_REG, 0, SLJIT_IMM, 1);
+    sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, HEADER, 0, FIELD(conses.ptr));
+    undo[1] = sljit_emit_cmp(c, SLJIT_GREATER, HEADER, 0, FIELD(conses.limit));
+    sljit_set_label(no_list, sljit_emit_label(c));
+
+    no_keys = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, A, 0);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, WORD_REG, 0, SLJIT_IMM, WORD_BYTES);
+    undo[2] = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+    undo[3] = sljit_emit_cmp(c, SLJIT_GREATER, WORD_REG, 0, SLJIT_IMM, EXTRA_WORDS * WORD_BYTES);
+    sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, TARGET(keys));
+    label = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, WORD_REG, 0, WORD(HEADER, 1));
+    sljit_emit_op1(c, SLJIT_MOV, WORD(X, 0), WORD_REG, 0);
+    sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, HEADER, 0, SLJIT_IMM, 2 * WORD_BYTES);
+    sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, SLJIT_IMM, WORD_BYTES);
+    sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, X, 0, A, 0), label);
+    sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, TARGET(key_bytes));
+    sljit_emit_op2(c, SLJIT_SUB, X, 0, X, 0, A, 0);
+
+    /* From the last pair to the first, so that the first one wins. */
+    next = sljit_emit_label(c);
+    done = sljit_emit_cmp(c, SLJIT_LESS_EQUAL, ARG, 0, EXTRA, 0);
+    sljit_emit_op2(c, SLJIT_SUB, ARG, 0, ARG, 0, SLJIT_IMM, 2 * WORD_BYTES);
+    sljit_emit_op1(c, SLJIT_MOV, WORD_REG, 0, WORD(ARG, 0));
+    sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, TARGET(keys));
+    match = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(HEADER, 0));
+    found = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, WORD_REG, 0);
+    sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, HEADER, 0, SLJIT_IMM, 2 * WORD_BYTES);
+    sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, HEADER, 0, TARGET(keys_end)), match);
+    known = sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, TARGET(allow_other_keys), SLJIT_IMM, 0);
+    sljit_set_label(known, next);
+    undo[4] = sljit_emit_jump(c, SLJIT_JUMP);
+    sljit_set_label(found, sljit_emit_label(c));
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TARGET(keys));
+    sljit_emit_op2(c, SLJIT_SUB, HEADER, 0, HEADER, 0, A, 0);
+    sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, HEADER, 0, SLJIT_IMM, 1);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(ARG, 1));
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM2(X, HEADER), 0, A, 0);
+    jump_to(c, next);
+
+    /* Without &KEY, more arguments than parameters are wrong without &REST. */
+    sljit_set_label(no_keys, sljit_emit_label(c));
+    undo[5] = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, TARGET(rest), SLJIT_IMM, 0);
+    sljit_set_label(done, sljit_emit_label(c));
+
+    no_rest = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, TARGET(rest), SLJIT_IMM, 0);
+    emit_first_argument(c);
+    sljit_emit_op1(c, SLJIT_MOV_U32, ARG, 0, SITE(count));
+    sljit_emit_op2(c, SLJIT_SHL, ARG, 0, ARG, 0, SLJIT_IMM, SLJIT_WORD_SHIFT);
+    sljit_emit_op2(c, SLJIT_ADD, ARG, 0, ARG, 0, HEADER, 0);
+    sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, FIELD(conses.ptr));
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, to_signed(vm.nil));
+    build = sljit_emit_label(c);
+    sljit_emit_op2(c, SLJIT_SUB, ARG, 0, ARG, 0, SLJIT_IMM, WORD_BYTES);
+    sljit_emit_op1(c, SLJIT_MOV, WORD_REG, 0, WORD(ARG, 0));
+    sljit_emit_op1(c, SLJIT_MOV, WORD(HEADER, 0), WORD_REG, 0);
+    sljit_emit_op1(c, SLJIT_MOV, WORD(HEADER, 1), A, 0);
+    sljit_emit_op2(c, SLJIT_ADD, A, 0, HEADER, 0, SLJIT_IMM, MISER_CONS_LOWTAG);
+    sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, HEADER, 0, SLJIT_IMM, 2 * WORD_BYTES);
+    sljit_set_label(sljit_emit_cmp(c, SLJIT_GREATER, ARG, 0, EXTRA, 0), build);
+    sljit_emit_op1(c, SLJIT_MOV_P, FIELD(conses.ptr), HEADER, 0);
+    sljit_emit_op1(c, SLJIT_MOV, WORD(EXTRA, 0), A, 0);
+    sljit_emit_op2(c, SLJIT_ADD, EXTRA, 0, EXTRA, 0, SLJIT_IMM, WORD_BYTES);
+    sljit_set_label(no_rest, sljit_emit_label(c));
+
+    sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, TARGET(key_bytes));
+    none = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0);
+    sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, EXTRA, 0);
+    emit_copy_words(c, EXTRA, X, A, WORD_REG);
+    sljit_set_label(none, sljit_emit_label(c));
+
+    emit_first_argument(c);
+    emit_constants(c);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, NIL_REG, 0);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, FIELD(acc));
+    emit_enter_callee(c, offsetof(struct native_code, full_entry),
+                      offsetof(struct native_code, full_tail_entry));
+
+    label = sljit_emit_label(c);
+    for (i = 0; i < sizeof undo / sizeof *undo; i++) {
+        sljit_set_label(undo[i], label);
+    }
+    emit_constants(c);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, NIL_REG, 0);
+    *slow = sljit_emit_label(c);
+    for (i = 0; i < sizeof fail / sizeof *fail; i++) {
+        sljit_set_label(fail[i], *slow);
+    }
+}
+
+static void emit_slot_store(struct sljit_compiler *c, int addr);
+
+#define METHODS(name) SLJIT_MEM1(B), offsetof(struct method_site, name)
+
+/* Jumps to one label that comes later. */
+struct jumps {
+    struct sljit_jump *jump[56];
+    size_t count;
+};
+
+static void add_jump(struct jumps *list, struct sljit_jump *jump)
+{
+    list->jump[list->count++] = jump;
+}
+
+static struct sljit_label *land_jumps(struct sljit_compiler *c, const struct jumps *list)
+{
+    struct sljit_label *label = sljit_emit_label(c);
+    size_t i;
+
+    for (i = 0; i < list->count; i++) {
+        sljit_set_label(list->jump[i], label);
+    }
+    return label;
+}
+
+/* Set ACC to the wrapper of the value there. B holds the method site. */
+static void emit_wrapper(struct sljit_compiler *c, struct jumps *fail)
+{
+    struct sljit_jump *immediate, *other, *instance, *structure, *code[2], *done[2];
+    struct sljit_label *label;
+
+    sljit_emit_op2(c, SLJIT_AND, X, 0, ACC, 0, SLJIT_IMM, 3);
+    immediate = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, 3);
+    sljit_emit_op2(c, SLJIT_AND, A, 0, ACC, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
+    sljit_emit_op1(c, SLJIT_MOV_U8, X, 0, WORD(A, 0));
+    instance = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_STANDARD_INSTANCE);
+    structure = sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_STRUCTURE_INSTANCE);
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_ARRAY_HEADER));
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_FUNCALLABLE_INSTANCE));
+    /* The wrapper of NIL comes first. */
+    other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, ACC, 0, NIL_REG, 0);
+    sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_IMM, 0);
+    code[0] = sljit_emit_jump(c, SLJIT_JUMP);
+
+    sljit_set_label(immediate, sljit_emit_label(c));
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, X, 0);
+    sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_IMM, MISER_TYPE_CODE_FIXNUM);
+    code[1] = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_IMM, MISER_TYPE_CODE_CONS);
+    sljit_emit_op2(c, SLJIT_AND, A, 0, ACC, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, SLJIT_IMM, MISER_CONS_LOWTAG));
+    label = sljit_emit_label(c);
+    sljit_set_label(other, label);
+    sljit_set_label(code[0], label);
+    sljit_set_label(code[1], label);
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, METHODS(builtins));
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM2(A, X), SLJIT_WORD_SHIFT);
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, NIL_REG, 0));
+    done[0] = sljit_emit_jump(c, SLJIT_JUMP);
+
+    sljit_set_label(structure, sljit_emit_label(c));
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(A, MISER_STRUCTURE_INSTANCE_LAYOUT));
+    sljit_emit_op2(c, SLJIT_AND, A, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
+    sljit_emit_op1(c, SLJIT_MOV, X, 0, WORD(A, 0));
+    sljit_emit_op2(c, SLJIT_AND, ACC, 0, X, 0, SLJIT_IMM, MISER_HEADER_WIDETAG_MASK);
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, ACC, 0, SLJIT_IMM, MISER_WIDETAG_STRUCTURE_INSTANCE));
+    sljit_emit_op2(c, SLJIT_LSHR, X, 0, X, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_LESS_EQUAL, X, 0, SLJIT_IMM, MISER_LAYOUT_WRAPPER_SLOT));
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0,
+                   WORD(A, MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_LAYOUT_WRAPPER_SLOT));
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, NIL_REG, 0));
+    done[1] = sljit_emit_jump(c, SLJIT_JUMP);
+
+    sljit_set_label(instance, sljit_emit_label(c));
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, WORD(A, MISER_STANDARD_INSTANCE_WRAPPER));
+    label = sljit_emit_label(c);
+    sljit_set_label(done[0], label);
+    sljit_set_label(done[1], label);
+}
+
+/* Go to the result with the entry of a cache in TMP if its first key, or each
+ * of two, is the one in KEY1 and KEY2. */
+static struct sljit_jump *emit_match_keys(struct sljit_compiler *c, int two, struct sljit_jump **other)
+{
+    enum { ENTRY = TMP, KEY1 = T_REG, KEY2 = ACC, TEMP = NIL_REG };
+
+    sljit_emit_op1(c, SLJIT_MOV, TEMP, 0, SLJIT_MEM1(ENTRY), -MISER_CONS_LOWTAG);
+    if (!two) {
+        return sljit_emit_cmp(c, SLJIT_EQUAL, KEY1, 0, SLJIT_MEM1(TEMP), -MISER_CONS_LOWTAG);
+    }
+    *other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, KEY1, 0, SLJIT_MEM1(TEMP), -MISER_CONS_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, TEMP, 0, SLJIT_MEM1(TEMP), WORD_BYTES - MISER_CONS_LOWTAG);
+    return sljit_emit_cmp(c, SLJIT_EQUAL, KEY2, 0, SLJIT_MEM1(TEMP), -MISER_CONS_LOWTAG);
+}
+
+/* Look in the cache TMP for the wrapper in T_REG, or for that and the one in
+ * ACC, and leave the entry in TMP. */
+static void emit_probe(struct sljit_compiler *c, int two, struct jumps *fail, struct jumps *found)
+{
+    struct sljit_jump *vector, *other = NULL;
+    unsigned i;
+
+    /* One entry, or a table of them, or a number if there is none. */
+    sljit_emit_op2(c, SLJIT_AND, X, 0, TMP, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+    vector = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_CONS_LOWTAG);
+    add_jump(found, emit_match_keys(c, two, &other));
+    if (other) {
+        add_jump(fail, other);
+    }
+    add_jump(fail, sljit_emit_jump(c, SLJIT_JUMP));
+
+    sljit_set_label(vector, sljit_emit_label(c));
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG));
+    sljit_emit_op2(c, SLJIT_SUB, HEADER, 0, TMP, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV_U8, X, 0, WORD(HEADER, 0));
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_SIMPLE_VECTOR));
+    sljit_emit_op2(c, SLJIT_AND, A, 0, T_REG, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0,
+                   WORD(A, MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT));
+    if (two) {
+        /* As %HASH: the first one, xor seven times the second. */
+        sljit_emit_op2(c, SLJIT_AND, X, 0, ACC, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
+        sljit_emit_op1(c, SLJIT_MOV, X, 0,
+                       WORD(X, MISER_STRUCTURE_INSTANCE_FIXED_WORDS + MISER_WRAPPER_HASH_SLOT));
+        sljit_emit_op2(c, SLJIT_SHL, TMP, 0, X, 0, SLJIT_IMM, 3);
+        sljit_emit_op2(c, SLJIT_SUB, X, 0, TMP, 0, X, 0);
+        sljit_emit_op2(c, SLJIT_XOR, A, 0, A, 0, X, 0);
+    }
+    sljit_emit_op2(c, SLJIT_LSHR, A, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+    sljit_emit_op1(c, SLJIT_MOV, X, 0, WORD(HEADER, 0));
+    sljit_emit_op2(c, SLJIT_LSHR, X, 0, X, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
+    sljit_emit_op2(c, SLJIT_SUB, X, 0, X, 0, SLJIT_IMM, 1);
+    for (i = 0; i < METHOD_PROBES; i++) {
+        if (i) {
+            sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, 1);
+        }
+        sljit_emit_op2(c, SLJIT_AND, A, 0, A, 0, X, 0);
+        sljit_emit_op2(c, SLJIT_SHL, TMP, 0, A, 0, SLJIT_IMM, SLJIT_WORD_SHIFT);
+        sljit_emit_op2(c, SLJIT_ADD, TMP, 0, TMP, 0, HEADER, 0);
+        sljit_emit_op1(c, SLJIT_MOV, TMP, 0, WORD(TMP, 1));
+        add_jump(fail, sljit_emit_cmp(c, SLJIT_EQUAL, TMP, 0, SLJIT_IMM, to_signed(vm.nil)));
+        other = NULL;
+        add_jump(found, emit_match_keys(c, two, &other));
+        if (other) {
+            sljit_set_label(other, sljit_emit_label(c));
+        }
+    }
+    add_jump(fail, sljit_emit_jump(c, SLJIT_JUMP));
+}
+
+/* Check that the names among the arguments from X to NIL_REG are all in the
+ * list T_REG, or symbols if that is T. Leave the values to the method. */
+static void emit_check_names(struct sljit_compiler *c, struct jumps *fail)
+{
+    struct sljit_jump *any, *found, *none, *done;
+    struct sljit_label *next, *match;
+
+    none = sljit_emit_cmp(c, SLJIT_EQUAL, T_REG, 0, SLJIT_IMM, to_signed(vm.nil));
+    sljit_emit_op2(c, SLJIT_SUB, ACC, 0, NIL_REG, 0, X, 0);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM, WORD_BYTES);
+    add_jump(fail, sljit_emit_jump(c, SLJIT_NOT_ZERO));
+    next = sljit_emit_label(c);
+    done = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, X, 0, NIL_REG, 0);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, WORD(X, 0));
+    sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, SLJIT_IMM, 2 * WORD_BYTES);
+    any = sljit_emit_cmp(c, SLJIT_EQUAL, T_REG, 0, SLJIT_IMM, to_signed(vm.t));
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, T_REG, 0);
+    match = sljit_emit_label(c);
+    found = sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, SLJIT_MEM1(HEADER), -MISER_CONS_LOWTAG);
+    sljit_set_label(found, next);
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(HEADER), WORD_BYTES - MISER_CONS_LOWTAG);
+    sljit_set_label(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, to_signed(vm.nil)), match);
+    add_jump(fail, sljit_emit_jump(c, SLJIT_JUMP));
+    sljit_set_label(any, sljit_emit_label(c));
+    sljit_emit_op2(c, SLJIT_AND, HEADER, 0, ACC, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG));
+    sljit_emit_op1(c, SLJIT_MOV_U8, ACC, 0, SLJIT_MEM1(ACC), -MISER_OBJECT_LOWTAG);
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, ACC, 0, SLJIT_IMM, MISER_WIDETAG_SYMBOL));
+    jump_to(c, next);
+    match = sljit_emit_label(c);
+    sljit_set_label(none, match);
+    sljit_set_label(done, match);
+}
+
+/* The method in TMP, a fixnum, is a slot's reader or writer. B holds the method site. */
+static void emit_access_slot(struct sljit_compiler *c, struct shared_labels *shared,
+                             struct jumps *fail)
+{
+    struct sljit_jump *writer, *tail;
+    struct sljit_label *done;
+
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_MASK);
+    add_jump(fail, sljit_emit_jump(c, SLJIT_NOT_ZERO));
+    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, METHODS(argument[0]));
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM2(FP, X), 0);
+    /* Other instances have their slots elsewhere. */
+    sljit_emit_op2(c, SLJIT_AND, A, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
+    sljit_emit_op1(c, SLJIT_MOV_U8, X, 0, WORD(A, 0));
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_WIDETAG_STANDARD_INSTANCE));
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(A, MISER_STANDARD_INSTANCE_SLOTS));
+    /* Another thread may have given it fewer slots since its wrapper was read. */
+    sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_MEM1(A), -MISER_OBJECT_LOWTAG);
+    sljit_emit_op2(c, SLJIT_LSHR, X, 0, X, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
+    sljit_emit_op2(c, SLJIT_SHL, X, 0, X, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, TMP, 0, X, 0));
+    sljit_emit_op2(c, SLJIT_SHL, TMP, 0, TMP, 0, SLJIT_IMM, SLJIT_WORD_SHIFT - MISER_FIXNUM_TAG_BITS);
+    sljit_emit_op2(c, SLJIT_ADD, X, 0, A, 0, TMP, 0);
+    writer = sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, METHODS(writer), SLJIT_IMM, 0);
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, METHODS(reader), SLJIT_IMM, 0));
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(X), WORD_BYTES - MISER_OBJECT_LOWTAG);
+    add_jump(fail, sljit_emit_cmp(c, SLJIT_EQUAL, ACC, 0, METHODS(unbound)));
+
+    done = sljit_emit_label(c);
+    emit_constants(c);
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, SITE(resume));
+    tail = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV32, FIELD(mv_count), SLJIT_IMM, 1);
+    sljit_emit_ijump(c, SLJIT_JUMP, A, 0);
+    sljit_set_label(tail, shared->return_one);
+
+    /* The new value is the first argument, and the object the second. */
+    sljit_set_label(writer, sljit_emit_label(c));
+    sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, METHODS(argument[0]));
+    sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, FP, 0);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, WORD(A, -1));
+    sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
+    emit_slot_store(c, X);
+    jump_to(c, done);
+}
+
+/* The site in B calls the generic function A, untagged in X. Find the method
+ * in the cache, and leave its entry in A, its site in B, and the arguments to
+ * add in place; or go to *DECLINED, with everything but A, X, and B as before,
+ * to call the discriminating function; or, if the site knows another generic
+ * function or none, to *UNKNOWN. A reader or writer needs no call at all. */
+static void emit_find_method(struct sljit_compiler *c, struct shared_labels *shared,
+                             struct sljit_label **declined, struct sljit_jump *unknown[2])
+{
+    struct jumps fail = {0}, found = {0};
+    struct sljit_jump *any, *one = NULL, *access, *plain, *none;
+    struct sljit_label *loop, *label;
+    int i;
+
+    /* Load this once: another thread can give the site another one. */
+    sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, SITE(methods));
+    unknown[0] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, SLJIT_MEM1(HEADER),
+                                offsetof(struct method_site, generic));
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, WORD(X, MISER_FUNCALLABLE_INSTANCE_FUNCTION));
+    unknown[1] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_MEM1(HEADER),
+                                offsetof(struct method_site, function));
+    sljit_emit_op1(c, SLJIT_MOV_P, B, 0, HEADER, 0);
+
+    sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, METHODS(cell));
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, WORD(TMP, 0));
+    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, METHODS(argument[0]));
+    any = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, X, 0, SLJIT_IMM, (sljit_s32)NO_ARGUMENT);
+    for (i = 0; i < 2; i++) {
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM2(FP, X), 0);
+        emit_wrapper(c, &fail);
+        sljit_emit_op2(c, SLJIT_AND, A, 0, ACC, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
+        add_jump(&fail, sljit_emit_cmp(c, SLJIT_NOT_EQUAL,
+                                       WORD(A, MISER_STRUCTURE_INSTANCE_FIXED_WORDS +
+                                                   MISER_WRAPPER_SUCCESSOR_SLOT), NIL_REG, 0));
+        if (!i) {
+            sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, ACC, 0);
+            sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, METHODS(argument[1]));
+            one = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, X, 0, SLJIT_IMM, (sljit_s32)NO_ARGUMENT);
+        }
+    }
+    for (i = 2; i--;) {
+        emit_probe(c, i, &fail, &found);
+        if (i) {
+            sljit_set_label(one, sljit_emit_label(c));
+        }
+    }
+
+    /* Without a class to dispatch on there can be only one entry. */
+    sljit_set_label(any, sljit_emit_label(c));
+    sljit_emit_op2(c, SLJIT_AND, X, 0, TMP, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+    add_jump(&fail, sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_CONS_LOWTAG));
+
+    land_jumps(c, &found);
+    /* (entry . context), (entry keys . context), a location, or a function. */
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM1(TMP), WORD_BYTES - MISER_CONS_LOWTAG);
+    sljit_emit_op2(c, SLJIT_AND, X, 0, TMP, 0, SLJIT_IMM, MISER_LOWTAG_MASK);
+    access = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SLJIT_IMM, MISER_CONS_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM1(TMP), -MISER_CONS_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM1(TMP), WORD_BYTES - MISER_CONS_LOWTAG);
+    /* What is above the arguments is free, if there is any room. */
+    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, METHODS(added));
+    sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, FP, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U32, ACC, 0, METHODS(further));
+    sljit_emit_op2(c, SLJIT_ADD, NIL_REG, 0, X, 0, ACC, 0);
+    sljit_emit_op2(c, SLJIT_ADD, ACC, 0, NIL_REG, 0, SLJIT_IMM, 3 * WORD_BYTES);
+    add_jump(&fail, sljit_emit_cmp(c, SLJIT_GREATER, ACC, 0, FIELD(regs.fast)));
+    plain = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, METHODS(keys), SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, SLJIT_MEM1(TMP), -MISER_CONS_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM1(TMP), WORD_BYTES - MISER_CONS_LOWTAG);
+    none = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, X, 0, NIL_REG, 0);
+    emit_check_names(c, &fail);
+    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, METHODS(added));
+    sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, FP, 0);
+    /* Move the further arguments up, from the last to the first. */
+    loop = sljit_emit_label(c);
+    sljit_emit_op2(c, SLJIT_SUB, NIL_REG, 0, NIL_REG, 0, SLJIT_IMM, WORD_BYTES);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, WORD(NIL_REG, 0));
+    sljit_emit_op1(c, SLJIT_MOV, WORD(NIL_REG, 3), ACC, 0);
+    sljit_set_label(sljit_emit_cmp(c, SLJIT_GREATER, NIL_REG, 0, X, 0), loop);
+
+    label = sljit_emit_label(c);
+    sljit_set_label(plain, label);
+    sljit_set_label(none, label);
+    /* The context is (generic-function method . next-methods). */
+    sljit_emit_op1(c, SLJIT_MOV, WORD(X, 2), TMP, 0);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM1(TMP), WORD_BYTES - MISER_CONS_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(TMP), -MISER_CONS_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, WORD(X, 1), ACC, 0);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(TMP), WORD_BYTES - MISER_CONS_LOWTAG);
+    sljit_emit_op1(c, SLJIT_MOV, WORD(X, 0), ACC, 0);
+    emit_constants(c);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, NIL_REG, 0);
+    jump_to(c, shared->call);
+
+    sljit_set_label(access, sljit_emit_label(c));
+    emit_access_slot(c, shared, &fail);
+
+    *declined = land_jumps(c, &fail);
+    emit_constants(c);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, NIL_REG, 0);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, METHODS(generic));
+    sljit_emit_op2(c, SLJIT_AND, X, 0, A, 0, SLJIT_IMM, ~MISER_LOWTAG_MASK);
+    sljit_emit_op1(c, SLJIT_MOV_P, B, 0, METHODS(base));
+}
+
+/* A call from the site in B, of its global function or of the value in A.
+ * Change nothing before it is certain to go ahead. */
+static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *shared)
+{
+    struct sljit_jump *other, *closure, *instance, *symbol, *slow[8], *extra, *failed, *unknown[2];
+    struct sljit_label *after_sym, *after_inst, *hit, *label, *declined;
+    size_t i;
+
+    shared->call_global = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, SITE(function));
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(A, 0));
+    shared->call = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, SITE(target));
+    other = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, A, 0, TARGET(callee));
+    hit = sljit_emit_label(c);
+    slow[0] = poll(c);
+    /* The new frame goes over the arguments. A tail call needs less. */
+    emit_first_argument(c);
+    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, TARGET(frame));
+    sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, HEADER, 0);
+    slow[1] = sljit_emit_cmp(c, SLJIT_GREATER, X, 0, FIELD(regs.fast));
+
+    emit_enter_callee(c, offsetof(struct native_code, entry),
+                      offsetof(struct native_code, tail_entry));
 
     /* Any closure over the same code will do. A generic function and a
      * symbol stand for the function that they hold now. */
@@ -944,8 +1626,9 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, SLJIT_MEM1(X), offsetof(struct thread, jit_callees));
     slow[3] = sljit_emit_cmp(c, SLJIT_EQUAL, TMP, 0, SLJIT_IMM, 0);
     slow[4] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, HEADER, 0, TARGET(callee));
-    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, TARGET(arity));
-    slow[5] = sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, X, 0, SITE(count));
+    sljit_emit_op1(c, SLJIT_MOV_U32, X, 0, SITE(count));
+    sljit_emit_op2(c, SLJIT_SUB32, X, 0, X, 0, TARGET(arity));
+    extra = sljit_emit_cmp(c, SLJIT_GREATER | SLJIT_32, X, 0, TARGET(optional));
     sljit_emit_op1(c, SLJIT_MOV_P, X, 0, SLJIT_IMM, to_signed((uintptr_t)&no_code));
     sljit_set_label(sljit_emit_cmp(c, SLJIT_NOT_EQUAL, X, 0, SITE(target)), hit);
     sljit_emit_op1(c, SLJIT_MOV_P, SITE(target), TMP, 0);
@@ -958,15 +1641,24 @@ static void emit_shared_call(struct sljit_compiler *c, struct shared_labels *sha
     sljit_set_label(symbol, sljit_emit_label(c));
     sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(X, MISER_SYMBOL_FUNCTION));
     sljit_set_label(sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, TARGET(callee)), hit);
-    slow[6] = emit_load_widetag(c);
+    slow[5] = emit_load_widetag(c);
     jump_to(c, after_sym);
     sljit_set_label(instance, sljit_emit_label(c));
-    sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(X, MISER_FUNCALLABLE_INSTANCE_FUNCTION));
-    sljit_set_label(sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, TARGET(callee)), hit);
-    slow[7] = emit_load_widetag(c);
-    jump_to(c, after_inst);
-
+    emit_find_method(c, shared, &declined, unknown);
     label = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, WORD(X, MISER_FUNCALLABLE_INSTANCE_FUNCTION));
+    sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, SITE(target));
+    sljit_set_label(sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, TARGET(callee)), hit);
+    slow[6] = emit_load_widetag(c);
+    jump_to(c, after_inst);
+    sljit_set_label(unknown[0], sljit_emit_label(c));
+    sljit_set_label(unknown[1], sljit_emit_label(c));
+    sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, SLJIT_IMM, to_signed((uintptr_t)&refused_methods));
+    sljit_set_label(sljit_emit_cmp(c, SLJIT_EQUAL, HEADER, 0, TMP, 0), label);
+    slow[7] = sljit_emit_jump(c, SLJIT_JUMP);
+
+    sljit_set_label(extra, sljit_emit_label(c));
+    emit_extra_arguments(c, &label);
     for (i = 0; i < sizeof slow / sizeof *slow; i++) {
         sljit_set_label(slow[i], label);
     }
@@ -3244,29 +3936,109 @@ static void link_exits(struct builder *b, unsigned bytes)
     }
 }
 
-/* A direct call enters a body of fixed arity here, with the arguments in
- * place or, for a tail call, at the address in HEADER. */
-static void emit_entries(struct builder *b, unsigned arity)
+/* If native code can enter the function, describe its parameters in *BLOCK
+ * and return the words of its descriptor, or else NULL. */
+static const value *direct_parameters(value *tp, unsigned index, size_t frame,
+                                      struct native_code *block)
 {
-    struct sljit_compiler *c = b->c;
-    struct sljit_label *loop;
-    unsigned i, end = (unsigned)b->frame;
+    size_t required, optional, key_words, rest;
+    const value *d = read_descriptor(tp, index, &required, &optional, &key_words);
 
-    b->tail_entry = sljit_emit_label(c);
-    if (arity <= 8) {
-        for (i = 0; i < arity; i++) {
+    if (!d || optional > MAX_OPTIONAL || key_words > 2 * MAX_KEYS ||
+        (d[4] != vm.nil && !key_words)) {
+        return NULL;
+    }
+    /* The native entries don't put the rest list on the DX stack. */
+    if (is_fixnum(d[3]) && fixnum_value(d[3]) < 0) {
+        return NULL;
+    }
+    rest = d[3] != vm.nil;
+    if (required + optional + rest + key_words / 2 > frame) {
+        return NULL;
+    }
+    block->arity = (uint32_t)required;
+    block->optional = (uint32_t)optional;
+    block->positional = (uint32_t)((required + optional) * WORD_BYTES);
+    block->rest = (uint32_t)rest;
+    block->keys = d + 6 + optional;
+    block->keys_end = block->keys + key_words;
+    block->key_bytes = (uint32_t)(key_words / 2 * WORD_BYTES);
+    block->allow_other_keys = d[5] != vm.nil;
+    return d;
+}
+
+/* For a tail call, move COUNT arguments from the address in HEADER. */
+static void emit_move_arguments(struct sljit_compiler *c, unsigned count)
+{
+    unsigned i;
+
+    if (count <= 8) {
+        for (i = 0; i < count; i++) {
             sljit_emit_op1(c, SLJIT_MOV, SLOT(i), WORD(HEADER, i));
         }
     } else {
+        struct sljit_label *loop;
+
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 0);
         loop = sljit_emit_label(c);
         sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_MEM2(HEADER, A), SLJIT_WORD_SHIFT);
         sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM2(FP, A), SLJIT_WORD_SHIFT, X, 0);
         sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, 1);
-        sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, A, 0, SLJIT_IMM, arity), loop);
+        sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, A, 0, SLJIT_IMM, count), loop);
     }
+}
+
+/* A direct call with just positional arguments enters here, with them in
+ * place or, for a tail call, at the address in HEADER. The site in B says
+ * how many of the last OPTIONAL there are; the rest get DEFAULTS. A call that
+ * has given all parameters their values has entries of its own. */
+static void emit_entries(struct builder *b, const struct native_code *block,
+                         const value *defaults)
+{
+    struct sljit_compiler *c = b->c;
+    struct sljit_label *loop;
+    struct sljit_jump *missing[MAX_OPTIONAL], *supplied, *full = NULL;
+    unsigned required = block->arity, optional = block->optional;
+    unsigned i, arity = required + optional, end = (unsigned)b->frame;
+    unsigned keys = block->key_bytes / WORD_BYTES;
+
+    if (block->rest || keys) {
+        b->full_tail_entry = sljit_emit_label(c);
+        emit_move_arguments(c, arity + block->rest + keys);
+        b->full_entry = sljit_emit_label(c);
+        full = sljit_emit_jump(c, SLJIT_JUMP);
+    }
+    b->tail_entry = sljit_emit_label(c);
+    emit_move_arguments(c, arity);
     b->entry = sljit_emit_label(c);
-    for (i = arity; i < end && (end - i <= 12 || (end - i) % 4); i++) {
+    if (optional) {
+        sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, SITE(count));
+        for (i = 0; i < optional; i++) {
+            missing[i] = sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, required + i);
+        }
+        supplied = sljit_emit_jump(c, SLJIT_JUMP);
+        for (i = 0; i < optional; i++) {
+            sljit_set_label(missing[i], sljit_emit_label(c));
+            sljit_emit_op1(c, SLJIT_MOV, X, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)&defaults[i]);
+            sljit_emit_op1(c, SLJIT_MOV, SLOT(required + i), X, 0);
+        }
+        sljit_set_label(supplied, sljit_emit_label(c));
+    }
+    i = arity;
+    if (block->rest) {
+        sljit_emit_op1(c, SLJIT_MOV, SLOT(i++), NIL_REG, 0);
+    }
+    if (keys) {
+        sljit_emit_op1(c, SLJIT_MOV_P, A, 0, SLJIT_IMM, to_signed((uintptr_t)block->keys));
+        for (; keys; keys--, i++) {
+            sljit_emit_op1(c, SLJIT_MOV, SLOT(i),
+                           WORD(A, 2 * (i - arity - block->rest) + 1));
+        }
+    }
+    if (full) {
+        sljit_set_label(full, sljit_emit_label(c));
+    }
+    for (; i < end && (end - i <= 12 || (end - i) % 4); i++) {
         sljit_emit_op1(c, SLJIT_MOV, SLOT(i), NIL_REG, 0);
     }
     if (i < end) {
@@ -3295,6 +4067,7 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     struct float_carry carry = {0};
     const value *k = template_constants(tp);
     const unsigned char *entry = template_code(tp);
+    const value *d;
     size_t length = (size_t)fixnum_value(tp[MISER_TEMPLATE_BYTECODE_LENGTH]);
     size_t offset = (size_t)(start - entry);
     unsigned next;
@@ -3340,13 +4113,16 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     sljit_emit_op1(c, SLJIT_MOV_P, FP, 0, FIELD(fp));
     sljit_emit_op1(c, SLJIT_MOV_U32, HEAD, 0, FIELD(jit_head));
     sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
-    sljit_emit_op1(c, SLJIT_MOV, NIL_REG, 0, SLJIT_IMM, to_signed(vm.nil));
-    sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, SLJIT_IMM, to_signed(vm.t));
+    emit_constants(c);
     /* The second argument selects the body or a continuation. */
     sljit_emit_ijump(c, SLJIT_JUMP, B, 0);
     emit_exit_code(&b);
     if (b.self) {
-        emit_entries(&b, entry[1]);
+        block->arity = entry[1];
+        emit_entries(&b, block, NULL);
+    } else if (!loop && direct && entry[0] == MISER_OP_ENTRY &&
+               (d = direct_parameters(tp, entry[1], b.frame, block)) != NULL) {
+        emit_entries(&b, block, d + 6);
     }
     body = sljit_emit_label(c);
     if (b.carry) {
@@ -3448,6 +4224,8 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
     /* Labels, until compile can ask for their addresses. */
     block->entry = (uintptr_t)b.entry;
     block->tail_entry = (uintptr_t)b.tail_entry;
+    block->full_entry = (uintptr_t)b.full_entry;
+    block->full_tail_entry = (uintptr_t)b.full_tail_entry;
     block->nsites = b.nsites;
     return body;
 }
@@ -3496,8 +4274,8 @@ static int compile_shared(void)
     }
     /* There is no C entry, only the way out of the one in a block. */
     sljit_set_context(c, 0, SLJIT_ARGS2(P, P, W_R), SCRATCHES | SLJIT_ENTER_FLOAT(2), SAVEDS, 0);
-    emit_shared_call(c, &labels);
     emit_shared_return(c, &labels);
+    emit_shared_call(c, &labels);
     code = sljit_generate_code(c, 0, NULL);
     if (code) {
         vm.jit_shared.call_global = sljit_get_label_addr(labels.call_global);
@@ -3611,8 +4389,9 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
         }
         block->entry = label_address(block->entry);
         block->tail_entry = label_address(block->tail_entry);
+        block->full_entry = label_address(block->full_entry);
+        block->full_tail_entry = label_address(block->full_tail_entry);
         block->frame = (uint32_t)(template_frame_size(tp) * WORD_BYTES);
-        block->arity = block->entry ? entry[1] : UINT32_MAX;
         block->template = tag_pointer(tp, MISER_FUNCTION_LOWTAG);
         block->pc = pc;
         /* Keep the original back edge's span so exits past it are not
@@ -3633,6 +4412,11 @@ static int compile(value *tp, const unsigned char *pc, size_t bytes, const value
 
 static void free_block(struct native_code *block)
 {
+    size_t i;
+
+    for (i = 0; i < block->nsites; i++) {
+        site_methods(&block->sites[i])->stale = 1;
+    }
     sljit_free_code(block->code, NULL);
     free(block->sites);
 }
@@ -3763,6 +4547,7 @@ static struct native_code *jit_insert(const struct native_code *fresh)
 static void forget_callees(void)
 {
     struct thread *t;
+    struct method_site *m;
     size_t i, j;
 
     for (t = vm.threads; t; t = t->next) {
@@ -3779,6 +4564,11 @@ static void forget_callees(void)
             if (atomic_load_explicit(&site->target, memory_order_relaxed)->evicted) {
                 atomic_store_explicit(&site->target, &no_code, memory_order_relaxed);
             }
+        }
+    }
+    for (m = atomic_load_explicit(&vm.method_sites, memory_order_relaxed); m; m = m->next) {
+        if (atomic_load_explicit(&m->site.target, memory_order_relaxed)->evicted) {
+            atomic_store_explicit(&m->site.target, &no_code, memory_order_relaxed);
         }
     }
 }
@@ -3829,6 +4619,7 @@ static void retire_blocks(int all, int any_evicted)
         }
     }
     vm.njit = kept;
+    sweep_methods(0);
     vm.jit_hand = kept && next_hand < kept ? next_hand : 0;
     if (all) {
         if (vm.jit_shared.code) {
@@ -4105,6 +4896,7 @@ void jit_sweep(int all, size_t live_bytes)
         retire_blocks(1, 0);
         return;
     }
+    sweep_methods(1);
     for (i = 0; i < vm.njit; i++) {
         struct native_code *block = vm.jit[i];
 
