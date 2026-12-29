@@ -372,13 +372,12 @@ PACKAGE-LOCKED-ERROR, or NIL."))
         (t (string designator))))
 
 (defun %find-package-or-error (designator)
-  (let* ((name (string designator))
-         (found (find-package name)))
+  (let ((found (find-package designator)))
     (cond ((and found (%package-name found)) found)
           (t (error 'simple-package-error
                     :package designator
                     :format-control "There is no package named ~S."
-                    :format-arguments (list name))))))
+                    :format-arguments (list (string designator)))))))
 
 (declaim (inline %package))
 
@@ -425,10 +424,9 @@ by its name and NAME, violates the package's lock."
              (member name (%package-nicknames package) :test 'string=)))))
 
 (defvar *package-cache* (make-array 256 :initial-element nil)
-  "Packages found by name, as (name . package) entries at the index that the
-hash of the name gives, so that most lookups do not search every package. An
-entry is used only while its package still has the name, so renaming and
-deleting packages need not update it.")
+  "Packages found by name, each at the index that the hash of the name gives, so
+that most lookups do not search every package. An entry is used only while its
+package has the name, so renaming and deleting packages need not update it.")
 
 (defun %named-package-locked (name)
   (let* ((name (ensure-simple-string name))
@@ -437,7 +435,7 @@ deleting packages need not update it.")
     (dolist (package (%all-packages) nil)
       (when (%named-p package name)
         (when cache
-          (setf (svref cache index) (%publish (cons name package))))
+          (setf (svref cache index) package))
         (return package)))))
 
 (defun %named-package-synchronized (name)
@@ -452,24 +450,26 @@ Cold initialization finds packages before the cache exists."
          (cache (and (boundp '*package-cache*) *package-cache*))
          (index (logand (name-hash name) 255)))
     (%primitive 'memory-barrier)
-    (let ((entry (and cache (svref cache index))))
-      (when (and entry (string= (car entry) name) (%named-p (cdr entry) name))
-        (return-from %named-package (cdr entry))))
+    (let ((package (and cache (svref cache index))))
+      (when (and package (%named-p package name))
+        (return-from %named-package package)))
     (dolist (package (%all-packages))
       (when (%named-p package name)
         (when cache
-          (setf (svref cache index) (%publish (cons name package))))
+          (setf (svref cache index) package))
         (return-from %named-package package)))
     (%primitive 'memory-barrier)
     (cond ((eql end (%transition-begin)) nil)
           (t (%named-package-synchronized name)))))
 
 (defun %local-nickname-target (name)
-  (and (boundp '*package*)
-       (packagep *package*)
-       (%package-name *package*)
-       (let ((target (cdr (assoc name (%package-local-nicknames *package*) :test 'string=))))
-         (and target (%package-name target) target))))
+  (let ((nicknames (and (boundp '*package*)
+                        (packagep *package*)
+                        (%package-name *package*)
+                        (%package-local-nicknames *package*))))
+    (when nicknames
+      (let ((target (cdr (assoc name nicknames :test 'string=))))
+        (and target (%package-name target) target)))))
 
 (defun %find-package-locked (name)
   (cond ((packagep name) name)
@@ -1262,7 +1262,7 @@ relationships and clearing its symbols' home package before clearing its name."
       (remhash package *locked-packages*)
       (when (boundp '*package-cache*)
         (dotimes (i (length *package-cache*))
-          (when (eq (cdr (svref *package-cache* i)) package)
+          (when (eq (svref *package-cache* i) package)
             (setf (svref *package-cache* i) nil))))
       (%publish nil)
       (setf (%package-use-list package) '()
