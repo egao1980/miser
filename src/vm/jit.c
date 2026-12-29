@@ -2956,20 +2956,18 @@ static int emit_unbind(struct builder *b, unsigned count)
 /* Stay in the thread's small region. A collection needs an interpreter exit. */
 static value SLJIT_FUNC native_string(struct thread *th, value length)
 {
-    size_t n, words;
-    value *p;
+    uint64_t n;
+    size_t words;
 
-    if (!is_fixnum(length) || length >= make_fixnum(LINE_BYTES - WORD_BYTES)) {
+    if (!is_fixnum(length) || fixnum_value(length) < 0) {
         return 0;
     }
-    n = (size_t)fixnum_value(length);
-    words = 2 + n / WORD_BYTES;
-    if (!region_room(&th->small, words * WORD_BYTES)) {
+    n = (uint64_t)fixnum_value(length);
+    words = layout_words(MISER_WIDETAG_STRING, n);
+    if (!words || words > LINE_BYTES / WORD_BYTES || !region_room(&th->small, words * WORD_BYTES)) {
         return 0;
     }
-    p = alloc_raw(th, words, make_header(MISER_WIDETAG_STRING, 1u << MISER_FLAG_ASCII, n));
-    memset(p + 1, 0, (words - 1) * WORD_BYTES);
-    return tag_pointer(p, MISER_OBJECT_LOWTAG);
+    return alloc_object(th, MISER_WIDETAG_STRING, n);
 }
 
 static int SLJIT_FUNC native_region_room(struct thread *th, size_t region_offset, size_t bytes)
