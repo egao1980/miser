@@ -137,7 +137,9 @@ A generic function is an object that holds its *discriminating function*,
 a closure over a [cache](../src/clos/dispatch.lisp). The cache maps the
 wrappers of the arguments' classes to an *entry*, a method's function
 with what `call-next-method` needs, or, for a slot's reader or writer,
-to the slot's location.
+to the slot's location. Where `:before`, `:after`, or `:around` methods
+apply, the entry is a closure that calls them all with the same arguments;
+other method combinations take the arguments as a list.
 
 Calling the discriminating function, which then calls the method, costs
 two calls and a lookup in C. So native code looks in the cache at the
