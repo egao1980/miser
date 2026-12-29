@@ -1427,6 +1427,8 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
         return transfer(th, prim == MISER_PRIM_READ_BYTES, args, result);
     case MISER_PRIM_REPLACE_BYTES:
         return replace_bytes(th, args, result);
+    case MISER_PRIM_CHANGE_CASE:
+        return change_case(th, args, result);
     case MISER_PRIM_FNV1A_BYTES:
         return fnv1a_bytes(th, args, result);
     case MISER_PRIM_COMPARE_STRINGS:

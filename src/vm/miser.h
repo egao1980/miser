@@ -1382,6 +1382,7 @@ static inline int store_element(value v, value index, value x, int simple_only)
  * PRIM_OK or a trap. */
 int vector_ref(struct thread *th, value v, value index, value *result);
 int vector_set(struct thread *th, value v, value index, value x);
+int change_case(struct thread *th, value *args, value *result);
 /* The primitives FILL-VECTOR and REPLACE-VECTOR. */
 int fill_vector(struct thread *th, value *args, value *result);
 int replace_vector(struct thread *th, value *args, value *result);

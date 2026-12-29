@@ -1136,7 +1136,9 @@
 #define MISER_PRIM_ENCODE_STRING 186
 /* Return the index, from B-START, of the first characters of B-START to B-END of the simple string B that are characters A-START to A-END of the simple string A, or of the last if FROM-END is true, or NIL if there are none. An end can be NIL for the end of a string. */
 #define MISER_PRIM_SEARCH_STRING 187
-#define MISER_PRIM_COUNT 188
+/* Change the letters START to END of STRING, a simple string, to uppercase if CHANGE is 0, to lowercase if it is 1, and as STRING-CAPITALIZE does if it is 2. Return STRING, or NIL without changing it if not all its characters are ASCII. */
+#define MISER_PRIM_CHANGE_CASE 188
+#define MISER_PRIM_COUNT 189
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1327,7 +1329,8 @@
     X(FIBER_CLEANUP_HOLD, "fiber-cleanup-hold", 1) \
     X(COMPARE_STRINGS, "compare-strings", 7) \
     X(ENCODE_STRING, "encode-string", 5) \
-    X(SEARCH_STRING, "search-string", 7)
+    X(SEARCH_STRING, "search-string", 7) \
+    X(CHANGE_CASE, "change-case", 4)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

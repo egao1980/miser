@@ -296,26 +296,35 @@ checked to bound a part of STRING."
       (error 'type-error :datum start :expected-type `(integer 0 ,end)))
     end))
 
-(defun %map-string (function designator start end)
-  "Return a new string of the characters of DESIGNATOR, with those from START to
-END replaced by the results of FUNCTION on them."
+(defun %map-string (function change designator start end)
+  "Return a new string of the characters of DESIGNATOR, with those from START to END
+changed as the primitive CHANGE-CASE does for CHANGE if all characters are ASCII,
+and else replaced by the results of FUNCTION on them, which must be the same."
   ;; Another thread can change the string meanwhile, so read a copy.
   (let* ((string (%primitive 'string-from-bytes (ensure-simple-string designator) 0 nil))
          (length (%header-info string))
-         (end (%check-bounds string start end))
-         (builder (make-builder (+ (%byte-length string) 1))))
-    (dotimes (i length (builder-string builder))
-      (let ((character (schar string i)))
-        (builder-add-char builder (cond ((and (<= start i) (< i end)) (funcall function character))
-                                        (t character)))))))
+         (end (%check-bounds string start end)))
+    (or (%primitive 'change-case string start end change)
+        (let ((builder (make-builder (+ (%byte-length string) 1))))
+          (dotimes (i length (builder-string builder))
+            (let ((character (schar string i)))
+              (builder-add-char builder (cond ((and (<= start i) (< i end))
+                                               (funcall function character))
+                                              (t character)))))))))
+
+(defun %nchange-case (change string start end)
+  "Change the characters of STRING from START to END as the primitive CHANGE-CASE does
+and return it, or return NIL if STRING is not simple or not all are ASCII."
+  (and (simple-string-p string)
+       (%primitive 'change-case string start (%check-bounds string start end) change)))
 
 (defun string-upcase (string &key (start 0) end)
   "Return a copy of STRING with the characters from START to END in uppercase."
-  (%map-string 'char-upcase string start end))
+  (%map-string 'char-upcase 0 string start end))
 
 (defun string-downcase (string &key (start 0) end)
   "Return a copy of STRING with the characters from START to END in lowercase."
-  (%map-string 'char-downcase string start end))
+  (%map-string 'char-downcase 1 string start end))
 
 (defun string-capitalize (string &key (start 0) end)
   "Return a copy of STRING with each word from START to END capitalized."
@@ -324,7 +333,7 @@ END replaced by the results of FUNCTION on them."
                    (prog1 (cond (in-word (char-downcase character))
                                 (t (char-upcase character)))
                      (setq in-word (alphanumericp character))))
-                 string start end)))
+                 2 string start end)))
 
 (defun %replace-characters (string new start end)
   "Store characters START to END of NEW in the string STRING, and return STRING."
@@ -336,18 +345,21 @@ END replaced by the results of FUNCTION on them."
 
 (defun nstring-upcase (string &key (start 0) end)
   "Like STRING-UPCASE, destructively."
-  (let ((new (string-upcase string :start start :end end)))
-    (%replace-characters string new start (or end (length string)))))
+  (or (%nchange-case 0 string start end)
+      (let ((new (string-upcase string :start start :end end)))
+        (%replace-characters string new start (or end (length string))))))
 
 (defun nstring-downcase (string &key (start 0) end)
   "Like STRING-DOWNCASE, destructively."
-  (let ((new (string-downcase string :start start :end end)))
-    (%replace-characters string new start (or end (length string)))))
+  (or (%nchange-case 1 string start end)
+      (let ((new (string-downcase string :start start :end end)))
+        (%replace-characters string new start (or end (length string))))))
 
 (defun nstring-capitalize (string &key (start 0) end)
   "Like STRING-CAPITALIZE, destructively."
-  (let ((new (string-capitalize string :start start :end end)))
-    (%replace-characters string new start (or end (length string)))))
+  (or (%nchange-case 2 string start end)
+      (let ((new (string-capitalize string :start start :end end)))
+        (%replace-characters string new start (or end (length string))))))
 
 (defun %bag-member-p (character bag)
   "True if CHARACTER is an element of BAG, a sequence of characters."
