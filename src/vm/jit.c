@@ -3396,6 +3396,19 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         }
         emit_step(b);
         break;
+    case MISER_OP_EXIT_POINT:
+    case MISER_OP_DX_EXIT_POINT:
+        set_reg_tag(b, p[0], 0);
+        /* fall through */
+    case MISER_OP_EXIT_POINT_END:
+    case MISER_OP_CATCH:
+    case MISER_OP_UNCATCH:
+    case MISER_OP_PROTECT:
+    case MISER_OP_UNPROTECT:
+    case MISER_OP_CLEANUP_END:
+        next_tag = b->acc_tag;
+        emit_step(b);
+        break;
     case MISER_OP_LDA_FUNCTION:
     case MISER_OP_ALLOCATE:
     case MISER_OP_ALLOCATE_VECTOR:
@@ -4008,7 +4021,8 @@ static int can_resume(const unsigned char *start, unsigned pc, unsigned bytes)
            op == MISER_OP_BIND || op == MISER_OP_BIND_X || op == MISER_OP_MV_LIST ||
            op == MISER_OP_DX_MAKE_CELL || op == MISER_OP_DX_MAKE_CLOSURE ||
            op == MISER_OP_DX_CONS || op == MISER_OP_DX_ALLOCATE ||
-           op == MISER_OP_DX_ALLOCATE_VECTOR || op == MISER_OP_DX_MV_LIST;
+           op == MISER_OP_DX_ALLOCATE_VECTOR || op == MISER_OP_DX_MV_LIST ||
+           op == MISER_OP_EXIT_POINT || op == MISER_OP_DX_EXIT_POINT;
 }
 
 static int takes_list(unsigned op)
@@ -4312,6 +4326,8 @@ static struct sljit_label *emit_code(struct sljit_compiler *c, value *tp,
             } else {
                 resume_at(&b, b.pc, b.leave);
                 fallthrough = 0;
+                /* An exit to elsewhere ends a function as a return does. */
+                complete |= !loop && (op == MISER_OP_EXIT_TO || op == MISER_OP_THROW);
             }
         }
         if (fallthrough) {
