@@ -397,6 +397,41 @@
       (check (= 5 (slot-value object 'keep)))
       (check (= 9 (slot-value object 'added)))
       (check (equal *discarded* '((added) (drop) (drop nil))))))
+  (deftest slot-locations-outlive-redefinition
+    ;; Another thread may use a location from an earlier layout, so a slot keeps
+    ;; its location, and no other slot ever gets it.
+    (flet ((location (name)
+             (let ((slot (find name (mop:class-slots (find-class 'relocated))
+                               :key 'mop:slot-definition-name)))
+               (mop:slot-definition-location slot))))
+      (defclass relocated () ((drop :initform 1) (keep :initform 2)))
+      (let* ((object (make-instance 'relocated))
+             (drop (location 'drop))
+             (keep (location 'keep)))
+        (defclass relocated () ((new :initform 3) (keep :initform 2)))
+        (check (eql (location 'keep) keep))
+        (check (not (member (location 'new) (list drop keep))))
+        (defclass relocated () ((newer :initform 4)))
+        (check (not (member (location 'newer) (list drop keep))))
+        (defclass relocated () ((keep :initform 5) (drop :initform 6)))
+        (check (eql (location 'keep) keep))
+        (check (eql (location 'drop) drop))
+        (check (equal (list (slot-value object 'keep) (slot-value object 'drop)) '(5 6))))))
+  (deftest chosen-slot-order-stays-consecutive
+    ;; A program that orders the slots with COMPUTE-SLOTS may rely on consecutive
+    ;; locations, also after a redefinition.
+    (defclass ordered-class (standard-class) ())
+    (defmethod mop:validate-superclass ((class ordered-class) (super standard-class)) t)
+    (defmethod mop:compute-slots ((class ordered-class))
+      (sort (copy-list (call-next-method)) #'string< :key #'mop:slot-definition-name))
+    (flet ((locations ()
+             (mapcar (lambda (slot)
+                       (list (mop:slot-definition-name slot) (mop:slot-definition-location slot)))
+                     (mop:class-slots (find-class 'ordered)))))
+      (defclass ordered () ((c) (b)) (:metaclass ordered-class))
+      (check (equal (locations) '((b 0) (c 1))))
+      (defclass ordered () ((d) (c) (a)) (:metaclass ordered-class))
+      (check (equal (locations) '((a 0) (c 1) (d 2))))))
 
   (deftest metaclass-slot-access
     (defclass watched-class (standard-class) ((stamp :initform 'ready :reader meta-stamp)))

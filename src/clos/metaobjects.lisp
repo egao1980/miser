@@ -34,7 +34,7 @@
    #:m-specializers #:m-qualifiers #:m-gf #:m-lambda-list #:m-slot
    #:e-object #:mc-name #:mc-options #:has-meta-documentation-p
    #:raw-meta-documentation #:meta-documentation
-   #:note-documented-metaobject #:map-documented-metaobjects #:clear-documented-metaobjects)
+   #:note-documented-metaobject #:map-documented-metaobjects #:clear-documented-metaobjects #:wrapper-retired)
   (:documentation "The fixed prefix of the kernel metaobjects."))
 
 (in-package #:miser-internal/clos/metaobjects)
@@ -86,10 +86,12 @@
 (defstruct (wrapper (:constructor make-wrapper (class slots size)) (:copier nil))
   "An immutable instance layout, except for the link to its replacement and the
 initialization arguments that MAKE-INSTANCE remembers for its class. Its HASH
-spreads wrappers over the buckets of dispatch caches."
+spreads wrappers over the buckets of dispatch caches. RETIRED lists the (name .
+location) pairs of instance slots that earlier layouts of the class had."
   class slots size successor
   (hash (%next-wrapper-hash))
-  (initargs nil))
+  (initargs nil)
+  (retired nil))
 
 (defglobal *unbound* (list 'unbound) "Private identity for an unbound instance slot.")
 (defglobal *booting* t "True until the metaobject protocol can dispatch on itself.")
