@@ -1035,6 +1035,19 @@
                        (equal (list i '(1 2 3) k) (funcall rest i functions))
                        (equal (list i 5 k) (funcall two i 5 functions)))
             (check (null i)))))))
+  (deftest defmethod-after-fmakunbound
+    (let ((name (gensym)))
+      (unwind-protect
+           (progn
+             (setf (symbol-function name) #'identity)
+             (let ((define (compile nil `(lambda (clear)
+                                           (when clear (fmakunbound ',name))
+                                           (defmethod ,name ((x integer)) (1+ x))))))
+               (check (handler-case (progn (funcall define nil) nil) (program-error () t)))
+               (check (= 41 (funcall name 41)))
+               (funcall define t)
+               (check (= 42 (funcall name 41)))))
+        (fmakunbound name))))
   (deftest call-sites-outlive-generic-functions
     ;; The same site calls one generic function after another. Each dies before
     ;; the next is made, which then often gets its address.
@@ -1786,7 +1799,7 @@
         (setf (fdefinition name) #'identity)
         (unwind-protect
              (progn
-               (check (handler-case (progn (macroexpand-1 form) nil) (program-error () t)))
+               (check (handler-case (progn (eval form) nil) (program-error () t)))
                (check (handler-case (progn (funcall installer) nil) (program-error () t)))
                (check (handler-case (progn (eval `(defclass conflicting-reader () ((slot :reader ,name)))) nil)
                         (program-error () t)))
