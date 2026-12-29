@@ -12,7 +12,7 @@
            #:next-method-call #:install-method #:define-generic #:define-short
            #:define-long #:group-methods #:effective-arguments #:effective-option-form #:cached-slot-value
            #:cached-slot-boundp #:constant-initfunction #:start-instance #:finish-instance
-           #:note-class #:set-class-source)
+           #:note-class #:set-class-source #:next-method-entry)
   (:documentation "The CLOS definition forms. All user initforms and method functions close over the definition environment."))
 
 (in-package #:miser-internal/clos/syntax)
@@ -103,12 +103,14 @@ with ARITY required arguments, followed by others if MORE."
         ((consp form) (or (%mentions-p symbol (car form)) (%mentions-p symbol (cdr form))))
         (t nil)))
 
-(defun %direct-tail-p (ll)
+(defun %direct-tail-p (ll qualifiers)
   (and (listp ll) (null (cdr (last ll)))
        (let* ((req (required-args ll))
               (tail (nthcdr (length req) ll)))
          (and (direct-method-arity-p (length req) tail)
-              (cond ((null tail) t)
+              (cond ((null tail)
+                     (member qualifiers '(() (:before) (:after) (:around)) :test #'equal))
+                    (qualifiers nil)
                     ((or (eq (car tail) '&key)
                          (and (eq (car tail) '&rest) (consp (cdr tail)) (eq (caddr tail) '&key)))
                      (every (lambda (x)
@@ -125,11 +127,15 @@ CALL-NEXT-METHOD use a native ENTRY parameter list directly."
          (next (gensym "NEXT")) (self (gensym "METHOD")) (context (gensym "CONTEXT")))
     (cond ((null tail)
            (let ((raw (loop :repeat (length req) :collect (gensym "ARG")))
-                 (new (gensym "NEW")))
+                 (new (gensym "NEW")) (entry (gensym "ENTRY")))
              `(lambda (,@raw ,next ,self ,context)
                 (declare (ignorable ,next ,self ,context))
                 (flet ((call-next-method (&rest ,new)
-                         (next-method-call ,self ,context ,next (list ,@raw) ,new))
+                         ;; Without new arguments, the next method can take these directly.
+                         (let ((,entry (and (null ,new) (next-method-entry ,next))))
+                           (if ,entry
+                               (funcall ,entry ,@raw (cdr ,next) (car ,next) ,context)
+                               (next-method-call ,self ,context ,next (list ,@raw) ,new))))
                        (next-method-p () (not (null ,next))))
                   (declare (ignorable #'call-next-method #'next-method-p))
                   (let ,(mapcar #'list req raw) ,@body)))))
@@ -343,8 +349,7 @@ name SPEC names: a class name, (EQL form), or a class itself."
         ;; MAKE-METHOD-LAMBDA may splice its input. Keep the original lists
         ;; for the direct-entry check and installation, sharing literal objects.
         (let* ((expr (list* 'lambda (copy-list (%permissive-ll ll)) (copy-list body)))
-               (*entry-candidate* (and (null qualifiers)
-                                       (%direct-tail-p ll)
+               (*entry-candidate* (and (%direct-tail-p ll qualifiers)
                                        (or (null (nthcdr (length specs) ll))
                                            (not (%mentions-p 'call-next-method body)))
                                        (list expr nil nil))))

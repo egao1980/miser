@@ -3,10 +3,10 @@
   (:import-from #:miser-ext #:defglobal)
   (:import-from #:miser-internal/kernel/primitives #:%set-definition-source)
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
-  (:import-from #:miser-internal/clos/syntax #:next-method-call #:define-short
+  (:import-from #:miser-internal/clos/syntax #:next-method-call #:next-method-entry #:define-short
                 #:define-long #:group-methods #:effective-arguments #:effective-option-form)
   (:export #:combination-for #:effective-form #:effective-function #:cached-effective-function #:invoke-method
-           #:lowers-without-compiler-p #:method-combination-defined-p
+           #:direct-combination #:lowers-without-compiler-p #:method-combination-defined-p
            #:clear-combination-documentation #:call-with-materialized-combination-documentation)
   (:documentation "Method combination and the precompiled effective-method closure templates."))
 
@@ -23,6 +23,10 @@ documentation) lists, which a short-form one ends with its operator.")
     (if (consp code)
         (funcall (car code) args next method context)
         (funcall code args next))))
+
+(defun next-method-entry (next)
+  "Return the entry of the first of the NEXT methods if it takes ordinary arguments."
+  (and next (direct-entry (car next))))
 
 (defun next-method-call (method context next args new)
   "Call the fixed next method, checking explicit new arguments without redispatching."
@@ -275,3 +279,58 @@ decoded by DECODE, restoring them afterward if RESTORE is true."
       (%call-template gf form context)
       (let ((fn (effective-function form gf options)))
         (lambda (args) (funcall fn args context)))))
+
+(defun %direct-calls (methods)
+  "Return the (entry . method) pairs of METHODS, or :NONE if one has no direct entry."
+  (if (every #'direct-entry methods)
+      (mapcar (lambda (m) (cons (direct-entry m) m)) methods)
+      ':none))
+
+(defmacro %arity-case (arity (parameters) form)
+  "Evaluate FORM, a backquoted lambda expression, for each supported ARITY with
+PARAMETERS bound to a list of that many variables."
+  `(macrolet ((expand ()
+                (list* 'ecase ',arity
+                       (mapcar (lambda (,parameters) (list (list (length ,parameters)) ,form))
+                               '((a) (a b) (a b c) (a b c d) (a b c d e) (a b c d e f))))))
+     (expand)))
+
+(defun %around-entry (entry method next arity)
+  (%arity-case arity (parameters)
+               `(lambda (,@parameters ignored-next ignored-method context)
+                  (declare (ignore ignored-next ignored-method))
+                  (funcall entry ,@parameters next method context))))
+
+(defun %daemon-entry (entry primary before after arity)
+  (let ((method (car primary)) (next (cdr primary)))
+    (%arity-case arity (parameters)
+                 `(lambda (,@parameters ignored-next ignored-method context)
+                    (declare (ignore ignored-next ignored-method))
+                    (dolist (call before)
+                      (funcall (car call) ,@parameters nil (cdr call) context))
+                    (if after
+                        (multiple-value-prog1 (funcall entry ,@parameters next method context)
+                          (dolist (call after)
+                            (funcall (car call) ,@parameters nil (cdr call) context)))
+                        (funcall entry ,@parameters next method context))))))
+
+(defun direct-combination (gf methods arity)
+  "Return a direct entry for the standard combination of METHODS, which have
+qualifiers, in a generic function of ARITY required arguments, or NIL if a method
+that it would call first takes a list of arguments. It ignores the next methods and
+the method that it is passed."
+  (flet ((qualified (q) (remove-if-not (lambda (m) (equal q (m-qualifiers m))) methods)))
+    (let* ((around (qualified '(:around))) (before (%direct-calls (qualified '(:before))))
+           (after (%direct-calls (reverse (qualified '(:after))))) (primary (qualified '()))
+           (core (and primary (direct-entry (car primary)) (listp before) (listp after)
+                      (%daemon-entry (direct-entry (car primary)) primary before after arity))))
+      (cond ((null around) core)
+            ((direct-entry (car around))
+             (let* ((form (effective-form gf (g-combination gf) methods))
+                    (next (mapcar (lambda (m) (%method-object m gf)) (third form)))
+                    (last (car (last next))))
+               ;; The method made from the core can then be called directly too.
+               (when core
+                 (let ((code (m-code last)))
+                   (setf (m-code last) (list* (car code) (cdr code) core))))
+               (%around-entry (direct-entry (car around)) (car around) next arity)))))))

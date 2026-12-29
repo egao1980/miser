@@ -943,22 +943,25 @@ Return FUNCTION."
 (defun %direct-target (gf methods args keys mode)
   ;; Only the standard combination of primary methods takes the rest of
   ;; METHODS as its next methods. Keep that context even after invalidation.
-  (when (and mode methods (eq (mc-name (g-combination gf)) 'standard)
-             (notany #'m-qualifiers methods))
+  (when (and mode methods (eq (mc-name (g-combination gf)) 'standard))
     (let* ((primary (car methods))
            (entry (direct-entry primary)))
-      (when entry
-        (case mode
-          ((:reader)
-           (or (%accessor-slot-location primary (car args) (car keys) nil)
-               (list* entry gf methods)))
-          ((:writer)
-           (or (%accessor-slot-location primary (cadr args) (car keys) t)
-               (list* entry gf methods)))
-          ((:key)
-           (list* entry (%allowed-keys gf methods) gf methods))
-          (otherwise
-           (list* entry gf methods)))))))
+      (cond ((some #'m-qualifiers methods)
+             (let ((entry (and (not (eq mode ':key))
+                               (comb:direct-combination gf methods (length (g-indices gf))))))
+               (and entry (list* entry gf methods))))
+            (entry
+             (case mode
+               ((:reader)
+                (or (%accessor-slot-location primary (car args) (car keys) nil)
+                    (list* entry gf methods)))
+               ((:writer)
+                (or (%accessor-slot-location primary (cadr args) (car keys) t)
+                    (list* entry gf methods)))
+               ((:key)
+                (list* entry (%allowed-keys gf methods) gf methods))
+               (otherwise
+                (list* entry gf methods))))))))
 
 (defun %unbound-slot-hit (gf object)
   (let ((args (list object)))
@@ -1049,12 +1052,12 @@ Return FUNCTION."
     (when (eq cell (g-cache gf))
       (%single-key-hit key (published (car cell))))))
 
-(defun %fixed-lookup-2 (gf cell a1 a2)
+(defun %fixed-lookup-2 (gf cell a1 a2 &optional eqls1 (desc2 '(1)))
   ;; Slow-path lookup for fixed 2-key discriminators. Revalidate A1 after A2
   ;; in case migrating A2 changed A1's class via UPDATE-INSTANCE-FOR-REDEFINED-CLASS.
-  (let ((k1 (%key a1 nil))
-        (k2 (%key a2 nil)))
-    (when (and (eq k1 (%key a1 nil))
+  (let ((k1 (%key a1 eqls1))
+        (k2 (and desc2 (%key a2 (cdr desc2)))))
+    (when (and (eq k1 (%key a1 eqls1))
                (eq cell (g-cache gf)))
       (%two-key-hit k1 k2 (published (car cell))))))
 
@@ -1174,6 +1177,56 @@ EQL specializers, avoiding &REST list consing on every dispatch."
                      (case pos1 ((0) x) ((1) y) (otherwise z))
                      (case pos2 ((0) x) ((1) y) (otherwise z))))))))
 
+(declaim (inline %current-key))
+
+(defun %current-key (arg pairs numberp)
+  "Return ARG's cache key as %KEY does, or NIL if that takes more than a look at
+its storage, for example because ARG is obsolete. PAIRS are the (object . EQL
+specializer) pairs of the position; unless NUMBERP, EQ is enough to compare them."
+  (dolist (pair pairs (let ((wrapper (wrapper-of arg)))
+                        (and wrapper (not (wrapper-successor wrapper)) wrapper)))
+    (when (or (eq arg (car pair)) (and numberp (eql arg (car pair))))
+      (return (cdr pair)))))
+
+(defun %eql-pairs (eqls)
+  "Return the pairs of EQLS for %CURRENT-KEY and whether it must compare with EQL."
+  (values (mapcar (lambda (s) (cons (e-object s) s)) eqls)
+          (some (lambda (s) (numberp (e-object s))) eqls)))
+
+(defun %eql-discriminator (gf min profile cell)
+  "Pass arguments on a direct hit for one or two positions to dispatch on, of which
+at least one has EQL specializers."
+  (let* ((pos1 (caar profile)) (eqls1 (cdar profile)) (desc2 (cadr profile)) (pos2 (car desc2)))
+    (multiple-value-bind (pairs1 number1) (%eql-pairs eqls1)
+      (multiple-value-bind (pairs2 number2) (%eql-pairs (cdr desc2))
+        (macrolet ((fixed (&rest parameters)
+                     `(lambda ,parameters
+                        (flet ((argument (position)
+                                 (case position
+                                   ,@(loop :for p :in parameters :for i :from 0
+                                           :collect `((,i) ,p)))))
+                          (declare (inline argument))
+                          (let* ((a1 (argument pos1)) (a2 (argument pos2))
+                                 (key1 (%current-key a1 pairs1 number1))
+                                 (key2 (and desc2 (%current-key a2 pairs2 number2)))
+                                 (hit (cond ((not (and key1 (or key2 (null desc2))))
+                                             (%fixed-lookup-2 gf cell a1 a2 eqls1 desc2))
+                                            ((eq cell (g-cache gf))
+                                             (%two-key-hit key1 key2 (published (car cell)))))))
+                            (cond ((consp hit)
+                                   (let ((context (cdr hit)))
+                                     (funcall (car hit) ,@parameters
+                                              (cddr context) (cadr context) context)))
+                                  (t (let ((args (list ,@parameters)))
+                                       (funcall (or hit (%miss gf args cell ':direct)) args)))))))))
+          (ecase min
+            ((1) (fixed a))
+            ((2) (fixed a b))
+            ((3) (fixed a b c))
+            ((4) (fixed a b c d))
+            ((5) (fixed a b c d e))
+            ((6) (fixed a b c d e f))))))))
+
 (defconstant +missing-arg+
   (if (boundp '+missing-arg+) (symbol-value '+missing-arg+) (make-symbol "MISSING")))
 
@@ -1290,17 +1343,19 @@ compiled in, as most calls come from native code, which finds the method itself.
          (1-key-p (and (null (cdr profile)) (null (cdar profile))))
          (2-key-p (and (consp profile) (consp (cdr profile)) (null (cddr profile))
                        (null (cdar profile)) (null (cdadr profile))))
-         (directp (and (direct-method-arity-p min restp) (or 1-key-p 2-key-p)
+         (eqlp (and (null (cddr profile)) (or (cdar profile) (cdadr profile))))
+         (directp (and (direct-method-arity-p min restp) (or 1-key-p 2-key-p eqlp)
                        (some #'direct-entry (g-methods gf))))
          (cell (or (g-cache gf) (setf (g-cache gf) (list *dispatch-epoch*)))))
     (flet ((count-error (args)
              (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                     :format-arguments (list (g-name gf) (length args)))))
       (cond ((and directp (eql min max))
-             (cond ((> min 3) (%fixed-discriminator-6 gf min profile cell))
+             (cond (eqlp (%eql-discriminator gf min profile cell))
+                   ((> min 3) (%fixed-discriminator-6 gf min profile cell))
                    (1-key-p (%fixed-discriminator gf min profile cell))
                    (t (%fixed-discriminator-2 gf min profile cell))))
-            ((and directp restp (zerop opt))
+            ((and directp (not eqlp) restp (zerop opt))
              (%key-discriminator gf min profile cell))
             ;; With one required argument only the first position can contribute a key.
             ((and (= min 1) (or (null max) (= max 1)))

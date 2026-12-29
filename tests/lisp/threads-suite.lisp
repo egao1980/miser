@@ -1315,7 +1315,49 @@ characters of one moment and some of another."
                 (check (eq (funcall egf inst nil) c))
                 (check (eq (funcall igf inst) c))))))))
     (%check-concurrent-initargs)
+    (%check-concurrent-dispatch)
     (%check-concurrent-redefinition-and-locks)))
+
+#-miser-no-clos
+(defun %check-concurrent-dispatch ()
+  "Call generic functions of the direct kinds in four threads while their methods
+and the class of their argument change."
+  (let* ((class (make-symbol "MOVING")) (wide (make-symbol "WIDE")) (keyed (make-symbol "KEYED"))
+         (definition `(defclass ,class () ((v :initarg :v))))
+         (changes (mapcar (lambda (form) (compile nil `(lambda () ,form)))
+                          (list `(defclass ,class () (w (v :initarg :v)))
+                                `(defmethod ,wide :before ((x ,class) a b c) (list a b c))
+                                `(defmethod ,keyed ((x ,class) (key (eql ':other))) ':other)
+                                definition
+                                `(remove-method #',wide (find-method #',wide '(:before)
+                                                                     (list* (find-class ',class)
+                                                                            (make-list 3 :initial-element
+                                                                                       (find-class 't)))))
+                                `(remove-method #',keyed (find-method #',keyed '()
+                                                                      (list (find-class ',class)
+                                                                            '(eql :other))))))))
+    (mapc #'eval (list definition
+                       `(defgeneric ,wide (x a b c)) `(defgeneric ,keyed (x key))
+                       `(defmethod ,wide (x a b c) (list x a b c))
+                       `(defmethod ,wide ((x ,class) a b c) (list (slot-value x 'v) a b (third (call-next-method)) c))
+                       `(defmethod ,keyed ((x ,class) (key (eql ':v))) (slot-value x 'v))))
+    (setq *clos-go* nil *clos-stop* nil)
+    (let* ((object (make-instance class :v 5))
+           (callers (loop :repeat 4
+                          :collect (mt:make-thread
+                                    (lambda (&aux (n 0) (wrong nil))
+                                      (loop :until *clos-go*)
+                                      (loop :until *clos-stop* :do
+                                        (unless (and (equal (list 5 n 2 2 3) (funcall wide object n 2 3))
+                                                     (eql 5 (funcall keyed object ':v)))
+                                          (push n wrong))
+                                        (incf n))
+                                      (list wrong (plusp n)))))))
+      (setq *clos-go* t)
+      (unwind-protect (dotimes (i 60) (mapc #'funcall changes))
+        (setq *clos-stop* t))
+      (dolist (caller callers)
+        (check (equal '(nil t) (mt:join-thread caller)))))))
 
 #-miser-no-clos
 (defun %check-concurrent-redefinition-and-locks ()
