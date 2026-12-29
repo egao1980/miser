@@ -90,6 +90,32 @@ signals, or NIL if it signals none."
     (check (handler-case (dotimes (i (length a)) (* (aref a i) (aref b i)))
              (type-error (e) (eql 1 (type-error-datum e)))))))
 
+(defun %elements-of-type (type)
+  "Return a list of objects of TYPE, with those that need care in native code."
+  (flet ((doubles (sign)
+           ;; Doubles between 2^-255 and 2^257, without these two, are immediate.
+           (loop :for (high low) :in '((0 0) (0 1) (#x3FF80000 0) (#x2FFFFFFF #xFFFFFFFF)
+                                       (#x30000000 0) (#x30000000 1) (#x4FFFFFFF #xFFFFFFFF)
+                                       (#x50000000 0) (#x7FEFFFFF #xFFFFFFFF) (#x7FF00000 0)
+                                       (#x7FF00000 1) (#x7FF80000 0))
+                 :collect (miser-ext:make-double-float (- high sign) low))))
+    (cond ((eq type 'single-float)
+           (loop :for bits :in '(0 1 #x3FC00000 #x7F7FFFFF #x7F800000 #x7F800001 #x7FC00000)
+                 :collect (miser-ext:make-single-float bits)
+                 :collect (miser-ext:make-single-float (- bits #x80000000))))
+          ((eq type 'double-float) (append (doubles 0) (doubles #x80000000)))
+          ((eq type 'character) (list #\a #\z (code-char 0) (code-char 127)))
+          ((eq type 'bit) (loop :for i :below 130 :collect (if (zerop (mod (* i i) 7)) 1 0)))
+          ((eq type 't) '(a 1/2 "s"))
+          (t (destructuring-bind (name n) type
+               (let* ((low (if (eq name 'signed-byte) (- (ash 1 (1- n))) 0))
+                      (high (+ low (ash 1 n) -1)))
+                 (append (list low (1+ low) (1- high) high 0 1)
+                         (remove-if-not (lambda (x) (<= low x high))
+                                        (list -1 most-positive-fixnum (1+ most-positive-fixnum)
+                                              most-negative-fixnum
+                                              (1- most-negative-fixnum))))))))))
+
 (deftest vectors-in-local-variables
   ;; Native code knows the element type of an argument, not of a variable.
   (let ((read (compile nil '(lambda (box index)
@@ -97,28 +123,30 @@ signals, or NIL if it signals none."
                                (aref vector index))))))
     (dolist (type '((unsigned-byte 8) (signed-byte 8) (unsigned-byte 16) (signed-byte 16)
                     (unsigned-byte 32) (signed-byte 32) (unsigned-byte 64) (signed-byte 64)
-                    bit fixnum single-float double-float character t))
-      (let* ((elements (case type
-                         ((bit) '(1 0 1))
-                         ((single-float) '(1.5f0 -0.0f0 2.5f0))
-                         ((double-float) '(1.5d0 -0.0d0 2.5d0))
-                         ((character) (list #\a (code-char 233) #\z))
-                         ((t) '(a 1/2 "s"))
-                         ((fixnum) (list most-negative-fixnum 0 most-positive-fixnum))
-                         (t (let ((n (second type)))
-                              (if (eq (first type) 'unsigned-byte)
-                                  (list 0 1 (1- (ash 1 n)))
-                                  (list (- (ash 1 (1- n))) -1 (1- (ash 1 (1- n)))))))))
-             (vector (make-array 3 :element-type type :initial-contents elements))
-             (box (list vector)))
-        ;; Often enough to run in native code.
-        (dotimes (i 200)
-          (unless (every (lambda (element index) (eql (funcall read box index) element))
-                         elements '(0 1 2))
-            (check (equal (list type i) nil))
-            (return)))
-        (dolist (index (list 3 -1 most-positive-fixnum most-negative-fixnum 1.0 nil))
-          (check (handler-case (progn (funcall read box index) nil) (type-error () t))))))
+                    bit single-float double-float character t))
+      (let* ((elements (%elements-of-type type))
+             (n (length elements))
+             (vector (make-array n :element-type type :initial-contents elements))
+             (vectors (list vector
+                            (make-array n :element-type type :initial-contents elements
+                                          :fill-pointer 1)
+                            (make-array (1- n) :element-type type :displaced-to vector
+                                               :displaced-index-offset 1))))
+        (when (eq type 'character)
+          (push (concatenate 'string elements (list (code-char 233) #\b (code-char 8364)))
+                vectors))
+        (dolist (vector vectors)
+          (let ((box (list vector)) (size (array-dimension vector 0)))
+            ;; Often enough to run in native code.
+            (dotimes (i (ceiling 200 size))
+              (dotimes (index size)
+                (unless (eql (funcall read box index) (row-major-aref vector index))
+                  (check (equal (list type index) nil)))))
+            (dolist (index (list size -1 most-positive-fixnum most-negative-fixnum 1.0 nil))
+              (check (handler-case (progn (funcall read box index) nil) (type-error () t))))))
+        (loop :for element :in elements
+              :for index :from 0
+              :do (check (eql (funcall read (list vector) index) element)))))
     (check (handler-case (progn (funcall read '(5) 0) nil) (type-error () t)))))
 
 (deftest word-vector-arithmetic
