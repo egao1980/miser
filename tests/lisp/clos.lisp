@@ -1131,6 +1131,73 @@
     (flet ((bad () (make-instance 'bad-defaults :a 1)))
       (dotimes (i 4)
         (check (handler-case (progn (bad) nil) (program-error () t))))))
+  (deftest reinitialize-instance-initargs
+    (defclass reinit-base () ((a :initarg :a)))
+    (defclass reinit-sub (reinit-base) ((b :initarg :b)))
+    (let ((x (make-instance 'reinit-sub)) (y (make-instance 'reinit-sub)))
+      (labels ((accepts-p (object &rest args)
+                 ;; Ask twice, so that the second answer can be a remembered one.
+                 (let ((answers (loop :repeat 2
+                                      :collect (handler-case
+                                                   (eq object (apply #'reinitialize-instance object args))
+                                                 (program-error () nil)))))
+                   (check (eq (first answers) (second answers)))
+                   (first answers)))
+               (check-method (gf method &rest objects)
+                 ;; Only OBJECTS accept :EXTRA, and only while GF has METHOD.
+                 (unwind-protect
+                      (dolist (object (list x y x))
+                        (check (eq (accepts-p object :extra 1) (and (member object objects) t)))
+                        (check (not (accepts-p object :other 1))))
+                   (remove-method gf method))
+                 (check (not (accepts-p x :extra 1)))
+                 (check (not (accepts-p y :extra 1)))))
+        (check (accepts-p x :a 1 :b 2))
+        (check (equal '(1 2) (list (slot-value x 'a) (slot-value x 'b))))
+        (check (not (accepts-p x :extra 1)))
+        (check (accepts-p x :extra 1 :allow-other-keys t))
+        (check (not (accepts-p x :extra 1 :allow-other-keys nil)))
+        (check-method #'reinitialize-instance
+                      (defmethod reinitialize-instance :after ((o reinit-base) &key extra)
+                        (declare (ignore extra)))
+                      x y)
+        (check-method #'shared-initialize
+                      (defmethod shared-initialize :after ((o reinit-base) (names null) &key extra)
+                        (declare (ignore extra)))
+                      x y)
+        ;; MAKE-INSTANCE and REINITIALIZE-INSTANCE accept different arguments.
+        (check-method #'initialize-instance
+                      (defmethod initialize-instance :after ((o reinit-base) &key extra)
+                        (declare (ignore extra))))
+        ;; A method for one instance says nothing about the others of its class.
+        (check-method #'reinitialize-instance
+                      (defmethod reinitialize-instance :after ((o (eql x)) &key extra)
+                        (declare (ignore extra)))
+                      x)
+        (check-method #'shared-initialize
+                      (defmethod shared-initialize :after ((o (eql y)) names &key extra)
+                        (declare (ignore extra)))
+                      y)
+        ;; Such an instance keeps its method when it changes its class.
+        (defclass reinit-other () ())
+        (let ((other (make-instance 'reinit-other))
+              (method (defmethod reinitialize-instance :after ((o (eql x)) &key extra)
+                        (declare (ignore extra)))))
+          (unwind-protect
+               (progn
+                 (check (not (accepts-p other :extra 1)))
+                 (change-class x 'reinit-other)
+                 (check (accepts-p x :extra 1))
+                 (check (not (accepts-p other :extra 1)))
+                 (change-class x 'reinit-sub))
+            (remove-method #'reinitialize-instance method)))
+        ;; Redefining the class or a superclass changes the slots' arguments.
+        (defclass reinit-base () ((a :initarg :a2)))
+        (check (accepts-p x :a2 1 :b 2))
+        (check (not (accepts-p x :a 1)))
+        (defclass reinit-sub () ((b :initarg :b)))
+        (check (accepts-p x :b 1))
+        (check (not (accepts-p x :a2 1))))))
 
   (deftest value-sensitive-applicability
     (defclass selective-generic (standard-generic-function) ()
