@@ -76,6 +76,8 @@ whose key satisfies PREDICATE, and its index; or NIL and NIL."
             ((eq test 'eql) (search-list item list key :eql t))
             (t (search-list item list key test t))))))
 
+(declaim (inline %find-item))
+
 (defun %find-item (item sequence from-end test test-not start end key)
   "Return the element and index as in %FIND. For a character in a simple string,
 EQL and CHAR= agree, so the scan needs no predicate closure or indirect calls."

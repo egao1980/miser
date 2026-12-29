@@ -72,6 +72,22 @@
   (check (equal (multiple-value-list (parse-integer "12ab" :junk-allowed t)) '(12 2)))
   (check (= (parse-integer "ff" :radix 16) 255)))
 
+(deftest allocating-strings-in-a-loop
+  ;; Keep adjacent strings live across a refill and a change of representation.
+  (let ((strings (make-array 2048)))
+    (dotimes (i (length strings))
+      (let ((s (make-string (mod i 130) :initial-element #\a)))
+        (when (plusp (length s))
+          (setf (char s (1- (length s))) #\λ))
+        (setf (aref strings i) s)))
+    (miser-ext:gc)
+    (dotimes (i (length strings))
+      (let* ((s (aref strings i)) (n (mod i 130)))
+        (check (= n (length s)))
+        (when (plusp n)
+          (check (char= #\λ (char s (1- n))))
+          (check (= (1- n) (count #\a s))))))))
+
 (defun %expected-case (function string start end)
   "Return a list of the characters of STRING, with those from START to END changed
 as FUNCTION, the name of a function like STRING-UPCASE, does."

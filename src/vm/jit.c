@@ -2953,6 +2953,25 @@ static int emit_unbind(struct builder *b, unsigned count)
     return 1;
 }
 
+/* Stay in the thread's small region. A collection needs an interpreter exit. */
+static value SLJIT_FUNC native_string(struct thread *th, value length)
+{
+    size_t n, words;
+    value *p;
+
+    if (!is_fixnum(length) || length >= make_fixnum(LINE_BYTES - WORD_BYTES)) {
+        return 0;
+    }
+    n = (size_t)fixnum_value(length);
+    words = 2 + n / WORD_BYTES;
+    if (!region_room(&th->small, words * WORD_BYTES)) {
+        return 0;
+    }
+    p = alloc_raw(th, words, make_header(MISER_WIDETAG_STRING, 1u << MISER_FLAG_ASCII, n));
+    memset(p + 1, 0, (words - 1) * WORD_BYTES);
+    return tag_pointer(p, MISER_OBJECT_LOWTAG);
+}
+
 static int SLJIT_FUNC native_region_room(struct thread *th, size_t region_offset, size_t bytes)
 {
     return region_room((struct region *)((char *)th + region_offset), bytes);
@@ -3491,8 +3510,18 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
         break;
     }
-    case MISER_OP_ALLOCATE:
     case MISER_OP_ALLOCATE_VECTOR:
+        if (p[0] == MISER_WIDETAG_STRING) {
+            sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+            sljit_emit_op1(c, SLJIT_MOV, B, 0, ACC, 0);
+            CALL(c, SLJIT_ARGS2(W, P, W), native_string);
+            guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, 0));
+            sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        } else {
+            emit_step(b);
+        }
+        break;
+    case MISER_OP_ALLOCATE:
     case MISER_OP_DX_ALLOCATE:
     case MISER_OP_DX_ALLOCATE_VECTOR:
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
