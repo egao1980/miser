@@ -1204,6 +1204,7 @@ static int heap_statistics(struct thread *th, value *result)
         return heap_exhausted(th, 7);
     }
     world_lock();
+    count_taken(th);
     allocated = vm.heap.allocated > unused ? vm.heap.allocated - unused : 0;
     obj(v)[1] = make_fixnum((int64_t)allocated);
     obj(v)[2] = make_fixnum((int64_t)(vm.heap.total_allocated + allocated));

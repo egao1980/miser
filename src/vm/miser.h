@@ -18,6 +18,7 @@
 #define CARD_SHIFT 9
 
 _Static_assert(MISER_CARD_BYTES == 1 << CARD_SHIFT, "card size");
+_Static_assert(LINE_BYTES == 1 << 7, "line size");
 _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
 _Static_assert(LINE_BYTES % (2 * WORD_BYTES) == 0, "a cons lies in one line");
 
@@ -77,6 +78,7 @@ struct region {
     uintptr_t limit;
     struct block *block;
     unsigned line;    /* the next line of block to look at for a hole */
+    size_t taken;     /* bytes of holes not yet counted as allocated */
 };
 
 #define THREAD_HANDLES 1024
@@ -275,6 +277,7 @@ static inline int fiber_meta_state(uint64_t meta)
 struct fiber {
     _Atomic uint64_t meta;  /* fiber_meta_pack(owner_id, state, active) */
     int main;
+    int settled;            /* parked since before the last collection */
     int own_defer;          /* deferral (0/1/2) held by this fiber while parked in a call */
     struct fiber *caller;   /* active call-stack caller on owning thread, or NULL */
     size_t stack_bytes;     /* requested register stack size for NEW, or 0 */
@@ -343,7 +346,22 @@ struct heap {
     int verify;
     size_t parked_stack_bytes;
     size_t parked_stack_threshold;
+    size_t old_live;              /* bytes marked by the last collection of all objects */
+    int young;                    /* whether the next collection is a young one */
 };
+
+/* One byte for each line of memory, by address: a store marks it, whatever
+ * it stores into. Lines 4 GB apart share a byte. No line holds both old
+ * and young objects, so stores that initialize objects cost nothing later.
+ * The table is reserved, and committed where there is memory: see add_cards. */
+#define CARD_TABLE_BITS (sizeof(void *) < 8 ? 20 : 25)
+#define LINE_SHIFT 7
+extern atomic_uchar *card_table;
+
+static inline size_t card_index(const void *p)
+{
+    return (uintptr_t)p >> LINE_SHIFT & (((size_t)1 << CARD_TABLE_BITS) - 1);
+}
 
 /* The loaded image. */
 struct image {
@@ -458,18 +476,20 @@ static inline size_t image_offset(const void *p)
     return (uintptr_t)p - (uintptr_t)vm.image.base;
 }
 
-/* The write barrier marks stores into the image so that the collector
- * can find pointers into the heap without reading clean image pages. */
+/* The write barrier: note each store of a word, so that a collection can
+ * find the pointers from the image, and from old objects to young ones. */
 static inline void mark_card(const value *slot)
 {
-    size_t offset = image_offset(slot);
-
-    if (offset < vm.image.span) {
 #ifdef MISER_PROFILE_IMAGE
+    if (image_offset(slot) < vm.image.span) {
         image_profile_write(slot);
+    }
 #endif
-        atomic_store_explicit(&vm.image.cards[offset >> CARD_SHIFT], 1,
-                              memory_order_relaxed);
+    atomic_uchar *card = &card_table[card_index(slot)];
+
+    /* Threads that store into the same objects would fight over it. */
+    if (!atomic_load_explicit(card, memory_order_relaxed)) {
+        atomic_store_explicit(card, 1, memory_order_relaxed);
     }
 }
 
@@ -729,6 +749,9 @@ static inline int room_to_box(struct thread *th)
     return th->small.limit - th->small.ptr >= MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES;
 }
 
+/* Add what th took from its blocks without the world lock to the heap's count
+ * of allocated bytes. The caller holds the lock. */
+void count_taken(struct thread *th);
 void heap_reset_regions(struct thread *th);
 
 /* gc.c */
@@ -758,6 +781,13 @@ size_t layout_words(unsigned widetag, uint64_t info);
 uint64_t layout_bytes(unsigned widetag, uint64_t info);
 void gc_collect(struct thread *th);
 void gc_collect_trim(struct thread *th);
+/* Commit the cards of the memory at base: the image, the heap, a DX stack, or
+ * a thread's values of special variables. mark_card needs them. Return 0, or
+ * -1 if the system has no memory. The first call must come before there are
+ * threads. */
+int add_cards(const void *base, size_t bytes);
+/* Forget the stores into the memory at base. */
+void clear_cards(const char *base, size_t bytes);
 /* The bytes of the heap that are committed: the blocks in use, less the
  * pages that a trim gave back, the unused blocks kept committed, and the
  * large objects. */

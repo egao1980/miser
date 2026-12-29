@@ -190,6 +190,17 @@ dynamic heap. When `lookup` is redefined, for example, a
 collections treat the image as live and scan only dirty cards for
 such pointers. A full collection traces the image as well.
 
+Most collections are *young*. An object that has been marked keeps its
+mark and counts as old, so a young collection marks only what was
+allocated since the last one. The write barrier also marks one byte of a
+table for each line of the heap that a pointer is stored in, which shows
+where old objects may refer to new ones. The stacks of threads, with
+their dynamic-extent objects, are always traced; those of a parked fiber
+only if it has run since the last collection, or if another fiber has
+stored into its dynamic-extent objects. When less is left of the heap's
+allowance than a young collection is worth, the next one clears all
+marks and traces everything.
+
 ## Building the first world
 
 The [host Lisp](../src/bootstrap/host.lisp), SBCL or Clozure CL, loads
