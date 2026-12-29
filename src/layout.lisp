@@ -258,7 +258,14 @@ includes, and itself.")
 
     ;; ROOM-STATISTICS census start index.
     (room-census-offset 65
-     "Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start."))
+     "Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start.")
+    (hash-table-size-slot 5
+     "The slot of a hash table that holds the number of entries of its index.")
+    (hash-table-index-slot 11
+     "The slot of a hash table that holds its index.")
+    (hash-table-probe-slot 17
+     "The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL,
+3 with EQUAL, or 0 if only Lisp code can."))
   "Named integer constants, in order, as (name value docstring).")
 
 ;;;; Widetags and object layouts
@@ -1289,7 +1296,10 @@ true, or NIL if there are none. An end can be NIL for the end of a string.")
     (change-case (string start end change)
      "Change the letters START to END of STRING, a simple string, to uppercase if CHANGE is 0, to
 lowercase if it is 1, and as STRING-CAPITALIZE does if it is 2. Return STRING, or NIL without
-changing it if not all its characters are ASCII."))
+changing it if not all its characters are ASCII.")
+    (probe-table (table vector key)
+     "Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative
+fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

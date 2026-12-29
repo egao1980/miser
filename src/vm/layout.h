@@ -283,6 +283,12 @@
 #define MISER_WRAPPER_HASH_SLOT 4
 /* Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start. */
 #define MISER_ROOM_CENSUS_OFFSET 65
+/* The slot of a hash table that holds the number of entries of its index. */
+#define MISER_HASH_TABLE_SIZE_SLOT 5
+/* The slot of a hash table that holds its index. */
+#define MISER_HASH_TABLE_INDEX_SLOT 11
+/* The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL, 3 with EQUAL, or 0 if only Lisp code can. */
+#define MISER_HASH_TABLE_PROBE_SLOT 17
 
 /* Widetags. */
 #define MISER_WIDETAG_SYMBOL 1
@@ -1138,7 +1144,9 @@
 #define MISER_PRIM_SEARCH_STRING 187
 /* Change the letters START to END of STRING, a simple string, to uppercase if CHANGE is 0, to lowercase if it is 1, and as STRING-CAPITALIZE does if it is 2. Return STRING, or NIL without changing it if not all its characters are ASCII. */
 #define MISER_PRIM_CHANGE_CASE 188
-#define MISER_PRIM_COUNT 189
+/* Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell. */
+#define MISER_PRIM_PROBE_TABLE 189
+#define MISER_PRIM_COUNT 190
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1330,7 +1338,8 @@
     X(COMPARE_STRINGS, "compare-strings", 7) \
     X(ENCODE_STRING, "encode-string", 5) \
     X(SEARCH_STRING, "search-string", 7) \
-    X(CHANGE_CASE, "change-case", 4)
+    X(CHANGE_CASE, "change-case", 4) \
+    X(PROBE_TABLE, "probe-table", 3)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */
