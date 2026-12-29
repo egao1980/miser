@@ -3466,6 +3466,12 @@ static uintptr_t label_address(uintptr_t label)
     return label ? sljit_get_label_addr((struct sljit_label *)label) : 0;
 }
 
+static void emit_element_found(struct sljit_compiler *c)
+{
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 1);
+    sljit_emit_op_src(c, SLJIT_FAST_RETURN, X, 0);
+}
+
 /* Set ACC to the element of the vector A at the index B, a fixnum, and A to 1,
  * or A to 0 if there is none or it needs an allocation. HEADER holds the
  * header, and TMP its widetag. Read integers here, and others in C. */
@@ -3501,8 +3507,7 @@ static void emit_shared_vector_ref(struct sljit_compiler *c, struct shared_label
             wide[nwide++] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, HEADER, 0, SLJIT_IMM, INT64_C(1) << 62);
         }
         sljit_emit_op2(c, SLJIT_SHL, ACC, 0, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
-        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 1);
-        sljit_emit_op_src(c, SLJIT_FAST_RETURN, X, 0);
+        emit_element_found(c);
         if (i + 1 < KINDS) {
             sljit_set_label(next, sljit_emit_label(c));
         }
