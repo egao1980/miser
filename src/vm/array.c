@@ -671,6 +671,47 @@ static int check_range(struct thread *th, value v, value start, value end, size_
     return PRIM_OK;
 }
 
+/* CHANGE-CASE: (s start end change). */
+int change_case(struct thread *th, value *args, value *result)
+{
+    value s = args[0], change = args[3];
+    int up = change != make_fixnum(1), words = change == make_fixnum(2);
+    unsigned char *p;
+    void *mutex;
+    size_t i, end;
+    int status;
+
+    if (!is_type(s, MISER_WIDETAG_STRING)) {
+        return prim_type_error(th, s, MISER_CLASS_SIMPLE_STRING);
+    }
+    status = check_range(th, s, args[1], args[2], &i, &end);
+    if (status != PRIM_OK) {
+        return status;
+    }
+    p = (unsigned char *)(obj(s) + 1);
+    mutex = string_mutex(s);
+    os_mutex_lock(mutex);
+    if (is_inline_ascii(s)) {
+        string_write_begin(s);
+        for (; i < end; i++) {
+            unsigned c = p[i], letter = (c | 0x20) - 'a' < 26;
+
+            if (letter) {
+                p[i] = (unsigned char)(up ? c & ~0x20u : c | 0x20);
+            }
+            if (words) {
+                up = !letter && c - '0' >= 10;
+            }
+        }
+        string_write_end(s);
+        *result = s;
+    } else {
+        *result = vm.nil;
+    }
+    os_mutex_unlock(mutex);
+    return PRIM_OK;
+}
+
 /* FILL-VECTOR: (vector item start end). */
 int fill_vector(struct thread *th, value *args, value *result)
 {

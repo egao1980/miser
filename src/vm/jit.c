@@ -589,6 +589,7 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_COMPARE_STRINGS:
     case MISER_PRIM_SEARCH_STRING:
     case MISER_PRIM_ENCODE_STRING:
+    case MISER_PRIM_CHANGE_CASE:
     case MISER_PRIM_INTEGER_ADD:
     case MISER_PRIM_INTEGER_SUBTRACT:
     case MISER_PRIM_INTEGER_MULTIPLY:

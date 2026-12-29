@@ -72,6 +72,74 @@
   (check (equal (multiple-value-list (parse-integer "12ab" :junk-allowed t)) '(12 2)))
   (check (= (parse-integer "ff" :radix 16) 255)))
 
+(defun %expected-case (function string start end)
+  "Return a list of the characters of STRING, with those from START to END changed
+as FUNCTION, the name of a function like STRING-UPCASE, does."
+  (let ((in-word nil))
+    (loop :for i :from 0
+          :for character :across string
+          :collect (cond ((not (and (<= start i) (< i end))) character)
+                         (t (ecase function
+                              ((string-upcase nstring-upcase) (char-upcase character))
+                              ((string-downcase nstring-downcase) (char-downcase character))
+                              ((string-capitalize nstring-capitalize)
+                               (prog1 (if in-word (char-downcase character) (char-upcase character))
+                                 (setq in-word (alphanumericp character))))))))))
+
+(deftest string-case
+  (let ((ascii (map 'string #'code-char (loop :for i :below 128 :collect i)))
+        (accents (map 'string #'code-char '(97 233 66 201 955 122 32 97 8364 98))))
+    (dolist (string (list "" "x" "hello wORLD, it's 3rd_time 9lives" ascii accents))
+      (dolist (function '(string-upcase string-downcase string-capitalize
+                          nstring-upcase nstring-downcase nstring-capitalize))
+        (loop :with n := (length string)
+              :for (start end) :in (list (list 0 nil) (list 0 n) (list 0 0) (list n nil)
+                                         (list (floor n 3) nil) (list (floor n 3) (floor n 2)))
+              :for destructive := (char= (char (symbol-name function) 0) #\N)
+              :for expected := (%expected-case function string start (or end n))
+              :do (dolist (argument (list (copy-seq string)
+                                          (make-array n :element-type 'character :adjustable t
+                                                        :fill-pointer n
+                                                        :initial-contents string)))
+                    (let ((result (funcall function argument :start start :end end)))
+                      (check (equal (coerce result 'list) expected))
+                      (check (eq (eq result argument) destructive))
+                      (unless destructive
+                        (check (string= argument string)))))
+                  ;; Between the characters of a longer string.
+                  (let* ((longer (concatenate 'string "aZ" string "aZ"))
+                         (part (make-array n :element-type 'character :displaced-to longer
+                                             :displaced-index-offset 2)))
+                    (check (equal (coerce (funcall function part :start start :end end) 'list)
+                                  expected))
+                    (check (string= longer "aZ" :end1 2))
+                    (check (string= longer "aZ" :start1 (+ n 2))))))))
+  (check (equal (string-upcase 'abc) "ABC"))
+  (check (equal (string-downcase 'abc) "abc"))
+  (check (equal (string-upcase #\a) "A"))
+  (check (equal (string-downcase #\A) "a"))
+  (check (equal (string-capitalize #\a) "A"))
+  ;; Only the destructive functions may change their argument, here the name of a
+  ;; symbol and a literal string.
+  (let ((literal "aBc dEf") (name (copy-seq "aBc dEf")))
+    (dolist (function '(string-upcase string-downcase string-capitalize))
+      (check (not (eq (funcall function literal) literal)))
+      (funcall function (make-symbol name)))
+    (check (equal (list literal name) '("aBc dEf" "aBc dEf"))))
+  ;; An ASCII string is changed like the ASCII part of another one.
+  (let ((ascii (map 'string #'code-char (loop :for i :below 128 :collect i))))
+    (dolist (function '(string-upcase string-downcase string-capitalize))
+      (check (string= (funcall function ascii)
+                      (funcall function (concatenate 'string ascii (string (code-char 955))))
+                      :end2 128))))
+  (dolist (function '(string-upcase nstring-downcase nstring-capitalize))
+    (dolist (bounds '((0 4) (-1 2) (2 1) (4 nil) (nil 2) (0 1.0)))
+      (check (handler-case (progn (funcall function (copy-seq "aBc") :start (first bounds)
+                                                                     :end (second bounds))
+                             nil)
+               (type-error () t)))))
+  (check (handler-case (progn (nstring-upcase 'abc) nil) (type-error () t))))
+
 (deftest equal-strings
   ;; Strings are EQUAL if their characters are, whatever their representation.
   ;; Four of these take three bytes each.
