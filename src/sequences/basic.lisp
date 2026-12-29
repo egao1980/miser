@@ -50,7 +50,12 @@ index of an element of SEQUENCE, an active one if SEQUENCE is a vector."
 
 (defun subseq (sequence start &optional end)
   "Return a new sequence of the elements of SEQUENCE from START to END."
-  (cond ((listp sequence)
+  (cond ((and (simple-string-p sequence) (null end)
+              (typep start 'fixnum) (<= 0 start (%header-info sequence)))
+         (let* ((end (%header-info sequence))
+                (copy (%allocate-vector ':string (- end start))))
+           (%primitive 'replace-vector copy 0 sequence start end)))
+        ((listp sequence)
          (let ((result '()))
            (do-list-range (tail sequence start end)
              (push (car tail) result))

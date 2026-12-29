@@ -45,6 +45,19 @@ them with a host Lisp's on random arguments."))
   (check (equal (concatenate 'list #(1 2) '(3)) '(1 2 3)))
   (check (handler-case (progn (elt '(1 2) 2) nil) (error () t))))
 
+(deftest string-subseq-to-end
+  (let* ((s (copy-seq "aλb"))
+         (slice (subseq s 1 nil)))
+    (setf (schar s 1) #\x)
+    (check (string= slice "λb"))
+    (check (string= (subseq s 3) ""))
+    (check (string= (subseq s 0 1) "a"))
+    (dolist (start '(-1 4))
+      (check (handler-case (progn (subseq s start) nil) (error () t)))))
+  (let ((s (make-array 5 :element-type 'character :initial-element #\a
+                         :fill-pointer 2)))
+    (check (string= (subseq s 1) "a"))))
+
 (defun %type-error (function)
   "Return the datum and expected type of the TYPE-ERROR that calling FUNCTION
 signals, or NIL if it signals none."
