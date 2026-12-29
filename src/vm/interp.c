@@ -1874,7 +1874,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
                 th->dxp = point + MISER_EXIT_POINT_FIXED_WORDS;
                 point[0] = make_header(MISER_WIDETAG_EXIT_POINT, 1u << MISER_FLAG_DX, 0);
             } else {
-                if ((th->small.limit - th->small.ptr) / WORD_BYTES < MISER_EXIT_POINT_FIXED_WORDS) {
+                if (!alloc_room(th, MISER_EXIT_POINT_FIXED_WORDS * WORD_BYTES)) {
                     return 0;
                 }
                 point = alloc_raw(th, MISER_EXIT_POINT_FIXED_WORDS,
@@ -1919,7 +1919,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         uint64_t info;
         size_t words;
 
-        /* Only the bump path is safe with native returns. */
+        /* A collection is not safe with native returns. */
         if (!is_fixnum(acc) || word_less(acc, 0)) {
             return 0;
         }
@@ -1938,7 +1938,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
             }
         }
         if (words >= MISER_LARGE_OBJECT_BYTES / WORD_BYTES ||
-            words > (th->small.limit - th->small.ptr) / WORD_BYTES) {
+            !alloc_room(th, words * WORD_BYTES)) {
             return 0;
         }
         v = alloc_object(th, pc[1], info);
@@ -1976,7 +1976,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         break;
     case MISER_OP_MV_LIST:
         /* With room for the whole list, make_cons cannot collect. */
-        if (th->conses.limit - th->conses.ptr < (size_t)th->mv_count * 2 * WORD_BYTES) {
+        if (!region_room(&th->conses, (size_t)th->mv_count * 2 * WORD_BYTES)) {
             return 0;
         }
         th->acc = acc;

@@ -716,6 +716,11 @@ void heap_init(void);
 void heap_free(void);
 value *alloc_slow(struct thread *th, size_t bytes);
 value *alloc_cons_slow(struct thread *th);
+/* Whether bytes fit into r, or into another hole of its block, which
+ * this then makes the current one. It takes no lock and never collects. */
+int region_room(struct region *r, size_t bytes);
+/* Whether alloc_raw can take bytes without a collection. */
+int alloc_room(struct thread *th, size_t bytes);
 /* Allocate words for an object with the header, which this marks as
  * large if it is; the other words are uninitialized. Return 0 if the
  * system has no memory. */
@@ -781,7 +786,7 @@ value dx_alloc_object(struct thread *th, unsigned widetag, uint64_t info);
 value make_double(struct thread *th, double d);
 static inline int room_to_box(struct thread *th)
 {
-    return th->small.limit - th->small.ptr >= MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES;
+    return region_room(&th->small, MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES);
 }
 
 /* Add what th took from its blocks without the world lock to the heap's count

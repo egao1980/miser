@@ -300,7 +300,7 @@ static int entry_parameters(struct thread *th, value *tp, unsigned index, const 
                 if (words > DX_MAX_OBJECT_WORDS || words > (size_t)(th->dx.fast - th->dxp)) {
                     return 0;
                 }
-            } else if (extra * 2 * WORD_BYTES > th->conses.limit - th->conses.ptr) {
+            } else if (!region_room(&th->conses, extra * 2 * WORD_BYTES)) {
                 return 0;
             }
         }
@@ -2953,6 +2953,11 @@ static int emit_unbind(struct builder *b, unsigned count)
     return 1;
 }
 
+static int SLJIT_FUNC native_region_room(struct thread *th, size_t region_offset, size_t bytes)
+{
+    return region_room((struct region *)((char *)th + region_offset), bytes);
+}
+
 /* Bump-allocate bytes from the region at region_offset in struct thread,
  * leaving the untagged object address in A. */
 static void emit_bump_alloc(struct builder *b, size_t region_offset, size_t bytes)
@@ -2961,9 +2966,19 @@ static void emit_bump_alloc(struct builder *b, size_t region_offset, size_t byte
     sljit_sw ptr = (sljit_sw)(region_offset + offsetof(struct region, ptr));
     sljit_sw limit = (sljit_sw)(region_offset + offsetof(struct region, limit));
 
+    struct sljit_label *again = sljit_emit_label(c);
+    struct sljit_jump *room;
+
     sljit_emit_op1(c, SLJIT_MOV_P, A, 0, SLJIT_MEM1(TH), ptr);
     sljit_emit_op2(c, SLJIT_SUB, B, 0, SLJIT_MEM1(TH), limit, A, 0);
-    guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM, (sljit_sw)bytes));
+    room = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, SLJIT_IMM, (sljit_sw)bytes);
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_IMM, (sljit_sw)region_offset);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_IMM, (sljit_sw)bytes);
+    CALL(c, SLJIT_ARGS3(32, P, W, W), native_region_room);
+    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+    jump_to(c, again);
+    sljit_set_label(room, sljit_emit_label(c));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_MEM1(TH), ptr, A, 0, SLJIT_IMM, (sljit_sw)bytes);
 }
 
@@ -3317,7 +3332,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         break;
     case MISER_OP_CONS:
     case MISER_OP_DX_CONS:
-        /* Only the bump path. A refill must see the original operands,
+        /* An exit for a collection must leave the original operands,
          * before either word has been written. */
         if (op == MISER_OP_DX_CONS) {
             emit_dx_alloc(b, 3 * WORD_BYTES);
