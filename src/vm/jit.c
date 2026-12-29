@@ -858,8 +858,12 @@ static void emit_return(struct builder *b, unsigned op, const unsigned *p)
                          ? vm.jit_shared.return_values : vm.jit_shared.return_one);
 }
 
+/* The widetags of data vectors are below this. */
+#define VECTOR_KINDS (MISER_WIDETAG_DOUBLE_FLOAT_VECTOR + 1)
+
 struct shared_labels {
     struct sljit_label *call_global, *call, *return_one, *return_values, *vector_ref;
+    struct sljit_label *vector_refs[VECTOR_KINDS];
 };
 
 #define SITE(name) SLJIT_MEM1(B), offsetof(struct call_site, name)
@@ -3485,53 +3489,63 @@ static void emit_element_found(struct sljit_compiler *c)
 
 /* Set ACC to the element of the vector A at the index B, a fixnum, and A to 1,
  * or A to 0 if there is none or it needs an allocation. HEADER holds the
- * header, and TMP its widetag. Read numbers here, and others in C. */
+ * header, and TMP its widetag. Read numbers and the elements of simple
+ * vectors here, and others in C. */
 static void emit_shared_vector_ref(struct sljit_compiler *c, struct shared_labels *shared)
 {
-    static const struct { unsigned char tag, shift; int load; } kinds[] = {
-        {MISER_WIDETAG_U8_VECTOR, 0, SLJIT_MOV_U8}, {MISER_WIDETAG_U32_VECTOR, 2, SLJIT_MOV_U32},
-        {MISER_WIDETAG_S64_VECTOR, 3, SLJIT_MOV}, {MISER_WIDETAG_U16_VECTOR, 1, SLJIT_MOV_U16},
-        {MISER_WIDETAG_S32_VECTOR, 2, SLJIT_MOV_S32}, {MISER_WIDETAG_U64_VECTOR, 3, SLJIT_MOV},
-        {MISER_WIDETAG_S8_VECTOR, 0, SLJIT_MOV_S8}, {MISER_WIDETAG_S16_VECTOR, 1, SLJIT_MOV_S16}};
-    enum { KINDS = sizeof kinds / sizeof *kinds };
-    struct sljit_jump *below, *above, *outside, *wide[3], *next, *zero;
-    struct sljit_label *label;
-    unsigned i, nwide = 0;
+    static const int loads[] = {SLJIT_MOV_U8, SLJIT_MOV_S8, SLJIT_MOV_U16, SLJIT_MOV_S16,
+                                SLJIT_MOV_U32, SLJIT_MOV_S32, SLJIT_MOV, SLJIT_MOV};
+    struct sljit_jump *above, *outside, *wide[3], *none, *zero;
+    struct sljit_label *label, **refs = shared->vector_refs;
+    unsigned tag, i;
 
     shared->vector_ref = sljit_emit_label(c);
     sljit_emit_op_dst(c, SLJIT_FAST_ENTER, X, 0);
-    below = sljit_emit_cmp(c, SLJIT_LESS, TMP, 0, SLJIT_IMM, MISER_WIDETAG_BIT_VECTOR);
     above = sljit_emit_cmp(c, SLJIT_GREATER, TMP, 0, SLJIT_IMM, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR);
     sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, HEADER, 0, SLJIT_IMM, MISER_HEADER_INFO_SHIFT);
     sljit_emit_op2(c, SLJIT_LSHR, B, 0, B, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
     outside = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, HEADER, 0);
     sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
-    for (i = 0; i < KINDS; i++) {
-        next = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, kinds[i].tag);
-        sljit_emit_op1(c, kinds[i].load, TMP, 0, SLJIT_MEM2(A, B), kinds[i].shift);
-        if (kinds[i].tag == MISER_WIDETAG_U64_VECTOR) {
-            wide[nwide++] = sljit_emit_cmp(c, SLJIT_GREATER, TMP, 0, SLJIT_IMM, MISER_MOST_POSITIVE_FIXNUM);
-        } else if (kinds[i].tag == MISER_WIDETAG_S64_VECTOR) {
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_IMM, (sljit_sw)vm.jit_shared.vector_refs);
+    sljit_emit_ijump(c, SLJIT_JUMP, SLJIT_MEM2(HEADER, TMP), SLJIT_WORD_SHIFT);
+
+    /* Other objects: C needs A and B as they were. */
+    label = sljit_emit_label(c);
+    for (tag = 0; tag < VECTOR_KINDS; tag++) {
+        refs[tag] = label;
+    }
+    sljit_emit_op2(c, SLJIT_SUB, A, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
+    sljit_emit_op2(c, SLJIT_SHL, B, 0, B, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+    sljit_set_label(above, sljit_emit_label(c));
+    /* C keeps T_REG, whose value is always the same. */
+    sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, X, 0);
+    sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, TH, 0);
+    CALL(c, SLJIT_ARGS3(32, W, W, P), jit_vector_ref);
+    none = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
+    sljit_set_label(none, sljit_emit_label(c));
+    sljit_emit_op1(c, SLJIT_MOV, X, 0, T_REG, 0);
+    sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, SLJIT_IMM, to_signed(vm.t));
+    sljit_emit_op_src(c, SLJIT_FAST_RETURN, X, 0);
+
+    refs[MISER_WIDETAG_SIMPLE_VECTOR] = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM2(A, B), 3);
+    emit_element_found(c);
+
+    for (i = 0; i < sizeof loads / sizeof *loads; i++) {
+        refs[MISER_WIDETAG_U8_VECTOR + i] = sljit_emit_label(c);
+        sljit_emit_op1(c, loads[i], TMP, 0, SLJIT_MEM2(A, B), i / 2);
+        if (MISER_WIDETAG_U8_VECTOR + i == MISER_WIDETAG_U64_VECTOR) {
+            wide[0] = sljit_emit_cmp(c, SLJIT_GREATER, TMP, 0, SLJIT_IMM, MISER_MOST_POSITIVE_FIXNUM);
+        } else if (MISER_WIDETAG_U8_VECTOR + i == MISER_WIDETAG_S64_VECTOR) {
             sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, TMP, 0, SLJIT_IMM, -MISER_MOST_NEGATIVE_FIXNUM);
-            wide[nwide++] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, HEADER, 0, SLJIT_IMM, INT64_C(1) << 62);
+            wide[1] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, HEADER, 0, SLJIT_IMM, INT64_C(1) << 62);
         }
         sljit_emit_op2(c, SLJIT_SHL, ACC, 0, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
         emit_element_found(c);
-        sljit_set_label(next, sljit_emit_label(c));
     }
-    next = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR);
-    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM2(A, B), 3);
-    zero = unless_flonum(c, &wide[nwide]);
-    pack_double(c, zero);
-    emit_element_found(c);
 
-    sljit_set_label(next, sljit_emit_label(c));
-    next = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_WIDETAG_SINGLE_FLOAT_VECTOR);
-    sljit_emit_op1(c, SLJIT_MOV_U32, TMP, 0, SLJIT_MEM2(A, B), 2);
-    pack_single(c);
-    emit_element_found(c);
-
-    sljit_set_label(next, sljit_emit_label(c));
+    refs[MISER_WIDETAG_BIT_VECTOR] = sljit_emit_label(c);
     sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, B, 0, SLJIT_IMM, 6);
     sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM2(A, HEADER), 3);
     sljit_emit_op2(c, SLJIT_MLSHR, TMP, 0, TMP, 0, B, 0);
@@ -3539,26 +3553,23 @@ static void emit_shared_vector_ref(struct sljit_compiler *c, struct shared_label
     sljit_emit_op2(c, SLJIT_SHL, ACC, 0, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
     emit_element_found(c);
 
-    label = sljit_emit_label(c);
-    sljit_set_label(outside, label);
-    sljit_set_label(wide[0], label);
-    sljit_set_label(wide[1], label);
-    sljit_set_label(wide[2], label);
-    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 0);
-    sljit_emit_op_src(c, SLJIT_FAST_RETURN, X, 0);
+    refs[MISER_WIDETAG_SINGLE_FLOAT_VECTOR] = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV_U32, TMP, 0, SLJIT_MEM2(A, B), 2);
+    pack_single(c);
+    emit_element_found(c);
+
+    refs[MISER_WIDETAG_DOUBLE_FLOAT_VECTOR] = sljit_emit_label(c);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_MEM2(A, B), 3);
+    zero = unless_flonum(c, &wide[2]);
+    pack_double(c, zero);
+    emit_element_found(c);
 
     label = sljit_emit_label(c);
-    sljit_set_label(below, label);
-    sljit_set_label(above, label);
-    /* C keeps T_REG, whose value is always the same. */
-    sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, X, 0);
-    sljit_emit_op1(c, SLJIT_MOV_P, TMP, 0, TH, 0);
-    CALL(c, SLJIT_ARGS3(32, W, W, P), jit_vector_ref);
-    next = sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0);
-    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
-    sljit_set_label(next, sljit_emit_label(c));
-    sljit_emit_op1(c, SLJIT_MOV, X, 0, T_REG, 0);
-    sljit_emit_op1(c, SLJIT_MOV, T_REG, 0, SLJIT_IMM, to_signed(vm.t));
+    sljit_set_label(outside, label);
+    for (i = 0; i < 3; i++) {
+        sljit_set_label(wide[i], label);
+    }
+    sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_IMM, 0);
     sljit_emit_op_src(c, SLJIT_FAST_RETURN, X, 0);
 }
 
@@ -3579,6 +3590,7 @@ static int compile_shared(void)
     struct sljit_compiler *c;
     struct shared_labels labels;
     void *code;
+    unsigned i;
 
     if (vm.jit_shared.code) {
         return 1;
@@ -3600,6 +3612,9 @@ static int compile_shared(void)
         vm.jit_shared.return_one = sljit_get_label_addr(labels.return_one);
         vm.jit_shared.return_values = sljit_get_label_addr(labels.return_values);
         vm.jit_shared.vector_ref = sljit_get_label_addr(labels.vector_ref);
+        for (i = 0; i < VECTOR_KINDS; i++) {
+            vm.jit_shared.vector_refs[i] = sljit_get_label_addr(labels.vector_refs[i]);
+        }
         vm.jit_code_bytes += executable_bytes(sljit_get_generated_code_size(c));
     } else {
         report_error(c);

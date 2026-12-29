@@ -438,6 +438,7 @@ struct vm {
     struct {
         void *code;
         uintptr_t call_global, call, return_one, return_values, vector_ref;
+        uintptr_t vector_refs[MISER_WIDETAG_DOUBLE_FLOAT_VECTOR + 1]; /* by widetag */
     } jit_shared;
     uint32_t *jit_table;        /* open-addressed pc -> index + 1 */
     size_t jit_table_mask;
