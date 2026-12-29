@@ -85,9 +85,10 @@
 
 (defstruct (wrapper (:constructor make-wrapper (class slots size)) (:copier nil))
   "An immutable instance layout, except for the link to its replacement and the
-initialization arguments that MAKE-INSTANCE remembers for its class. Its HASH
-spreads wrappers over the buckets of dispatch caches. RETIRED lists the (name .
-location) pairs of instance slots that earlier layouts of the class had."
+initialization arguments that MAKE-INSTANCE and REINITIALIZE-INSTANCE remember
+for its class. Its HASH spreads wrappers over the buckets of dispatch caches.
+RETIRED lists the (name . location) pairs of instance slots that earlier layouts
+of the class had."
   class slots size successor
   (hash (%next-wrapper-hash))
   (initargs nil)
@@ -206,9 +207,9 @@ time, as (name . class) entries. COMPILE-FILE binds it for each file.")
 (defglobal *slot-epoch* 0
   "A number that changes whenever a slot location cached for a wrapper may have become wrong.")
 (defglobal *initarg-epoch* 0
-  "A number that changes whenever a method of ALLOCATE-INSTANCE, INITIALIZE-INSTANCE, or
-SHARED-INITIALIZE is added or removed, and so the initialization arguments that a
-wrapper remembers may have become wrong.")
+  "A number that changes whenever a method of ALLOCATE-INSTANCE, INITIALIZE-INSTANCE,
+REINITIALIZE-INSTANCE, or SHARED-INITIALIZE is added or removed, and so the
+initialization arguments that a wrapper remembers may have become wrong.")
 (defglobal *dispatch-epoch* 0
   "A number incremented atomically whenever dispatch caches are invalidated.")
 (defvar *updating* nil)

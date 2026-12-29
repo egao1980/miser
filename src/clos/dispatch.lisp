@@ -16,7 +16,7 @@
            #:method-keys #:initialize-method #:install-method-entry #:standard-construction-p
            #:standard-ensure-generic #:initialize-generic #:standard-add #:standard-remove #:standard-find-method
            #:applicable #:applicable-classes #:effective-method-function #:discriminator #:warm-dispatch
-           #:*boot-generics* #:accessor-methods #:precheck-accessor-name)
+           #:*boot-generics* #:accessor-methods #:precheck-accessor-name #:eql-specialized-p)
   (:documentation "Generic functions, specializers, method maintenance and bounded dispatch caches."))
 
 (in-package #:miser-internal/clos/dispatch)
@@ -300,6 +300,11 @@ of those that lost methods or dispatched on EQL specializers."
                            (copy-list (g-methods gf)))
             (mapcar 'class-of (subseq args 0 (length (g-indices gf))))))
 
+(defun eql-specialized-p (gf object)
+  "True if a method of GF has an EQL specializer for OBJECT as its first argument."
+  (dolist (spec (cdr (assoc 0 (g-profile gf))) nil)
+    (when (eql (e-object spec) object) (return t))))
+
 (defun applicable-classes (gf classes)
   "Return ordered methods and true when CLASSES alone determine applicability."
   (let ((methods nil) (definite t))
@@ -425,7 +430,8 @@ of those that lost methods or dispatched on EQL specializers."
     (when (or (eq (g-name gf) 'mop:compute-discriminating-function)
               (member (g-name gf) *fast-meta-names*))
       (flush-dispatch-caches))
-    (when (member (g-name gf) '(allocate-instance initialize-instance shared-initialize))
+    (when (member (g-name gf) '(allocate-instance initialize-instance reinitialize-instance
+                                shared-initialize))
       (next-initarg-epoch))
     (when (assoc gf *constructor-generics*)
       (flush-constructor-caches))

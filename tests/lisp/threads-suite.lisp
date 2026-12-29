@@ -1212,6 +1212,39 @@ characters of one moment and some of another."
     (setq *clos-go* t)
     (mapcar 'mt:join-thread threads)))
 
+(defun %check-concurrent-initargs ()
+  ;; Once a method is added or removed, REINITIALIZE-INSTANCE goes by it, even
+  ;; if other threads worked out what the class accepts in the meantime.
+  (let* ((class (make-symbol "REINITIALIZED"))
+         (object (progn (eval `(defclass ,class () ((a :initarg :a)))) (make-instance class)))
+         (definers (mapcar (lambda (specializer)
+                             (compile nil `(lambda ()
+                                             (defmethod reinitialize-instance :after
+                                               ((o ,specializer) &key extra)
+                                               (declare (ignore extra))))))
+                           (list class `(eql ',object)))))
+    (setq *clos-stop* nil)
+    (let ((threads (loop :repeat 3
+                         :collect (let ((other (make-instance class)))
+                                    (mt:make-thread
+                                     (lambda ()
+                                       (loop :until *clos-stop*
+                                             :do (reinitialize-instance other :a 1))
+                                       t))))))
+      (flet ((accepts-p ()
+               (handler-case (eq object (reinitialize-instance object :extra 1))
+                 (program-error () nil))))
+        (unwind-protect
+             (loop :repeat 100
+                   :do (dolist (definer definers)
+                         (let ((method (funcall definer)))
+                           (check (accepts-p))
+                           (remove-method #'reinitialize-instance method)
+                           (check (not (accepts-p))))))
+          (setq *clos-stop* t)))
+      (dolist (thread threads)
+        (check (mt:join-thread thread))))))
+
 #-miser-no-clos
 (defun %check-concurrent-clos ()
   ;; Concurrent DEFMETHOD on an existing GF (and concurrent calls while adding
@@ -1281,6 +1314,7 @@ characters of one moment and some of another."
                   (check (member em (miser-mop:specializer-direct-methods t-class))))
                 (check (eq (funcall egf inst nil) c))
                 (check (eq (funcall igf inst) c))))))))
+    (%check-concurrent-initargs)
     (%check-concurrent-redefinition-and-locks)))
 
 #-miser-no-clos

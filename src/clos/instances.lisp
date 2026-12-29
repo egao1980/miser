@@ -5,9 +5,11 @@
                 #:start-instance #:finish-instance)
   (:import-from #:miser-internal/kernel/hash-tables #:published)
   (:local-nicknames (#:mop #:miser-mop) (#:dispatch #:miser-internal/clos/dispatch)
-                    (#:struct #:miser-internal/clos/structures))
+                    (#:struct #:miser-internal/clos/structures)
+                    (#:prim #:miser-internal/kernel/primitives))
   (:export #:read-slot #:write-slot #:bound-slot-p #:unbind-slot #:cached-slot-value
-           #:make-standard #:shared-init #:check-initargs #:change-standard #:different-init)
+           #:make-standard #:shared-init #:check-initargs #:check-operator-initargs
+           #:change-standard #:different-init)
   (:documentation "Slot access and the standard object initialization and migration protocols."))
 
 (in-package #:miser-internal/clos/instances)
@@ -181,22 +183,47 @@ argument name of ARGS."
   (unless (or (null args) (getf args ':allow-other-keys))
     (%check-initarg-names class args (%initarg-names class calls))))
 
-(defun %make-instance-initarg-names (class)
-  "Return the initialization argument names that MAKE-INSTANCE accepts for CLASS,
-as %INITARG-NAMES does, which CLASS's wrapper remembers until a method of
-ALLOCATE-INSTANCE, INITIALIZE-INSTANCE, or SHARED-INITIALIZE is added or removed,
-or CLASS's own class changes."
+(defun %operator-calls (operator class object)
+  (ecase operator
+    ((make-instance)
+     (let ((prototype (mop:class-prototype class)))
+       (list (list 'allocate-instance class) (list 'initialize-instance prototype)
+             (list 'shared-initialize prototype t))))
+    ((reinitialize-instance)
+     (list (list 'reinitialize-instance object) (list 'shared-initialize object nil)))))
+
+(defun %own-methods-p (object)
+  ;; The class doesn't determine what an object with methods of its own accepts.
+  (and object
+       (or (dispatch:eql-specialized-p #'reinitialize-instance object)
+           (dispatch:eql-specialized-p #'shared-initialize object))))
+
+(defun %operator-initarg-names (operator class object)
+  "Return the initialization argument names that OPERATOR accepts for CLASS, as
+%INITARG-NAMES does. OPERATOR is MAKE-INSTANCE, or REINITIALIZE-INSTANCE of
+OBJECT. CLASS's wrapper remembers them until a method of a generic function that
+OPERATOR calls is added or removed, or CLASS's own class changes."
   (let* ((wrapper (c-wrapper class))
-         (cache (wrapper-initargs wrapper))
          (epoch *initarg-epoch*)
-         (meta (wrapper-of class)))
-    (cond ((and cache (eql (car cache) epoch) (eq (cadr cache) meta)) (cddr cache))
-          (t (let* ((prototype (mop:class-prototype class))
-                    (names (%initarg-names class (list (list 'allocate-instance class)
-                                                       (list 'initialize-instance prototype)
-                                                       (list 'shared-initialize prototype t)))))
-               (setf (wrapper-initargs wrapper) (list* epoch meta names))
+         (meta (wrapper-of class))
+         (entry (cdr (assoc operator (wrapper-initargs wrapper)))))
+    (cond ((and entry (eql (car entry) epoch) (eq (cadr entry) meta) (not (%own-methods-p object)))
+           (cddr entry))
+          (t (let* ((names (%initarg-names class (%operator-calls operator class object)))
+                    (entries (acons operator (list* epoch meta names)
+                                    (remove operator (wrapper-initargs wrapper) :key #'car))))
+               ;; See any method for OBJECT that was added before EPOCH was read.
+               (prim:%primitive 'memory-barrier)
+               (unless (%own-methods-p object)
+                 (setf (wrapper-initargs wrapper) entries))
                names)))))
+
+(defun check-operator-initargs (operator class args &optional object)
+  "Validate ARGS for OPERATOR: MAKE-INSTANCE of CLASS, or REINITIALIZE-INSTANCE
+of OBJECT, an instance of CLASS."
+  (%check-initarg-list args)
+  (unless (or (null args) (getf args ':allow-other-keys))
+    (%check-initarg-names class args (%operator-initarg-names operator class object))))
 
 (defun %defaulted (class args)
   (let ((extra nil))
@@ -210,10 +237,7 @@ or CLASS's own class changes."
   "Allocate and initialize an instance using the class's effective default initargs."
   (ensure-class-finalized class)
   (let ((args (%defaulted class initargs)))
-    (when args
-      (%check-initarg-list args)
-      (unless (getf args ':allow-other-keys)
-        (%check-initarg-names class args (%make-instance-initarg-names class))))
+    (check-operator-initargs 'make-instance class args)
     (let ((object (apply #'allocate-instance class args)))
       (apply #'initialize-instance object args)
       object)))
