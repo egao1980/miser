@@ -1302,11 +1302,35 @@ EQL specializers, avoiding &REST list consing on every dispatch."
                    (unless (and (>= n min) (or (not max) (<= n max))) (count-error args)))
                  (%dispatch-or-hit gf profile cell args)))))))
 
+(defglobal *native-dispatch* (vector *unbound* *built-in-wrappers*)
+  "What native code needs to know to find methods in a cache, the same for all.")
+
+(defun %dispatch-code (gf)
+  "Return a number that tells native code how calls of GF find a method in its cache,
+or NIL if the discriminating function has to. From the lowest bits: the positions of the
+two arguments whose classes are the keys, 3 bits each, or 7 for none; the number of
+required arguments, 3 bits; whether there can be more, and entries hold keywords; and
+whether entries can be slot locations of readers, or of writers."
+  (let* ((profile (g-profile gf)) (ll (g-lambda-list gf)) (min (length (g-indices gf)))
+         (restp (%restp ll)))
+    (when (and (null (cddr profile)) (null (cdar profile)) (null (cdadr profile))
+               (null (section-parameters ll '&optional))
+               (direct-method-arity-p min)
+               (some #'direct-entry (g-methods gf)))
+      (logior (or (caar profile) 7) (ash (or (caadr profile) 7) 3) (ash min 6)
+              (cond (restp 512)
+                    ((and (= min 1) profile) 1024)
+                    ((and (= min 2) (eql (caar profile) 1)) 2048)
+                    (t 0))))))
+
 (defun discriminator (gf)
   "Build the standard discriminator and remember it for constructor eligibility."
   (let ((function (%discriminator gf))
+        (code (%dispatch-code gf))
         (entry (assoc gf *constructor-generics*)))
     (when entry (setf (second entry) function))
+    ;; Native call sites find this through FUNCTION.
+    (when code (setf (cdr (g-cache gf)) (list* function code *native-dispatch*)))
     function))
 
 (defun warm-dispatch (gf)

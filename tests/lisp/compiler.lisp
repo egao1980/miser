@@ -597,6 +597,56 @@ build/lisp-test-compiler/."))
       (setf (symbol-function '%entry-target) old)))
   (check (equal '(3 2) (%entry-caller 2))))
 
+;; Native code calls these with more arguments than they have positional
+;; parameters, or fewer.
+(defun %rest-only (&rest r) r)
+
+(defun %rest-after (a &optional (b ':b) &rest r) (list a b r))
+
+(defun %some-keys (a &key b (c (list a) c-p) ((:other d) 4)) (list a b c c-p d))
+
+(defun %open-keys (&key b &allow-other-keys) b)
+
+(defun %rest-and-keys (a &optional b &rest r &key c d) (list a b r c d))
+
+(defun %tail-into-keys (n) (if (zerop n) (%some-keys n :other 5 :b 6) (%tail-into-keys (1- n))))
+
+(defun %tail-into-rest (a b c) (%rest-after c b a a b c))
+
+(defun %rest-and-key-calls (x)
+  (list (%rest-only) (%rest-only x) (%rest-only 1 x 3 4 5 6 7 8 9)
+        (%rest-after x) (%rest-after x 2) (%rest-after x 2 3) (%rest-after x 2 3 4)
+        (%some-keys x) (%some-keys x :c nil) (%some-keys x :b 1 :other 2 :c 3)
+        (%some-keys x :b 1 :b 2) (%some-keys x :none 1 :allow-other-keys t :b 2)
+        (%open-keys) (%open-keys :z 1 :b x :y 2)
+        (%rest-and-keys x) (%rest-and-keys x 1 :d 2) (%rest-and-keys x 1 :d 2 :c x)
+        (%tail-into-keys 2) (%tail-into-rest 1 2 x)))
+
+(defun %wrong-calls (x)
+  (list (handler-case (%some-keys x :none 1) (program-error () ':unknown))
+        (handler-case (%some-keys x :b) (program-error () ':odd))
+        (handler-case (%some-keys x :b 1 :none 2 :allow-other-keys nil) (program-error () ':unknown))
+        (handler-case (locally (declare (notinline %rest-after)) (funcall '%rest-after))
+          (program-error () ':few))))
+
+(deftest rest-and-key-arguments-in-native-code
+  (dotimes (i 3000)
+    (let ((calls (%rest-and-key-calls ':x)))
+      (when (or (< i 3) (> i 2990))
+        (check (equal calls
+                      '(() (:x) (1 :x 3 4 5 6 7 8 9)
+                        (:x :b ()) (:x 2 ()) (:x 2 (3)) (:x 2 (3 4))
+                        (:x nil (:x) nil 4) (:x nil nil t 4) (:x 1 3 t 2)
+                        (:x 1 (:x) nil 4) (:x 2 (:x) nil 4)
+                        nil :x
+                        (:x nil () nil nil) (:x 1 (:d 2) nil 2) (:x 1 (:d 2 :c :x) :x 2)
+                        (0 6 (0) nil 5) (:x 2 (1 1 2 :x)))))
+        (check (equal '(:unknown :odd :unknown :few) (%wrong-calls ':x))))))
+  ;; Each call has a list of its own, which may be kept and changed.
+  (let ((lists (loop :for i :below 5000 :collect (%rest-only i (list i)))))
+    (setf (first (%rest-only 1 2)) ':changed)
+    (check (loop :for l :in lists :for i :from 0 :always (equal l (list i (list i)))))))
+
 (defun %push-numbers (n list)
   (dotimes (i n) (push i list))
   (identity list))

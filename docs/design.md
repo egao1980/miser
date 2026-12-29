@@ -121,6 +121,36 @@ return cache. The collector traces reachable parked stacks and reclaims
 unreachable ones automatically, while `RELEASE-STACK` frees them
 eagerly. `MISER-FIBER` is built on these primitives in Lisp.
 
+## Calls of generic functions
+
+A generic function is an object that holds its *discriminating function*,
+a closure over a [cache](../src/clos/dispatch.lisp). The cache maps the
+wrappers of the arguments' classes to an *entry*, a method's function
+with what `call-next-method` needs, or, for a slot's reader or writer,
+to the slot's location.
+
+Calling the discriminating function, which then calls the method, costs
+two calls and a lookup in C. So native code looks in the cache at the
+call and jumps to the method. A [method site](../src/vm/jit.c) for each
+call site records the generic function, where its cache is, and which
+one or two arguments to dispatch on. If anything is unusual, such as an
+obsolete instance, a miss, or a method without native code, the
+discriminating function gets the call as if nothing had been tried.
+Generic functions with `eql` specializers, `&optional` parameters, or
+more than two arguments to dispatch on always use it.
+
+A site could remember the last class instead, but would then have to be
+told of every new method and class, and would gain nothing where the
+classes vary. This way a site cannot be out of date: every call reads the
+cache, which a new method or class empties. The site also compares the
+discriminating function, so tracing, a custom one, and a new definition
+work as before.
+
+Threads share method sites without a lock: a single store publishes one,
+which then doesn't change, and a call loads it once. Its references to
+Lisp objects are weak. Each collection discards the method sites whose
+generic function died or changed.
+
 ## Tapes and worlds
 
 `compile-file` writes a *tape* of instructions for extending a running
