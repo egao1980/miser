@@ -300,7 +300,7 @@ static int entry_parameters(struct thread *th, value *tp, unsigned index, const 
                 if (words > DX_MAX_OBJECT_WORDS || words > (size_t)(th->dx.fast - th->dxp)) {
                     return 0;
                 }
-            } else if (extra * 2 * WORD_BYTES > th->conses.limit - th->conses.ptr) {
+            } else if (!region_room(&th->conses, extra * 2 * WORD_BYTES)) {
                 return 0;
             }
         }
@@ -1004,6 +1004,17 @@ static struct sljit_jump *poll(struct sljit_compiler *c)
 static int can_resume(const unsigned char *start, unsigned pc, unsigned bytes);
 static int32_t branch_delta(const unsigned char *end, int wide);
 
+/* Where the function named by constant k is: in a symbol or in the
+ * function cell of another name. */
+static const value *global_function_slot(const struct builder *b, unsigned k)
+{
+    value name = b->constants[k];
+
+    return is_type(name, MISER_WIDETAG_SYMBOL) ? &obj(name)[MISER_SYMBOL_FUNCTION]
+           : is_type(name, MISER_WIDETAG_FUNCTION_CELL)
+                 ? &obj(name)[MISER_FUNCTION_CELL_FUNCTION] : &b->constants[k];
+}
+
 static void emit_call(struct builder *b, int tail)
 {
     struct sljit_compiler *c = b->c;
@@ -1020,11 +1031,7 @@ static void emit_call(struct builder *b, int tail)
     site->count = p[2];
     site->resumable = can_resume(b->start, b->pc, b->bytes);
     if (global) {
-        value f = b->constants[p[0]];
-
-        site->function = is_type(f, MISER_WIDETAG_SYMBOL) ? &obj(f)[MISER_SYMBOL_FUNCTION]
-                         : is_type(f, MISER_WIDETAG_FUNCTION_CELL)
-                               ? &obj(f)[MISER_FUNCTION_CELL_FUNCTION] : &b->constants[p[0]];
+        site->function = global_function_slot(b, p[0]);
     } else if (op == MISER_OP_CALL || op == MISER_OP_TAIL_CALL) {
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
     } else {
@@ -2946,6 +2953,11 @@ static int emit_unbind(struct builder *b, unsigned count)
     return 1;
 }
 
+static int SLJIT_FUNC native_region_room(struct thread *th, size_t region_offset, size_t bytes)
+{
+    return region_room((struct region *)((char *)th + region_offset), bytes);
+}
+
 /* Bump-allocate bytes from the region at region_offset in struct thread,
  * leaving the untagged object address in A. */
 static void emit_bump_alloc(struct builder *b, size_t region_offset, size_t bytes)
@@ -2954,9 +2966,19 @@ static void emit_bump_alloc(struct builder *b, size_t region_offset, size_t byte
     sljit_sw ptr = (sljit_sw)(region_offset + offsetof(struct region, ptr));
     sljit_sw limit = (sljit_sw)(region_offset + offsetof(struct region, limit));
 
+    struct sljit_label *again = sljit_emit_label(c);
+    struct sljit_jump *room;
+
     sljit_emit_op1(c, SLJIT_MOV_P, A, 0, SLJIT_MEM1(TH), ptr);
     sljit_emit_op2(c, SLJIT_SUB, B, 0, SLJIT_MEM1(TH), limit, A, 0);
-    guard(b, sljit_emit_cmp(c, SLJIT_LESS, B, 0, SLJIT_IMM, (sljit_sw)bytes));
+    room = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, SLJIT_IMM, (sljit_sw)bytes);
+    sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
+    sljit_emit_op1(c, SLJIT_MOV, B, 0, SLJIT_IMM, (sljit_sw)region_offset);
+    sljit_emit_op1(c, SLJIT_MOV, TMP, 0, SLJIT_IMM, (sljit_sw)bytes);
+    CALL(c, SLJIT_ARGS3(32, P, W, W), native_region_room);
+    guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+    jump_to(c, again);
+    sljit_set_label(room, sljit_emit_label(c));
     sljit_emit_op2(c, SLJIT_ADD, SLJIT_MEM1(TH), ptr, A, 0, SLJIT_IMM, (sljit_sw)bytes);
 }
 
@@ -3310,7 +3332,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         break;
     case MISER_OP_CONS:
     case MISER_OP_DX_CONS:
-        /* Only the bump path. A refill must see the original operands,
+        /* An exit for a collection must leave the original operands,
          * before either word has been written. */
         if (op == MISER_OP_DX_CONS) {
             emit_dx_alloc(b, 3 * WORD_BYTES);
@@ -3446,7 +3468,29 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         next_tag = b->acc_tag;
         emit_step(b);
         break;
-    case MISER_OP_LDA_FUNCTION:
+    case MISER_OP_LDA_FUNCTION: {
+        /* An undefined function can be a closure, one for each name. */
+        value undefined = word_load(&vm.roots[MISER_ROOT_UNDEFINED_FUNCTION]);
+        struct sljit_jump *plain;
+
+        if (!is_function(undefined)) {
+            emit_step(b);
+            break;
+        }
+        undefined = tag_pointer(template_of(undefined), MISER_FUNCTION_LOWTAG);
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(),
+                       (sljit_sw)(uintptr_t)global_function_slot(b, p[0]));
+        check_tag(b, A, MISER_LOWTAG_MASK, MISER_FUNCTION_LOWTAG);
+        sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, A, 0);
+        sljit_emit_op1(c, SLJIT_MOV_U8, TMP, 0, SLJIT_MEM1(A), -MISER_FUNCTION_LOWTAG);
+        plain = sljit_emit_cmp(c, SLJIT_NOT_EQUAL, TMP, 0, SLJIT_IMM, MISER_WIDETAG_CLOSURE);
+        sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(A),
+                       MISER_CLOSURE_TEMPLATE * WORD_BYTES - MISER_FUNCTION_LOWTAG);
+        sljit_set_label(plain, sljit_emit_label(c));
+        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, HEADER, 0, SLJIT_IMM, to_signed(undefined)));
+        sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
+        break;
+    }
     case MISER_OP_ALLOCATE:
     case MISER_OP_ALLOCATE_VECTOR:
     case MISER_OP_DX_ALLOCATE:

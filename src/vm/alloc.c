@@ -356,12 +356,24 @@ static value *take(struct thread *th, size_t bytes, int cons)
     }
 }
 
+int region_room(struct region *r, size_t bytes)
+{
+    return r->limit - r->ptr >= bytes || (!vm.heap.stress && next_hole_in_block(r, bytes) > 0);
+}
+
+int alloc_room(struct thread *th, size_t bytes)
+{
+    return th->small.limit - th->small.ptr >= bytes ||
+           (bytes < MISER_LARGE_OBJECT_BYTES &&
+            region_room(bytes <= LINE_BYTES ? &th->small : &th->medium, bytes));
+}
+
 /* Take bytes from the block that r's thread has to itself, or return 0. */
 static value *take_own(struct region *r, size_t bytes)
 {
     uintptr_t p;
 
-    if (vm.heap.stress || (r->limit - r->ptr < bytes && next_hole_in_block(r, bytes) <= 0)) {
+    if (!region_room(r, bytes)) {
         return 0;
     }
     p = r->ptr;

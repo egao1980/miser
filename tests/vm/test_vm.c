@@ -5302,6 +5302,67 @@ static int check_callbacks(value cb, value two)
 }
 #endif
 
+/* A function calls one with a smaller frame that collects, directly or in
+ * a callback from C, first interpreted and then as native code. The upper
+ * registers of the caller stay usable, and what its registers hold lives. */
+int test_collection_below_larger_frame(void)
+{
+    static const unsigned sizes[] = {60, 40000};
+    int m, i;
+
+    for (m = 0; m < 4; m++) {
+        struct assembler a;
+        value name, cold, collector, f;
+
+        boot(1 << 20);
+        exit_on_traps();
+        name = symbol();
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0); I(LDA_FIXNUM, 3); I(RETURN);
+        cold = keep(asm_end(&a, 1));
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0);
+        I(LDA_T); I(STA, 0); I(CALL_PRIM, MISER_PRIM_GC, 0, 1); I(LDA_FIXNUM, 1); I(RETURN);
+        collector = keep(asm_end(&a, 1));
+        if (m >= 2) {
+#ifdef MISER_NO_FFI
+            end();
+            break;
+#else
+            value types = foreign_types(1, MISER_FOREIGN_TYPE_S32);
+            value none = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 0));
+            value cb = keep(primitive(MISER_PRIM_FOREIGN_CALLBACK, collector, types, 0, 0));
+
+            asm_begin(&a);
+            I(ENTRY_EXACT, 0);
+            I(LDA_CONST, K(cb)); I(STA, 0); I(LDA_CONST, K(types)); I(STA, 1);
+            I(LDA_CONST, K(none)); I(STA, 2);
+            I(CALL_PRIM, MISER_PRIM_FOREIGN_CALL, 0, 3); I(RETURN);
+            collector = keep(asm_end(&a, 3));
+#endif
+        }
+        asm_begin(&a);
+        I(ENTRY, K(descriptor(0, 0, 0, 0, 0, 0)));
+        I(LDA_FIXNUM, 9); I(STA, 1); I(LDA_NIL); I(CONS, 1); I(STA, 1);
+        I(CALL_GLOBAL, K(name), 8, 0); I(STA, 0);
+        I(CALL_GLOBAL, K(name), 8, 0); I(LDA, 1); I(CAR); I(ADD, 0); I(RETURN);
+        f = keep(asm_end(&a, sizes[m % 2]));
+        defun(name, collector);
+        CHECK_RESULT(call(f, 0), FIX(10));
+        defun(name, cold);
+        for (i = 0; i < 300; i++) {
+            CHECK_RESULT(call(f, 0), FIX(12));
+        }
+#ifdef MISER_JIT
+        CHECK(th->jit_entries > 1);
+#endif
+        defun(name, collector);
+        CHECK_RESULT(call(f, 0), FIX(10));
+        end();
+    }
+    return 0;
+}
+
 /* A foreign callback runs a Lisp function, here one that subtracts, when
  * a foreign function calls it. A VM without libffi makes no callbacks. */
 int test_foreign_callbacks(void)
