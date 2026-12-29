@@ -3,7 +3,7 @@
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
   (:import-from #:miser-internal/kernel/early-macros #:parse-body)
   (:import-from #:miser-internal/kernel/strings
-                #:make-builder #:builder-string #:builder-clear #:builder-bytes #:builder-length
+                #:make-builder #:builder-string #:builder-bytes #:builder-length
                 #:ensure-simple-string)
   (:export
    #:string-input-stream-p
@@ -17,23 +17,17 @@
    #:string-listen
    #:string-position
    #:string-output-builder
-   #:%output-builder
    #:fill-pointer-write-char
-   #:string-column
-   #:take-string-stream
-   #:expose-string-stream
-   #:finish-string-stream
-   #:%make-fill-pointer-output-stream
-   #:string-line-start-p)
+   #:string-column)
   (:documentation
    "String streams: input streams that read a string, output streams that
 accumulate the UTF-8 encoding of what is written to them, and the output
 streams of WITH-OUTPUT-TO-STRING that add to a string with a fill pointer.
 
-READ-CHAR recognizes a string input stream by its layout and reads a
-character from it in line (READ-STRING-INPUT-CHAR). The stream keeps the index
-of the next character, which stays the same when another thread stores a
-character with a longer or shorter encoding in the string.
+READ-CHAR recognizes a string input stream by its layout and reads an ASCII
+character from it in line (READ-STRING-INPUT-CHAR). The stream keeps only the
+offset of the next character, and counts the characters read when it is asked
+for them, from where it counted them last.
 
 Writing to an output string stream does not track its column, which is
 found when it is asked for from what the stream holds: the characters after
@@ -50,9 +44,7 @@ then, so that the next search stops there."))
                                  (:constructor %make-string-output-stream ())
                                  (:copier nil) (:conc-name %output-))
   (builder (make-builder))
-  (mark 0)
-  ;; True if only its taker has the stream, which TAKE-STRING-STREAM returned.
-  (private nil))
+  (mark 0))
 
 ;;; STRING is a simple string, and INDEX, END, and START are the indices in it
 ;;; of the next character to read, of the end, and of where the stream starts.
@@ -157,12 +149,9 @@ POSITION, an index, :START, or :END, and return true if that could be done."
                    (%input-unread stream) nil)
              t))))
 
-(declaim (inline string-output-builder))
-
 (defun string-output-builder (stream)
   "Return the builder of the string output STREAM, which must be open."
-  (unless (%stream-open-p stream)
-    (%check-open stream))
+  (%check-open stream)
   (%output-builder stream))
 
 (defun fill-pointer-write-char (stream character)
@@ -178,14 +167,18 @@ it holds. Only what was written since the column was last found is searched."
          (let* ((builder (%output-builder stream))
                 (bytes (builder-bytes builder))
                 (end (builder-length builder))
-                (mark (%output-mark stream)))
-           (when (< mark end)
-             (let ((newline (%primitive 'search-string (load-time-value (string #\Newline)) 0 1
-                                        bytes mark end nil t)))
-               (setf (%stream-column stream)
-                     (cond (newline (utf-8-count bytes (+ mark newline 1) end))
-                           (t (+ (%stream-column stream) (utf-8-count bytes mark end))))
-                     (%output-mark stream) end)))
+                (mark (%output-mark stream))
+                (start end))
+           (loop
+             (cond ((<= start mark)
+                    (setf (%stream-column stream)
+                          (+ (%stream-column stream) (utf-8-count bytes mark end)))
+                    (return))
+                   ((= (%byte-ref bytes (- start 1)) 10)
+                    (setf (%stream-column stream) (utf-8-count bytes start end))
+                    (return)))
+             (setq start (- start 1)))
+           (setf (%output-mark stream) end)
            (%stream-column stream)))
         (t (let* ((string (%fill-pointer-string stream))
                   (end (fill-pointer string))
@@ -199,14 +192,6 @@ it holds. Only what was written since the column was last found is searched."
                      (%fill-pointer-mark stream) end))
              (%stream-column stream)))))
 
-(defun string-line-start-p (stream)
-  "True if the column of the string output STREAM is 0."
-  (let* ((builder (%output-builder stream))
-         (end (builder-length builder)))
-    (cond ((< (%output-mark stream) end)
-           (= (%byte-ref (builder-bytes builder) (- end 1)) (char-code #\Newline)))
-          (t (eql (%stream-column stream) 0)))))
-
 (defun make-string-output-stream (&key element-type)
   "Return a stream that accumulates the characters written to it."
   (declare (ignore element-type))
@@ -215,46 +200,10 @@ it holds. Only what was written since the column was last found is searched."
 (defun get-output-stream-string (stream)
   "Return the characters written to the string output STREAM since the last
 call, and clear them."
-  (let ((builder (%output-builder stream)))
-    (prog1 (builder-string builder)
-      ;; Use the builder again, but don't keep much memory for that.
-      (if (<= (%header-info (builder-bytes builder)) 1024)
-          (builder-clear builder)
-          (setf (%output-builder stream) (make-builder)))
-      (setf (%output-mark stream) 0
-            (%stream-column stream) 0))))
-
-(defvar *spare-string-stream* nil
-  "An empty string output stream that nothing uses, or NIL.")
-
-(defun take-string-stream ()
-  "Return an empty string output stream for a function that writes to it, calls
-EXPOSE-STRING-STREAM before other code can see it, and then calls
-FINISH-STRING-STREAM. A stream that is not finished, because of a nonlocal exit,
-is garbage."
-  (let* ((spare *spare-string-stream*)
-         (stream (cond ((and spare
-                             (eq (%primitive 'cas-symbol-value '*spare-string-stream* spare nil)
-                                 spare))
-                        spare)
-                       (t (%make-string-output-stream)))))
-    (setf (%output-private stream) t)
-    stream))
-
-(defun expose-string-stream (stream)
-  "Note that code which can keep STREAM, any stream, is about to see it."
-  (when (string-output-stream-p stream)
-    (setf (%output-private stream) nil)))
-
-(defun finish-string-stream (stream)
-  "Return the characters written to STREAM, which TAKE-STRING-STREAM returned, and
-keep it for the next use, or close it if other code has seen it."
-  (let ((string (get-output-stream-string stream)))
-    (cond ((%output-private stream)
-           (%primitive 'memory-barrier)
-           (setq *spare-string-stream* stream))
-          (t (setf (%stream-open-p stream) nil)))
-    string))
+  (prog1 (builder-string (%output-builder stream))
+    (setf (%output-builder stream) (make-builder)
+          (%output-mark stream) 0
+          (%stream-column stream) 0)))
 
 (defun make-string-input-stream (string &optional (start 0) end)
   "Return a stream that reads the characters of STRING from START to END."

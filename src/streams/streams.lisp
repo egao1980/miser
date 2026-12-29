@@ -3,12 +3,13 @@
         #:miser-internal/streams/string #:miser-internal/streams/composite)
   (:import-from #:miser-internal/kernel/early-macros #:parse-body)
   (:import-from #:miser-internal/kernel/strings
-                #:make-builder #:builder-add-char #:builder-add-string #:builder-add-bytes #:builder-length
+                #:make-builder #:builder-add-char #:builder-add-string #:builder-length
                 #:builder-string #:ensure-simple-string)
   (:import-from #:miser-internal/kernel/widetags #:+widetag-array-header+ #:+widetag-standard-instance+
                 #:+widetag-funcallable-instance+)
   (:import-from #:miser-internal/reader/reader #:whitespace-char-p)
   (:export
+   #:resolve-stream
    #:stream-column
    #:flush-standard-streams
    #:reset-standard-streams
@@ -59,42 +60,55 @@ is loaded and STREAM is a CLOS instance; signal a TYPE-ERROR otherwise."
 
 ;;;; Streams made of streams
 
+(defun resolve-stream (stream &optional (direction ':input) follow-echo)
+  "Resolve synonym and two-way streams (and echo streams for :OUTPUT when
+FOLLOW-ECHO is true) to the underlying stream for DIRECTION, which is :INPUT
+or :OUTPUT."
+  (loop
+    (cond ((synonym-stream-p stream)
+           (setq stream (symbol-value (synonym-stream-symbol stream))))
+          ((two-way-stream-p stream)
+           (setq stream (cond ((eq direction ':output) (two-way-stream-output-stream stream))
+                              (t (two-way-stream-input-stream stream)))))
+          ((and follow-echo (eq direction ':output) (echo-stream-p stream))
+           (setq stream (echo-stream-output-stream stream)))
+          (t (return stream)))))
+
+(declaim (inline %resolve %resolve-input))
+
 (defun %resolve (stream)
   "Return the stream that output to STREAM goes to, through synonym, two-way, and
 echo streams."
-  (cond ((synonym-stream-p stream) (%resolve (symbol-value (synonym-stream-symbol stream))))
-        ((two-way-stream-p stream) (%resolve (two-way-stream-output-stream stream)))
-        ((echo-stream-p stream) (%resolve (echo-stream-output-stream stream)))
-        (t stream)))
+  (resolve-stream stream ':output t))
 
 (defun %resolve-input (stream)
   "Return the stream that input from STREAM comes from, through synonym and
 two-way streams."
-  (cond ((synonym-stream-p stream)
-         (%resolve-input (symbol-value (synonym-stream-symbol stream))))
-        ((two-way-stream-p stream) (%resolve-input (two-way-stream-input-stream stream)))
-        (t stream)))
+  (resolve-stream stream ':input))
 
 (defun %resolve-file (stream)
   "Return the stream that STREAM is a synonym for, if it is a synonym stream."
   (cond ((synonym-stream-p stream) (%resolve-file (symbol-value (synonym-stream-symbol stream))))
         (t stream)))
 
+(defun %last-component (stream function default)
+  "Return the value of FUNCTION on the last component of the broadcast STREAM, or
+DEFAULT if it has none."
+  (let ((streams (broadcast-stream-streams stream)))
+    (cond (streams (funcall function (car (last streams))))
+          (t default))))
+
 (defun stream-column (stream)
   "Return the column of the output STREAM, or NIL if it is not known."
-  (cond ((or (string-output-stream-p stream) (fill-pointer-output-stream-p stream))
-         (string-column stream))
-        ((synonym-stream-p stream) (stream-column (symbol-value (synonym-stream-symbol stream))))
-        ((two-way-stream-p stream) (stream-column (two-way-stream-output-stream stream)))
-        ((echo-stream-p stream) (stream-column (echo-stream-output-stream stream)))
-        ((broadcast-stream-p stream)
-         (let ((streams (broadcast-stream-streams stream)))
+  (let ((stream (%resolve stream)))
+    (cond ((or (string-output-stream-p stream) (fill-pointer-output-stream-p stream))
+           (string-column stream))
+          ((broadcast-stream-p stream)
            ;; Nothing is written to a broadcast stream without components, so
            ;; it is always at the start of a line.
-           (cond (streams (stream-column (car (last streams))))
-                 (t 0))))
-        ((%stream-structure-p stream) (%stream-column stream))
-        (t (%call-gray 0 stream))))
+           (%last-component stream 'stream-column 0))
+          ((%stream-structure-p stream) (%stream-column stream))
+          (t (%call-gray 0 stream)))))
 
 (defun file-stream-pathname (stream)
   "Return the pathname of the file stream that STREAM is or is a synonym for, or
@@ -172,11 +186,10 @@ STREAM-FINISH-OUTPUT if FINISH, or else STREAM-FORCE-OUTPUT."
   (let ((simple (cond ((simple-string-p string) string)
                       (t (ensure-simple-string string))))
         (stream (output-designator stream)))
-    (let ((end (cond ((and (eql start 0) (null end)) (%header-info simple))
-                     (t (checked-end (%header-info simple) start end)))))
-      (cond ((string-output-stream-p stream)
-             (builder-add-string (string-output-builder stream) simple start end))
-            (t (%write-string simple start end stream))))
+    (%write-string simple start
+                   (cond ((and (eql start 0) (null end)) (%header-info simple))
+                         (t (checked-end (%header-info simple) start end)))
+                   stream)
     string))
 
 (defun write-line (string &optional stream &key (start 0) end)
@@ -198,9 +211,7 @@ return STRING."
 true if it wrote one."
   (let ((stream (output-designator stream)))
     (cond ((not (%stream-structure-p stream)) (%call-gray 6 stream))
-          ((cond ((string-output-stream-p stream) (string-line-start-p stream))
-                 (t (eql (stream-column stream) 0)))
-           nil)
+          ((eql (stream-column stream) 0) nil)
           (t (%write-char #\Newline stream)
              t))))
 
@@ -544,13 +555,6 @@ undo what opening it did to its file."
   "True if STREAM reads from a terminal."
   (%interactive-stream-p stream))
 
-(defun %last-component (stream function default)
-  "Return the value of FUNCTION on the last component of the broadcast STREAM, or
-DEFAULT if it has none."
-  (let ((streams (broadcast-stream-streams stream)))
-    (cond (streams (funcall function (car (last streams))))
-          (t default))))
-
 (defun %stream-element-type (stream)
   "Return the element type of the stream structure STREAM."
   (let ((target (%resolve (%stream-structure stream))))
@@ -664,13 +668,14 @@ after the last element stored."
                                                         (+ end offset)))))
                     (and index (- index offset))))))
           (t (let* ((binary (%binary-transfer-p stream sequence t))
-                    (copy (and (not binary) (file-stream-p file) (simple-string-p sequence)))
+                    (copy (and (> (- end start) 1) (not binary) (file-stream-p file)
+                               (simple-string-p sequence)))
                     ;; Bounds are checked above, but reading can change a fill pointer.
                     (check-fill (and (vectorp sequence) (array-has-fill-pointer-p sequence)))
                     (tail (and (listp sequence) (nthcdr start sequence))))
                (do ((i start (+ i 1)))
                    ((>= i end) end)
-                 (when copy
+                 (when (and copy (> (- end i) 1))
                    (let ((next (fd-read-characters file sequence i end)))
                      (cond ((null next) (setq copy nil))
                            ((>= next end) (return end))

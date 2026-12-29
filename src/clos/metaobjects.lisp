@@ -5,7 +5,8 @@
   (:import-from #:miser-internal/kernel/locks
                 #:make-lock #:with-lock #:lock-owner #:try-grab-lock #:release-lock
                 #:wait-lock-released #:call-with-lock)
-  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%object-ref #:%header-info)
+  (:import-from #:miser-internal/kernel/primitives
+                #:%primitive #:%object-ref #:%header-info #:%trusted-dynamic-extent)
   (:import-from #:miser-internal/kernel/symbols #:*cold-string-decoder*)
   (:import-from #:miser-internal/conditions/types #:conditionp #:condition-class-of
                 #:condition-class-clos-class #:condition-class-name)
@@ -33,7 +34,7 @@
    #:m-specializers #:m-qualifiers #:m-gf #:m-lambda-list #:m-slot
    #:e-object #:mc-name #:mc-options #:has-meta-documentation-p
    #:raw-meta-documentation #:meta-documentation
-   #:note-documented-metaobject #:map-documented-metaobjects #:clear-documented-metaobjects #:wrapper-retired #:wrapper-plans)
+   #:note-documented-metaobject #:map-documented-metaobjects #:clear-documented-metaobjects #:wrapper-retired)
   (:documentation "The fixed prefix of the kernel metaobjects."))
 
 (in-package #:miser-internal/clos/metaobjects)
@@ -68,7 +69,10 @@
 
 (defmacro with-clos-lock (&body body)
   "Evaluate BODY while holding *CLOS-LOCK*."
-  `(call-with-clos-lock (lambda () ,@body)))
+  (let ((fn (gensym "CLOS-LOCK")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (call-with-clos-lock #',fn))))
 
 (defglobal *wrapper-hash* 0 "The hash of the wrapper made last.")
 
@@ -79,17 +83,16 @@
       (when (eql (%primitive 'cas-symbol-value '*wrapper-hash* old new) old)
         (return new)))))
 
-(defstruct (wrapper (:constructor make-wrapper (class slots size)))
-  "An immutable instance layout, except for the link to its replacement and what
-MAKE-INSTANCE remembers for its class: the initialization arguments, and PLANS, a
-short list of (keys . constructor cache). Its HASH spreads wrappers over the
-buckets of dispatch caches. RETIRED lists the (name . location) pairs of instance
-slots that earlier layouts of the class had."
+(defstruct (wrapper (:constructor make-wrapper (class slots size)) (:copier nil))
+  "An immutable instance layout, except for the link to its replacement and the
+initialization arguments that MAKE-INSTANCE and REINITIALIZE-INSTANCE remember
+for its class. Its HASH spreads wrappers over the buckets of dispatch caches.
+RETIRED lists the (name . location) pairs of instance slots that earlier layouts
+of the class had."
   class slots size successor
   (hash (%next-wrapper-hash))
   (initargs nil)
-  (retired nil)
-  (plans nil))
+  (retired nil))
 
 (defglobal *unbound* (list 'unbound) "Private identity for an unbound instance slot.")
 (defglobal *booting* t "True until the metaobject protocol can dispatch on itself.")
@@ -204,9 +207,9 @@ time, as (name . class) entries. COMPILE-FILE binds it for each file.")
 (defglobal *slot-epoch* 0
   "A number that changes whenever a slot location cached for a wrapper may have become wrong.")
 (defglobal *initarg-epoch* 0
-  "A number that changes whenever a method of ALLOCATE-INSTANCE, INITIALIZE-INSTANCE, or
-SHARED-INITIALIZE is added or removed, and so the initialization arguments that a
-wrapper remembers may have become wrong.")
+  "A number that changes whenever a method of ALLOCATE-INSTANCE, INITIALIZE-INSTANCE,
+REINITIALIZE-INSTANCE, or SHARED-INITIALIZE is added or removed, and so the
+initialization arguments that a wrapper remembers may have become wrong.")
 (defglobal *dispatch-epoch* 0
   "A number incremented atomically whenever dispatch caches are invalidated.")
 (defvar *updating* nil)
@@ -215,27 +218,15 @@ wrapper remembers may have become wrong.")
 
 (defun next-slot-epoch ()
   "Atomically advance and return *SLOT-EPOCH*."
-  (loop
-    (let* ((old *slot-epoch*)
-           (new (1+ old)))
-      (when (eql (%primitive 'cas-symbol-value '*slot-epoch* old new) old)
-        (return new)))))
+  (increment-epoch '*slot-epoch*))
 
 (defun next-initarg-epoch ()
   "Atomically advance and return *INITARG-EPOCH*."
-  (loop
-    (let* ((old *initarg-epoch*)
-           (new (1+ old)))
-      (when (eql (%primitive 'cas-symbol-value '*initarg-epoch* old new) old)
-        (return new)))))
+  (increment-epoch '*initarg-epoch*))
 
 (defun next-dispatch-epoch ()
   "Atomically advance and return *DISPATCH-EPOCH*."
-  (loop
-    (let* ((old *dispatch-epoch*)
-           (new (1+ old)))
-      (when (eql (%primitive 'cas-symbol-value '*dispatch-epoch* old new) old)
-        (return new)))))
+  (increment-epoch '*dispatch-epoch*))
 
 (defun (setf raw-wrapper) (value instance) (replace-wrapper instance value))
 (defun (setf raw-slots) (value instance) (replace-slots instance value))
@@ -514,8 +505,7 @@ methods, slots, or classes are still found when clearing or materializing docs."
   "Record OBJECT weakly in the global *DOCUMENTED-METAOBJECTS* table."
   (let ((table (%object-ref '*documented-metaobjects* ':symbol ':value)))
     (when table
-      (with-locked-hash-table (table)
-        (setf (gethash object table) t))))
+      (setf (gethash object table) t)))
   object)
 
 (defun map-documented-metaobjects (function)

@@ -396,7 +396,27 @@
 #define MISER_OP_LOGXOR_WORD 194
 /* STLD into a temporary used only as the left operand after the next AREF1. */
 #define MISER_OP_STLD_ARG 195
-#define MISER_OP_COUNT 196
+/* Store the current DX stack word offset as a fixnum in register. */
+#define MISER_OP_DX_SAVE 196
+/* Restore the DX stack pointer to the fixnum word offset in register. */
+#define MISER_OP_DX_RESTORE 197
+/* acc := (cons register acc), on the DX stack if it fits, else the heap. */
+#define MISER_OP_DX_CONS 198
+/* acc := a new value cell holding acc, on the DX stack if it fits, else the heap. */
+#define MISER_OP_DX_MAKE_CELL 199
+/* acc := a closure of the template constant over count registers, on the DX stack if it fits. */
+#define MISER_OP_DX_MAKE_CLOSURE 200
+/* Wide DX-MAKE-CLOSURE. */
+#define MISER_OP_DX_MAKE_CLOSURE_W 201
+/* Like ALLOCATE, on the DX stack if eligible and it fits, else the heap. */
+#define MISER_OP_DX_ALLOCATE 202
+/* Like ALLOCATE-VECTOR, on the DX stack if eligible and it fits, else the heap. */
+#define MISER_OP_DX_ALLOCATE_VECTOR 203
+/* Like MV-LIST, on the DX stack if it fits, else the heap. */
+#define MISER_OP_DX_MV_LIST 204
+/* Like EXIT-POINT, allocating the token on the DX stack if it fits, else the heap. */
+#define MISER_OP_DX_EXIT_POINT 205
+#define MISER_OP_COUNT 206
 
 /* X(NAME, number, "operand letters", length in bytes) */
 #define MISER_OPCODE_LIST(X) \
@@ -595,6 +615,16 @@
     X(LOGAND_WORD, 192, "rc", 3) \
     X(LOGIOR_WORD, 193, "rc", 3) \
     X(LOGXOR_WORD, 194, "rc", 3) \
-    X(STLD_ARG, 195, "rr", 3)
+    X(STLD_ARG, 195, "rr", 3) \
+    X(DX_SAVE, 196, "r", 2) \
+    X(DX_RESTORE, 197, "r", 2) \
+    X(DX_CONS, 198, "r", 2) \
+    X(DX_MAKE_CELL, 199, "", 1) \
+    X(DX_MAKE_CLOSURE, 200, "krn", 4) \
+    X(DX_MAKE_CLOSURE_W, 201, "KRN", 7) \
+    X(DX_ALLOCATE, 202, "w", 2) \
+    X(DX_ALLOCATE_VECTOR, 203, "w", 2) \
+    X(DX_MV_LIST, 204, "", 1) \
+    X(DX_EXIT_POINT, 205, "rJ", 6)
 
 #endif

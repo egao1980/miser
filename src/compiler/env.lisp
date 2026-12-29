@@ -3,7 +3,6 @@
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives))
   (:export
    #:environment
-   #:environment-p
    #:environment-variables
    #:augment-environment
    #:lookup-variable
@@ -14,15 +13,10 @@
    #:inline-status
    #:policy
    #:policy-environment
-   #:macro-binding
    #:make-macro-binding
    #:macro-binding-p
    #:macro-binding-expander
-   #:macro-binding-definition
-   #:symbol-macro-binding
    #:make-symbol-macro-binding
-   #:symbol-macro-binding-p
-   #:symbol-macro-binding-expansion
    #:special-binding-p
    #:make-special-binding
    #:special-binding-type

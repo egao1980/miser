@@ -2,7 +2,6 @@
   (:use #:cl)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives)
                     (#:host #:miser-internal/bootstrap/host))
-  (:export #:target-cl-symbol-p)
   (:documentation
    "The cross-compiler's global environment.
 

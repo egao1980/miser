@@ -10,7 +10,7 @@
    #:check-number #:check-real #:check-integer #:check-float
    #:i+ #:i- #:i* #:i-negate #:i-compare #:i-divide #:i-ash
    #:i-abs #:i-gcd #:make-ratio #:%make-reduced-ratio #:to-float #:coerce-float
-   #:float-category #:float-negative-p #:%complex1 #:%complex2)
+   #:float-category #:float-negative-p)
   (:documentation
    "Numeric representation, canonical construction, and the integer C boundary.
 Kinds are integer 0, ratio 1, single 2, double 3, and rational/single/double
@@ -259,7 +259,12 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
   "Return the exact rational value of the real X."
   (check-real x)
   (cond ((rationalp x) x)
-        (t (prim:%primitive 'float-rational x))))
+        (t (let* ((parts (prim:%primitive 'float-decode x))
+                  (significand (i* (svref parts 0) (svref parts 2)))
+                  (exponent (svref parts 1)))
+             (if (eql (i-compare exponent 0) -1)
+                 (make-ratio significand (i-ash 1 (i-negate exponent)))
+                 (i-ash significand exponent))))))
 
 (defun %integer-float (x format)
   (if (eql format 2)
@@ -304,8 +309,7 @@ terms with DENOMINATOR positive, demoting it to an integer if DENOMINATOR is 1."
   (check-real x)
   (case (kind x)
     ((0) (%integer-float x format))
-    ((1) (or (prim:%primitive 'ratio-float (numerator x) (denominator x) (eql format 2))
-             (%ratio-float x format)))
+    ((1) (%ratio-float x format))
     (otherwise
      (if (eql format 2)
          (prim:%primitive 'float-to-single x)

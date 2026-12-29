@@ -624,6 +624,18 @@ if that is not an open socket.\"
 
 (deftest socket-edge-cases-and-concurrency
   (%eval-socket-forms "
+  (defun signal-until (donep thread condition)
+    \"Interrupt THREAD to signal CONDITION until DONEP returns true. Wait for
+each interrupt to end before the next: interrupts can nest without a bound.\"
+    (let ((ended t))
+      (loop :until (funcall donep) :do
+        (when ended
+          (setq ended nil)
+          (ignore-errors
+            (th:interrupt-thread thread (lambda ()
+                                          (unwind-protect (signal condition)
+                                            (setq ended t))))))
+        (th:thread-yield))))
   (check (handler-case (progn (sock:resolve-host \"fe80::1%1\") nil)
            (sock:invalid-address-error () t)))
   (check (handler-case (progn (sock:udp-open :family ':bogus) nil)
@@ -1149,4 +1161,91 @@ if that is not an open socket.\"
                (th:join-thread worker)
                (check (eq close-result ':aborted)))
           (sock:socket-close client :abort t)
-          (sock:socket-close server :abort t)))))" :threads t))
+          (sock:socket-close server :abort t)))
+      ;; Interrupting socket creation must not leak raw OS descriptors, and
+      ;; interrupting (socket-close ... :abort t) must not wedge stream sockets.
+      (let* ((irq (make-condition 'condition))
+             (fd-before (sock:with-socket (probe (sock:udp-open))
+                          (sock:with-socket-descriptor (d probe) d)))
+             (done nil)
+             (worker
+               (th:make-thread
+                (lambda ()
+                  (unwind-protect
+                       (dotimes (i 250)
+                         (let ((s nil))
+                           (unwind-protect
+                                (handler-case (setq s (sock:udp-open))
+                                  (condition (c)
+                                    (unless (eq c irq)
+                                      (error c))))
+                             (when s (sock:socket-close s)))))
+                    (setq done t))))))
+        (signal-until (lambda () done) worker irq)
+        (th:join-thread worker)
+        (miser-ext:gc)
+        (unless (member ':windows *features*)
+          (let ((fd-after (sock:with-socket (probe (sock:udp-open))
+                            (sock:with-socket-descriptor (d probe) d))))
+            (check (<= fd-after fd-before)))))
+      (let* ((irq (make-condition 'condition))
+             (wedged 0)
+             (done nil)
+             (worker
+               (th:make-thread
+                (lambda ()
+                  (unwind-protect
+                       (dotimes (i 100)
+                         (let* ((client (sock:tcp-connect \"127.0.0.1\" port))
+                                (server (sock:tcp-accept listener :timeout 2 :element-type nil)))
+                           (unwind-protect
+                                (progn
+                                  (handler-case (sock:socket-close client :abort t)
+                                    (condition (c)
+                                      (unless (eq c irq)
+                                        (error c))))
+                                  (when (sock:socket-open-p client)
+                                    (unless (sock:socket-close client)
+                                      (incf wedged))))
+                             (sock:socket-close client :abort t)
+                             (sock:socket-close server :abort t))))
+                    (setq done t))))))
+        (signal-until (lambda () done) worker irq)
+        (th:join-thread worker)
+        (check (= wedged 0)))
+      ;; Interrupting tcp-accept must not leak accepted raw OS descriptors.
+      (let* ((irq (make-condition 'condition))
+             (fd-before (sock:with-socket (probe (sock:udp-open))
+                          (sock:with-socket-descriptor (d probe) d)))
+             (done nil)
+             (connector
+               (th:make-thread
+                (lambda ()
+                  (loop :until done :do
+                    (handler-case
+                        (let ((c (sock:tcp-connect \"127.0.0.1\" port :timeout 0.1 :element-type nil)))
+                          (sock:socket-close c))
+                      (sock:socket-error () nil))))))
+             (acceptor
+               (th:make-thread
+                (lambda ()
+                  (unwind-protect
+                       (dotimes (i 120)
+                         (let ((s nil))
+                           (unwind-protect
+                                (handler-case
+                                    (setq s (sock:tcp-accept listener :timeout 0.5 :element-type nil))
+                                  (sock:socket-timeout-error () nil)
+                                  (condition (c)
+                                    (unless (eq c irq)
+                                      (error c))))
+                             (when s (sock:socket-close s)))))
+                    (setq done t))))))
+        (signal-until (lambda () done) acceptor irq)
+        (th:join-thread acceptor)
+        (th:join-thread connector)
+        (miser-ext:gc)
+        (unless (member ':windows *features*)
+          (let ((fd-after (sock:with-socket (probe (sock:udp-open))
+                            (sock:with-socket-descriptor (d probe) d))))
+            (check (<= fd-after fd-before)))))))" :threads t))

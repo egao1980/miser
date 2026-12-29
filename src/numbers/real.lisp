@@ -10,70 +10,69 @@ contagion; rational quotients and their rounding are exact."))
 
 (in-package #:miser-internal/numbers/real)
 
-(defmacro with-truncated-quotient ((q r operation) &body body)
-  "Return the values of BODY with Q and R bound to the truncated quotient and the
-remainder of NUMBER and DIVISOR if they are fixnums, or else those of the general
-OPERATION, which also signals the error for a zero divisor."
-  `(cond ((and (prim:%typep number ':fixnum) (prim:%typep divisor ':fixnum)
-               (not (eql divisor 0)))
-          (let ((,q (prim:%quotient number divisor))
-                (,r (rem number divisor)))
-            ,@body))
-         (t (ar:quotient-remainder ',operation number divisor))))
+(macrolet ((with-truncated-quotient ((q r operation) &body body)
+             ;; Bind Q and R to the truncated quotient and the remainder of two
+             ;; fixnums. OPERATION divides all other numbers, and signals the
+             ;; error for a zero divisor.
+             `(cond ((and (prim:%typep number ':fixnum) (prim:%typep divisor ':fixnum)
+                          (not (eql divisor 0)))
+                     (let ((,q (prim:%quotient number divisor))
+                           (,r (rem number divisor)))
+                       ,@body))
+                    (t (ar:quotient-remainder ',operation number divisor)))))
+  (defun floor (number &optional (divisor 1))
+    "Return the quotient rounded down and NUMBER minus quotient times DIVISOR."
+    (with-truncated-quotient (q r floor)
+      (cond ((and (< (logxor r divisor) 0) (not (eql r 0))) (values (- q 1) (+ r divisor)))
+            (t (values q r)))))
 
-(defun floor (number &optional (divisor 1))
-  "Return the quotient rounded down and NUMBER minus quotient times DIVISOR."
-  (with-truncated-quotient (q r floor)
-    (cond ((or (eql r 0) (eq (< r 0) (< divisor 0))) (values q r))
-          (t (values (- q 1) (+ r divisor))))))
+  (defun ceiling (number &optional (divisor 1))
+    "Return the quotient rounded up and NUMBER minus quotient times DIVISOR."
+    (with-truncated-quotient (q r ceiling)
+      (cond ((or (< (logxor r divisor) 0) (eql r 0)) (values q r))
+            (t (values (+ q 1) (- r divisor))))))
 
-(defun ceiling (number &optional (divisor 1))
-  "Return the quotient rounded up and NUMBER minus quotient times DIVISOR."
-  (with-truncated-quotient (q r ceiling)
-    (cond ((or (eql r 0) (not (eq (< r 0) (< divisor 0)))) (values q r))
-          (t (values (+ q 1) (- r divisor))))))
+  (defun truncate (number &optional (divisor 1))
+    "Return the quotient rounded toward zero and its remainder."
+    (with-truncated-quotient (q r truncate)
+      (values q r)))
 
-(defun truncate (number &optional (divisor 1))
-  "Return the quotient rounded toward zero and its remainder."
-  (with-truncated-quotient (q r truncate)
-    (values q r)))
-
-(defun round (number &optional (divisor 1))
-  "Return the nearest integer quotient, ties to even, and its remainder."
-  (with-truncated-quotient (q r round)
-    ;; Compare R with the rest of DIVISOR: twice R may not be a fixnum.
-    (let* ((below (abs r))
-           (above (- (abs divisor) below)))
-      (cond ((or (< below above) (and (= below above) (evenp q))) (values q r))
-            ((eq (< r 0) (< divisor 0)) (values (+ q 1) (- r divisor)))
-            (t (values (- q 1) (+ r divisor)))))))
-
-(defun %floating-quotient (operation number divisor)
-  (ar:quotient-remainder operation number divisor t))
+  (defun round (number &optional (divisor 1))
+    "Return the nearest integer quotient, ties to even, and its remainder."
+    (with-truncated-quotient (q r round)
+      (cond ((eql r 0) (values q r))
+            ;; Compare R with the rest of DIVISOR: twice R, or the absolute
+            ;; value of DIVISOR, may not be a fixnum.
+            (t (let* ((below (abs r))
+                      (above (cond ((< divisor 0) (- (+ divisor below)))
+                                   (t (- divisor below)))))
+                 (cond ((or (< below above) (and (= below above) (evenp q))) (values q r))
+                       ((< (logxor r divisor) 0) (values (- q 1) (+ r divisor)))
+                       (t (values (+ q 1) (- r divisor))))))))))
 
 (defun ffloor (number &optional (divisor 1))
   "Return FLOOR's quotient as a float, and its remainder."
-  (%floating-quotient 'floor number divisor))
+  (ar:quotient-remainder 'floor number divisor t))
 
 (defun fceiling (number &optional (divisor 1))
   "Return CEILING's quotient as a float, and its remainder."
-  (%floating-quotient 'ceiling number divisor))
+  (ar:quotient-remainder 'ceiling number divisor t))
 
 (defun ftruncate (number &optional (divisor 1))
   "Return TRUNCATE's quotient as a float, and its remainder."
-  (%floating-quotient 'truncate number divisor))
+  (ar:quotient-remainder 'truncate number divisor t))
 
 (defun fround (number &optional (divisor 1))
   "Return ROUND's quotient as a float, and its remainder."
-  (%floating-quotient 'round number divisor))
+  (ar:quotient-remainder 'round number divisor t))
 
 (defun mod (number divisor)
   "Return FLOOR's remainder, with DIVISOR's sign unless zero."
   (cond ((and (prim:%typep number ':fixnum) (prim:%typep divisor ':fixnum)
               (not (eql divisor 0)))
          (let ((r (rem number divisor)))
-           (cond ((or (eql r 0) (eq (< r 0) (< divisor 0))) r)
-                 (t (+ r divisor)))))
+           (cond ((and (< (logxor r divisor) 0) (not (eql r 0))) (+ r divisor))
+                 (t r))))
         (t (multiple-value-bind (q r) (ar:quotient-remainder 'floor number divisor)
              (declare (ignore q))
              r))))
@@ -87,9 +86,9 @@ OPERATION, which also signals the error for a zero divisor."
              (declare (ignore q))
              r))))
 
-(defun gcd (&optional (a 0) (b 0) &rest integers)
+(defun gcd (&rest integers)
   "Return the nonnegative greatest common divisor, or zero with no arguments."
-  (let ((result (rep:i-gcd (rep:check-integer a) (rep:check-integer b))))
+  (let ((result 0))
     (dolist (x integers result)
       (setq result (rep:i-gcd result (rep:check-integer x))))))
 

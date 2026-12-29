@@ -1,5 +1,7 @@
 (defpackage #:miser-internal/sequences/basic
-  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/arrays/storage #:miser-internal/sequences/common)
+  (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags
+        #:miser-internal/arrays/storage #:miser-internal/sequences/common)
+  (:import-from #:miser-internal/kernel/strings #:make-builder #:builder-add-string #:builder-string)
   (:documentation
    "The basic sequence functions (CLHS 17): LENGTH, ELT, SUBSEQ, COPY-SEQ, FILL,
 REPLACE, REVERSE, NREVERSE, MAKE-SEQUENCE, and CONCATENATE."))
@@ -17,11 +19,6 @@ is the fill pointer."
              (setq length (1+ length)))))
         ((vectorp sequence) (vector-length sequence))
         (t (sequence-error sequence))))
-
-(defun %elements (sequence start end)
-  "Return a new simple vector of the elements of SEQUENCE from START to END."
-  (cond ((listp sequence) (list-elements sequence start end))
-        (t (vector-elements sequence start end))))
 
 (defun %index (sequence index)
   "Return the cons of the list SEQUENCE at INDEX, after checking that INDEX is the
@@ -55,17 +52,13 @@ index of an element of SEQUENCE, an active one if SEQUENCE is a vector."
   "Return a new sequence of the elements of SEQUENCE from START to END."
   (cond ((listp sequence)
          (let ((result '()))
-           (do ((tail (list-start sequence start end) (cdr tail))
-                (index start (1+ index)))
-               ((or (atom tail) (and end (>= index end)))
-                (check-list-end tail index end)
-                (nreverse result))
-             (push (car tail) result))))
+           (do-list-range (tail sequence start end)
+             (push (car tail) result))
+           (nreverse result)))
         ((vectorp sequence)
          (let* ((end (vector-bounds sequence start end))
                 (count (- end start)))
-           (cond ((simple-string-p sequence) (%primitive 'substring sequence start end))
-                 ((header-p sequence)
+           (cond ((header-p sequence)
                   (replace-elements (make-vector (array-data-code sequence) count)
                                     0 sequence start count))
                  (t (%primitive 'replace-vector (allocate-data (%type-code sequence) count)
@@ -80,16 +73,12 @@ as REPLACE does, and return NEW-SUBSEQUENCE."
 
 (defun copy-seq (sequence)
   "Return a new sequence with the elements of SEQUENCE."
-  (cond ((simple-string-p sequence) (%primitive 'substring sequence 0 nil))
-        (t (subseq sequence 0))))
+  (subseq sequence 0))
 
 (defun fill (sequence item &key (start 0) end)
   "Store ITEM in the elements of SEQUENCE from START to END, and return SEQUENCE."
   (cond ((listp sequence)
-         (do ((tail (list-start sequence start end) (cdr tail))
-              (index start (1+ index)))
-             ((or (atom tail) (and end (>= index end)))
-              (check-list-end tail index end))
+         (do-list-range (tail sequence start end)
            (setf (car tail) item)))
         ((vectorp sequence)
          (let ((end (vector-bounds sequence start end)))
@@ -102,30 +91,21 @@ as REPLACE does, and return NEW-SUBSEQUENCE."
 (defun replace (sequence-1 sequence-2 &key (start1 0) end1 (start2 0) end2)
   "Copy elements of SEQUENCE-2 from START2 to END2 into SEQUENCE-1 from START1 to
 END1, as many as fit, and return SEQUENCE-1."
-  (when (and (data-vector-p sequence-1) (data-vector-p sequence-2)
-             (%typep start1 ':fixnum) (%typep start2 ':fixnum)
-             (or (null end1) (%typep end1 ':fixnum))
-             (or (null end2) (%typep end2 ':fixnum)))
-    (let* ((length1 (%header-info sequence-1))
-           (length2 (%header-info sequence-2))
-           (limit1 (or end1 length1))
-           (limit2 (or end2 length2)))
-      ;; What isn't in order goes on to the checks that signal errors.
-      (when (and (<= 0 start1 limit1 length1) (<= 0 start2 limit2 length2))
-        (let ((count (min (- limit1 start1) (- limit2 start2))))
-          (when (plusp count)
-            (%primitive 'replace-vector sequence-1 start1 sequence-2 start2 (+ start2 count)))
-          (return-from replace sequence-1)))))
   (let* ((end1 (sequence-bounds sequence-1 start1 end1))
          (end2 (sequence-bounds sequence-2 start2 end2))
          (count (min (- end1 start1) (- end2 start2))))
     (cond ((and (vectorp sequence-1) (vectorp sequence-2))
            (replace-elements sequence-1 start1 sequence-2 start2 count))
           ((vectorp sequence-1)
-           (replace-elements sequence-1 start1 (list-elements sequence-2 start2 (+ start2 count))
-                             0 count))
-          (t (let ((elements (%elements sequence-2 start2 (+ start2 count)))
+           (let ((elements (%allocate-vector ':simple-vector count)))
+             (declare (%trusted-dynamic-extent elements))
+             (fill-list-elements elements sequence-2 start2 count)
+             (replace-elements sequence-1 start1 elements 0 count)))
+          (t (let ((elements (%allocate-vector ':simple-vector count))
                    (tail (nthcdr start1 sequence-1)))
+               (declare (%trusted-dynamic-extent elements))
+               (cond ((listp sequence-2) (fill-list-elements elements sequence-2 start2 count))
+                     (t (replace-elements elements 0 sequence-2 start2 count)))
                (dotimes (index count)
                  (setf (car tail) (svref elements index))
                  (setq tail (cdr tail))))))
@@ -141,12 +121,16 @@ END1, as many as fit, and return SEQUENCE-1."
 (defun reverse (sequence)
   "Return a new sequence of the elements of SEQUENCE in reverse order."
   (cond ((listp sequence) (revappend sequence nil))
-        ((simple-string-p sequence)
-         (%primitive 'mapped-string sequence 3 0 nil))
         ((vectorp sequence)
-         (let ((length (vector-length sequence)))
-           (vector-from-elements (array-data-code sequence)
-                                 (%reverse-elements (vector-elements sequence 0 length) 0 length))))
+         (let ((length (vector-length sequence))
+               (code (array-data-code sequence)))
+           (cond ((eql code +widetag-simple-vector+)
+                  (%reverse-elements (vector-elements sequence 0 length) 0 length))
+                 (t (let ((elements (%allocate-vector ':simple-vector length)))
+                      (declare (%trusted-dynamic-extent elements))
+                      (replace-elements elements 0 sequence 0 length)
+                      (%reverse-elements elements 0 length)
+                      (vector-from-elements code elements))))))
         (t (sequence-error sequence))))
 
 (defun nreverse (sequence)
@@ -172,10 +156,34 @@ INITIAL-ELEMENT if it is given."
               (t (check-element code initial-element))))
       (check-result result result-type))))
 
+(defun %concatenate-strings (sequences)
+  "Concatenate simple strings, or return NIL if a sequence is not a simple
+string."
+  (let ((length 0)
+        (bytes 0))
+    (dolist (string sequences)
+      (unless (simple-string-p string)
+        (return-from %concatenate-strings nil))
+      (incf length (%header-info string))
+      (incf bytes (%byte-length string)))
+    (cond ((= bytes length)
+           ;; They are all ASCII. The result is right even if another thread
+           ;; stores other characters in them now.
+           (let ((result (%allocate-vector ':string length))
+                 (index 0))
+             (dolist (string sequences result)
+               (let ((count (%header-info string)))
+                 (%primitive 'replace-vector result index string 0 count)
+                 (incf index count)))))
+          (t (let ((builder (make-builder bytes)))
+               (dolist (string sequences (builder-string builder))
+                 (builder-add-string builder string)))))))
+
 (defun concatenate (result-type &rest sequences)
   "Return a new sequence of type RESULT-TYPE with the elements of SEQUENCES in order."
+  (declare (%trusted-dynamic-extent sequences))
   (when (or (eq result-type 'string) (eq result-type 'simple-string))
-    (let ((result (%primitive 'concatenated-string sequences)))
+    (let ((result (%concatenate-strings sequences)))
       (when result
         (return-from concatenate result))))
   (let ((count 0))

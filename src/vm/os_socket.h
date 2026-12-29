@@ -1,5 +1,5 @@
-/* os_socket.h -- Socket address conversion shared by os_posix.c and
- * os_win32.c, included after the platform's socket headers. */
+/* os_socket.h -- Socket helpers shared by os_posix.c and os_win32.c,
+ * included after layout.h and the platform's socket headers. */
 
 #ifndef MISER_OS_SOCKET_H
 #define MISER_OS_SOCKET_H
@@ -73,6 +73,38 @@ static int collect_addresses(const os_addrinfo *found, struct os_address **list,
             if (from_sockaddr(&u, &(*list)[*count]) == 0) {
                 (*count)++;
             }
+        }
+    }
+    return 0;
+}
+
+static inline int socket_option_ids(int option, int *level, int *name)
+{
+    static const struct {
+        int option;
+        int level;
+        int name;
+    } table[] = {
+        {MISER_SOCKET_REUSE_ADDRESS, SOL_SOCKET, SO_REUSEADDR},
+        {MISER_SOCKET_NODELAY, IPPROTO_TCP, TCP_NODELAY},
+        {MISER_SOCKET_KEEPALIVE, SOL_SOCKET, SO_KEEPALIVE},
+        {MISER_SOCKET_BROADCAST, SOL_SOCKET, SO_BROADCAST},
+        {MISER_SOCKET_IPV6_ONLY, IPPROTO_IPV6, IPV6_V6ONLY},
+        {MISER_SOCKET_RECEIVE_TIMEOUT, SOL_SOCKET, SO_RCVTIMEO},
+        {MISER_SOCKET_SEND_TIMEOUT, SOL_SOCKET, SO_SNDTIMEO},
+        {MISER_SOCKET_RECEIVE_BUFFER, SOL_SOCKET, SO_RCVBUF},
+        {MISER_SOCKET_SEND_BUFFER, SOL_SOCKET, SO_SNDBUF},
+#ifdef _WIN32
+        {MISER_SOCKET_EXCLUSIVE_ADDRESS, SOL_SOCKET, SO_EXCLUSIVEADDRUSE},
+#endif
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof table / sizeof table[0]; i++) {
+        if (table[i].option == option) {
+            *level = table[i].level;
+            *name = table[i].name;
+            return 1;
         }
     }
     return 0;

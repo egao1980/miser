@@ -18,33 +18,36 @@
 (defglobal *accessor-installer* nil "Installs or removes the methods requested by DEFCLASS.")
 (defglobal *accessor-prechecker* nil "Checks DEFCLASS accessor targets before taking *CLOS-LOCK*.")
 
-(defun %ancestry (class)
-  (let ((pending (list class)) (seen nil))
+(defun %ancestry (class &optional (supers-fn #'c-supers) (cycle-name nil check-cycles))
+  (let ((pending (copy-list (funcall supers-fn class)))
+        (seen (list class)))
     (loop
       (unless pending (return seen))
       (let ((next (pop pending)))
+        (when (and check-cycles (eq next class))
+          (error "Circular class graph at ~S." cycle-name))
         (unless (member next seen)
           (push next seen)
-          (setf pending (append (c-supers next) pending)))))))
+          (setf pending (append (funcall supers-fn next) pending)))))))
 
-(defun %tie-break (choices recent)
+(defun %tie-break (choices recent supers-fn)
   ;; Among available classes choose a direct superclass of the most
   ;; recently emitted class. This is ANSI 4.3.5, not C3 linearization.
   (dolist (class recent (car choices))
-    (dolist (parent (c-supers class))
+    (dolist (parent (funcall supers-fn class))
       (when (member parent choices) (return-from %tie-break parent)))))
 
-(defun standard-cpl (class)
+(defun standard-cpl (class &optional (supers-fn #'c-supers) (name (c-name class)))
   "Topologically sort the local precedence orders reachable from CLASS."
-  (let* ((pending (%ancestry class))
-         (constraints (mapcar (lambda (c) (cons c (c-supers c))) pending))
+  (let* ((pending (%ancestry class supers-fn name))
+         (constraints (mapcar (lambda (c) (cons c (funcall supers-fn c))) pending))
          (recent nil))
     (loop
       (unless pending (return (reverse recent)))
       (let* ((blocked (mapcan (lambda (order) (copy-list (cdr order))) constraints))
              (choices (remove-if (lambda (c) (member c blocked)) pending)))
-        (unless choices (error "Inconsistent precedence constraints for ~S." (c-name class)))
-        (let ((next (%tie-break choices recent)))
+        (unless choices (error "Inconsistent precedence constraints for ~S." name))
+        (let ((next (%tie-break choices recent supers-fn)))
           (push next recent)
           (setf pending (remove next pending)
                 constraints (mapcar (lambda (order)
@@ -379,52 +382,18 @@ refers to it. Return NAME."
     copy))
 
 (defun %check-proposed-cpl (name meta existing supers)
-  (let ((effective-supers
-          (or supers
-              (list (find-class (if (subclassp meta (find-class 'mop:funcallable-standard-class))
-                                    'mop:funcallable-standard-object
-                                    'standard-object))))))
-    (labels ((supers-of (c)
-               (if (and existing (eq c existing)) effective-supers (c-supers c)))
-             (ancestors (self roots)
-               (let ((pending (copy-list roots))
-                     (seen nil))
-                 (loop
-                   (unless pending (return seen))
-                   (let ((next (pop pending)))
-                     (when (eq next self)
-                       (error "Circular class graph at ~S." name))
-                     (unless (member next seen)
-                       (push next seen)
-                       (setq pending (append (supers-of next) pending)))))))
-             (check-one (self self-name root-supers)
-               (let* ((others (ancestors self root-supers))
-                      (pending (cons self others))
-                      (constraints
-                        (cons (cons self root-supers)
-                              (mapcar (lambda (c) (cons c (supers-of c))) others)))
-                      (recent nil))
-                 (loop
-                   (unless pending (return))
-                   (let* ((blocked (mapcan (lambda (order) (copy-list (cdr order))) constraints))
-                          (choices (remove-if (lambda (c) (member c blocked)) pending)))
-                     (unless choices
-                       (error "Inconsistent precedence constraints for ~S." self-name))
-                     (let ((next (block choose
-                                   (dolist (class recent (car choices))
-                                     (let ((parents (if (eq class self) root-supers (supers-of class))))
-                                       (dolist (parent parents)
-                                         (when (member parent choices)
-                                           (return-from choose parent))))))))
-                       (push next recent)
-                       (setq pending (remove next pending)
-                             constraints (mapcar (lambda (order)
-                                                   (if (eq next (car order)) (cdr order) order))
-                                                 constraints))))))))
-      (check-one (or existing ':new) name effective-supers)
+  (let* ((effective-supers
+           (or supers
+               (list (find-class (if (subclassp meta (find-class 'mop:funcallable-standard-class))
+                                     'mop:funcallable-standard-object
+                                     'standard-object)))))
+         (self (or existing ':new)))
+    (flet ((supers-of (c)
+             (if (eq c self) effective-supers (c-supers c))))
+      (standard-cpl self #'supers-of name)
       (when existing
         (dolist (desc (remove existing (%descendants existing)))
-          (check-one desc (c-name desc) (c-supers desc)))))))
+          (standard-cpl desc #'supers-of (c-name desc)))))))
 
 (defun %precheck-class-args (name meta existing args)
   (let* ((supers (getf args ':direct-superclasses *unbound*))

@@ -28,8 +28,10 @@ format, so that the platform's tools can still sign, verify, and strip it:
   Anything else    The image follows the VM, and the trailer ends the file.
 
 The image starts at a multiple of SEGMENT-ALIGNMENT in the file, so that the
-VM maps it, is rebased to the format's preferred base, and a trailer of
-PROGRAM-TRAILER-WORDS words follows it. Only the
+VM maps it, is rebased to the format's preferred base (MACOS-IMAGE-BASE for
+Mach-O, IMAGE-BASE otherwise), and a trailer of PROGRAM-TRAILER-WORDS words
+follows it. A world saved from a running program keeps that program's
+preferred base until WRITE-PROGRAM packages it for another format. Only the
 VM's part of the executable is copied, never an image in it. The program is
 written under another name, made executable, and renamed, so a running
 program is never written into."))
@@ -442,7 +444,7 @@ VM was signed."
     (dolist (at commands)
       (case (%get vm at 4)
         (#x19 (push (cons (%segment-name vm (+ at 8)) at) segments))
-        (#x1D (setq signature at))))
+        (#.+lc-code-signature+ (setq signature at))))
     (let ((miser (cdr (assoc "__MISER" segments :test 'string=)))
           (linkedit (cdr (assoc "__LINKEDIT" segments :test 'string=)))
           (text (cdr (assoc "__TEXT" segments :test 'string=))))

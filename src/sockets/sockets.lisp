@@ -2,15 +2,16 @@
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/early-macros #:parse-body)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string #:string-octets)
+  (:import-from #:miser-internal/streams/base #:checked-end)
   (:import-from #:miser-internal/streams/streams #:make-fd-stream #:fd-input-buffered-p)
   (:import-from #:miser-ext #:finalize #:lock-package)
-  (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock)
+  (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock #:call-with-system-lock)
   (:import-from #:miser-internal/sockets/conditions
-                #:signal-os-socket-error #:signal-socket-stream-error)
+                #:would-block-error-p #:signal-os-socket-error #:signal-socket-stream-error)
   (:import-from #:miser-internal/sockets/addresses
-                #:check-family #:resolve-address-list #:resolve-single-address #:family-wildcard)
+                #:check-family #:u8-vector-p #:resolve-single-address #:family-wildcard)
   (:import-from #:miser-socket
-                #:address-family
+                #:address-family #:resolve-host
                 #:socket #:socketp
                 #:tcp-socket #:tcp-socket-p
                 #:tcp-listener #:tcp-listener-p
@@ -37,7 +38,7 @@ attached stream, shallow structure copies, and garbage-collector finalization.")
 
 (in-package #:miser-internal/sockets/sockets)
 
-;;;; Option and error constants (must match src/layout.lisp; tape headers enforce MISER_ABI_FINGERPRINT)
+;;;; Option constants (must match src/layout.lisp; tape headers enforce MISER_ABI_FINGERPRINT)
 
 (defconstant +opt-reuse-address+ 1)
 (defconstant +opt-nodelay+ 2)
@@ -49,9 +50,6 @@ attached stream, shallow structure copies, and garbage-collector finalization.")
 (defconstant +opt-receive-buffer+ 8)
 (defconstant +opt-send-buffer+ 9)
 (defconstant +opt-exclusive-address+ 10)
-
-(defconstant +err-timeout+ 18)
-(defconstant +err-would-block+ 19)
 
 ;;;; World generation tracking
 
@@ -102,6 +100,8 @@ Caller holds (%HANDLE-LOCK HANDLE) or performs an advisory read."
        (not (%handle-closed-p handle))
        (%handle-fd handle)
        t))
+
+(declaim (inline %retire-handle %mark-handle-closed-locked))
 
 (defun %retire-handle (handle)
   "Take the descriptor from HANDLE, which is closed from then on, and return
@@ -228,6 +228,20 @@ caller incremented REFS by 1 so the descriptor stays pinned during OS-SHUTDOWN."
     (%primitive 'os-close close-fd))
   closed-now)
 
+(defun %mark-handle-closed-locked (handle)
+  "Mark an open HANDLE closed under %HANDLE-LOCK and return (VALUES CLOSE-FD WAKE-FD).
+If operations are active, increment REFS to pin WAKE-FD across OS-SHUTDOWN so
+%RELEASE-FD cannot close and recycle it before OS-SHUTDOWN executes."
+  (setf (%handle-closed-p handle) t)
+  (let ((fd (%handle-fd handle)))
+    (cond ((null fd) (values nil nil))
+          ((= (%handle-refs handle) 0)
+           (%retire-handle handle)
+           (values fd nil))
+          (t
+           (setf (%handle-refs handle) (+ (%handle-refs handle) 1))
+           (values nil fd)))))
+
 (defun %close-handle (handle)
   "Mark HANDLE closed and close its OS descriptor once no operations reference
 it. If operations are active, hold a temporary reference while calling
@@ -236,24 +250,21 @@ Return T if this call transitioned the handle from open to closed, else NIL."
   (let ((close-fd nil)
         (wake-fd nil)
         (closed-now nil))
-    (with-lock ((%handle-lock handle))
-      (cond ((not (eql (%handle-generation handle) *generation*))
-             ;; Stale handle from a saved world: never close its old OS fd.
-             (%retire-handle handle))
-            ((not (%handle-closed-p handle))
-             (setf (%handle-closed-p handle) t
-                   closed-now t)
-             (let ((fd (%handle-fd handle)))
-               (when fd
-                 (cond ((= (%handle-refs handle) 0)
-                        (setq close-fd fd)
-                        (%retire-handle handle))
-                       (t
-                        ;; Pin the descriptor across OS-SHUTDOWN so %RELEASE-FD cannot
-                        ;; close and recycle it before OS-SHUTDOWN executes.
-                        (setf (%handle-refs handle) (+ (%handle-refs handle) 1))
-                        (setq wake-fd fd))))))))
-    (%finish-close-handle handle close-fd wake-fd closed-now)))
+    (unwind-protect
+         (progn
+           (call-with-system-lock
+            (%handle-lock handle)
+            (lambda ()
+              (cond ((not (eql (%handle-generation handle) *generation*))
+                     ;; Stale handle from a saved world: never close its old OS fd.
+                     (%retire-handle handle))
+                    ((not (%handle-closed-p handle))
+                     (setq closed-now t)
+                     (multiple-value-setq (close-fd wake-fd)
+                       (%mark-handle-closed-locked handle))))))
+           closed-now)
+      (when (or wake-fd close-fd)
+        (%finish-close-handle handle close-fd wake-fd closed-now)))))
 
 ;;;; Socket structures
 
@@ -325,17 +336,6 @@ microseconds as a nonnegative integer."
   (ecase family
     ((:ipv4) 4)
     ((:ipv6) 6)))
-
-(defun %u8-vector-p (object)
-  (typep object '(simple-array (unsigned-byte 8) (*))))
-
-(defun %check-bounds (length start end)
-  (let ((end (or end length)))
-    (unless (and (integerp start) (<= 0 start length))
-      (error 'type-error :datum start :expected-type `(integer 0 ,length)))
-    (unless (and (integerp end) (<= start end length))
-      (error 'type-error :datum end :expected-type `(integer ,start ,length)))
-    (values start end)))
 
 ;;;; Inspection and lifecycle
 
@@ -409,39 +409,36 @@ returns T. If ABORT is true, discard buffered stream output before closing."
         (close-fd nil)
         (wake-fd nil)
         (closed-now nil))
-    (with-lock ((%handle-lock handle))
-      (cond ((not (eql (%handle-generation handle) *generation*))
-             (%retire-handle handle))
-            ((%handle-closed-p handle) nil)
-            ((and (%handle-stream handle) (not abort))
-             ;; Hand off to CL:CLOSE whose FD-CLOSE atomically claims close via
-             ;; %CLAIM-STREAM-CLOSE before flushing and calling %CLOSE-HANDLE.
-             (unless (%handle-closing-stream handle)
-               (setq stream (%handle-stream handle))))
-            (t
-             ;; Atomically close a raw socket, or abort a stream socket even if
-             ;; another thread is stalled flushing inside CL:CLOSE.
-             (when (%handle-stream handle)
-               (setf (%handle-closing-stream handle) t)
-               (setq aborted-stream (%handle-stream handle)))
-             (setf (%handle-closed-p handle) t
-                   closed-now t)
-             (let ((fd (%handle-fd handle)))
-               (when fd
-                 (cond ((= (%handle-refs handle) 0)
-                        (setq close-fd fd)
-                        (%retire-handle handle))
-                       (t
-                        (setf (%handle-refs handle) (+ (%handle-refs handle) 1))
-                        (setq wake-fd fd))))))))
-    (cond (stream
-           (close stream :abort nil)
-           t)
-          (t
-           (%finish-close-handle handle close-fd wake-fd closed-now)
-           (when aborted-stream
-             (close aborted-stream :abort t))
-           closed-now))))
+    (unwind-protect
+         (progn
+           (call-with-system-lock
+            (%handle-lock handle)
+            (lambda ()
+              (cond ((not (eql (%handle-generation handle) *generation*))
+                     (%retire-handle handle))
+                    ((%handle-closed-p handle) nil)
+                    ((and (%handle-stream handle) (not abort))
+                     ;; Hand off to CL:CLOSE whose FD-CLOSE atomically claims close via
+                     ;; %CLAIM-STREAM-CLOSE before flushing and calling %CLOSE-HANDLE.
+                     (unless (%handle-closing-stream handle)
+                       (setq stream (%handle-stream handle))))
+                    (t
+                     ;; Atomically close a raw socket, or abort a stream socket even if
+                     ;; another thread is stalled flushing inside CL:CLOSE.
+                     (when (%handle-stream handle)
+                       (setf (%handle-closing-stream handle) t)
+                       (setq aborted-stream (%handle-stream handle)))
+                     (setq closed-now t)
+                     (multiple-value-setq (close-fd wake-fd)
+                       (%mark-handle-closed-locked handle))))))
+           (cond (stream
+                  (close stream :abort nil)
+                  t)
+                 (t closed-now)))
+      (when (or wake-fd close-fd)
+        (%finish-close-handle handle close-fd wake-fd closed-now))
+      (when aborted-stream
+        (close aborted-stream :abort t)))))
 
 (defun socket-shutdown (socket direction)
   "Shut down communication on SOCKET in DIRECTION (:INPUT, :OUTPUT, or :IO),
@@ -504,7 +501,10 @@ this thread or another.
 
 Signal SOCKET-ERROR if SOCKET is closed. To keep the descriptor, see
 DETACH-SOCKET-DESCRIPTOR."
-  `(%call-with-socket-descriptor (lambda (,variable) ,@body) ,socket))
+  (let ((fn (gensym "SOCKET-DESC")))
+    `(flet ((,fn (,variable) ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (%call-with-socket-descriptor #',fn ,socket))))
 
 (defun detach-socket-descriptor (socket)
   "Transfer the ownership of SOCKET's descriptor to the caller and return it,
@@ -654,161 +654,36 @@ compatible pair exists."
              (error 'host-not-found-error :host host))
            (nreverse pairs)))))
 
-(defun tcp-connect (host port &key timeout receive-timeout send-timeout
-                      (nodelay nil nodelay-p) keepalive
-                      local-host local-port family
-                      (element-type 'character) (external-format ':utf-8) (buffering ':full))
-  "Connect a TCP socket to HOST and PORT and return a TCP-SOCKET.
-HOST may be a hostname, IP literal string, or 4-/16-byte octet vector.
-TIMEOUT limits the connection attempt in seconds; RECEIVE-TIMEOUT and
-SEND-TIMEOUT set SO_RCVTIMEO and SO_SNDTIMEO after connection establishment.
-When ELEMENT-TYPE is non-NIL (default CHARACTER), a duplex stream is attached
-and accessible via SOCKET-STREAM; pass :ELEMENT-TYPE NIL for a raw TCP socket."
-  (%check-port port)
-  (when local-port
-    (%check-port local-port))
-  (check-family family)
-  (let* ((timeout-us (%timeout-microseconds timeout))
-         (receive-timeout-us (%timeout-microseconds receive-timeout))
-         (send-timeout-us (%timeout-microseconds send-timeout))
-         (local-candidates (and local-host (resolve-address-list local-host :family family)))
-         (remote-candidates (resolve-address-list host :family family))
-         (pairs (%pair-candidates remote-candidates local-candidates host))
-         (deadline (and timeout-us (> timeout-us 0)
-                        (+ (get-internal-real-time) timeout-us)))
-         (last-error nil))
-    (do ((tail pairs (cdr tail)))
-        ((null tail))
-      (let* ((pair (car tail))
-             (remaining-count (length tail))
-             (remote (car pair))
-             (local-addr (cdr pair))
-             (addr-family (address-family remote))
-             (fd (%primitive 'os-socket (%family-number addr-family) nil)))
-        (when (< fd 0)
-          (setq last-error fd))
-        (when (>= fd 0)
-          (let ((committed nil)
-                (handle nil)
-                (sock nil))
-            (unwind-protect
-                 (progn
-                   (when nodelay-p
-                     (%set-fd-option fd ':nodelay nodelay))
-                   (when keepalive
-                     (%set-fd-option fd ':keepalive t))
-                   (let ((bind-code (cond ((or local-addr local-port)
-                                           (%primitive 'os-bind fd
-                                                       (or local-addr (family-wildcard addr-family))
-                                                       (or local-port 0)))
-                                          (t 0))))
-                     (cond ((< bind-code 0)
-                            (setq last-error bind-code))
-                           (t
-                            (let* ((now (get-internal-real-time))
-                                   (attempt-deadline
-                                     (cond ((null deadline) nil)
-                                           ((= remaining-count 1) deadline)
-                                           (t (+ now (max 1 (floor (max 0 (- deadline now))
-                                                                   remaining-count))))))
-                                   (code (%connect-fd fd remote port timeout-us attempt-deadline)))
-                              (cond ((= code 0)
-                                     ;; Apply receive/send timeouts after connect so SO_SNDTIMEO on Linux
-                                     ;; never interferes with connection establishment.
-                                     (when receive-timeout-us
-                                       (%set-fd-option fd ':receive-timeout receive-timeout))
-                                     (when send-timeout-us
-                                       (%set-fd-option fd ':send-timeout send-timeout))
-                                     (setq handle (%new-handle fd)
-                                           fd nil
-                                           sock (%make-tcp-socket handle addr-family))
-                                     (when element-type
-                                       (make-socket-stream sock
-                                                           :element-type element-type
-                                                           :external-format external-format
-                                                           :buffering buffering))
-                                     (setq committed t)
-                                     (return-from tcp-connect sock))
-                                    (t
-                                     (setq last-error code)
-                                     (when (and timeout-us
-                                                (or (= timeout-us 0)
-                                                    (and deadline (>= (get-internal-real-time) deadline))))
-                                       (return)))))))))
-              (unless committed
-                (cond (sock (socket-close sock :abort t))
-                      (handle (%close-handle handle))
-                      (fd (%primitive 'os-close fd)))))))))
-    (signal-os-socket-error last-error :operation "connect")))
-
 (defun %windows-p ()
-  (and (member ':windows *features*) t))
+  (and (member ':win32 *features*) t))
 
-(defun tcp-listen (host port &key (backlog 128)
-                     (reuse-address (not (%windows-p)))
-                     (ipv6-only nil ipv6-only-p) family)
-  "Create a TCP-LISTENER bound to HOST (or NIL for the wildcard address) and
-PORT (0 selects an ephemeral port). BACKLOG sets the listen queue length.
-REUSE-ADDRESS sets SO_REUSEADDR (default T on POSIX for TIME_WAIT restarts,
-NIL on Windows where exclusive binding is used unless explicitly opted in).
-IPV6-ONLY controls IPV6_V6ONLY for IPv6 listeners."
-  (%check-port port)
-  (check-family family)
-  (unless (typep backlog '(integer 0))
-    (error 'type-error :datum backlog :expected-type '(integer 0)))
-  (let* ((bind-addr (resolve-single-address host :family family))
-         (addr-family (address-family bind-addr))
-         (fd (%primitive 'os-socket (%family-number addr-family) nil)))
-    (when (< fd 0)
-      (signal-os-socket-error fd :operation "socket"))
-    (let ((committed nil)
-          (handle nil))
-      (unwind-protect
-           (progn
-             (cond (reuse-address
-                    (%set-fd-option fd ':reuse-address t))
-                   ((%windows-p)
-                    (let ((code (%primitive 'os-socket-option fd +opt-exclusive-address+ t)))
-                      (when (< code 0)
-                        (signal-os-socket-error code :operation "set socket option")))))
-             (when (and ipv6-only-p (eq addr-family ':ipv6))
-               (%set-fd-option fd ':ipv6-only ipv6-only))
-             (let ((code (%primitive 'os-bind fd bind-addr port)))
-               (when (< code 0)
-                 (signal-os-socket-error code :operation "bind")))
-             (let ((code (%primitive 'os-listen fd backlog)))
-               (when (< code 0)
-                 (signal-os-socket-error code :operation "listen")))
-             (setq handle (%new-handle fd)
-                   fd nil)
-             (let ((listener (%make-tcp-listener handle addr-family)))
-               (setq committed t)
-               listener))
-        (unless committed
-          (cond (handle (%close-handle handle))
-                (fd (%primitive 'os-close fd))))))))
-
-(defun %accept-fd (listener timeout-us)
+(defun %accept-fd (listener timeout-us fd-box)
   "Accept one client descriptor from LISTENER using non-blocking accept and
 bounded 50 ms poll slices for both timed and untimed calls, ensuring mixed
 concurrent acceptors never see stale non-blocking mode and listener close or
-thread interrupts cancel promptly on both POSIX and Windows."
+thread interrupts cancel promptly on both POSIX and Windows. Store any accepted
+descriptor into (CAR FD-BOX) while holding the accept lock with interrupts
+deferred so an unwind before returning cannot leak it."
   (let ((deadline (and timeout-us (+ (get-internal-real-time) timeout-us)))
         (handle (%socket-handle listener)))
     (loop
       (let ((res
               (%with-socket-fd (fd listener "accept")
-                (let ((r (with-lock ((%listener-accept-lock listener))
-                           (cond ((%handle-closed-p handle) ':closed)
-                                 (t (%primitive 'os-accept-nonblocking fd))))))
+                (let ((r nil))
+                  (call-with-system-lock
+                   (%listener-accept-lock listener)
+                   (lambda ()
+                     (cond ((%handle-closed-p handle) (setq r ':closed))
+                           (t (setq r (%primitive 'os-accept-nonblocking fd))
+                              (when (and r (>= r 0))
+                                (cond ((%handle-closed-p handle)
+                                       (%primitive 'os-close r)
+                                       (setq r ':closed))
+                                      (t (setf (car fd-box) r))))))))
                   (cond ((eq r ':closed) ':closed)
                         ((null r) ':interrupted)
-                        ((>= r 0)
-                         (cond ((%handle-closed-p handle)
-                                (%primitive 'os-close r)
-                                ':closed)
-                               (t r)))
-                        ((= (%primitive 'os-socket-error-kind r) +err-would-block+)
+                        ((>= r 0) r)
+                        ((would-block-error-p r)
                          (let ((rem (cond (deadline (- deadline (get-internal-real-time)))
                                           (t 50000))))
                            (cond ((and timeout-us (or (= timeout-us 0) (<= rem 0)))
@@ -836,122 +711,249 @@ thread interrupts cancel promptly on both POSIX and Windows."
                       :socket listener :operation "accept"
                       :detail "Accept timed out.")))))))
 
-(defun tcp-accept (listener &key timeout (element-type 'character)
-                     (external-format ':utf-8) (buffering ':full))
-  "Accept the next incoming connection on LISTENER and return a TCP-SOCKET.
+;; Enter UNWIND-PROTECT before acquiring the OS descriptor so no function-entry
+;; safepoint or heap allocation can unwind and leak an unwrapped descriptor.
+(macrolet ((with-new-fd ((fd-var fd-form) &body body)
+             (let ((handle (gensym "HANDLE"))
+                   (sock (gensym "SOCK"))
+                   (committed (gensym "COMMITTED")))
+               `(let ((,fd-var nil)
+                      (,handle nil)
+                      (,sock nil)
+                      (,committed nil))
+                  (macrolet ((commit-socket (handle-var constructor-form
+                                             &key element-type external-format buffering)
+                               `(progn
+                                  (setq ,',handle (%new-handle ,',fd-var)
+                                        ,',fd-var nil
+                                        ,',sock (let ((,handle-var ,',handle))
+                                                  ,constructor-form))
+                                  ,@(when element-type
+                                      `((when ,element-type
+                                          (make-socket-stream ,',sock
+                                                              :element-type ,element-type
+                                                              :external-format ,external-format
+                                                              :buffering ,buffering))))
+                                  (setq ,',committed t)
+                                  ,',sock))
+                             (commit-tcp-socket (family element-type external-format buffering)
+                               (let ((h (gensym "HANDLE")))
+                                 `(commit-socket ,h (%make-tcp-socket ,h ,family)
+                                    :element-type ,element-type
+                                    :external-format ,external-format
+                                    :buffering ,buffering))))
+                    (unwind-protect
+                         (progn
+                           (setq ,fd-var ,fd-form)
+                           ,@body)
+                      (unless ,committed
+                        (cond (,sock (socket-close ,sock :abort t))
+                              (,handle (%close-handle ,handle))
+                              ((and ,fd-var (>= ,fd-var 0))
+                               (%primitive 'os-close ,fd-var))))))))))
+  (defun tcp-connect (host port &key timeout receive-timeout send-timeout
+                        (nodelay nil nodelay-p) keepalive
+                        local-host local-port family
+                        (element-type 'character) (external-format ':utf-8) (buffering ':full))
+    "Connect a TCP socket to HOST and PORT and return a TCP-SOCKET.
+HOST may be a hostname, IP literal string, or 4-/16-byte octet vector.
+TIMEOUT limits the connection attempt in seconds; RECEIVE-TIMEOUT and
+SEND-TIMEOUT set SO_RCVTIMEO and SO_SNDTIMEO after connection establishment.
+When ELEMENT-TYPE is non-NIL (default CHARACTER), a duplex stream is attached
+and accessible via SOCKET-STREAM; pass :ELEMENT-TYPE NIL for a raw TCP socket."
+    (%check-port port)
+    (when local-port
+      (%check-port local-port))
+    (check-family family)
+    (let* ((timeout-us (%timeout-microseconds timeout))
+           (receive-timeout-us (%timeout-microseconds receive-timeout))
+           (send-timeout-us (%timeout-microseconds send-timeout))
+           (local-candidates (and local-host (resolve-host local-host :family family)))
+           (remote-candidates (resolve-host host :family family))
+           (pairs (%pair-candidates remote-candidates local-candidates host))
+           (deadline (and timeout-us (> timeout-us 0)
+                          (+ (get-internal-real-time) timeout-us)))
+           (last-error nil))
+      (do ((tail pairs (cdr tail)))
+          ((null tail))
+        (let* ((pair (car tail))
+               (remaining-count (length tail))
+               (remote (car pair))
+               (local-addr (cdr pair))
+               (addr-family (address-family remote)))
+          (with-new-fd (fd (%primitive 'os-socket (%family-number addr-family) nil))
+            (cond ((< fd 0)
+                   (setq last-error fd))
+                  (t
+                   (when nodelay-p
+                     (%set-fd-option fd ':nodelay nodelay))
+                   (when keepalive
+                     (%set-fd-option fd ':keepalive t))
+                   (let ((bind-code (cond ((or local-addr local-port)
+                                           (%primitive 'os-bind fd
+                                                       (or local-addr (family-wildcard addr-family))
+                                                       (or local-port 0)))
+                                          (t 0))))
+                     (cond ((< bind-code 0)
+                            (setq last-error bind-code))
+                           (t
+                            (let* ((now (get-internal-real-time))
+                                   (attempt-deadline
+                                     (cond ((null deadline) nil)
+                                           ((= remaining-count 1) deadline)
+                                           (t (+ now (max 1 (floor (max 0 (- deadline now))
+                                                                   remaining-count))))))
+                                   (code (%connect-fd fd remote port timeout-us attempt-deadline)))
+                              (cond ((= code 0)
+                                     ;; Apply receive/send timeouts after connect so SO_SNDTIMEO on Linux
+                                     ;; never interferes with connection establishment.
+                                     (when receive-timeout-us
+                                       (%set-fd-option fd ':receive-timeout receive-timeout))
+                                     (when send-timeout-us
+                                       (%set-fd-option fd ':send-timeout send-timeout))
+                                     (return-from tcp-connect
+                                       (commit-tcp-socket addr-family
+                                                          element-type external-format buffering)))
+                                    (t
+                                     (setq last-error code)
+                                     (when (and timeout-us
+                                                (or (= timeout-us 0)
+                                                    (and deadline (>= (get-internal-real-time) deadline))))
+                                       (return)))))))))))))
+      (signal-os-socket-error last-error :operation "connect")))
+
+  (defun tcp-listen (host port &key (backlog 128)
+                       (reuse-address (not (%windows-p)))
+                       (ipv6-only nil ipv6-only-p) family)
+    "Create a TCP-LISTENER bound to HOST (or NIL for the wildcard address) and
+PORT (0 selects an ephemeral port). BACKLOG sets the listen queue length.
+REUSE-ADDRESS sets SO_REUSEADDR (default T on POSIX for TIME_WAIT restarts,
+NIL on Windows where exclusive binding is used unless explicitly opted in).
+IPV6-ONLY controls IPV6_V6ONLY for IPv6 listeners."
+    (%check-port port)
+    (check-family family)
+    (unless (typep backlog '(integer 0))
+      (error 'type-error :datum backlog :expected-type '(integer 0)))
+    (let* ((bind-addr (resolve-single-address host :family family))
+           (addr-family (address-family bind-addr)))
+      (with-new-fd (fd (%primitive 'os-socket (%family-number addr-family) nil))
+        (when (< fd 0)
+          (signal-os-socket-error fd :operation "socket"))
+        (cond (reuse-address
+               (%set-fd-option fd ':reuse-address t))
+              ((%windows-p)
+               (let ((code (%primitive 'os-socket-option fd +opt-exclusive-address+ t)))
+                 (when (< code 0)
+                   (signal-os-socket-error code :operation "set socket option")))))
+        (when (and ipv6-only-p (eq addr-family ':ipv6))
+          (%set-fd-option fd ':ipv6-only ipv6-only))
+        (let ((code (%primitive 'os-bind fd bind-addr port)))
+          (when (< code 0)
+            (signal-os-socket-error code :operation "bind")))
+        (let ((code (%primitive 'os-listen fd backlog)))
+          (when (< code 0)
+            (signal-os-socket-error code :operation "listen")))
+        (commit-socket handle (%make-tcp-listener handle addr-family)))))
+
+  (defun tcp-accept (listener &key timeout (element-type 'character)
+                       (external-format ':utf-8) (buffering ':full))
+    "Accept the next incoming connection on LISTENER and return a TCP-SOCKET.
 If TIMEOUT (nonnegative seconds) is given and no connection arrives in time,
 signal SOCKET-TIMEOUT-ERROR. ELEMENT-TYPE, EXTERNAL-FORMAT, and BUFFERING
 configure the attached stream as in TCP-CONNECT."
-  (unless (tcp-listener-p listener)
-    (error 'type-error :datum listener :expected-type 'tcp-listener))
-  (let* ((timeout-us (%timeout-microseconds timeout))
-         (client-fd (%accept-fd listener timeout-us))
-         (committed nil)
-         (handle nil)
-         (sock nil))
-    (unwind-protect
-         (progn
-           (setq handle (%new-handle client-fd)
-                 client-fd nil
-                 sock (%make-tcp-socket handle (%socket-family listener)))
-           (when element-type
-             (make-socket-stream sock
-                                 :element-type element-type
-                                 :external-format external-format
-                                 :buffering buffering))
-           (setq committed t)
-           sock)
-      (unless committed
-        (cond (sock (socket-close sock :abort t))
-              (handle (%close-handle handle))
-              (client-fd (%primitive 'os-close client-fd)))))))
+    (unless (tcp-listener-p listener)
+      (error 'type-error :datum listener :expected-type 'tcp-listener))
+    (let ((timeout-us (%timeout-microseconds timeout))
+          (fd-box (cons nil nil)))
+      (unwind-protect
+           (with-new-fd (fd (progn
+                              (%accept-fd listener timeout-us fd-box)
+                              (let ((accepted (car fd-box)))
+                                (setf (car fd-box) nil)
+                                accepted)))
+             (commit-tcp-socket (%socket-family listener)
+                                element-type external-format buffering))
+        (when (car fd-box)
+          (%primitive 'os-close (car fd-box))))))
 
-;;;; UDP sockets and datagram / raw transfer
+  ;;;; UDP sockets and datagram / raw transfer
 
-(defun udp-open (&key host port local-host local-port broadcast reuse-address
-                   receive-timeout send-timeout family)
-  "Open and return a UDP-SOCKET. Supply LOCAL-HOST and/or LOCAL-PORT to bind a
+  (defun udp-open (&key host port local-host local-port broadcast reuse-address
+                     receive-timeout send-timeout family)
+    "Open and return a UDP-SOCKET. Supply LOCAL-HOST and/or LOCAL-PORT to bind a
 local endpoint, and HOST and PORT to connect the socket to a default peer.
 BROADCAST sets SO_BROADCAST, REUSE-ADDRESS sets SO_REUSEADDR, and
 RECEIVE-TIMEOUT and SEND-TIMEOUT set SO_RCVTIMEO and SO_SNDTIMEO."
-  (check-family family)
-  (when (or (and host (null port)) (and port (null host)))
-    (%invalid-argument-error
-     "udp-open"
-     "Both :HOST and :PORT must be supplied together for a connected UDP socket."))
-  (when port
-    (%check-port port))
-  (when local-port
-    (%check-port local-port))
-  (let* ((receive-timeout-us (%timeout-microseconds receive-timeout))
-         (send-timeout-us (%timeout-microseconds send-timeout))
-         (local-candidates (and local-host (resolve-address-list local-host :family family)))
-         (remote-candidates (and host (resolve-address-list host :family family)))
-         (pair (cond ((and remote-candidates local-candidates)
-                      (first (%pair-candidates remote-candidates local-candidates host)))
-                     (remote-candidates (cons (first remote-candidates) nil))
-                     (local-candidates (cons nil (first local-candidates)))
-                     (t (cons nil nil))))
-         (remote-addr (car pair))
-         (local-addr (cdr pair))
-         (sock-family (or (and remote-addr (address-family remote-addr))
-                          (and local-addr (address-family local-addr))
-                          family
-                          ':ipv4))
-         (fd (%primitive 'os-socket (%family-number sock-family) t)))
-    (when (< fd 0)
-      (signal-os-socket-error fd :operation "socket"))
-    (let ((committed nil)
-          (handle nil))
-      (unwind-protect
-           (progn
-             (when broadcast
-               (%set-fd-option fd ':broadcast t))
-             (when reuse-address
-               (%set-fd-option fd ':reuse-address t))
-             (when receive-timeout-us
-               (%set-fd-option fd ':receive-timeout receive-timeout))
-             (when send-timeout-us
-               (%set-fd-option fd ':send-timeout send-timeout))
-             (when (or local-addr local-port)
-               (let ((code (%primitive 'os-bind fd
-                                       (or local-addr (family-wildcard sock-family))
-                                       (or local-port 0))))
-                 (when (< code 0)
-                   (signal-os-socket-error code :operation "bind"))))
-             (when (and remote-addr port)
-               (let ((code (%primitive 'os-connect fd remote-addr port)))
-                 (when (< code 0)
-                   (signal-os-socket-error code :operation "connect"))))
-             (setq handle (%new-handle fd)
-                   fd nil)
-             (let ((sock (%make-udp-socket handle sock-family (and remote-addr port t))))
-               (setq committed t)
-               sock))
-        (unless committed
-          (cond (handle (%close-handle handle))
-                (fd (%primitive 'os-close fd))))))))
+    (check-family family)
+    (when (or (and host (null port)) (and port (null host)))
+      (%invalid-argument-error
+       "udp-open"
+       "Both :HOST and :PORT must be supplied together for a connected UDP socket."))
+    (when port
+      (%check-port port))
+    (when local-port
+      (%check-port local-port))
+    (let* ((receive-timeout-us (%timeout-microseconds receive-timeout))
+           (send-timeout-us (%timeout-microseconds send-timeout))
+           (local-candidates (and local-host (resolve-host local-host :family family)))
+           (remote-candidates (and host (resolve-host host :family family)))
+           (pair (cond ((and remote-candidates local-candidates)
+                        (first (%pair-candidates remote-candidates local-candidates host)))
+                       (remote-candidates (cons (first remote-candidates) nil))
+                       (local-candidates (cons nil (first local-candidates)))
+                       (t (cons nil nil))))
+           (remote-addr (car pair))
+           (local-addr (cdr pair))
+           (sock-family (or (and remote-addr (address-family remote-addr))
+                            (and local-addr (address-family local-addr))
+                            family
+                            ':ipv4)))
+      (with-new-fd (fd (%primitive 'os-socket (%family-number sock-family) t))
+        (when (< fd 0)
+          (signal-os-socket-error fd :operation "socket"))
+        (when broadcast
+          (%set-fd-option fd ':broadcast t))
+        (when reuse-address
+          (%set-fd-option fd ':reuse-address t))
+        (when receive-timeout-us
+          (%set-fd-option fd ':receive-timeout receive-timeout))
+        (when send-timeout-us
+          (%set-fd-option fd ':send-timeout send-timeout))
+        (when (or local-addr local-port)
+          (let ((code (%primitive 'os-bind fd
+                                  (or local-addr (family-wildcard sock-family))
+                                  (or local-port 0))))
+            (when (< code 0)
+              (signal-os-socket-error code :operation "bind"))))
+        (when (and remote-addr port)
+          (let ((code (loop
+                        (let ((r (%primitive 'os-connect-timeout fd remote-addr port nil)))
+                          (when r
+                            (return r))))))
+            (when (< code 0)
+              (signal-os-socket-error code :operation "connect"))))
+        (commit-socket handle
+                       (%make-udp-socket handle sock-family (and remote-addr port t)))))))
 
 (defun %send-bytes (buffer start end)
   "Return (values bytes-object byte-start byte-end) suitable for OS-SEND-TO or
-%WRITE-BYTES from BUFFER[START..END)."
-  (cond ((%u8-vector-p buffer)
-         (multiple-value-bind (s e) (%check-bounds (length buffer) start end)
-           (values buffer s e)))
-        ((stringp buffer)
-         (multiple-value-bind (s e) (%check-bounds (length buffer) start end)
-           (let ((octets (string-octets (ensure-simple-string buffer) s e)))
-             (values octets 0 (length octets)))))
-        ((vectorp buffer)
-         (multiple-value-bind (s e) (%check-bounds (length buffer) start end)
-           (let* ((count (- e s))
+WRITE-BYTES from BUFFER[START..END)."
+  (unless (vectorp buffer)
+    (error 'type-error :datum buffer :expected-type 'vector))
+  (let ((end (checked-end (length buffer) start end)))
+    (cond ((u8-vector-p buffer)
+           (values buffer start end))
+          ((stringp buffer)
+           (let ((octets (string-octets (ensure-simple-string buffer) start end)))
+             (values octets 0 (length octets))))
+          (t
+           (let* ((count (- end start))
                   (copy (make-array count :element-type '(unsigned-byte 8))))
              (dotimes (i count (values copy 0 count))
-               (let ((b (aref buffer (+ s i))))
+               (let ((b (aref buffer (+ start i))))
                  (unless (typep b '(unsigned-byte 8))
                    (error 'type-error :datum b :expected-type '(unsigned-byte 8)))
-                 (setf (aref copy i) b))))))
-        (t (error 'type-error :datum buffer :expected-type 'vector))))
+                 (setf (aref copy i) b))))))))
 
 (defun socket-send (socket buffer &key (start 0) end host port)
   "Send elements START to END of BUFFER (an octet vector or string) on SOCKET
@@ -971,28 +973,15 @@ Raw TCP sends require a TCP-SOCKET opened without an attached stream."
     (let ((dest (and host (resolve-single-address host :family (%socket-family socket)))))
       (%with-socket-fd (fd socket "send" :allow-stream nil)
         (let* ((handle (%socket-handle socket))
+               (udp-p (udp-socket-p socket))
                (sent
-                 (cond ((and dest port)
-                        (loop
-                          (unless (%handle-live-p handle)
-                            (%closed-socket-error socket "send"))
-                          (let ((n (%primitive 'os-send-to fd bytes s e dest port)))
-                            (when n
-                              (return n)))))
-                       ((udp-socket-p socket)
-                        (loop
-                          (unless (%handle-live-p handle)
-                            (%closed-socket-error socket "send"))
-                          (let ((n (%primitive 'os-send-to fd bytes s e nil nil)))
-                            (when n
-                              (return n)))))
-                       (t
-                        (loop
-                          (unless (%handle-live-p handle)
-                            (%closed-socket-error socket "send"))
-                          (let ((n (%write-bytes fd bytes s e)))
-                            (when n
-                              (return n))))))))
+                 (loop
+                   (unless (%handle-live-p handle)
+                     (%closed-socket-error socket "send"))
+                   (let ((n (cond (udp-p (%primitive 'os-send-to fd bytes s e dest port))
+                                  (t (%primitive 'write-bytes fd bytes s e)))))
+                     (when n
+                       (return n))))))
           (when (< sent 0)
             (unless (%handle-live-p handle)
               (%closed-socket-error socket "send"))
@@ -1001,7 +990,7 @@ Raw TCP sends require a TCP-SOCKET opened without an attached stream."
 
 (defun %check-octet-destination (buffer)
   (unless (and (vectorp buffer)
-               (or (%u8-vector-p buffer)
+               (or (u8-vector-p buffer)
                    (subtypep '(unsigned-byte 8) (array-element-type buffer))))
     (error 'type-error :datum buffer :expected-type '(vector (unsigned-byte 8))))
   buffer)
@@ -1014,68 +1003,61 @@ For a TCP-SOCKET (opened without an attached stream), return (VALUES COUNT NIL N
   (unless (or (udp-socket-p socket) (tcp-socket-p socket))
     (error 'type-error :datum socket :expected-type '(or udp-socket tcp-socket)))
   (%check-octet-destination buffer)
-  (multiple-value-bind (s e) (%check-bounds (length buffer) start end)
-    (let* ((direct (%u8-vector-p buffer))
-           (target (cond (direct buffer)
-                         (t (make-array (- e s) :element-type '(unsigned-byte 8)))))
-           (ts (cond (direct s) (t 0)))
-           (te (cond (direct e) (t (- e s)))))
-      (%with-socket-fd (fd socket "receive" :allow-stream nil)
-        (cond ((udp-socket-p socket)
-               ;; Poll in bounded slices before recvfrom so closing an unconnected
-               ;; UDP socket (which OS-SHUTDOWN cannot wake on Windows) cancels
-               ;; promptly and never accepts datagrams after close.
-               (let* ((handle (%socket-handle socket))
-                      (rcvtimeo (%primitive 'os-get-socket-option fd +opt-receive-timeout+))
-                      (deadline (and (> rcvtimeo 0) (+ (get-internal-real-time) rcvtimeo)))
-                      (poll-fds (vector fd)))
-                 (loop
-                   (unless (%handle-live-p handle)
-                     (%closed-socket-error socket "receive"))
-                   (let* ((rem (cond (deadline (- deadline (get-internal-real-time)))
-                                     (t 50000)))
-                          (slice (cond (deadline (max 0 (min 50000 rem)))
-                                       (t 50000)))
-                          (polled (%primitive 'os-poll poll-fds slice)))
-                     (cond ((not (%handle-live-p handle))
+  (let* ((end (checked-end (length buffer) start end))
+         (direct (u8-vector-p buffer))
+         (target (cond (direct buffer)
+                       (t (make-array (- end start) :element-type '(unsigned-byte 8)))))
+         (ts (cond (direct start) (t 0)))
+         (te (cond (direct end) (t (- end start)))))
+    (%with-socket-fd (fd socket "receive" :allow-stream nil)
+      (let* ((handle (%socket-handle socket))
+             (res
+               (cond ((udp-socket-p socket)
+                      ;; Poll in bounded slices before recvfrom so closing an unconnected
+                      ;; UDP socket (which OS-SHUTDOWN cannot wake on Windows) cancels
+                      ;; promptly and never accepts datagrams after close.
+                      (let* ((rcvtimeo (%primitive 'os-get-socket-option fd +opt-receive-timeout+))
+                             (deadline (and (> rcvtimeo 0) (+ (get-internal-real-time) rcvtimeo)))
+                             (poll-fds (vector fd)))
+                        (loop
+                          (unless (%handle-live-p handle)
                             (%closed-socket-error socket "receive"))
-                           ((and (integerp polled) (< polled 0))
-                            (signal-os-socket-error polled :socket socket :operation "receive"))
-                           ((and polled (svref polled 0))
-                            (return))
-                           ((and deadline (>= (get-internal-real-time) deadline))
-                            (error 'socket-timeout-error
-                                   :socket socket :operation "receive"
-                                   :detail "Receive timed out.")))))
-                 (let ((res (loop
-                              (let ((r (%primitive 'os-receive-from fd target ts te)))
-                                (when r
-                                  (return r))))))
-                   (unless (%handle-live-p handle)
-                     (%closed-socket-error socket "receive"))
-                   (when (and (integerp res) (< res 0))
-                     (signal-os-socket-error res :socket socket :operation "receive"))
-                   (let ((count (svref res 0)))
-                     (unless direct
-                       (dotimes (i count)
-                         (setf (aref buffer (+ s i)) (aref target i))))
-                     (values count (svref res 1) (svref res 2))))))
-              (t
-               (let* ((handle (%socket-handle socket))
-                      (count (loop
-                               (unless (%handle-live-p handle)
-                                 (%closed-socket-error socket "receive"))
-                               (let ((n (%read-bytes fd target ts te)))
-                                 (when n
-                                   (return n))))))
-                 (unless (%handle-live-p handle)
-                   (%closed-socket-error socket "receive"))
-                 (when (< count 0)
-                   (signal-os-socket-error count :socket socket :operation "receive"))
-                 (unless direct
-                   (dotimes (i count)
-                     (setf (aref buffer (+ s i)) (aref target i))))
-                 (values count nil nil))))))))
+                          (let* ((rem (cond (deadline (- deadline (get-internal-real-time)))
+                                            (t 50000)))
+                                 (slice (cond (deadline (max 0 (min 50000 rem)))
+                                              (t 50000)))
+                                 (polled (%primitive 'os-poll poll-fds slice)))
+                            (cond ((not (%handle-live-p handle))
+                                   (%closed-socket-error socket "receive"))
+                                  ((and (integerp polled) (< polled 0))
+                                   (signal-os-socket-error polled :socket socket :operation "receive"))
+                                  ((and polled (svref polled 0))
+                                   (return))
+                                  ((and deadline (>= (get-internal-real-time) deadline))
+                                   (error 'socket-timeout-error
+                                          :socket socket :operation "receive"
+                                          :detail "Receive timed out.")))))
+                        (loop
+                          (let ((r (%primitive 'os-receive-from fd target ts te)))
+                            (when r
+                              (return r))))))
+                     (t
+                      (loop
+                        (unless (%handle-live-p handle)
+                          (%closed-socket-error socket "receive"))
+                        (let ((n (%primitive 'read-bytes fd target ts te)))
+                          (when n
+                            (return n))))))))
+        (unless (%handle-live-p handle)
+          (%closed-socket-error socket "receive"))
+        (when (and (integerp res) (< res 0))
+          (signal-os-socket-error res :socket socket :operation "receive"))
+        (let ((count (cond ((integerp res) res) (t (svref res 0)))))
+          (unless direct
+            (dotimes (i count)
+              (setf (aref buffer (+ start i)) (aref target i))))
+          (cond ((integerp res) (values count nil nil))
+                (t (values count (svref res 1) (svref res 2)))))))))
 
 ;;;; Readiness waiting
 
@@ -1145,35 +1127,32 @@ a list of ready sockets in input order, and the remaining timeout in seconds
                          (when (%socket-buffered-p sock)
                            (setf (svref buffered-vec i) t
                                  any-buffered t))))
-             (flet ((check-live ()
-                      (dolist (sock list)
-                        (unless (%handle-live-p (%socket-handle sock))
-                          (%closed-socket-error sock "wait-for-input"))))
-                    (refresh-buffered ()
-                      (let ((found nil))
-                        (loop :for sock :in list
-                              :for i :from 0
-                              :when (and (not (svref buffered-vec i))
-                                         (%socket-buffered-p sock))
-                                :do (setf (svref buffered-vec i) t
-                                          found t))
-                        found)))
+             (labels ((check-live ()
+                        (dolist (sock list)
+                          (unless (%handle-live-p (%socket-handle sock))
+                            (%closed-socket-error sock "wait-for-input"))))
+                      (refresh-buffered ()
+                        (let ((found nil))
+                          (loop :for sock :in list
+                                :for i :from 0
+                                :when (and (not (svref buffered-vec i))
+                                           (%socket-buffered-p sock))
+                                  :do (setf (svref buffered-vec i) t
+                                            found t))
+                          found))
+                      (poll-now ()
+                        (let ((res (%primitive 'os-poll fd-vec 0)))
+                          (check-live)
+                          (when (and (integerp res) (< res 0))
+                            (signal-os-socket-error res :operation "wait-for-input"))
+                          res)))
                (let ((ready-vec
-                       (cond (any-buffered
-                              (let ((res (%primitive 'os-poll fd-vec 0)))
-                                (check-live)
-                                (when (and (integerp res) (< res 0))
-                                  (signal-os-socket-error res :operation "wait-for-input"))
-                                res))
+                       (cond (any-buffered (poll-now))
                              (t
                               (loop
                                 (check-live)
                                 (when (refresh-buffered)
-                                  (let ((res (%primitive 'os-poll fd-vec 0)))
-                                    (check-live)
-                                    (when (and (integerp res) (< res 0))
-                                      (signal-os-socket-error res :operation "wait-for-input"))
-                                    (return res)))
+                                  (return (poll-now)))
                                 (let* ((rem (cond ((null timeout-us) 20000)
                                                   ((= timeout-us 0) 0)
                                                   (t (min 20000

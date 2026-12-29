@@ -13,7 +13,6 @@
    #:condition-type-name
    ;; Condition types, for the type system and CLOS.
    #:find-condition-class
-   #:map-condition-classes
    #:*condition-class-names*
    #:install-condition-classes
    #:allocate-condition
@@ -37,7 +36,6 @@
    #:condition-slot-value
    #:condition-slot-boundp
    #:condition-slot-makunbound
-   #:report-condition
    #:print-condition
    #:coerce-to-condition
    #:clear-condition-documentation

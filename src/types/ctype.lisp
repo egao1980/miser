@@ -33,29 +33,18 @@
    #:forget-type-caches
    #:valid-type-specifier-p
    #:ctype-empty-p
-   #:ctype-top-p
    #:ctype-definitely-inhabited-p
    #:ctype-has-uncertain-class-clause-p
    #:*class-clause-overflow-p*
    #:*unknown-types-uncertain-p*
    #:spec-equal-p
-   #:ctype-subtype-p
-   #:ctype-member-p
-   #:ctype-union
-   #:ctype-intersection
-   #:ctype-negate
    #:ctype-subtract
    #:complex-part-representations
-   #:target-upgraded-array-element-type
-   #:target-upgraded-complex-part-type
    #:%parse-bound
    #:%parse-dimensions-spec
    #:%dims-subsumes-p
-   #:%equal
    #:%proper-list-p
-   #:%length
    #:%float-nan-p
-   #:%float-infinity-p
    #:%real<
    #:%real<=
    #:%real>
@@ -125,49 +114,6 @@ real B, or NIL if either is a NaN."
 (defun %real>= (a b) (let ((c (%real-cmp a b))) (or (eql c 1) (eql c 0))))
 
 
-(defun %member-eql (item list)
-  (let ((cursor list))
-    (loop
-      (cond ((null cursor) (return nil))
-            ((eql (car cursor) item) (return t))
-            (t (setq cursor (cdr cursor)))))))
-
-(defun %member-equal (item list)
-  (let ((cursor list))
-    (loop
-      (cond ((null cursor) (return nil))
-            ((%equal (car cursor) item) (return t))
-            (t (setq cursor (cdr cursor)))))))
-
-(defun %equal (a b)
-  (cond ((eql a b) t)
-        ((and (consp a) (consp b))
-         (and (%equal (car a) (car b))
-              (%equal (cdr a) (cdr b))))
-        (t nil)))
-
-(defun %reverse (list)
-  (let ((acc '())
-        (cursor list))
-    (loop
-      (when (null cursor) (return acc))
-      (setq acc (cons (car cursor) acc))
-      (setq cursor (cdr cursor)))))
-
-(defun %append (a b)
-  (let ((rev (%reverse a))
-        (res b))
-    (dolist (x rev res)
-      (setq res (cons x res)))))
-
-(defun %length (list)
-  (let ((n 0)
-        (cursor list))
-    (loop
-      (when (null cursor) (return n))
-      (setq n (1+ n))
-      (setq cursor (cdr cursor)))))
-
 (defun %proper-list-p (object)
   (do ((slow object (cdr slow))
        (fast object (cddr fast)))
@@ -176,27 +122,6 @@ real B, or NIL if either is a NaN."
       (return (null (cdr fast))))
     (when (eq slow (cdr fast))
       (return nil))))
-
-(defun %adjoin-eql (item list)
-  (cond ((%member-eql item list) list)
-        (t (cons item list))))
-
-(defun %union-eql (a b)
-  (let ((res b))
-    (dolist (x a res)
-      (setq res (%adjoin-eql x res)))))
-
-(defun %intersection-eql (a b)
-  (let ((acc '()))
-    (dolist (x a (%reverse acc))
-      (when (%member-eql x b)
-        (setq acc (cons x acc))))))
-
-(defun %set-difference-eql (a b)
-  (let ((acc '()))
-    (dolist (x a (%reverse acc))
-      (unless (%member-eql x b)
-        (setq acc (cons x acc))))))
 
 ;;;; Finite / cofinite EQL sets: (:members . list) or (:all-except . list)
 
@@ -210,8 +135,8 @@ real B, or NIL if either is a NaN."
   (and (eq (car fc) ':members) (null (cdr fc))))
 
 (defun %fc-member-p (item fc)
-  (cond ((eq (car fc) ':members) (%member-eql item (cdr fc)))
-        (t (not (%member-eql item (cdr fc))))))
+  (cond ((eq (car fc) ':members) (not (null (member item (cdr fc)))))
+        (t (null (member item (cdr fc))))))
 
 (defun %fc-singleton (item)
   (cons ':members (list item)))
@@ -224,13 +149,13 @@ real B, or NIL if either is a NaN."
   (let ((ma (car a)) (ia (cdr a))
         (mb (car b)) (ib (cdr b)))
     (cond ((and (eq ma ':members) (eq mb ':members))
-           (cons ':members (%union-eql ia ib)))
+           (cons ':members (union ia ib)))
           ((and (eq ma ':all-except) (eq mb ':all-except))
-           (cons ':all-except (%intersection-eql ia ib)))
+           (cons ':all-except (intersection ia ib)))
           ((eq ma ':all-except)
-           (cons ':all-except (%set-difference-eql ia ib)))
+           (cons ':all-except (set-difference ia ib)))
           (t
-           (cons ':all-except (%set-difference-eql ib ia))))))
+           (cons ':all-except (set-difference ib ia))))))
 
 (defun %fc-intersection (a b)
   (%fc-negate (%fc-union (%fc-negate a) (%fc-negate b))))
@@ -292,7 +217,7 @@ real B, or NIL if either is a NaN."
              (when (null rest)
                (unless (eq cursor-low '*)
                  (setq acc (cons (cons cursor-low '*) acc)))
-               (return (%reverse acc)))
+               (return (nreverse acc)))
              (let* ((iv (car rest))
                     (lo (car iv))
                     (hi (cdr iv)))
@@ -301,7 +226,7 @@ real B, or NIL if either is a NaN."
                    (setq acc (cons (cons cursor-low (%int1- lo)) acc))))
                (cond ((eq hi '*)
                       (setq cursor-low '*)
-                      (return (%reverse acc)))
+                      (return (nreverse acc)))
                      (t
                       (setq cursor-low (%int1+ hi))
                       (setq rest (cdr rest))))))))))
@@ -398,7 +323,7 @@ real B, or NIL if either is a NaN."
     (dolist (iv a res)
       (setq res (%cont-insert iv res)))))
 
-(defun %cont-negate (intervals ratio-mode-p)
+(defun %cont-negate (intervals)
   (cond ((null intervals)
          (list (%make-cont-iv '* t '* t)))
         (t
@@ -409,42 +334,34 @@ real B, or NIL if either is a NaN."
            (loop
              (when (null rest)
                (unless (eq cur-low '*)
-                 (let ((tail (cond (ratio-mode-p
-                                    (%ratio-normalize-iv cur-low cur-open '* t))
-                                   (t
-                                    (%make-cont-iv cur-low cur-open '* t)))))
+                 (let ((tail (%ratio-normalize-iv cur-low cur-open '* t)))
                    (when tail (setq acc (cons tail acc)))))
-               (return (%reverse acc)))
+               (return (nreverse acc)))
              (let* ((iv (car rest))
                     (lo (%civ-low iv))
                     (lo-open (%civ-low-open-p iv))
                     (hi (%civ-high iv))
                     (hi-open (%civ-high-open-p iv)))
                (unless (eq lo '*)
-                 (let ((seg (cond (ratio-mode-p
-                                   (%ratio-normalize-iv cur-low cur-open lo (not lo-open)))
-                                  ((%cont-iv-valid-p cur-low cur-open lo (not lo-open))
-                                   (%make-cont-iv cur-low cur-open lo (not lo-open)))
-                                  (t nil))))
+                 (let ((seg (%ratio-normalize-iv cur-low cur-open lo (not lo-open))))
                    (when seg (setq acc (cons seg acc)))))
                (cond ((eq hi '*)
                       (setq cur-low '*)
-                      (return (%reverse acc)))
+                      (return (nreverse acc)))
                      (t
                       (setq cur-low hi)
                       (setq cur-open (not hi-open))
                       (setq rest (cdr rest))))))))))
 
-(defun %cont-intersection (a b ratio-mode-p)
+(defun %cont-intersection (a b)
   (cond ((or (null a) (null b)) '())
-        (t (%cont-negate (%cont-union (%cont-negate a ratio-mode-p)
-                                      (%cont-negate b ratio-mode-p))
-                         ratio-mode-p))))
+        (t (%cont-negate (%cont-union (%cont-negate a)
+                                      (%cont-negate b))))))
 
-(defun %cont-subtract (a b ratio-mode-p)
+(defun %cont-subtract (a b)
   (cond ((null a) '())
         ((null b) a)
-        (t (%cont-intersection a (%cont-negate b ratio-mode-p) ratio-mode-p))))
+        (t (%cont-intersection a (%cont-negate b)))))
 
 ;;;; Float sets: (pos-zero-p neg-zero-p nan-fc . non-zero-index-intervals)
 ;;;; Non-zero finite floats are mapped monotonically and bijectively to signed
@@ -712,22 +629,16 @@ real B, or NIL if either is a NaN."
 (defun %as-neg-dims (s) (car (cddr (cddr s))))
 
 (defun %etag-intersection (a b)
-  (let ((acc '()))
-    (dolist (e a (%reverse acc))
-      (when (%member-equal e b)
-        (setq acc (cons e acc))))))
+  (intersection a b :test #'equal))
 
 (defun %etag-complement (a)
-  (let ((acc '()))
-    (dolist (e *upgraded-etag-list* (%reverse acc))
-      (unless (%member-equal e a)
-        (setq acc (cons e acc))))))
+  (set-difference *upgraded-etag-list* a :test #'equal))
 
 (defun %dims-subsumes-p (d-super d-sub)
   "True if dimension specification D-SUPER covers every array shape in D-SUB."
   (cond ((eq d-super '*) t)
         ((eq d-sub '*) nil)
-        ((not (= (%length d-super) (%length d-sub))) nil)
+        ((not (= (length d-super) (length d-sub))) nil)
         (t
          (let ((c1 d-super)
                (c2 d-sub))
@@ -742,13 +653,13 @@ real B, or NIL if either is a NaN."
   "Return the intersection of dimension specs D1 and D2, or ':EMPTY if disjoint."
   (cond ((eq d1 '*) d2)
         ((eq d2 '*) d1)
-        ((not (= (%length d1) (%length d2))) ':empty)
+        ((not (= (length d1) (length d2))) ':empty)
         (t
          (let ((c1 d1)
                (c2 d2)
                (acc '()))
            (loop
-             (when (null c1) (return (%reverse acc)))
+             (when (null c1) (return (nreverse acc)))
              (let ((a (car c1))
                    (b (car c2)))
                (cond ((eq a '*) (setq acc (cons b acc)))
@@ -772,18 +683,18 @@ real B, or NIL if either is a NaN."
                      ((%dims-subsumes-p nd dims)
                       (setq exhausted t))
                      (t
-                      (unless (%member-equal inter filtered-neg)
+                      (unless (member inter filtered-neg :test #'equal)
                         (setq filtered-neg (cons inter filtered-neg)))))))
            (cond (exhausted nil)
                  (t (%make-array-slice etags simple-p complex-p dims
-                                       (%reverse filtered-neg))))))))
+                                       (nreverse filtered-neg))))))))
 
 (defun %array-slice-intersect (s1 s2)
   (let ((etags (%etag-intersection (%as-etags s1) (%as-etags s2)))
         (simple-p (and (%as-simple-p s1) (%as-simple-p s2)))
         (complex-p (and (%as-complex-p s1) (%as-complex-p s2)))
         (dims (%dims-intersect (%as-dims s1) (%as-dims s2)))
-        (neg-dims (%append (%as-neg-dims s1) (%as-neg-dims s2))))
+        (neg-dims (append (%as-neg-dims s1) (%as-neg-dims s2))))
     (%normalize-array-slice etags simple-p complex-p dims neg-dims)))
 
 (defun %array-slice-negate (s)
@@ -813,7 +724,7 @@ real B, or NIL if either is a NaN."
     (dolist (nd neg-dims)
       (let ((s-nd (%normalize-array-slice etags simple-p complex-p nd '())))
         (when s-nd (setq res (cons s-nd res)))))
-    (%reverse res)))
+    (nreverse res)))
 
 (defun %array-slice-subsumes-p (super sub)
   "Return T if array slice SUPER contains every array in slice SUB."
@@ -822,7 +733,7 @@ real B, or NIL if either is a NaN."
        (%dims-subsumes-p (%as-dims super) (%as-dims sub))
        (let ((super-etags (%as-etags super)))
          (dolist (e (%as-etags sub) t)
-           (unless (%member-equal e super-etags)
+           (unless (member e super-etags :test #'equal)
              (return nil))))
        (let ((sub-dims (%as-dims sub))
              (sub-negs (%as-neg-dims sub)))
@@ -839,7 +750,7 @@ real B, or NIL if either is a NaN."
     (when (%array-slice-subsumes-p existing slice)
       (return-from %array-adjoin-slice slices)))
   (let ((acc '()))
-    (dolist (existing slices (%append (%reverse acc) (list slice)))
+    (dolist (existing slices (append (nreverse acc) (list slice)))
       (unless (%array-slice-subsumes-p slice existing)
         (setq acc (cons existing acc))))))
 
@@ -876,11 +787,11 @@ real B, or NIL if either is a NaN."
         (contradiction nil))
     (dolist (c pos)
       (let ((nc (normalize-class-specifier c)))
-        (unless (%member-equal nc norm-pos)
+        (unless (member nc norm-pos :test #'equal)
           (setq norm-pos (cons nc norm-pos)))))
     (dolist (d neg)
       (let ((nd (normalize-class-specifier d)))
-        (unless (%member-equal nd norm-neg)
+        (unless (member nd norm-neg :test #'equal)
           (setq norm-neg (cons nd norm-neg)))))
     ;; Check pairwise disjointness in POS.
     (let ((c1 norm-pos))
@@ -921,7 +832,7 @@ real B, or NIL if either is a NaN."
                        (setq disjoint t)))
                    (unless disjoint
                      (setq min-neg (cons n min-neg)))))
-               (cons (%reverse min-pos) (%reverse min-neg))))))))
+               (cons (nreverse min-pos) (nreverse min-neg))))))))
 
 (defparameter *top-classes*
   '(structure-object standard-object condition restart
@@ -970,8 +881,8 @@ real B, or NIL if either is a NaN."
         (setq count (1+ count))))
     (when (> count *max-class-clauses*)
       (setq *class-clause-overflow-p* t)
-      (return-from %classes-adjoin-clause (%reverse acc)))
-    (%append (%reverse acc) (list clause))))
+      (return-from %classes-adjoin-clause (nreverse acc)))
+    (append (nreverse acc) (list clause))))
 
 (defun %class-clause-subtract-one (clause sub)
   "Subtract class clause SUB from CLAUSE without expanding *TOP-CLASSES*."
@@ -986,7 +897,7 @@ real B, or NIL if either is a NaN."
     (dolist (n sub-neg)
       (let ((c (%normalize-class-clause (cons n pos) neg)))
         (when c (setq res (cons c res)))))
-    (%reverse res)))
+    (nreverse res)))
 
 (defun %classes-intersection (a b)
   (let ((acc '()))
@@ -994,8 +905,8 @@ real B, or NIL if either is a NaN."
       (dolist (c2 b)
         (when *class-clause-overflow-p*
           (return-from %classes-intersection acc))
-        (let ((inter (%normalize-class-clause (%append (car c1) (car c2))
-                                              (%append (cdr c1) (cdr c2)))))
+        (let ((inter (%normalize-class-clause (append (car c1) (car c2))
+                                              (append (cdr c1) (cdr c2)))))
           (when inter
             (setq acc (%classes-adjoin-clause inter acc))))))))
 
@@ -1010,7 +921,7 @@ real B, or NIL if either is a NaN."
              (setq unit-subs (cons sub unit-subs)))
             (t
              (setq complex-subs (cons sub complex-subs)))))
-    (dolist (sub (%append (%reverse unit-subs) (%reverse complex-subs)) current)
+    (dolist (sub (append (nreverse unit-subs) (nreverse complex-subs)) current)
       (when (or (null current) *class-clause-overflow-p*)
         (return current))
       (let ((next '()))
@@ -1205,7 +1116,7 @@ Otherwise return (values NIL NIL NIL NIL)."
                     (loop
                       (when (null rest) (return nil))
                       (let ((s (car rest)))
-                        (when (and (%member-equal et (%as-etags s))
+                        (when (and (member et (%as-etags s) :test #'equal)
                                    (cond (simp (%as-simple-p s)) (t (%as-complex-p s)))
                                    (%dims-subsumes-p (%as-dims s) dims)
                                    (let ((excluded nil))
@@ -1266,9 +1177,9 @@ Otherwise return (values NIL NIL NIL NIL)."
         ((and (functionp object) (not (%funcallable-instance-p object)))
          (%fc-member-p object (%ct-functions ct)))
         (t
-         (or (%member-eql object (%ct-pos-lits ct))
+         (or (not (null (member object (%ct-pos-lits ct))))
              (and (%structural-member-p object ct)
-                  (not (%member-eql object (%ct-neg-lits ct))))))))
+                  (not (member object (%ct-neg-lits ct))))))))
 
 ;;;; Cons rectangle operations: list of (car-ctype . cdr-ctype) where both non-empty
 
@@ -1304,7 +1215,7 @@ Otherwise return (values NIL NIL NIL NIL)."
     (dolist (sub rects2 current)
       (let ((next '()))
         (dolist (r current)
-          (setq next (%append next (%cons-subtract-one r sub))))
+          (setq next (append next (%cons-subtract-one r sub))))
         (setq current next)))))
 
 (defun %cons-negate (rects)
@@ -1312,7 +1223,7 @@ Otherwise return (values NIL NIL NIL NIL)."
 
 (defun %cons-union (rects1 rects2)
   ;; Keep rectangles disjoint to prevent blowup on repeated unions/negations.
-  (%append rects1 (%cons-subtract rects2 rects1)))
+  (append rects1 (%cons-subtract rects2 rects1)))
 
 (defun %cons-intersection (rects1 rects2)
   (let ((acc '()))
@@ -1339,11 +1250,11 @@ Otherwise return (values NIL NIL NIL NIL)."
                    (%classes-full)))
 
 (defun %reconcile-binary-literals (a b merged-struct mode)
-  (let ((candidates (%union-eql (%union-eql (%ct-pos-lits a) (%ct-neg-lits a))
-                                (%union-eql (%ct-pos-lits b) (%ct-neg-lits b))))
+  (let ((candidates (union (union (%ct-pos-lits a) (%ct-neg-lits a))
+                           (union (%ct-pos-lits b) (%ct-neg-lits b))))
         (pos '())
         (neg '()))
-    (dolist (x candidates (cons (%reverse pos) (%reverse neg)))
+    (dolist (x candidates (cons (nreverse pos) (nreverse neg)))
       (let ((in-target (case mode
                          ((:union) (or (ctype-member-p x a) (ctype-member-p x b)))
                          ((:intersection) (and (ctype-member-p x a) (ctype-member-p x b)))
@@ -1389,7 +1300,7 @@ Otherwise return (values NIL NIL NIL NIL)."
         ((eq ct *ctype-top*) *ctype-empty*)
         (t
          (%make-ctype (%int-negate (%ct-integers ct))
-                      (%cont-negate (%ct-ratios ct) t)
+                      (%cont-negate (%ct-ratios ct))
                       (%float-negate (%ct-single-floats ct) 0.0f0)
                       (%float-negate (%ct-double-floats ct) 0.0d0)
                       (%fc-negate (%ct-complex-rationals ct))
@@ -1403,102 +1314,57 @@ Otherwise return (values NIL NIL NIL NIL)."
                       (%classes-negate (%ct-classes ct))
                       (cons (%ct-neg-lits ct) (%ct-pos-lits ct))))))
 
-(defun ctype-intersection (a b)
-  "Return the canonical intersection of CTYPEs A and B."
-  (cond ((eq a b) a)
-        ((eq a *ctype-top*) b)
-        ((eq b *ctype-top*) a)
-        ((or (ctype-empty-p a) (ctype-empty-p b)) *ctype-empty*)
-        (t
-         (let ((merged (%make-ctype
-                        (let ((ia (%ct-integers a)) (ib (%ct-integers b)))
-                          (cond ((or (null ia) (null ib)) '()) (t (%int-intersection ia ib))))
-                        (let ((ra (%ct-ratios a)) (rb (%ct-ratios b)))
-                          (cond ((or (null ra) (null rb)) '()) (t (%cont-intersection ra rb t))))
-                        (let ((fa (%ct-single-floats a)) (fb (%ct-single-floats b)))
-                          (cond ((or (%float-empty-p fa) (%float-empty-p fb)) *float-empty*)
-                                (t (%float-intersection fa fb 0.0f0))))
-                        (let ((fa (%ct-double-floats a)) (fb (%ct-double-floats b)))
-                          (cond ((or (%float-empty-p fa) (%float-empty-p fb)) *float-empty*)
-                                (t (%float-intersection fa fb 0.0d0))))
-                        (let ((ca (%ct-complex-rationals a)) (cb (%ct-complex-rationals b)))
-                          (cond ((or (%fc-empty-p ca) (%fc-empty-p cb)) *fc-empty*)
-                                (t (%fc-intersection ca cb))))
-                        (let ((ca (%ct-complex-singles a)) (cb (%ct-complex-singles b)))
-                          (cond ((or (%fc-empty-p ca) (%fc-empty-p cb)) *fc-empty*)
-                                (t (%fc-intersection ca cb))))
-                        (let ((ca (%ct-complex-doubles a)) (cb (%ct-complex-doubles b)))
-                          (cond ((or (%fc-empty-p ca) (%fc-empty-p cb)) *fc-empty*)
-                                (t (%fc-intersection ca cb))))
-                        (let ((ca (%ct-characters a)) (cb (%ct-characters b)))
-                          (cond ((or (null ca) (null cb)) '()) (t (%int-intersection ca cb))))
-                        (let ((sa (%ct-symbols a)) (sb (%ct-symbols b)))
-                          (cond ((or (%sym-empty-p sa) (%sym-empty-p sb)) *sym-empty*)
-                                (t (%sym-intersection sa sb))))
-                        (let ((ca (%ct-conses a)) (cb (%ct-conses b)))
-                          (cond ((or (null ca) (null cb)) '()) (t (%cons-intersection ca cb))))
-                        (let ((aa (%ct-arrays a)) (ab (%ct-arrays b)))
-                          (cond ((or (null aa) (null ab)) '()) (t (%array-intersection aa ab))))
-                        (let ((fa (%ct-functions a)) (fb (%ct-functions b)))
-                          (cond ((or (%fc-empty-p fa) (%fc-empty-p fb)) *fc-empty*)
-                                (t (%fc-intersection fa fb))))
-                        (let ((cla (%ct-classes a)) (clb (%ct-classes b)))
-                          (cond ((or (null cla) (null clb)) '())
-                                (t (%classes-intersection cla clb)))))))
-           (%with-literals merged a b ':intersection)))))
+(macrolet ((combine-sorts (mode a b)
+             (let ((sorts '((%ct-integers null '() %int-intersection %int-subtract)
+                            (%ct-ratios null '() %cont-intersection %cont-subtract)
+                            (%ct-single-floats %float-empty-p *float-empty*
+                             %float-intersection %float-subtract 0.0f0)
+                            (%ct-double-floats %float-empty-p *float-empty*
+                             %float-intersection %float-subtract 0.0d0)
+                            (%ct-complex-rationals %fc-empty-p *fc-empty*
+                             %fc-intersection %fc-subtract)
+                            (%ct-complex-singles %fc-empty-p *fc-empty*
+                             %fc-intersection %fc-subtract)
+                            (%ct-complex-doubles %fc-empty-p *fc-empty*
+                             %fc-intersection %fc-subtract)
+                            (%ct-characters null '() %int-intersection %int-subtract)
+                            (%ct-symbols %sym-empty-p *sym-empty* %sym-intersection %sym-subtract)
+                            (%ct-conses null '() %cons-intersection %cons-subtract)
+                            (%ct-arrays null '() %array-intersection %array-subtract)
+                            (%ct-functions %fc-empty-p *fc-empty* %fc-intersection %fc-subtract)
+                            (%ct-classes null '() %classes-intersection %classes-subtract))))
+               `(%make-ctype
+                 ,@(mapcar (lambda (spec)
+                             (destructuring-bind (acc empty-p empty inter-op sub-op &rest extra) spec
+                               (let ((va (gensym "VA"))
+                                     (vb (gensym "VB")))
+                                 `(let ((,va (,acc ,a))
+                                        (,vb (,acc ,b)))
+                                    ,(ecase mode
+                                       ((:intersection)
+                                        `(cond ((or (,empty-p ,va) (,empty-p ,vb)) ,empty)
+                                               (t (,inter-op ,va ,vb ,@extra))))
+                                       ((:subtract)
+                                        `(cond ((,empty-p ,va) ,empty)
+                                               ((,empty-p ,vb) ,va)
+                                               (t (,sub-op ,va ,vb ,@extra)))))))))
+                           sorts)))))
+  (defun ctype-intersection (a b)
+    "Return the canonical intersection of CTYPEs A and B."
+    (cond ((eq a b) a)
+          ((eq a *ctype-top*) b)
+          ((eq b *ctype-top*) a)
+          ((or (ctype-empty-p a) (ctype-empty-p b)) *ctype-empty*)
+          (t (%with-literals (combine-sorts :intersection a b) a b ':intersection))))
 
-(defun ctype-subtract (a b)
-  "Return the canonical set difference A \\ B."
-  (cond ((eq a b) *ctype-empty*)
-        ((eq b *ctype-top*) *ctype-empty*)
-        ((ctype-empty-p a) *ctype-empty*)
-        ((ctype-empty-p b) a)
-        ((eq a *ctype-top*) (ctype-negate b))
-        (t
-         (let ((merged (%make-ctype
-                        (let ((ia (%ct-integers a)) (ib (%ct-integers b)))
-                          (cond ((null ia) '()) ((null ib) ia) (t (%int-subtract ia ib))))
-                        (let ((ra (%ct-ratios a)) (rb (%ct-ratios b)))
-                          (cond ((null ra) '()) ((null rb) ra) (t (%cont-subtract ra rb t))))
-                        (let ((fa (%ct-single-floats a)) (fb (%ct-single-floats b)))
-                          (cond ((%float-empty-p fa) *float-empty*)
-                                ((%float-empty-p fb) fa)
-                                (t (%float-subtract fa fb 0.0f0))))
-                        (let ((fa (%ct-double-floats a)) (fb (%ct-double-floats b)))
-                          (cond ((%float-empty-p fa) *float-empty*)
-                                ((%float-empty-p fb) fa)
-                                (t (%float-subtract fa fb 0.0d0))))
-                        (let ((ca (%ct-complex-rationals a)) (cb (%ct-complex-rationals b)))
-                          (cond ((%fc-empty-p ca) *fc-empty*)
-                                ((%fc-empty-p cb) ca)
-                                (t (%fc-subtract ca cb))))
-                        (let ((ca (%ct-complex-singles a)) (cb (%ct-complex-singles b)))
-                          (cond ((%fc-empty-p ca) *fc-empty*)
-                                ((%fc-empty-p cb) ca)
-                                (t (%fc-subtract ca cb))))
-                        (let ((ca (%ct-complex-doubles a)) (cb (%ct-complex-doubles b)))
-                          (cond ((%fc-empty-p ca) *fc-empty*)
-                                ((%fc-empty-p cb) ca)
-                                (t (%fc-subtract ca cb))))
-                        (let ((ca (%ct-characters a)) (cb (%ct-characters b)))
-                          (cond ((null ca) '()) ((null cb) ca) (t (%int-subtract ca cb))))
-                        (let ((sa (%ct-symbols a)) (sb (%ct-symbols b)))
-                          (cond ((%sym-empty-p sa) *sym-empty*)
-                                ((%sym-empty-p sb) sa)
-                                (t (%sym-subtract sa sb))))
-                        (let ((ca (%ct-conses a)) (cb (%ct-conses b)))
-                          (cond ((null ca) '()) ((null cb) ca) (t (%cons-subtract ca cb))))
-                        (let ((aa (%ct-arrays a)) (ab (%ct-arrays b)))
-                          (cond ((null aa) '()) ((null ab) aa) (t (%array-subtract aa ab))))
-                        (let ((fa (%ct-functions a)) (fb (%ct-functions b)))
-                          (cond ((%fc-empty-p fa) *fc-empty*)
-                                ((%fc-empty-p fb) fa)
-                                (t (%fc-subtract fa fb))))
-                        (let ((cla (%ct-classes a)) (clb (%ct-classes b)))
-                          (cond ((null cla) '())
-                                ((null clb) cla)
-                                (t (%classes-subtract cla clb)))))))
-           (%with-literals merged a b ':subtract)))))
+  (defun ctype-subtract (a b)
+    "Return the canonical set difference A \\ B."
+    (cond ((eq a b) *ctype-empty*)
+          ((eq b *ctype-top*) *ctype-empty*)
+          ((ctype-empty-p a) *ctype-empty*)
+          ((ctype-empty-p b) a)
+          ((eq a *ctype-top*) (ctype-negate b))
+          (t (%with-literals (combine-sorts :subtract a b) a b ':subtract)))))
 
 (defun ctype-subtype-p (a b)
   "Return T if canonical type A is a subset of canonical type B."
@@ -1655,9 +1521,10 @@ RATIONAL, REAL, FLOAT, SINGLE-FLOAT, or DOUBLE-FLOAT."
 specifiers it was asked about, so that stripping does not keep them."
   (setq *upgraded-etag-cache* nil))
 
-(defun target-upgraded-array-element-type (type-specifier &optional environment)
-  "Return the upgraded array element type for TYPE-SPECIFIER in Miser."
-  (let ((code (known-element-type-code type-specifier)))
+(defun upgraded-array-element-type (typespec &optional environment)
+  "Return the element type of the most specialized array that can hold every
+object of type TYPESPEC, whose type names are looked up in ENVIRONMENT."
+  (let ((code (known-element-type-code typespec)))
     (cond ((not (eq code ':unknown)) (code-element-type code))
           (t
            (when (null environment)
@@ -1668,11 +1535,11 @@ specifiers it was asked about, so that stripping does not keep them."
                     (clrhash *upgraded-etag-cache*)
                     (setq *upgraded-etag-cache-epoch* *deftype-epoch*)))
              (multiple-value-bind (cached found-p)
-                 (gethash type-specifier *upgraded-etag-cache*)
+                 (gethash typespec *upgraded-etag-cache*)
                (when found-p
-                 (return-from target-upgraded-array-element-type cached))))
+                 (return-from upgraded-array-element-type cached))))
            (multiple-value-bind (lower upper)
-               (parse-type type-specifier environment)
+               (parse-type typespec environment)
              (declare (ignore lower))
              (let ((result
                      (cond ((ctype-empty-p upper) 'nil)
@@ -1685,7 +1552,7 @@ specifiers it was asked about, so that stripping does not keep them."
                                     (return (car entry))))
                                 (setq rest (cdr rest))))))))
                (when (null environment)
-                 (setf (gethash type-specifier *upgraded-etag-cache*) result))
+                 (setf (gethash typespec *upgraded-etag-cache*) result))
                result))))))
 
 (defun %parse-dimensions-spec (dims-spec name)
@@ -1703,7 +1570,7 @@ specifiers it was asked about, so that stripping does not keep them."
 
 (defun %parse-array-spec (simple-only-p element-spec dims-spec environment name)
   (let* ((etags (cond ((eq element-spec '*) *upgraded-etag-list*)
-                      (t (list (target-upgraded-array-element-type element-spec environment)))))
+                      (t (list (upgraded-array-element-type element-spec environment)))))
          (dims (%parse-dimensions-spec dims-spec name))
          (slice (%normalize-array-slice etags t (not simple-only-p) dims '())))
     (cond (slice (%ctype :arrays (list slice)))
@@ -1892,10 +1759,11 @@ specifiers it was asked about, so that stripping does not keep them."
             (not (ctype-empty-p (ctype-intersection upper *single-float-ctype*)))
             (not (ctype-empty-p (ctype-intersection upper *double-float-ctype*))))))
 
-(defun target-upgraded-complex-part-type (type-specifier &optional environment)
-  "Return the upgraded complex part type for TYPE-SPECIFIER in Miser."
+(defun upgraded-complex-part-type (typespec &optional environment)
+  "Return the upgraded complex part type for TYPESPEC, whose type names are
+looked up in ENVIRONMENT."
   (multiple-value-bind (has-rat has-sfl has-dfl)
-      (complex-part-representations type-specifier environment)
+      (complex-part-representations typespec environment)
     (cond ((and has-rat has-sfl has-dfl) 'real)
           ((and (not has-rat) has-sfl has-dfl) 'float)
           ((and has-rat (not has-sfl) (not has-dfl)) 'rational)
@@ -1971,7 +1839,7 @@ that a later form of its file defines.")
 
 (defun %check-max-args (spec max-args)
   (unless (and (%proper-list-p (cdr spec))
-               (<= (%length (cdr spec)) max-args))
+               (<= (length (cdr spec)) max-args))
     (error "Invalid compound type specifier: ~S" spec)))
 
 (defun %eql-list-p (a b)
@@ -2158,11 +2026,11 @@ can describe an array element, for instance, but TYPEP cannot test it."
         (args (cdr spec)))
     (case head
       ((integer rational single-float double-float float real)
-       (and (<= (%length args) 2)
+       (and (<= (length args) 2)
             (%valid-bound-p (%opt-arg args 0 '*) head)
             (%valid-bound-p (%opt-arg args 1 '*) head)))
       ((complex)
-       (and (<= (%length args) 1)
+       (and (<= (length args) 1)
             (let ((part (%opt-arg args 0 '*)))
               (or (eq part '*)
                   (and (valid-type-specifier-p part environment)
@@ -2171,13 +2039,13 @@ can describe an array element, for instance, but TYPEP cannot test it."
                          (declare (ignore lo))
                          (ctype-subtype-p hi *real-ctype*)))))))
       ((cons)
-       (and (<= (%length args) 2)
+       (and (<= (length args) 2)
             (let ((a (%opt-arg args 0 '*))
                   (b (%opt-arg args 1 '*)))
               (and (or (eq a '*) (valid-type-specifier-p a environment allow-function))
                    (or (eq b '*) (valid-type-specifier-p b environment allow-function))))))
       ((array simple-array)
-       (and (<= (%length args) 2)
+       (and (<= (length args) 2)
             (let ((et (%opt-arg args 0 '*))
                   (dims (%opt-arg args 1 '*)))
               (and (or (eq et '*) (valid-type-specifier-p et environment))
@@ -2196,7 +2064,7 @@ can describe an array element, for instance, but TYPEP cannot test it."
       ((satisfies)
        (and (consp args) (null (cdr args)) (car args) (symbolp (car args))))
       ((function)
-       (and allow-function (<= (%length args) 2)))
+       (and allow-function (<= (length args) 2)))
       (otherwise nil))))
 
 (defun %valid-bound-p (bound name)

@@ -76,4 +76,8 @@ bounding indices of a sequence of LENGTH elements."
 
 (defun utf-8-count (bytes start end)
   "Count UTF-8 characters in the byte range [START, END) of a string or u8-vector."
-  (%primitive 'count-characters bytes start end))
+  (let ((count 0))
+    (do ((i start (+ i 1)))
+        ((>= i end) count)
+      (unless (= (logand (%byte-ref bytes i) #xC0) #x80)
+        (incf count)))))

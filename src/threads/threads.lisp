@@ -89,7 +89,9 @@ expires and T on a wakeup, which can be spurious."
   (id nil)
   (values '())
   (ready nil)
-  (deferred nil))
+  (deferred nil)
+  ;; The main fiber for this thread's own stacks, for MISER-FIBER.
+  (fiber nil))
 
 (%set-documentation 'threadp 'function (%cold-string "True if OBJECT is a thread."))
 (%set-documentation 'thread-name 'function
@@ -323,6 +325,10 @@ can be NIL for none: :CTRL-C if either is, else T if either is, else
         ((or (eq cause t) (eq other t)) t)
         ((or cause other) ':functions)))
 
+(defvar *defer-interrupt-hook* nil
+  "When MISER-FIBER is loaded, a function of no arguments returning true when
+the running fiber has no visible condition handler and should defer interrupts.")
+
 (defun %interrupt (&optional (ctrl-c nil ctrl-c-p))
   "Handle the INTERRUPT trap, for INTERRUPT-THREAD and, if CTRL-C, Ctrl-C, unless
 interrupts are deferred; then record its cause, to handle it when they are
@@ -336,7 +342,8 @@ deferred, which WITHOUT-INTERRUPTS leaves to it when its body exits."
                      (ctrl-c ':ctrl-c)
                      (t ':functions))))
     (cond ((or (null thread) (not (thread-ready thread))) nil)
-          ((not *interrupts-enabled*)
+          ((or (not *interrupts-enabled*)
+               (and *defer-interrupt-hook* (funcall *defer-interrupt-hook*)))
            (setf (thread-deferred thread) (%merge-causes (thread-deferred thread) cause)))
           (t (%run-deferred thread cause))))
   nil)
@@ -367,9 +374,22 @@ CAUSE, if it is not NIL."
 
 (defun %rearm-deferred ()
   "Arrange for the current thread to handle deferred interrupts and
-finalizers at its next safepoint outside a cleanup."
+finalizers at its next safepoint outside a cleanup or interrupt hold."
   (when (%deferred-p)
     (%primitive 'interrupt-thread (thread-id *current-thread*))))
+
+(defun %poll-interrupts ()
+  nil)
+
+(declaim (notinline %poll-interrupts))
+
+(defun %deliver-deferred ()
+  "Deliver deferred interrupts and finalizers now unless a cleanup or
+fiber interrupt hold defers them in the VM. Call only when *INTERRUPTS-ENABLED*
+is true."
+  (when (%deferred-p)
+    (%primitive 'interrupt-thread (thread-id *current-thread*))
+    (%poll-interrupts)))
 
 (defun %finalizers-pending ()
   "Run the finalizers of the objects that died, unless the current thread is not
@@ -395,7 +415,7 @@ state or ALLOW-WITH-INTERRUPTS to let called functions do so."
                        (with-local-interrupts (&body forms)
                          (list* 'let* (list (list '*allow-with-interrupts* ',outer)
                                             (list '*interrupts-enabled* ',outer))
-                                (list 'when ',outer '(%run-deferred))
+                                (list 'when ',outer '(%deliver-deferred))
                                 forms)))
               (let ((*interrupts-enabled* nil)
                     (*allow-with-interrupts* nil))
@@ -421,7 +441,7 @@ enclosing WITHOUT-INTERRUPTS."
 evaluating BODY. Otherwise leave interrupts deferred. Return BODY's values."
   `(let ((*interrupts-enabled* (or *interrupts-enabled* *allow-with-interrupts*)))
      (when *interrupts-enabled*
-       (%run-deferred))
+       (%deliver-deferred))
      ,@body))
 
 (set-trap-handler 'interrupt '%interrupt)
@@ -559,7 +579,10 @@ RELEASE. Allow them while waiting and in BODY if enabled on entry."
   "Evaluate BODY holding MUTEX and return its values. Release MUTEX even
 if BODY exits nonlocally. Return NIL without evaluating BODY if the wait
 times out or if WAIT-P is false and MUTEX is unavailable."
-  `(%call-with-mutex (lambda () ,@body) ,mutex ,wait-p ,timeout))
+  (let ((fn (gensym "MUTEX-BODY")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (%call-with-mutex #',fn ,mutex ,wait-p ,timeout))))
 
 ;;;; Recursive locks
 
@@ -628,10 +651,11 @@ LOCK can also be an ordinary mutex. If this thread already holds that
 mutex, evaluate BODY without acquiring or releasing it."
   (let ((function (gensym "FUNCTION"))
         (value (gensym "LOCK")))
-    `(let ((,function (lambda () ,@body))
-           (,value ,lock))
-       (cond ((and (mutexp ,value) (holding-mutex-p ,value)) (funcall ,function))
-             (t (%call-with-recursive-lock ,function ,value ,wait-p ,timeout))))))
+    `(flet ((,function () ,@body))
+       (declare (%trusted-dynamic-extent #',function))
+       (let ((,value ,lock))
+         (cond ((and (mutexp ,value) (holding-mutex-p ,value)) (,function))
+               (t (%call-with-recursive-lock #',function ,value ,wait-p ,timeout)))))))
 
 ;;;; Condition variables
 
@@ -686,13 +710,16 @@ notified. NIL means all remaining waiters."
 
 (defun %remove-waiter (queue waiter success)
   ;; An interrupt deferred while taking either mutex can still cancel the
-  ;; wait. Run it outside the queue lock, with WAITER still linked.
-  (loop
-    (%with-queue-locked (queue)
-      (unless (and *allow-with-interrupts* (%deferred-p))
-        (%unlink-waiter queue waiter success)
-        (return)))
-    (with-interrupts)))
+  ;; wait. Try delivering once outside the queue lock with WAITER still
+  ;; linked; if a cleanup or interrupt hold still defers it, unlink anyway.
+  (let ((tried nil))
+    (loop
+      (%with-queue-locked (queue)
+        (when (or tried (not (and *allow-with-interrupts* (%deferred-p))))
+          (%unlink-waiter queue waiter success)
+          (return)))
+      (setq tried t)
+      (with-interrupts))))
 
 (defun condition-wait (queue mutex &key timeout reacquire-on-timeout)
   "Atomically release MUTEX and start waiting for notification on QUEUE.
@@ -878,7 +905,8 @@ count, or NIL if the time ran out."
 
 (defvar *timeouts* '()
   "The timeouts that are set, each a vector of its deadline in internal real
-time, its thread, its seconds, and whether it is active.")
+time, its thread, its seconds, whether it is active, and a weak pointer to the
+non-main fiber that set it or NIL.")
 
 (defvar *timer* nil
   "The thread that times *TIMEOUTS*, or NIL.")
@@ -890,15 +918,47 @@ waiting.")
 (defvar *timer-stopping* nil
   "True if the timer should end.")
 
+(defvar *current-fiber-hook* nil
+  "When MISER-FIBER is loaded, a function of no arguments returning the current
+non-main fiber (and recording that it armed a timeout), or NIL on main stacks.")
+
+(defvar *expire-fiber-timeout-hook* nil
+  "When MISER-FIBER is loaded, a function (fiber thread seconds timeout) that
+delivers an expired WITH-TIMEOUT to FIBER.")
+
 (defun %expire (timeout)
-  "Make the thread of TIMEOUT signal TIMEOUT, if it is still active when the
-thread takes the interrupt."
-  (let ((seconds (svref timeout 2)))
-    (handler-case (interrupt-thread (svref timeout 1)
-                                    (lambda ()
-                                      (when (svref timeout 3)
-                                        (error 'timeout :seconds seconds))))
-      (interrupt-thread-error () nil))))
+  "Make the thread or fiber of TIMEOUT signal TIMEOUT, if it is still active."
+  (let ((thread (svref timeout 1))
+        (seconds (svref timeout 2))
+        (fiber (svref timeout 4)))
+    (cond ((and fiber *expire-fiber-timeout-hook*)
+           (funcall *expire-fiber-timeout-hook* fiber thread seconds timeout))
+          (t
+           (handler-case (interrupt-thread thread
+                                           (lambda ()
+                                             (when (svref timeout 3)
+                                               (error 'timeout :seconds seconds))))
+             (interrupt-thread-error () nil))))))
+
+(defun %prune-dead-fiber-timeouts (&optional target)
+  "Under *TIMER-LOCK*, deactivate and remove timeouts whose fiber is TARGET
+or was reclaimed by GC."
+  (let ((kept '()))
+    (dolist (timeout *timeouts*)
+      (let ((weak (svref timeout 4)))
+        (cond ((and weak
+                    (let ((f (miser-ext:weak-pointer-value weak)))
+                      (or (null f) (eq f target))))
+               (setf (svref timeout 3) nil))
+              (t (push timeout kept)))))
+    (setq *timeouts* (nreverse kept))))
+
+(defun %cancel-fiber-timeouts (fiber)
+  "Deactivate and remove any pending WITH-TIMEOUT entries armed by FIBER."
+  (with-mutex (*timer-lock*)
+    (%prune-dead-fiber-timeouts fiber)
+    (when (null *timeouts*)
+      (condition-broadcast *timer-queue*))))
 
 (defun %time-timeouts ()
   "The body of the timer: expire each timeout as its deadline passes, and end
@@ -906,6 +966,7 @@ when told to, or when no timeout has been set for +TIMER-IDLE+ seconds."
   (with-mutex (*timer-lock*)
     (let ((idle-since nil))
       (loop
+        (%prune-dead-fiber-timeouts)
         (let ((now (get-internal-real-time))
               (next nil))
           (dolist (timeout *timeouts*)
@@ -931,6 +992,7 @@ when told to, or when no timeout has been set for +TIMER-IDLE+ seconds."
 (defun %stop-timer ()
   "End the timer, if no timeout is set, and wait until it has."
   (let ((timer (with-mutex (*timer-lock*)
+                 (%prune-dead-fiber-timeouts)
                  (when (and *timer* (null *timeouts*))
                    (setq *timer-stopping* t)
                    (condition-broadcast *timer-queue*)
@@ -941,7 +1003,9 @@ when told to, or when no timeout has been set for +TIMER-IDLE+ seconds."
 (defun %call-with-timeout (seconds function)
   (when (null seconds)
     (return-from %call-with-timeout (funcall function)))
-  (let ((timeout (vector (%deadline seconds) *current-thread* seconds t)))
+  (let* ((fiber (and *current-fiber-hook* (funcall *current-fiber-hook*)))
+         (timeout (vector (%deadline seconds) *current-thread* seconds t
+                          (and fiber (miser-ext:make-weak-pointer fiber)))))
     (with-mutex (*timer-lock*)
       (push timeout *timeouts*)
       (cond ((null *timer*)
@@ -959,7 +1023,10 @@ when told to, or when no timeout has been set for +TIMER-IDLE+ seconds."
 more than SECONDS. The timeout interrupts BODY as INTERRUPT-THREAD does, so it
 waits while interrupts are deferred and for a call into the system other than
 a wait of this package's or SLEEP, such as reading a stream, to return."
-  `(%call-with-timeout ,seconds (lambda () ,@body)))
+  (let ((fn (gensym "TIMEOUT-BODY")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (%call-with-timeout ,seconds #',fn))))
 
 ;;;; Atomic places
 

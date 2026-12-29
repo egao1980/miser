@@ -525,34 +525,13 @@ standard): Backspace, Tab, Newline, Linefeed, Page, Return, Space, or Rubout."
           ((< code 128) char)
           (t (char-upcase char)))))
 
-#-miser-xc-host
-(defun %short-integer (buffer fill base)
-  "Return the integer that the first FILL bytes of BUFFER denote in BASE if they
-are at most 17 of the digits 0 to 9 after an optional sign, or NIL."
-  (let* ((first (miser-internal/kernel/primitives:%byte-ref buffer 0))
-         (index (cond ((or (= first 43) (= first 45)) 1)
-                      (t 0)))
-         (value 0))
-    (when (and (< index fill) (<= fill 18))
-      (loop
-        (let ((weight (- (miser-internal/kernel/primitives:%byte-ref buffer index) 48)))
-          (unless (and (<= 0 weight) (< weight 10) (< weight base))
-            (return nil))
-          (setq value (+ (* value base) weight)
-                index (+ index 1))
-          (when (= index fill)
-            (return (cond ((= first 45) (- value))
-                          (t value)))))))))
-
-(defun %collect-token (stream char escape-first-p &optional kind)
+(defun %collect-token (stream char escape-first-p)
   "Collect a token that starts with CHAR, which is escaped if ESCAPE-FIRST-P.
 Return the token, with the readtable case applied to its unescaped
 characters, a bit vector of its escaped characters or NIL if none is, and
 whether any character was escaped. A terminating macro character that ends
 the token is left unread, and so is a whitespace character if
-*PRESERVE-WHITESPACE*. KIND is :SYMBOL or :ANY for a token to be read as an
-object, which :SYMBOL says is no number: the token may then be that symbol or
-short integer already."
+*PRESERVE-WHITESPACE*."
   (let* ((syntax (readtable-syntax *readtable*))
          (mode (readtable-mode *readtable*))
          (reused *token-buffer*)
@@ -566,10 +545,7 @@ short integer already."
          (escaped nil)
          (any-escape-p escape-first-p)
          (multiple-p nil)
-         (first-escaped-p escape-first-p)
-         (colon 0)
-         (colons 0))
-    (declare (ignorable colon colons))
+         (first-escaped-p escape-first-p))
     ;; The buffer is not to be used again until this token is collected.
     (setq *token-buffer* nil)
     (loop
@@ -618,11 +594,6 @@ short integer already."
                                               (t char))))
           #-miser-xc-host
           (let ((code (char-code char)))
-            (when (= code 58)
-              ;; COLONS is 3 if the markers of a token are not one or two in a row.
-              (setq colons (cond ((= colons 0) (setq colon fill) 1)
-                                 ((and (= colons 1) (= fill (+ colon 1))) 2)
-                                 (t 3))))
             (cond ((and (< code #x80) (< fill size))
                    (miser-internal/kernel/primitives:%byte-set
                     buffer fill
@@ -645,46 +616,20 @@ short integer already."
             (setq escaped (%note-escape escaped length escape)))
           (setq length (+ length 1))))
       (setq char (read-char stream nil nil t)))
-    (multiple-value-bind (symbol found)
-        #+miser-xc-host (values kind nil)
-      #-miser-xc-host
-      (let* ((plain-p (and kind (not any-escape-p) (not *read-suppress*)))
-             (integer (and plain-p (eq kind ':any) (= colons 0)
-                           (%short-integer buffer fill *read-base*))))
-        (cond (integer (values integer t))
-              ;; No number ends with a sign.
-              ((and plain-p (<= colons 2) (not (eq mode ':invert))
-                    (or (eq kind ':symbol)
-                        (member (miser-internal/kernel/primitives:%byte-ref buffer (- fill 1))
-                                '(43 45))))
-               (miser-internal/kernel/packages:find-token-symbol buffer fill colon colons))
-              (t (values nil nil))))
-      (let ((token (cond (found symbol)
-                         (*read-suppress* nil)
-                         (t (let ((raw #+miser-xc-host (subseq buffer 0 length)
-                                       #-miser-xc-host
-                                       (miser-internal/kernel/primitives:%primitive
-                                        'string-from-bytes buffer 0 fill)))
-                              (cond ((eq mode ':invert) (%invert-case raw escaped))
-                                    (t raw)))))))
-        (when reused
-          (setq *token-buffer* #+miser-xc-host buffer #-miser-xc-host builder))
-        (values token escaped any-escape-p)))))
-
-(defun %symbol-start-p (char)
-  "True if a token that starts with CHAR, unless it is escaped, can be neither a
-number nor a token of dots."
-  (let ((code (char-code char)))
-    (and (<= *read-base* 10)
-         (not (<= 48 code 57))
-         (not (member code '(43 45 46)))
-         (< code 128))))
+    (let ((token (unless *read-suppress*
+                   (let ((raw #+miser-xc-host (subseq buffer 0 length)
+                              #-miser-xc-host
+                              (miser-internal/kernel/primitives:%primitive
+                               'string-from-bytes buffer 0 fill)))
+                     (cond ((eq mode ':invert) (%invert-case raw escaped))
+                           (t raw))))))
+      (when reused
+        (setq *token-buffer* #+miser-xc-host buffer #-miser-xc-host builder))
+      (values token escaped any-escape-p))))
 
 (defun %read-token (stream char)
-  (multiple-value-bind (token escaped any-escape-p)
-      (%collect-token stream char nil (cond ((%symbol-start-p char) ':symbol)
-                                            (t ':any)))
-    (cond ((or (symbolp token) (numberp token)) token)       ; as it is, or NIL for *READ-SUPPRESS*
+  (multiple-value-bind (token escaped any-escape-p) (%collect-token stream char nil)
+    (cond (*read-suppress* nil)
           ((and (not any-escape-p) (%parse-number stream token *read-base*)))
           ((and (not any-escape-p)
                 (char= (char token 0) #\.)
@@ -747,9 +692,6 @@ without a call for an ASCII character."
 (defun %digits-end (token start base)
   "Return the index of the first character of TOKEN, a simple string, at or after
 START that is not a digit in BASE."
-  #-miser-xc-host
-  (miser-internal/kernel/strings:digits-end token start (length token) base)
-  #+miser-xc-host
   (let ((length (length token)))
     (do ((index start (+ index 1)))
         ((or (>= index length) (not (%digit (schar token index) base))) index))))
@@ -757,9 +699,6 @@ START that is not a digit in BASE."
 (defun %digits-value (token start end base)
   "Return the integer that the digits in BASE of TOKEN, a simple string, from
 START to END denote."
-  #-miser-xc-host
-  (miser-internal/kernel/strings:digits-value token start end base)
-  #+miser-xc-host
   (let ((value 0))
     (do ((index start (+ index 1)))
         ((>= index end) value)
@@ -800,10 +739,6 @@ NIL. A ratio with a zero denominator is a reader error on STREAM."
     ((#\S #\F) 1f0)
     (otherwise 1d0)))
 
-(defvar *powers-of-ten*
-  (coerce (loop for i below 16 collect (expt 10 i)) 'simple-vector)
-  "The powers of ten below 10^16, which never change.")
-
 (defun %parse-float (token)
   "Return the float that TOKEN, a simple string, denotes in decimal, or NIL."
   (let ((length (length token))
@@ -814,36 +749,36 @@ NIL. A ratio with a zero denominator is a reader error on STREAM."
         (fraction-digits 0)
         (marker nil)
         (exponent 0))
-    (flet ((digits ()
-             ;; Skip digits, and return their value and their number.
-             (let* ((start index)
-                    (end (cond ((< start length) (%digits-end token start 10))
-                               (t start))))
-               (setf index end)
-               (values (if (= start end) 0 (%digits-value token start end 10)) (- end start))))
+    (flet ((read-digits (value)
+             (let ((count 0))
+               (loop
+                 (when (>= index length)
+                   (return (values value count)))
+                 (let ((digit (%digit (schar token index) 10)))
+                   (unless digit
+                     (return (values value count)))
+                   (setq value (+ (* value 10) digit)
+                         count (1+ count)
+                         index (1+ index))))))
            (sign ()
-             (cond ((and (< index length) (find (char token index) "+-"))
-                    (prog1 (char= (char token index) #\-)
+             (cond ((and (< index length) (find (schar token index) "+-"))
+                    (prog1 (char= (schar token index) #\-)
                       (incf index)))
                    (t nil))))
-      (setf negative (sign))
-      (multiple-value-setq (mantissa digits) (digits))
-      (when (and (< index length) (char= (char token index) #\.))
+      (setq negative (sign))
+      (multiple-value-setq (mantissa digits) (read-digits 0))
+      (when (and (< index length) (char= (schar token index) #\.))
         (incf index)
-        (multiple-value-bind (fraction count) (digits)
-          (setf fraction-digits count
-                mantissa (+ (cond ((zerop mantissa) 0)
-                                  ((< count 16) (* mantissa (svref *powers-of-ten* count)))
-                                  (t (* mantissa (expt 10 count))))
-                            fraction))))
-      (when (and (< index length) (find (char-upcase (char token index)) "ESFDL"))
-        (setf marker (char-upcase (char token index)))
+        (multiple-value-setq (mantissa fraction-digits) (read-digits mantissa)))
+      (when (and (< index length) (find (char-upcase (schar token index)) "ESFDL"))
+        (setq marker (char-upcase (schar token index)))
         (incf index)
         (let ((exponent-negative (sign)))
-          (multiple-value-bind (value count) (digits)
+          (multiple-value-bind (value count) (read-digits 0)
             (when (zerop count)
               (return-from %parse-float nil))
-            (setf exponent (if exponent-negative (- value) value)))))
+            (setq exponent (cond (exponent-negative (- value))
+                                 (t value))))))
       (when (or (< index length)
                 (zerop (+ digits fraction-digits))
                 (and (null marker) (zerop fraction-digits)))
@@ -859,9 +794,6 @@ any format signals FLOATING-POINT-OVERFLOW, and one too small is zero, both
 found from its magnitude without computing a huge power of ten."
   (let ((prototype (%float-prototype marker)))
     (cond ((zerop mantissa) (float 0 prototype))
-          #-miser-xc-host
-          ((miser-internal/kernel/primitives:%primitive 'decimal-float mantissa scale
-                                                        (typep prototype 'single-float)))
           (t (let ((magnitude (+ scale (floor (* (integer-length mantissa) 30103) 100000))))
                ;; MAGNITUDE is within one of the decimal exponent of the value.
                (cond ((> magnitude 400)

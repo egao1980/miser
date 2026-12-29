@@ -26,15 +26,42 @@ HANDLER-BIND. A handler runs with only the clusters outside its own active."))
   "The active handlers, as a list of clusters, innermost first; a cluster is a
 list of (type . handler).")
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defun %simple-handler-lambda-p (form)
+    "True if FORM is a direct (lambda (arg) ...) or #'(lambda (arg) ...) that
+takes one required parameter, so calling it with a condition cannot trap on
+argument count or keywords."
+    (let ((fn (cond ((and (consp form) (eq (car form) 'function)
+                          (consp (cdr form)) (null (cddr form)))
+                     (cadr form))
+                    (t form))))
+      (and (consp fn) (eq (car fn) 'lambda) (consp (cdr fn))
+           (let ((ll (cadr fn)))
+             (and (consp ll) (null (cdr ll))
+                  (let ((param (car ll)))
+                    (and (symbolp param) param (not (eq param t)) (not (keywordp param))
+                         (not (member param lambda-list-keywords))))))))))
+
 (defmacro handler-bind (bindings &body forms)
   "Evaluate FORMS with the handlers of BINDINGS, each (type handler), active:
 signaling a condition of the type calls the function that the form HANDLER
 returned when HANDLER-BIND was entered."
-  `(let ((*handler-clusters*
-           (cons (list ,@(mapcar (lambda (binding) `(cons ',(car binding) ,(car (cdr binding))))
-                                 bindings))
-                 *handler-clusters*)))
-     ,@forms))
+  (let ((temps '())
+        (dx-temps '())
+        (pairs '()))
+    (dolist (binding bindings)
+      (let ((type (car binding))
+            (handler (car (cdr binding)))
+            (temp (gensym "HANDLER")))
+        (push (list temp handler) temps)
+        (when (%simple-handler-lambda-p handler)
+          (push temp dx-temps))
+        (push `(cons ',type ,temp) pairs)))
+    `(let ,(nreverse temps)
+       ,@(when dx-temps `((declare (%trusted-dynamic-extent ,@(nreverse dx-temps)))))
+       (let ((*handler-clusters* (cons (list ,@(nreverse pairs)) *handler-clusters*)))
+         (declare (%trusted-dynamic-extent *handler-clusters*))
+         ,@forms))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %clause-form (clause condition)

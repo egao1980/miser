@@ -8,8 +8,9 @@
    #:remove-compile-time-properties
    #:inline-expansion
    #:setf-inline-expansion
-   #:*pending-inline-symbols*
-   #:*inline-symbol-recorder*
+   #:*pending-documented-symbols*
+   #:*documented-symbol-recorder*
+   #:note-documented-symbol
    #:*definition-sources-enabled*
    #:*pending-definition-sources*
    #:*definition-source-recorder*
@@ -206,24 +207,27 @@ signal a TYPE-ERROR if NAME is neither."
   (values (%property (%name-symbol name)
                      (%name-indicator name 'inline-expansion 'setf-inline-expansion))))
 
-(defvar *pending-inline-symbols* '()
-  "Symbols given inline expansions during cold init before weak hash tables exist.")
+(defvar *pending-documented-symbols* '()
+  "Symbols given documentation or inline expansions during cold init before weak
+hash tables exist.")
 
-(defvar *inline-symbol-recorder* nil
-  "Hook installed by hash-tables.lisp to track symbols holding inline expansions.")
+(defvar *documented-symbol-recorder* nil
+  "Hook installed by hash-tables.lisp to track symbols holding documentation or
+inline expansions.")
 
-(defun %note-inline-symbol (symbol)
-  (let ((hook (and (boundp '*inline-symbol-recorder*) *inline-symbol-recorder*)))
+(defun note-documented-symbol (symbol)
+  "Record SYMBOL as holding documentation or inline-expansion properties."
+  (let ((hook (and (boundp '*documented-symbol-recorder*) *documented-symbol-recorder*)))
     (cond (hook (funcall hook symbol))
-          (t (setq *pending-inline-symbols*
-                   (cons symbol (and (boundp '*pending-inline-symbols*)
-                                     *pending-inline-symbols*)))))))
+          (t (setq *pending-documented-symbols*
+                   (cons symbol (and (boundp '*pending-documented-symbols*)
+                                     *pending-documented-symbols*)))))))
 
 (defun %set-inline-expansion (name expression)
   (let ((symbol (%name-symbol name)))
     (%set-property symbol (%name-indicator name 'inline-expansion 'setf-inline-expansion) expression)
     (when expression
-      (%note-inline-symbol symbol)))
+      (note-documented-symbol symbol)))
   name)
 
 (defun %global-ftype (name)

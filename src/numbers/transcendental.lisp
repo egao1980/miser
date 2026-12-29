@@ -16,6 +16,11 @@ Integer powers and perfect rational roots remain exact."))
   (let ((format (power-format z)))
     (values (rep:to-float (realpart z) format) (rep:to-float (imagpart z) format))))
 
+(defun %float-number (number format)
+  (if (complexp number)
+      (complex (rep:to-float (realpart number) format) (rep:to-float (imagpart number) format))
+      (rep:to-float number format)))
+
 (defun %positive-log (x format)
   (cond ((floatp x) (prim:%primitive 'float-log (rep:to-float x format)))
         ((zerop x) (prim:%primitive 'float-log (rep:to-float 0 format)))
@@ -80,10 +85,7 @@ Rational arguments use double intermediates, rounding only the final result."
                      (/ (%log number work-format) (%log base work-format))
                      (%log number work-format))))
     (cond ((eql format work-format) result)
-          ((complexp result)
-           (complex (rep:to-float (realpart result) format)
-                    (rep:to-float (imagpart result) format)))
-          (t (rep:to-float result format)))))
+          (t (%float-number result format)))))
 
 (defun exp (number)
   "Return the exponential of NUMBER."
@@ -268,11 +270,6 @@ Rational arguments use double intermediates, rounding only the final result."
                (complex (rep:to-float 1 format) (rep:to-float 0 format)) 1))
           ((or (floatp base) (floatp power)) (rep:to-float 1 format))
           (t 1))))
-
-(defun %float-number (number format)
-  (if (complexp number)
-      (complex (rep:to-float (realpart number) format) (rep:to-float (imagpart number) format))
-      (rep:to-float number format)))
 
 (defun expt (base power)
   "Raise BASE to POWER, retaining integer powers and perfect rational roots."

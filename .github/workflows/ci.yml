@@ -364,6 +364,8 @@ jobs:
           test "$(printf '(+ 1 2)\n' | ./build/miser-vm build/miser.mir)" = 3
           ./build/miser -e '(assert (miser-jit:jit-enabled-p))'
           MISER_JIT=0 ./build/miser -e "(assert (member ':miser-jit *features*))" -e '(assert (not (miser-jit:jit-enabled-p)))'
+      - name: Run examples
+        run: make test-examples
       - name: Lisp tests with the default VM
         run: make test-lisp
       - name: Run the same worlds on an interpreter-only VM

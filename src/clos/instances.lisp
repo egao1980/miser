@@ -2,12 +2,14 @@
   (:use #:cl #:miser-internal/clos/metaobjects #:miser-internal/clos/storage)
   (:import-from #:miser-internal/clos/syntax
                 #:cached-slot-value #:cached-slot-boundp #:clos-program-error
-                #:start-instance #:finish-instance #:plan-maker)
+                #:start-instance #:finish-instance)
   (:import-from #:miser-internal/kernel/hash-tables #:published)
   (:local-nicknames (#:mop #:miser-mop) (#:dispatch #:miser-internal/clos/dispatch)
-                    (#:struct #:miser-internal/clos/structures))
+                    (#:struct #:miser-internal/clos/structures)
+                    (#:prim #:miser-internal/kernel/primitives))
   (:export #:read-slot #:write-slot #:bound-slot-p #:unbind-slot #:cached-slot-value
-           #:construct #:shared-init #:check-initargs #:change-standard #:different-init)
+           #:make-standard #:shared-init #:check-initargs #:check-operator-initargs
+           #:change-standard #:different-init)
   (:documentation "Slot access and the standard object initialization and migration protocols."))
 
 (in-package #:miser-internal/clos/instances)
@@ -181,22 +183,47 @@ argument name of ARGS."
   (unless (or (null args) (getf args ':allow-other-keys))
     (%check-initarg-names class args (%initarg-names class calls))))
 
-(defun %make-instance-initarg-names (class)
-  "Return the initialization argument names that MAKE-INSTANCE accepts for CLASS,
-as %INITARG-NAMES does, which CLASS's wrapper remembers until a method of
-ALLOCATE-INSTANCE, INITIALIZE-INSTANCE, or SHARED-INITIALIZE is added or removed,
-or CLASS's own class changes."
+(defun %operator-calls (operator class object)
+  (ecase operator
+    ((make-instance)
+     (let ((prototype (mop:class-prototype class)))
+       (list (list 'allocate-instance class) (list 'initialize-instance prototype)
+             (list 'shared-initialize prototype t))))
+    ((reinitialize-instance)
+     (list (list 'reinitialize-instance object) (list 'shared-initialize object nil)))))
+
+(defun %own-methods-p (object)
+  ;; The class doesn't determine what an object with methods of its own accepts.
+  (and object
+       (or (dispatch:eql-specialized-p #'reinitialize-instance object)
+           (dispatch:eql-specialized-p #'shared-initialize object))))
+
+(defun %operator-initarg-names (operator class object)
+  "Return the initialization argument names that OPERATOR accepts for CLASS, as
+%INITARG-NAMES does. OPERATOR is MAKE-INSTANCE, or REINITIALIZE-INSTANCE of
+OBJECT. CLASS's wrapper remembers them until a method of a generic function that
+OPERATOR calls is added or removed, or CLASS's own class changes."
   (let* ((wrapper (c-wrapper class))
-         (cache (wrapper-initargs wrapper))
          (epoch *initarg-epoch*)
-         (meta (wrapper-of class)))
-    (cond ((and cache (eql (car cache) epoch) (eq (cadr cache) meta)) (cddr cache))
-          (t (let* ((prototype (mop:class-prototype class))
-                    (names (%initarg-names class (list (list 'allocate-instance class)
-                                                       (list 'initialize-instance prototype)
-                                                       (list 'shared-initialize prototype t)))))
-               (setf (wrapper-initargs wrapper) (list* epoch meta names))
+         (meta (wrapper-of class))
+         (entry (cdr (assoc operator (wrapper-initargs wrapper)))))
+    (cond ((and entry (eql (car entry) epoch) (eq (cadr entry) meta) (not (%own-methods-p object)))
+           (cddr entry))
+          (t (let* ((names (%initarg-names class (%operator-calls operator class object)))
+                    (entries (acons operator (list* epoch meta names)
+                                    (remove operator (wrapper-initargs wrapper) :key #'car))))
+               ;; See any method for OBJECT that was added before EPOCH was read.
+               (prim:%primitive 'memory-barrier)
+               (unless (%own-methods-p object)
+                 (setf (wrapper-initargs wrapper) entries))
                names)))))
+
+(defun check-operator-initargs (operator class args &optional object)
+  "Validate ARGS for OPERATOR: MAKE-INSTANCE of CLASS, or REINITIALIZE-INSTANCE
+of OBJECT, an instance of CLASS."
+  (%check-initarg-list args)
+  (unless (or (null args) (getf args ':allow-other-keys))
+    (%check-initarg-names class args (%operator-initarg-names operator class object))))
 
 (defun %defaulted (class args)
   (let ((extra nil))
@@ -206,208 +233,83 @@ or CLASS's own class changes."
         (push (funcall (third default)) extra)))
     (if extra (append args (nreverse extra)) args)))
 
-(defun %initialize-new (class args)
-  "Make an instance of CLASS with ARGS, which include the default initargs."
-  (when args
-    (%check-initarg-list args)
-    (unless (getf args ':allow-other-keys)
-      (%check-initarg-names class args (%make-instance-initarg-names class))))
-  (let ((object (apply #'allocate-instance class args)))
-    (apply #'initialize-instance object args)
-    object))
-
 (defun make-standard (class initargs)
   "Allocate and initialize an instance using the class's effective default initargs."
   (ensure-class-finalized class)
-  (%initialize-new class (%defaulted class initargs)))
+  (let ((args (%defaulted class initargs)))
+    (check-operator-initargs 'make-instance class args)
+    (let ((object (apply #'allocate-instance class args)))
+      (apply #'initialize-instance object args)
+      object)))
 
 (defstruct (constructor (:constructor %constructor
-                                      (epoch slot-epoch wrapper meta template locations inits initarg-mask))
+                            (epoch slot-epoch wrapper meta template locations inits initarg-mask))
                         (:copier nil) (:predicate nil))
-  epoch slot-epoch wrapper meta template locations inits initarg-mask
-  ;; A function of the initargs' values that does it all, if storing them in the
-  ;; slots at LOCATIONS is not enough.
-  (maker nil))
+  epoch slot-epoch wrapper meta template locations inits initarg-mask)
 
-(defun %constructor-defaults (class keys names)
-  "Return the default initargs of CLASS for which KEYS has no value, as (key constantp
-. value-or-function), or :INVALID unless NAMES, a list or T for any, has them."
+(defun %constructor-defaults (class keys slots)
+  "Return unsupplied default initargs of CLASS as (key . value) pairs when all
+are valid constant initargs, or :INVALID to fall back to MAKE-INSTANCE."
   (let ((defaults nil))
     (dolist (default (c-defaults class) (nreverse defaults))
       (let ((key (first default)))
         (unless (member key keys)
-          (when (or (eq key ':allow-other-keys)
-                    (not (or (eq names t) (member key names))))
+          (when (eq key ':allow-other-keys) (return ':invalid))
+          (unless (some (lambda (slot) (member key (s-initargs slot))) slots)
             (return ':invalid))
           (multiple-value-bind (value constantp) (constant-initfunction-value (third default))
-            (push (list* key constantp (if constantp value (third default))) defaults)))))))
+            (unless constantp (return ':invalid))
+            (push (cons key value) defaults)))))))
 
-(defun %constructor-plan (wrapper keys defaults)
-  "Return the slot template, the locations of the slots that KEYS initialize, the
-slots whose initforms are to be evaluated, and a mask of the locations that initargs
-initialize. Set the locations in DEFAULTS, a list of (location key constantp .
-value-or-function). Return NIL if some slot needs more than that."
-  ;; Constant defaults and initforms go in the slot template.
-  (let ((locations (make-array (length keys) :initial-element nil))
-        (template (make-array (wrapper-size wrapper) :initial-element *unbound*))
-        (inits nil)
-        (initarg-mask 0))
-    (dolist (slot (wrapper-slots wrapper))
-      (unless (eq (s-allocation slot) ':instance) (return-from %constructor-plan nil))
-      (let ((loc (s-location slot))
-            (i (position-if (lambda (key) (member key (s-initargs slot))) keys)))
-        (cond (i
-               (when (svref locations i) (return-from %constructor-plan nil))
-               (setf (svref locations i) loc
-                     (svref template loc) nil
-                     initarg-mask (logior initarg-mask (ash 1 loc))))
-              (t
-               (let ((default (find-if (lambda (d) (member (second d) (s-initargs slot)))
-                                       defaults))
-                     (initfn (s-initfunction slot)))
-                 (cond (default
-                           (cond ((third default) (setf (svref template loc) (cdddr default)))
-                                 ((first default) (return-from %constructor-plan nil))
-                                 (t (setf (first default) loc
-                                          (svref template loc) nil)))
-                           (setf initarg-mask (logior initarg-mask (ash 1 loc))))
-                       (initfn
-                        (multiple-value-bind (value constantp) (constant-initfunction-value initfn)
-                          (cond (constantp (setf (svref template loc) value))
-                                (t (push slot inits)))))))))))
-    (values (if (every #'null template) (wrapper-size wrapper) template)
-            locations
-            (nreverse inits)
-            initarg-mask)))
+(defun %constructor-plan (class wrapper keys)
+  ;; Each supplied key must initialize one local slot. Constant defaults and
+  ;; initforms go in the slot template; other slot initforms run afterward.
+  (let* ((slots (wrapper-slots wrapper))
+         (defaults (%constructor-defaults class keys slots)))
+    (when (eq defaults ':invalid) (return-from %constructor-plan nil))
+    (let ((locations (make-array (length keys) :initial-element nil))
+          (template (make-array (wrapper-size wrapper) :initial-element *unbound*))
+          (inits nil)
+          (initarg-mask 0))
+      (dolist (slot slots)
+        (unless (eq (s-allocation slot) ':instance) (return-from %constructor-plan nil))
+        (let ((loc (s-location slot))
+              (i (position-if (lambda (key) (member key (s-initargs slot))) keys)))
+          (cond (i
+                 (when (svref locations i) (return-from %constructor-plan nil))
+                 (setf (svref locations i) loc
+                       (svref template loc) nil
+                       initarg-mask (logior initarg-mask (ash 1 loc))))
+                (t
+                 (let ((default (find-if (lambda (d) (member (car d) (s-initargs slot))) defaults))
+                       (initfn (s-initfunction slot)))
+                   (cond (default
+                          (setf (svref template loc) (cdr default)
+                                initarg-mask (logior initarg-mask (ash 1 loc))))
+                         (initfn
+                          (multiple-value-bind (value constantp) (constant-initfunction-value initfn)
+                            (cond (constantp (setf (svref template loc) value))
+                                  (t (push slot inits)))))))))))
+      (when (every #'identity locations)
+        (values (if (every #'null template) (wrapper-size wrapper) template)
+                locations
+                (nreverse inits)
+                initarg-mask)))))
 
-(defun %method-call (method)
-  "Return a function of METHOD's object, next methods, method, context and further
-arguments, and METHOD."
-  (cons (or (direct-entry method)
-            (let ((function (m-function method)))
-              (lambda (object next self context &rest args)
-                (declare (ignore next self context))
-                (funcall function (cons object args) nil))))
-        method))
-
-(defconstant +max-maker-initargs+ 8)
-
-(defun %constructor-maker (class keys plan defaults directp afters methods shared-afters
-                           shared-methods)
-  "Return a function of the values of KEYS that makes an instance of CLASS by PLAN,
-with DEFAULTS as in %CONSTRUCTOR-PLAN. If DIRECTP, it initializes the slots itself and
-calls SHARED-AFTERS and AFTERS, the :AFTER methods of SHARED-INITIALIZE and
-INITIALIZE-INSTANCE among the applicable SHARED-METHODS and METHODS; or else it calls
-INITIALIZE-INSTANCE. It passes few initargs without a list."
-  (declare (inline copy-slot-template raw-instance allocate-slots))
-  (let* ((wrapper (constructor-wrapper plan)) (template (constructor-template plan))
-         (locations (constructor-locations plan)) (inits (constructor-inits plan))
-         (epoch (constructor-epoch plan)) (slot-epoch (constructor-slot-epoch plan))
-         (names (coerce keys 'simple-vector))
-         (calls (mapcar #'%method-call afters))
-         (context (cons #'initialize-instance methods))
-         (shared-calls (mapcar #'%method-call shared-afters))
-         (shared-context (cons #'shared-initialize shared-methods))
-         (evaluatep (notevery #'third defaults))
-         (constants (and (not evaluatep)
-                         (mapcan (lambda (d) (list (second d) (cdddr d))) defaults))))
-    (flet ((more ()
-             (if evaluatep
-                 (loop :for (nil key constantp . value) :in defaults
-                       :collect key
-                       :collect (if constantp value (funcall value)))
-                 ;; A method may change its &REST list.
-                 (copy-list constants)))
-           (changedp ()
-             ;; Evaluating a default has changed the class or a method.
-             (and evaluatep
-                  (not (and (eql epoch *constructor-epoch*) (eql slot-epoch *slot-epoch*))))))
-      (macrolet
-          ((makers (max form)
-             ;; FORM uses VALUES, the variables, and ARGS, the initargs.
-             `(ecase (length names)
-                ,@(loop
-                    :for n :from 0 :to max
-                    :collect
-                    (let* ((vars (loop :repeat n :collect (gensym "VALUE")))
-                           (args (loop :for var :in vars :for i :from 0
-                                       :append `((svref names ,i) ,var))))
-                      `((,n)
-                        (lambda ,vars
-                          (macrolet
-                              ((call (function &rest arguments)
-                                 (list 'if 'more
-                                       (append (list 'apply function) arguments ',args '(more))
-                                       (append (list 'funcall function) arguments ',args)))
-                               (store-values ()
-                                 '(progn
-                                   ,@(loop :for var :in vars :for i :from 0
-                                           :collect `(let ((location (svref locations ,i)))
-                                                       (when location
-                                                         (setf (svref slots location) ,var))))))
-                               (initargs () '(list* ,@args more)))
-                            (let ((more (more)))
-                              (if (changedp)
-                                  (%initialize-new class (initargs))
-                                  ,form))))))))))
-        ;; Up to +MAX-MAKER-INITARGS+.
-        (if directp
-            (makers 8 (let* ((slots (copy-slot-template template))
-                             (object (raw-instance wrapper slots nil)))
-                        (store-values)
-                        (when evaluatep
-                          (loop :for (location) :in defaults
-                                :for (nil value) :on more :by #'cddr
-                                :when location
-                                  :do (setf (svref slots location) value)))
-                        (when inits (finish-instance object slots plan))
-                        (dolist (call shared-calls)
-                          (call (car call) object t nil (cdr call) shared-context))
-                        (dolist (call calls object)
-                          (call (car call) object nil (cdr call) context))))
-            (makers 8 (let ((object (raw-instance
-                                     wrapper (allocate-slots (wrapper-size wrapper) *unbound*) nil)))
-                        (call #'initialize-instance object)
-                        object)))))))
-
-(defun %plan-constructor (class keys)
-  "Plan the construction of CLASS, a class or its name, with KEYS. The META of a
-plan without a wrapper, which can't be used, is :STANDARD if MAKE-STANDARD is all
-that MAKE-INSTANCE would call for CLASS."
+(defun %plan-constructor (name keys)
   (let* ((epoch *constructor-epoch*)
          (slot-epoch *slot-epoch*)
-         (class (if (symbolp class) (find-class class nil) class)))
-    (multiple-value-bind (kind afters methods shared-afters shared-methods)
-        (and class (c-cpl class) (c-wrapper class) (dispatch:standard-construction-p class))
-      (let* ((wrapper (and kind (c-wrapper class)))
-             (names (and kind (%make-instance-initarg-names class)))
-             (defaults (if (and kind
-                                (or (eq names t) (every (lambda (key) (member key names)) keys)))
-                           (%constructor-defaults class keys names)
-                           ':invalid)))
-        (when (listp defaults)
-          (setf defaults (mapcar (lambda (d) (cons nil d)) defaults)))
-        (multiple-value-bind (template locations inits initarg-mask)
-            (and (eq kind ':direct) (listp defaults) (%constructor-plan wrapper keys defaults))
-          (let* ((simplep (and locations (null afters) (null shared-afters)
-                               (every #'identity locations) (every #'third defaults)))
-                 (usablep (and (listp defaults)
-                               (or simplep (<= (length keys) +max-maker-initargs+))))
-                 (plan (%constructor epoch slot-epoch (and usablep wrapper)
-                                     (cond (usablep (wrapper-of class))
-                                           ((and class (dispatch:standard-make-instance-p class))
-                                            ':standard))
-                                     template locations inits initarg-mask)))
-            (when (and usablep (not simplep))
-              (setf (constructor-maker plan)
-                    (%constructor-maker class keys plan defaults (and locations t)
-                                        afters methods shared-afters shared-methods)))
-            plan))))))
+         (class (find-class name nil))
+         (wrapper (and class (c-cpl class) (dispatch:standard-construction-p class)
+                       (c-wrapper class))))
+    (multiple-value-bind (template locations inits initarg-mask)
+        (and wrapper (%constructor-plan class wrapper keys))
+      (%constructor epoch slot-epoch (and locations wrapper)
+                    (and locations (wrapper-of class)) template locations inits initarg-mask))))
 
 (defun start-instance (name keys cache &optional deferred-p)
   "Return a fresh instance, its slots, the positions for KEYS, and any remaining
-plan; or NIL and a plan whose PLAN-MAKER to call with the values; or NIL to call
-MAKE-INSTANCE."
+plan, or NIL to call MAKE-INSTANCE."
   (declare (inline copy-slot-template raw-instance))
   (let ((plan (published (car cache)))
         (slot-epoch *slot-epoch*))
@@ -418,13 +320,9 @@ MAKE-INSTANCE."
              (when (and wrapper (or deferred-p (null inits))
                         (eq (constructor-meta plan) (wrapper-of (wrapper-class wrapper)))
                         (constructor-bindings-p))
-               (cond ((constructor-maker plan)
-                      (values nil (and deferred-p plan)))
-                     (t
-                      (let ((slots (copy-slot-template (constructor-template plan))))
-                        (values (raw-instance wrapper slots nil) slots
-                                (constructor-locations plan)
-                                (and inits plan))))))))
+               (let ((slots (copy-slot-template (constructor-template plan))))
+                 (values (raw-instance wrapper slots nil) slots (constructor-locations plan)
+                         (and inits plan))))))
           ((eql (cdr cache) slot-epoch)
            ;; Publish the whole plan, including a negative result, at once.
            (let ((next (%plan-constructor name keys)))
@@ -435,10 +333,6 @@ MAKE-INSTANCE."
            ;; Don't compute applicable methods at one-shot call sites.
            (setf (cdr cache) slot-epoch)
            nil))))
-
-(defun plan-maker (plan)
-  "Return the function to call with the values of the initargs that PLAN is for."
-  (constructor-maker plan))
 
 (defun %slot-initarg (args keys)
   "Return the tail of ARGS starting at the leftmost initarg in KEYS."
@@ -500,69 +394,6 @@ MAKE-INSTANCE."
         (cond ((%direct-init-p instance wrapper epoch)
                (setf (svref slots (s-location slot)) value))
               (t (return (%finish-redefined instance slots plan slot value))))))))
-
-(defconstant +max-class-plans+ 8)
-
-(defun %class-plan (class args)
-  "Return the entry of CLASS's wrapper for the keys of ARGS in their order, adding
-one if there is room, or NIL."
-  (let ((wrapper (c-wrapper class)))
-    (when wrapper
-      (let ((plans (published (wrapper-plans wrapper))))
-        (dolist (entry plans)
-          (do ((keys (car entry) (cdr keys))
-               (rest args (cddr rest)))
-              ((null keys) (when (null rest) (return-from %class-plan entry)))
-            (unless (and (consp rest) (consp (cdr rest)) (eq (car keys) (car rest)))
-              (return))))
-        (when (< (length plans) +max-class-plans+)
-          (do ((keys nil (cons (car rest) keys))
-               (rest args (cddr rest)))
-              ((null rest)
-               ;; Two threads can lose an entry here, but not see half of one.
-               (let ((entry (cons (nreverse keys) (list nil))))
-                 (setf (wrapper-plans wrapper) (cons entry plans))
-                 entry))
-            (unless (and (symbolp (car rest)) (consp (cdr rest)))
-              (return nil))))))))
-
-(defun %standard-plan-p (plan)
-  (and plan (eq (constructor-meta plan) ':standard)
-       (eql (constructor-epoch plan) *constructor-epoch*)
-       (eql (constructor-slot-epoch plan) *slot-epoch*)
-       (constructor-bindings-p)))
-
-(defun %call-maker (maker args)
-  "Call MAKER with the values in ARGS, names and values of initargs."
-  (macrolet ((calls (max)
-               `(ecase (ash (length args) -1)
-                  ,@(loop :for n :from 0 :to max
-                          :collect `((,n) (funcall maker
-                                                   ,@(loop :repeat n
-                                                           :collect '(progn (pop args) (pop args)))))))))
-    ;; +MAX-MAKER-INITARGS+
-    (calls 8)))
-
-(defun construct (class args namedp)
-  "Do the work of MAKE-INSTANCE for a standard CLASS, by the plan that its wrapper
-holds for the keys of ARGS if possible. If NAMEDP, MAKE-INSTANCE was called with the
-name of CLASS, so methods for the class itself are still to be called."
-  (let* ((entry (and (eq (class-of class) *standard-class*) (%class-plan class args)))
-         (cache (cdr entry)))
-    (when entry
-      (multiple-value-bind (object slots locations plan) (start-instance class (car entry) cache t)
-        (when object
-          (do ((rest args (cddr rest))
-               (i 0 (1+ i)))
-              ((null rest))
-            (setf (svref slots (svref locations i)) (cadr rest)))
-          (when plan (finish-instance object slots plan))
-          (return-from construct object))
-        (when slots
-          (return-from construct (%call-maker (plan-maker slots) args)))))
-    (if (and namedp (not (and entry (%standard-plan-p (published (car cache))))))
-        (apply #'make-instance class args)
-        (make-standard class args))))
 
 (defun shared-init (instance names args)
   "Apply supplied initargs to all slots and evaluate initforms for unbound slots in NAMES."

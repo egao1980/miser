@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/sequences/common
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags #:miser-internal/arrays/storage)
+  (:import-from #:miser-internal/kernel/lists #:simplest-test)
   (:export
    #:sequence-error
    #:vector-bounds
@@ -7,21 +8,23 @@
    #:check-list-end
    #:check-count
    #:sequence-bounds
-   #:item-predicate
-   #:not-predicate
+   #:with-item-predicate
+   #:with-not-predicate
+   #:with-two-argument-test
    #:apply-key
    #:make-vector
    #:vector-elements
    #:vector-from-elements
    #:replace-elements
    #:call-with-elements
-   #:list-elements
+   #:fill-list-elements
    #:sequence-type
    #:check-type-length
    #:check-result
    #:sequence-from-elements
-   #:random-access
-   #:two-argument-test)
+   #:with-random-access
+   #:do-list-range
+   #:do-sequence-range)
   (:documentation
    "What the sequence functions share: checking their arguments, making tests from
 :TEST, :TEST-NOT, and :KEY, moving elements between vectors, and parsing the
@@ -90,18 +93,52 @@ and END are bounding indices of SEQUENCE."
 
 ;;;; Tests
 
-(defun item-predicate (item test test-not)
-  "Return a predicate of one argument, the key of an element, that is true when the
-element satisfies the :TEST or :TEST-NOT argument for ITEM."
-  (cond ((and test test-not) (error "Both :TEST and :TEST-NOT were given."))
-        (test-not (lambda (key) (not (funcall test-not item key))))
-        ((or (null test) (eq test 'eql) (eq test #'eql)) (lambda (key) (eql item key)))
-        ((or (eq test 'eq) (eq test #'eq)) (lambda (key) (eq item key)))
-        (t (lambda (key) (funcall test item key)))))
+(defmacro with-item-predicate ((var item test test-not) &body body)
+  "Bind VAR to a dynamic-extent predicate of one argument, the key of an
+element, that is true when the element satisfies :TEST or :TEST-NOT for ITEM."
+  (let ((item-var (gensym "ITEM"))
+        (test-var (gensym "TEST"))
+        (test-not-var (gensym "TEST-NOT")))
+    `(let ((,item-var ,item)
+           (,test-var ,test)
+           (,test-not-var ,test-not))
+       (when (and ,test-var ,test-not-var)
+         (error "Both :TEST and :TEST-NOT were given."))
+       (let ((,test-var (cond (,test-not-var nil)
+                              (t (simplest-test ,item-var ,test-var)))))
+         (let ((,var (cond (,test-not-var
+                            (lambda (key) (not (funcall ,test-not-var ,item-var key))))
+                           ((eq ,test-var 'eql)
+                            (lambda (key) (eql ,item-var key)))
+                           ((eq ,test-var 'eq)
+                            (lambda (key) (eq ,item-var key)))
+                           (t
+                            (lambda (key) (funcall ,test-var ,item-var key))))))
+           (declare (%trusted-dynamic-extent ,var))
+           ,@body)))))
 
-(defun not-predicate (predicate)
-  "Return the complement of the function PREDICATE of one argument."
-  (lambda (object) (not (funcall predicate object))))
+(defmacro with-not-predicate ((var predicate) &body body)
+  "Bind VAR to a dynamic-extent complement of PREDICATE."
+  (let ((pred-var (gensym "PREDICATE")))
+    `(let ((,pred-var ,predicate))
+       (let ((,var (lambda (object) (not (funcall ,pred-var object)))))
+         (declare (%trusted-dynamic-extent ,var))
+         ,@body))))
+
+(defmacro with-two-argument-test ((var test test-not) &body body)
+  "Bind VAR to a dynamic-extent function of two arguments for :TEST and :TEST-NOT."
+  (let ((test-var (gensym "TEST"))
+        (test-not-var (gensym "TEST-NOT")))
+    `(let ((,test-var ,test)
+           (,test-not-var ,test-not))
+       (when (and ,test-var ,test-not-var)
+         (error "Both :TEST and :TEST-NOT were given."))
+       (let ((,var (cond (,test-not-var
+                          (lambda (a b) (not (funcall ,test-not-var a b))))
+                         (,test-var ,test-var)
+                         (t #'eql))))
+         (declare (%trusted-dynamic-extent ,var))
+         ,@body))))
 
 (defmacro apply-key (key element)
   "Return the key of ELEMENT: the value of the function KEY on it, unless KEY is NIL."
@@ -134,8 +171,6 @@ from TARGET-START, as REPLACE does."
   "Return a simple vector with the elements of the simple vector ELEMENTS whose data
 has widetag CODE: ELEMENTS itself if CODE is that of a simple vector."
   (cond ((eql code +widetag-simple-vector+) elements)
-        ((and (eql code +widetag-string+)
-              (%primitive 'string-from-elements elements (%header-info elements))))
         (t (replace-elements (make-vector code (%header-info elements)) 0
                              elements 0 (%header-info elements)))))
 
@@ -143,41 +178,88 @@ has widetag CODE: ELEMENTS itself if CODE is that of a simple vector."
   "Call FUNCTION with a simple vector holding the elements of VECTOR from START to
 END and the bounding indices of those elements in it, and return its value. If
 the simple vector is not VECTOR's own data, copy its elements back to VECTOR
-afterwards."
+afterwards. FUNCTION must not retain the vector beyond its dynamic extent."
   (multiple-value-bind (data offset) (array-data vector)
     (cond ((simple-vector-p data) (funcall function data (+ offset start) (+ offset end)))
-          (t (let ((elements (vector-elements vector start end)))
-               (prog1 (funcall function elements 0 (- end start))
-                 (replace-elements vector start elements 0 (- end start))))))))
+          (t (let* ((count (- end start))
+                    (elements (%allocate-vector ':simple-vector count)))
+               (declare (%trusted-dynamic-extent elements))
+               (replace-elements elements 0 vector start count)
+               (prog1 (funcall function elements 0 count)
+                 (replace-elements vector start elements 0 count)))))))
 
-(defun list-elements (list start end)
-  "Return a new simple vector of the elements of LIST from START to END, which must
-be bounding indices of LIST."
-  (let ((elements (%allocate-vector ':simple-vector (- end start)))
-        (tail (nthcdr start list)))
-    (dotimes (index (- end start) elements)
+(defun fill-list-elements (elements list start count)
+  "Copy COUNT elements of LIST starting at START into the simple vector ELEMENTS,
+and return ELEMENTS."
+  (let ((tail (nthcdr start list)))
+    (dotimes (index count elements)
       (setf (svref elements index) (car tail))
       (setq tail (cdr tail)))))
 
-(defun random-access (sequence start end)
-  "Return a data vector holding the elements of SEQUENCE between START and END, the
-number to add to an index of SEQUENCE to find its element in it, and END, or the
-length of SEQUENCE if END is NIL. The elements of a list are copied."
-  (cond ((listp sequence)
-         (let ((end (sequence-bounds sequence start end)))
-           (values (list-elements sequence start end) (- start) end)))
-        ((vectorp sequence)
-         (let ((end (vector-bounds sequence start end)))
-           (multiple-value-bind (data offset) (array-data sequence)
-             (values data offset end))))
-        (t (sequence-error sequence))))
+(defmacro with-random-access ((data offset end) (sequence start end-form) &body body)
+  "Bind DATA, OFFSET, and END for random access to SEQUENCE between START and
+END-FORM, stack-allocating the element vector for a list when it fits."
+  (let ((seq-var (gensym "SEQUENCE"))
+        (start-var (gensym "START"))
+        (end-var (gensym "END"))
+        (buf (gensym "BUF")))
+    `(let* ((,seq-var ,sequence)
+            (,start-var ,start)
+            (,end-var ,end-form)
+            (,end (cond ((listp ,seq-var) (sequence-bounds ,seq-var ,start-var ,end-var))
+                        ((vectorp ,seq-var) (vector-bounds ,seq-var ,start-var ,end-var))
+                        (t (sequence-error ,seq-var)))))
+       (let ((,buf (when (listp ,seq-var)
+                     (%allocate-vector ':simple-vector (- ,end ,start-var)))))
+         (declare (%trusted-dynamic-extent ,buf))
+         (multiple-value-bind (,data ,offset)
+             (cond (,buf (values (fill-list-elements ,buf ,seq-var ,start-var (- ,end ,start-var))
+                                 (- ,start-var)))
+                   (t (array-data ,seq-var)))
+           ,@body)))))
 
-(defun two-argument-test (test test-not)
-  "Return a function of two arguments for the :TEST and :TEST-NOT arguments."
-  (cond ((and test test-not) (error "Both :TEST and :TEST-NOT were given."))
-        (test-not (lambda (a b) (not (funcall test-not a b))))
-        (test test)
-        (t #'eql)))
+(defmacro do-list-range ((tail list start end &optional index result) &body body)
+  "Step TAIL over the conses of LIST from START to END, optionally binding INDEX to
+each element's position, checking the bounds and dotted ends, and returning RESULT."
+  (let ((list-var (gensym "LIST"))
+        (start-var (gensym "START"))
+        (end-var (gensym "END"))
+        (index-var (or index (gensym "INDEX"))))
+    `(let ((,list-var ,list)
+           (,start-var ,start)
+           (,end-var ,end))
+       (do ((,tail (list-start ,list-var ,start-var ,end-var) (cdr ,tail))
+            (,index-var ,start-var (1+ ,index-var)))
+           ((or (atom ,tail) (and ,end-var (>= ,index-var ,end-var)))
+            (check-list-end ,tail ,index-var ,end-var)
+            ,result)
+         ,@body))))
+
+(defmacro do-sequence-range ((element sequence from-end start end) &body body)
+  "Evaluate BODY with ELEMENT bound to each element of SEQUENCE from START to END,
+in reverse order if FROM-END is true."
+  (let ((seq-var (gensym "SEQUENCE"))
+        (from-end-var (gensym "FROM-END"))
+        (start-var (gensym "START"))
+        (end-var (gensym "END"))
+        (tail (gensym "TAIL"))
+        (data (gensym "DATA"))
+        (offset (gensym "OFFSET"))
+        (i (gensym "I")))
+    `(let ((,seq-var ,sequence)
+           (,from-end-var ,from-end)
+           (,start-var ,start)
+           (,end-var ,end))
+       (cond ((and (listp ,seq-var) (not ,from-end-var))
+              (do-list-range (,tail ,seq-var ,start-var ,end-var)
+                (let ((,element (car ,tail)))
+                  ,@body)))
+             (t (with-random-access (,data ,offset ,end-var)
+                    (,seq-var ,start-var ,end-var)
+                  (dotimes (,i (- ,end-var ,start-var))
+                    (let ((,element (%aref1 ,data (+ ,offset (cond (,from-end-var (- ,end-var ,i 1))
+                                                                   (t (+ ,start-var ,i)))))))
+                      ,@body))))))))
 
 ;;;; Sequence types
 

@@ -60,6 +60,8 @@ void *os_reserve(size_t bytes, size_t align);
 int os_commit(void *p, size_t bytes);
 void os_decommit(void *p, size_t bytes);
 void os_release(void *p, size_t bytes);
+/* Current soft virtual address-space limit in bytes, or 0 if unlimited. */
+size_t os_address_space_limit(void);
 
 /* Errors. The functions below that can fail return a negative error
  * code: the platform's error number (errno, or GetLastError on
@@ -150,8 +152,18 @@ int64_t os_unix_time(void);
 int64_t os_unix_time_microseconds(void);
 int64_t os_real_time(void);
 int64_t os_run_time(void);
-/* The bytes of memory in the machine, or 1 GB if that is unknown. */
-size_t os_memory(void);
+/* Convert microseconds to milliseconds, rounding up and clamping to
+ * [0, max_ms] without overflow (for max_ms <= INT64_MAX / 1000 - 1). */
+static inline int64_t os_ms_timeout(int64_t us, int64_t max_ms)
+{
+    if (us <= 0) {
+        return 0;
+    }
+    if (us / 1000 >= max_ms) {
+        return max_ms;
+    }
+    return (us + 999) / 1000;
+}
 /* Find how many seconds local time was behind UTC at the time, in
  * seconds since 1970, counting daylight saving time, and whether
  * daylight saving time was in effect. */
@@ -194,11 +206,9 @@ struct os_address {
 long os_socket(int ipv6, int datagram);
 long os_bind(long fd, const struct os_address *a);
 long os_listen(long fd, int backlog);
-long os_connect(long fd, const struct os_address *a);
 /* Connect fd to a, waiting at most microseconds unless negative; when a is
  * 0, resume waiting for an already-initiated connect to finish. */
 long os_connect_timeout(long fd, const struct os_address *a, int64_t microseconds);
-long os_accept(long fd);
 long os_accept_nonblocking(long fd);
 /* The address of the socket, or of its peer. */
 long os_socket_address(long fd, int peer, struct os_address *a);

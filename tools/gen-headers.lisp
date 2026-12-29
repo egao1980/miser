@@ -63,7 +63,6 @@ Run as: sbcl --non-interactive --no-userinit --load src/layout.lisp --load tools
   (let ((name (%c-name (first entry)))
         (info (first (%object-options entry ':info)))
         (slots (%object-options entry ':slots))
-        (tail (%object-options entry ':tail))
         (special (first (%object-options entry ':special))))
     (format stream "~%/* ~(~A~)~@[: info is the ~A~]. */~%" (first entry) info)
     (when special
@@ -72,16 +71,11 @@ Run as: sbcl --non-interactive --no-userinit --load src/layout.lisp --load tools
       (%define stream (format nil "MISER_~A_~A" name (%c-name (first slot)))
                (layout:object-slot-index (first entry) (first slot))
                (format nil "~(~A~) word" (second slot))))
-    (%define stream (format nil "MISER_~A_FIXED_WORDS" name) (1+ (length slots)))
-    (when tail
-      (%define stream (format nil "MISER_~A_TAIL_KIND" name)
-               (format nil "MISER_SLOT_~A" (%c-name (first tail))))
-      (when (second tail)
-        (%define stream (format nil "MISER_~A_ELEMENT_BITS" name) (second tail))))))
+    (%define stream (format nil "MISER_~A_FIXED_WORDS" name) (1+ (length slots)))))
 
 (defparameter *slot-kinds*
-  '((:tagged . 1) (:raw . 2) (:untraced . 3) (:weak . 4))
-  "The number of each kind of object word, as in the MISER_SLOT_ macros.")
+  '((:tagged . 1) (:raw . 2) (:weak . 3))
+  "The number of each kind of object tail, as in the MISER_SLOT_ macros.")
 
 (defun %slot-mask (slots kind)
   "Return a mask with bit I set for each fixed word I (from 1) of KIND among SLOTS."
@@ -105,7 +99,10 @@ Run as: sbcl --non-interactive --no-userinit --load src/layout.lisp --load tools
       (format stream " \\~%    X(~A, ~D, 0x~X, 0x~X, ~D, ~D)"
               (%c-name name) (1+ (length slots))
               (%slot-mask slots ':tagged) (%slot-mask slots ':weak)
-              (if tail (cdr (assoc (first tail) *slot-kinds*)) 0)
+              (if tail
+                  (or (cdr (assoc (first tail) *slot-kinds*))
+                      (error "Unknown tail kind ~S for ~S" (first tail) name))
+                  0)
               (cond ((null tail) 0) ((second tail)) (t 64)))))
   (terpri stream))
 
@@ -137,15 +134,14 @@ Run as: sbcl --non-interactive --no-userinit --load src/layout.lisp --load tools
 
 (defun %write-traps-and-primitives (stream)
   (%write-numbered stream "Traps" "MISER_TRAP" layout:*traps*)
-  (dolist (entry layout:*traps*)
-    (%define stream (format nil "MISER_TRAP_~A_ARGS" (%c-name (first entry)))
-             (length (second entry))))
   (%write-name-list stream "MISER_TRAP_LIST" layout:*traps*)
   (%write-numbered stream "Primitives" "MISER_PRIM" layout:*primitives*)
-  (dolist (entry layout:*primitives*)
-    (%define stream (format nil "MISER_PRIM_~A_ARGS" (%c-name (first entry)))
-             (length (second entry))))
-  (%write-name-list stream "MISER_PRIMITIVE_LIST" layout:*primitives*))
+  (%write-name-list stream "MISER_PRIMITIVE_LIST" layout:*primitives*)
+  (format stream "~%/* What SWITCH-STACK returns when it makes no switch. */~%")
+  (let ((number 0))
+    (dolist (entry layout:*switch-failures*)
+      (%define stream (format nil "MISER_SWITCH_~A" (%c-name (first entry)))
+               (format nil "(~D)" (decf number)) (second entry)))))
 
 (defun %write-layout-header (stream)
   (format stream "~A~%~%#ifndef MISER_LAYOUT_H~%#define MISER_LAYOUT_H~%~%" *banner*)

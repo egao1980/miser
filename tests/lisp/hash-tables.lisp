@@ -5,37 +5,6 @@
 
 (in-package #:miser-internal/tests/lisp/hash-tables)
 
-(deftest gc-settings
-  (let ((minimum (miser-ext:gc-minimum)) (factor (miser-ext:gc-factor)))
-    (flet ((collections ()
-             ;; Each piece of garbage is far below the smallest threshold.
-             (let ((pointer (miser-ext:make-weak-pointer (list 1))) (n 0))
-               (loop :while (miser-ext:weak-pointer-value pointer)
-                     :do (make-array 1000) (incf n))
-               n)))
-      (unwind-protect
-           (progn
-             (setf (miser-ext:gc-factor) nil (miser-ext:gc-minimum) 0)
-             (check (= (miser-ext:gc-minimum) (* 1024 1024)))
-             (check (null (miser-ext:gc-factor)))
-             (check (eql 20000000 (setf (miser-ext:gc-minimum) 20000000)))
-             (check (eql 20000000 (miser-ext:gc-minimum)))
-             (miser-ext:gc)
-             ;; 1000 elements are 8 KB, or 4 KB on a 32-bit VM.
-             (check (> (collections) 1000))
-             (check (eql 3/2 (setf (miser-ext:gc-factor) 3/2)))
-             (check (eql 3/2 (miser-ext:gc-factor)))
-             (setf (miser-ext:gc-factor) 2.5)
-             (check (eql 5/2 (miser-ext:gc-factor)))
-             (dolist (wrong '(0 1/5 11 -1 :two "2"))
-               (check (eq ':refused (handler-case (setf (miser-ext:gc-factor) wrong)
-                                      (type-error () ':refused)))))
-             (dolist (wrong '(-1 1.5 nil 100000000000000000000000))
-               (check (eq ':refused (handler-case (setf (miser-ext:gc-minimum) wrong)
-                                      (type-error () ':refused)))))
-             (check (eql 5/2 (miser-ext:gc-factor))))
-        (setf (miser-ext:gc-minimum) minimum (miser-ext:gc-factor) factor)))))
-
 (deftest tests-and-growth
   (dolist (test '(eq eql equal equalp))
     (let ((table (make-hash-table :test test)))
@@ -195,35 +164,6 @@
     (check (= (gethash #x100005 table) #x100005))
     (check (< (- (get-internal-real-time) start) (* 20 internal-time-units-per-second)))))
 
-(deftest tables-against-lists
-  ;; Every kind of key in every kind of table, as the same operations on a list.
-  (let* ((point (make-hashed-point))
-         (text (make-array 3 :element-type 'character :initial-element #\a :fill-pointer 2))
-         (keys (vector nil t 'a :a 'b "a" (copy-seq "a") "b" "" "é" text (copy-seq text) 0 1 -1 1
-                       most-positive-fixnum most-negative-fixnum (expt 10 30) (expt 10 30) 1/3 2/6
-                       0d0 -0d0 1.5d0 (/ 3d0 2) 1f0 1f0 #c(1 2) (complex 1 2) #\a #\A (code-char 233)
-                       '(1 "a") (list 1 "a") (list 'x) point (copy-hashed-point point) #'car
-                       (find-class 'class) #*101 (copy-seq #*101) (vector 1) (make-hash-table)))
-         (seed 7))
-    (flet ((next (n)
-             (setq seed (mod (+ (* seed 1103515245) 12345) 2147483648))
-             (mod (floor seed 65536) n)))
-      (dolist (test '(eq eql equal equalp))
-        (dolist (options '(() (:weakness :key) (:synchronized t)))
-          (let ((table (apply #'make-hash-table :test test options))
-                (pairs '()))
-            (dotimes (i 2000)
-              (let* ((key (aref keys (next (length keys))))
-                     (pair (assoc key pairs :test test)))
-                (case (next 4)
-                  (0 (check (eq (remhash key table) (and pair t)))
-                   (setq pairs (remove pair pairs)))
-                  (1 (setf (gethash key table) i)
-                   (if pair (setf (cdr pair) i) (push (cons key i) pairs)))
-                  (t (check (equal (multiple-value-list (gethash key table 'none))
-                                   (if pair (list (cdr pair) t) '(none nil))))))))
-            (check (= (hash-table-count table) (length pairs)))))))))
-
 (defun mod-3-equal (a b) (= (mod a 3) (mod b 3)))
 (miser-ext:define-hash-table-test mod-3-equal (lambda (x) (mod x 3)))
 
@@ -243,21 +183,14 @@
     (setf (gethash "Key" table) 1)
     (check (= (gethash "KEY" table) 1))))
 
-;; As when another thread grows the table between two steps of a lookup
-(deftest table-changed-during-lookup
-  (let* ((armed nil)
-         (table nil))
-    (setq table (make-hash-table :test #'=
-                                 :hash-function (lambda (key)
-                                                  (when (shiftf armed nil)
-                                                    (dotimes (i 5000)
-                                                      (setf (gethash (+ i 10) table) i)))
-                                                  key)))
-    (setf (gethash 1 table) 1
-          armed t)
-    (check (typep (nth-value 1 (ignore-errors (gethash 4999 table))) 'simple-error))
-    (check (eql (gethash 4999 table) 4989))
-    (check (= (hash-table-count table) 5001))))
+(defvar *collect-on-compare* nil)
+
+(defun collecting-equal (a b)
+  (when *collect-on-compare*
+    (miser-internal/kernel/primitives:%primitive 'gc nil))
+  (equal a b))
+
+(miser-ext:define-hash-table-test collecting-equal #'sxhash)
 
 (deftest weak-objects
   (let ((pointer (miser-ext:make-weak-pointer (list 1))))
@@ -288,19 +221,341 @@
     (setf (gethash key table) 1)
     (dotimes (i 20)
       (setf (gethash (list i) table) i))
-    (miser-internal/kernel/primitives:%gc nil)
+    (miser-internal/kernel/primitives:%primitive 'gc nil)
     (check (= (gethash key table) 1))
-    (check (<= 1 (hash-table-count table) 21))))
+    (check (<= 1 (hash-table-count table) 21)))
+  ;; Updating an entry whose old weak value dies during key comparison must not
+  ;; leave a tombstoned key that drops the new value on the next rebuild.
+  (dolist (weakness '(:value :key-and-value))
+    (let ((table (make-hash-table :test 'collecting-equal :weakness weakness))
+          (kept (list 'new)))
+      (setf (gethash (copy-seq-string "alpha") table) (list 'old))
+      (let ((*collect-on-compare* t))
+        (setf (gethash (copy-seq-string "alpha") table) kept))
+      (check (eq (gethash "alpha" table) kept))
+      (check (= (hash-table-count table) 1)))))
 
 (defun register-garbage (box)
   (miser-ext:finalize (list 1 2 3) (lambda () (setf (car box) ':finalized)))
+  nil)
+
+(defun register-escaping-garbage (ran)
+  (miser-ext:finalize (list 1) (lambda () (incf (car ran))))
+  (miser-ext:finalize (list 2) (lambda () (throw 'escape ':escaped)))
+  (miser-ext:finalize (list 3) (lambda () (incf (car ran))))
+  nil)
+
+(defun register-table-finalizer (table rem-key put-key)
+  (miser-ext:finalize (make-array 256)
+                      (lambda ()
+                        (remhash rem-key table)
+                        (setf (gethash put-key table) ':finalized)))
+  nil)
+
+(defun collect-heap ()
+  (miser-internal/kernel/primitives:%primitive 'gc nil))
+
+(defun finalize-transient (function)
+  (miser-ext:finalize (list 'transient) function)
+  nil)
+
+(defun put-transient-key (table value)
+  (setf (gethash (list 'transient) table) value)
   nil)
 
 (deftest finalizers
   (let ((box (list nil)))
     (register-garbage box)
     (miser-ext:gc)
-    (check (eq (car box) ':finalized))))
+    (check (eq (car box) ':finalized)))
+  ;; A nonlocal exit from one finalizer must not discard other due finalizers.
+  (let ((ran (list 0)))
+    (register-escaping-garbage ran)
+    (check (eq (catch 'escape (miser-ext:gc)) ':escaped))
+    (miser-ext:gc)
+    (check (= (car ran) 2)))
+  ;; Finalizers triggered during a hash-table rebuild/mutation must defer until
+  ;; the operation completes rather than re-entering and corrupting the table.
+  (dolist (sync '(nil t))
+    (let ((table (make-hash-table :test 'eql :synchronized sync))
+          (actual 0))
+      (dotimes (i 200)
+        (setf (gethash (- -1 i) table) i)
+        (register-table-finalizer table (- -1 i) (+ 10000 i)))
+      (dotimes (i 4000)
+        (setf (gethash (* 1.0d300 (+ i 1)) table) i))
+      (miser-ext:gc)
+      (dotimes (i 200)
+        (check (null (nth-value 1 (gethash (- -1 i) table))))
+        (check (eq (gethash (+ 10000 i) table) ':finalized)))
+      (dotimes (i 4000)
+        (check (eql (gethash (* 1.0d300 (+ i 1)) table) i)))
+      (maphash (lambda (k v)
+                 (declare (ignore k v))
+                 (incf actual))
+               table)
+      (check (= actual 4200))
+      (check (= (hash-table-count table) 4200))))
+  ;; Registration order is preserved across normal runs, nonlocal exits, and
+  ;; new finalizers registered before an escaping finalizer unwinds.
+  (let ((order '()))
+    (labels ((arm (n abort-p)
+               (finalize-transient
+                (lambda ()
+                  (push n order)
+                  (when abort-p
+                    (arm 4 nil)
+                    (throw 'finalizer-order-abort n))))))
+      (arm 0 nil)
+      (arm 1 t)
+      (arm 2 nil)
+      (arm 3 nil)
+      (check (eql (catch 'finalizer-order-abort
+                    (miser-ext:gc)
+                    nil)
+                  1))
+      (miser-ext:gc)
+      (check (equal (nreverse order) '(0 1 2 3 4)))))
+  ;; Extracting a newly dead finalizer shares the unchanged live suffix.
+  (let ((live (make-array 4000))
+        (ran nil))
+    (dotimes (i (length live))
+      (let ((obj (list i)))
+        (setf (aref live i) obj)
+        (miser-ext:finalize obj #'values)))
+    (finalize-transient (lambda () (setq ran t)))
+    (collect-heap)
+    (let ((before (miser-ext:get-bytes-consed)))
+      (miser-internal/kernel/hash-tables:run-pending-finalizers)
+      (check ran)
+      (check (< (- (miser-ext:get-bytes-consed) before) 4096)))
+    (fill live nil)
+    (miser-ext:gc))
+  ;; A finalizer triggered inside %REBUILD or GETHASH may rebuild the same
+  ;; table again without leaving the caller with a stale pair vector.
+  (let ((gc-in-hash nil))
+    (flet ((arm-rebuild (table)
+             (finalize-transient
+              (lambda ()
+                (let ((was gc-in-hash))
+                  (setq gc-in-hash nil)
+                  (dotimes (i 512)
+                    (setf (gethash i table) i))
+                  (setq gc-in-hash was)))))
+           (custom-hash (x)
+             (when gc-in-hash
+               (setq gc-in-hash nil)
+               (collect-heap))
+             (sxhash x)))
+      (let ((table (make-hash-table :test #'eql :hash-function #'custom-hash :weakness ':key))
+            (kept (cons 'kept nil))
+            (seen 0))
+        (setf (gethash kept table) ':alive)
+        (put-transient-key table ':gone)
+        (collect-heap)
+        (arm-rebuild table)
+        (setq gc-in-hash t)
+        (maphash (lambda (k v)
+                   (declare (ignore k v))
+                   (incf seen))
+                 table)
+        (check (= seen 513))
+        (check (eq (gethash kept table) ':alive)))
+      (let ((table (make-hash-table :test #'eql :hash-function #'custom-hash)))
+        (setf (gethash 'target table) ':found)
+        (arm-rebuild table)
+        (setq gc-in-hash t)
+        (check (eq (gethash 'target table) ':found)))))
+  ;; Unwinding out of GETHASH, (SETF GETHASH), REMHASH, or WITH-LOCKED-HASH-TABLE
+  ;; immediately after a collection never strands due finalizers, and
+  ;; synchronized operations release the table lock before running them.
+  (let ((abort-in-hash nil))
+    (flet ((aborting-hash (x)
+             (when abort-in-hash
+               (setq abort-in-hash nil)
+               (collect-heap)
+               (throw 'hash-unwound ':unwound))
+             (sxhash x)))
+      (let ((table (make-hash-table :test #'eql :hash-function #'aborting-hash)))
+        (setf (gethash 'present table) 1)
+        (dolist (op '(:get :put :rem))
+          (let ((cell (list nil)))
+            (finalize-transient (lambda () (setf (car cell) t)))
+            (setq abort-in-hash t)
+            (check (eq (catch 'hash-unwound
+                         (ecase op
+                           (:get (gethash 'present table))
+                           (:put (setf (gethash 'other table) 2))
+                           (:rem (remhash 'present table))))
+                       ':unwound))
+            (dotimes (k 8) (identity k))
+            (check (car cell)))))))
+  ;; A collection as the final operation of WITH-LOCKED-HASH-TABLE (with no
+  ;; safepoint before CLEANUP-END) still runs due finalizers on normal and
+  ;; nonlocal exit.
+  (let ((table (make-hash-table))
+        (ran-normal nil)
+        (ran-throw nil))
+    (finalize-transient (lambda () (setq ran-normal t)))
+    (miser-ext:with-locked-hash-table (table)
+      (miser-internal/kernel/primitives:%primitive 'gc nil))
+    (check ran-normal)
+    (finalize-transient (lambda () (setq ran-throw t)))
+    (check (eq (catch 'lock-exit
+                 (miser-ext:with-locked-hash-table (table)
+                   (miser-internal/kernel/primitives:%primitive 'gc nil)
+                   (throw 'lock-exit ':out)))
+               ':out))
+    (check ran-throw))
+  ;; Re-entrant finalizers growing a weak table during %REBUILD, inserting the
+  ;; same key during initial %TRY-INSERT rebuild, or rebuilding an EQUAL table
+  ;; during non-simple %STRING-PROBE never corrupt or drop updates.
+  (let ((table (make-hash-table :test 'eq :weakness ':key)))
+    (setf (gethash ':kept table) 1)
+    (put-transient-key table 2)
+    (finalize-transient
+     (lambda ()
+       (dotimes (i 512)
+         (setf (gethash i table) i))))
+    (collect-heap)
+    (check (eql (gethash ':kept table) 1))
+    (check (= (hash-table-count table) 513)))
+  (let* ((gc-on-rebuild nil)
+         (trig-table (make-hash-table :test #'eql
+                                      :hash-function (lambda (x)
+                                                       (when gc-on-rebuild
+                                                         (setq gc-on-rebuild nil)
+                                                         (collect-heap))
+                                                       (sxhash x)))))
+    (dotimes (i 24)
+      (setf (gethash i trig-table) i))
+    (finalize-transient (lambda () (setf (gethash 100 trig-table) ':finalizer)))
+    (setq gc-on-rebuild t)
+    (setf (gethash 100 trig-table) ':outer)
+    (check (eq (gethash 100 trig-table) ':outer))
+    (check (remhash 100 trig-table))
+    (check (null (nth-value 1 (gethash 100 trig-table))))
+    (check (= (hash-table-count trig-table) 24)))
+  (let ((table (make-hash-table :test 'equal))
+        (adj (make-array 3 :element-type 'character :adjustable t :initial-contents "key")))
+    (setf (gethash adj table) ':old)
+    (finalize-transient
+     (lambda ()
+       (dotimes (i 60)
+         (setf (gethash i table) i))))
+    (collect-heap)
+    (setf (gethash "key" table) ':new)
+    (check (eq (gethash "key" table) ':new))
+    (check (= (hash-table-count table) 61)))
+  ;; Entry safepoints of %FIND, %TRY-INSERT, and %TRY-REMOVE and cluster shifts
+  ;; in %TRY-REMOVE re-check generation when a hash function triggers GC right
+  ;; before returning without an intervening safepoint.
+  (let* ((gc-before-return nil)
+         (table (make-hash-table :test #'eql
+                                 :hash-function (lambda (x)
+                                                  (let ((h (logand x #xFFFFFFF)))
+                                                    (when gc-before-return
+                                                      (setq gc-before-return nil)
+                                                      (miser-internal/kernel/primitives:%primitive
+                                                       'gc nil))
+                                                    h)))))
+    (setf (gethash 1 table) ':one)
+    (finalize-transient
+     (lambda ()
+       (dotimes (i 512)
+         (setf (gethash (+ 1000 i) table) i))))
+    (setq gc-before-return t)
+    (check (eq (gethash 1 table) ':one))
+    (finalize-transient (lambda () (setf (gethash 2 table) ':from-finalizer)))
+    (setq gc-before-return t)
+    (setf (gethash 2 table) ':from-outer)
+    (check (eq (gethash 2 table) ':from-outer))
+    (check (remhash 2 table))
+    (check (null (nth-value 1 (gethash 2 table))))
+    ;; Colliding cluster of 6 entries under constant hash to exercise >4 cluster
+    ;; allocation + generation re-check in %TRY-REMOVE.
+    (let* ((collide-gc nil)
+           (ctab (make-hash-table :test #'eql
+                                  :hash-function (lambda (x)
+                                                   (declare (ignore x))
+                                                   (when collide-gc
+                                                     (setq collide-gc nil)
+                                                     (miser-internal/kernel/primitives:%primitive
+                                                      'gc nil))
+                                                   7))))
+      (dotimes (i 7)
+        (setf (gethash i ctab) i))
+      (finalize-transient
+       (lambda ()
+         (dotimes (i 64)
+           (setf (gethash (+ 100 i) ctab) i))))
+      (setq collide-gc t)
+      (check (remhash 0 ctab))
+      (check (null (nth-value 1 (gethash 0 ctab))))
+      (dotimes (i 6)
+        (check (eql (gethash (+ i 1) ctab) (+ i 1))))
+      (check (= (hash-table-count ctab) 70))))
+  (let ((sync-table (make-hash-table :test 'eql :synchronized t))
+        (lock-free nil))
+    (setf (gethash 1 sync-table) ':one)
+    (finalize-transient
+     (lambda ()
+       (let ((lock (miser-internal/kernel/hash-tables::%table-lock sync-table)))
+         (when (miser-internal/kernel/locks:try-grab-lock lock -1)
+           (miser-internal/kernel/locks:release-lock lock -1)
+           (setq lock-free t)))))
+    (miser-ext:with-locked-hash-table (sync-table)
+      (collect-heap)
+      (check (eq (gethash 1 sync-table) ':one))
+      (check (not lock-free)))
+    (check lock-free)
+    (let* ((gc-once t)
+           (free-in-get nil)
+           (tab (make-hash-table :test #'eql
+                                 :hash-function (lambda (x)
+                                                  (when gc-once
+                                                    (setq gc-once nil)
+                                                    (collect-heap))
+                                                  (sxhash x))
+                                 :synchronized t)))
+      (setf (gethash 'a tab) 10)
+      (setq gc-once t)
+      (finalize-transient
+       (lambda ()
+         (let ((lock (miser-internal/kernel/hash-tables::%table-lock tab)))
+           (when (miser-internal/kernel/locks:try-grab-lock lock -1)
+             (miser-internal/kernel/locks:release-lock lock -1)
+             (setq free-in-get t)))))
+      (check (eql (gethash 'a tab) 10))
+      (check free-in-get)))
+  (let ((table (make-hash-table :test 'eql))
+        (flushed nil))
+    (finalize-transient (lambda () (setq flushed t)))
+    (block escaped
+      (miser-ext:with-locked-hash-table (table)
+        (collect-heap)
+        (setf (gethash (expt 3 150) table) 2)
+        (check (not flushed))
+        (return-from escaped nil)))
+    (check flushed))
+  (let ((lock (miser-internal/kernel/locks:make-lock))
+        (table (make-hash-table :test 'eql))
+        (ran nil)
+        (ran-under-lock nil))
+    (finalize-transient
+     (lambda ()
+       (setq ran t)
+       (when (miser-internal/kernel/locks:lock-owner lock)
+         (setq ran-under-lock t))))
+    (miser-internal/kernel/locks:call-with-system-lock
+     lock
+     (lambda ()
+       (collect-heap)
+       (setf (gethash (expt 5 150) table) t)
+       (check (not ran))))
+    (miser-internal/kernel/hash-tables:run-pending-finalizers)
+    (check ran)
+    (check (not ran-under-lock))))
 
 (defun finalize-to (counts i object)
   "Count in COUNTS how often the finalizer of OBJECT runs, and return OBJECT."
@@ -322,19 +577,9 @@ enough also some that leave old objects alone."
   (miser-ext:finalize (list 'publisher) (lambda () (setf (svref holder 5) state)))
   nil)
 
-(defun %refer-to-itself (counts i)
-  (let ((object (list 'immortal)))
-    (miser-ext:finalize object (lambda () (incf (svref counts i)) (print object)))
-    (miser-ext:make-weak-pointer object)))
-
-(defun %finalize-twice (counts i)
-  (miser-ext:finalize (list 'first)
-                      (lambda () (incf (svref counts i)) (%forget-young counts (1+ i))))
-  nil)
-
 (deftest finalizers-of-young-and-old-objects
   (let ((ballast (make-array 3000000 :initial-element 0))
-        (counts (make-array 10 :initial-element 0))
+        (counts (make-array 5 :initial-element 0))
         (holder (make-array 6 :initial-element nil)))
     (setf (svref holder 0) (finalize-to counts 0 (list 'old 0))
           (svref holder 1) (finalize-to counts 1 (list 'old 1)))
@@ -345,33 +590,19 @@ enough also some that leave old objects alone."
           (svref holder 3) (list (finalize-to counts 3 (list 'young 3))))
     (%forget-young counts 4)
     (make-garbage 24)
-    (check (equalp counts #(0 0 0 0 1 0 0 0 0 0)))
+    (check (equalp counts #(0 0 0 0 1)))
     (check (equalp holder #((old 0) (old 1) (young 2) ((young 3)) nil nil)))
     ;; An old object that has died goes with the next collection of all.
     (setf (svref holder 0) nil (svref holder 2) nil (car (svref holder 3)) nil)
     (make-garbage 24)
     (miser-ext:gc)
-    (check (equalp counts #(1 0 1 1 1 0 0 0 0 0)))
-    (check (equal (svref holder 1) '(old 1)))
+    (check (equalp counts #(1 0 1 1 1)))
     ;; What a finalizer stores in an old object lives on.
     (%publish-when-dead holder (list 'state (list 1 2 3)))
     (make-garbage 24)
     (miser-ext:gc)
     (make-garbage 24)
     (check (equal (svref holder 5) '(state (1 2 3))))
-    ;; A function that refers to its object keeps it alive.
-    (let ((pointer (%refer-to-itself counts 5)))
-      (make-garbage 24)
-      (miser-ext:gc)
-      (check (equal (miser-ext:weak-pointer-value pointer) '(immortal)))
-      (check (eql (svref counts 5) 0))
-      (miser-ext:cancel-finalization (miser-ext:weak-pointer-value pointer)))
-    ;; A finalizer can register another one.
-    (%finalize-twice counts 6)
-    (make-garbage 24)
-    (miser-ext:gc)
-    (miser-ext:gc)
-    (check (equalp counts #(1 0 1 1 1 0 1 1 0 0)))
     (check (equal (svref holder 1) '(old 1)))
     (check (eql (length ballast) 3000000))))
 

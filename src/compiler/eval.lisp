@@ -91,7 +91,6 @@ with constant and variable arguments."
                                                    (rest form))))
                       (t (%call-compiled form environment)))))))))
 
-#-miser-xc-host
 (defun %materialize (object table)
   "Return the object of Miser that OBJECT, a constant as the compiler represents
 it, stands for: a template, value cell, or function cell for the compiler's,
@@ -120,12 +119,10 @@ templates and cells already made, so that sharing and cycles survive."
         ((ir:cold-string-p object) (ir:cold-string-text object))
         (t object)))
 
-#-miser-xc-host
 (defun %function (template)
   "Return the function of TEMPLATE, as the compiler represents it."
   (%materialize template (make-hash-table :test 'eq)))
 
-#-miser-xc-host
 (defun compile-and-load-string (string &key source-name pathname)
   "Compile the top-level forms of STRING as COMPILE-FILE does, then load
 them in memory. Return T and the warnings and failure flags of compilation.
@@ -169,22 +166,18 @@ not exist."
               (load:perform-operation (mapcar #'materialize (cdr entry)))))))
       (values t warnings-p failure-p))))
 
-#-miser-xc-host
 (defun %call-compiled (form environment)
   "Compile FORM in ENVIRONMENT, as COMPILE does, and call it."
   (let ((convert:*load-time-value-hook* 'compile-file:compile-time-value))
     (funcall (%function (compile-file:template nil '() (list form) environment)))))
 
-#-miser-xc-host
 (setq env:*evaluator* '%eval)
 
-#-miser-xc-host
 (defun eval (form)
   "Evaluate FORM in the null lexical environment and the current dynamic
 environment."
   (%eval form nil))
 
-#-miser-xc-host
 (defun compile (name &optional definition)
   "Compile DEFINITION, a lambda expression or a function, or else the definition
 of NAME, and make the function NAME's definition if NAME is not NIL. Return

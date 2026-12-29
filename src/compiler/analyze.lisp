@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/compiler/analyze
   (:use #:cl #:miser-internal/compiler/ir)
-  (:local-nicknames (#:contify #:miser-internal/compiler/contify))
+  (:local-nicknames (#:contify #:miser-internal/compiler/contify)
+                    (#:dx #:miser-internal/compiler/dx))
   (:export #:analyze)
   (:documentation
    "Analysis of the intermediate representation.
@@ -59,7 +60,11 @@ variable TOKEN, comes from code in another frame, which then refers to TOKEN."
   (typecase node
     (ref-node (%note-reference (ref-node-var node)))
     (constant-node nil)
-    (call-node (map-children '%walk node))
+    (call-node
+     (cond ((and (call-node-jump-p node) (call-node-self node))
+            (dolist (arg (call-node-args node))
+              (%walk arg)))
+           (t (map-children '%walk node))))
     (the-node
      (cond ((and (the-node-binding-p node) (ref-node-p (the-node-form node)))
             ;; Checking the declared type of a binding does not use the variable.
@@ -156,4 +161,5 @@ uninterned variables, which macros make, are exempt."
     (%walk lambda-node)
     (%settle-constant-functions *candidates*)
     (mapc '%check-ignore (reverse *bound*))
+    (dx:analyze-dx lambda-node)
     lambda-node))

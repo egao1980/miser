@@ -29,7 +29,7 @@
   (let ((directory (merge-pathnames "tests/lisp/" *root*)))
     (cons (merge-pathnames "harness.lisp" directory)
           (sort (remove-if (lambda (path) (member (pathname-name path)
-                                                  '("harness" "build" "threads-suite")
+                                                  '("harness" "build" "threads-suite" "fibers-suite")
                                                   :test 'string=))
                            (directory (merge-pathnames "*.lisp" directory)))
                 'string< :key 'namestring))))
@@ -64,6 +64,7 @@
       (format t "~&; wrote build/test.mir~%")
       (%build-module build "miser-gray" "src/ext/miser-gray.lisp" "src/gray/streams.lisp")
       (%build-module build "miser-thread" "src/ext/miser-thread.lisp" "src/threads/threads.lisp")
+      (%build-module build "miser-fiber" "src/ext/miser-fiber.lisp" "src/threads/fibers.lisp")
       (%build-module build "miser-concurrency" "src/ext/miser-concurrency.lisp" "src/concurrency/mailbox.lisp")
       (%build-module build "miser-ffi" "src/ext/miser-ffi.lisp" "src/ext/ffi.lisp")
       (%build-module build "miser-socket" "src/ext/miser-socket.lisp"

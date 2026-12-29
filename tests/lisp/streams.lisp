@@ -341,9 +341,10 @@
     (%primitive 'os-bind listener loopback 0)
     (%primitive 'os-listen listener 1)
     (let ((client-fd (%primitive 'os-socket 4 nil)))
-      (%primitive 'os-connect client-fd loopback
-                  (svref (%primitive 'os-socket-address listener nil) 1))
-      (let ((server (make-fd-stream (%primitive 'os-accept listener) :direction :io))
+      (%primitive 'os-connect-timeout client-fd loopback
+                  (svref (%primitive 'os-socket-address listener nil) 1) nil)
+      (%primitive 'os-poll (vector listener) 5000000)
+      (let ((server (make-fd-stream (%primitive 'os-accept-nonblocking listener) :direction :io))
             (client (make-fd-stream client-fd :direction :io)))
         (write-string (format nil "one~%two~%") server)
         (finish-output server)

@@ -5,8 +5,7 @@
   (:local-nicknames (#:rep #:miser-internal/numbers/representation)
                     (#:prim #:miser-internal/kernel/primitives)
                     (#:traps #:miser-internal/kernel/traps))
-  (:export #:add2 #:subtract2 #:multiply2 #:divide2 #:compare2 #:equal2
-           #:quotient-remainder #:generic-arithmetic)
+  (:export #:add2 #:subtract2 #:multiply2 #:quotient-remainder)
   (:documentation
    "Generic arithmetic and VM slow paths. One dispatch selects rational,
 floating, or complex arithmetic; operand pairs do not have a dispatch matrix.
@@ -14,16 +13,6 @@ The VM passes the operands directly to the arithmetic handlers without
 consing a rest list."))
 
 (in-package #:miser-internal/numbers/arithmetic)
-
-(declaim (inline %factor %without-factor))
-
-(defun %factor (a b)
-  "Return the greatest common divisor of A and B, integers that are often 1."
-  (if (or (eql a 1) (eql b 1)) 1 (rep:i-gcd a b)))
-
-(defun %without-factor (a factor)
-  "Return A divided by its divisor FACTOR."
-  (if (eql factor 1) a (values (rep:i-divide a factor))))
 
 (defun %rational-op (op a b)
   "Add, subtract, multiply, or divide the rationals A and B. As in Knuth's
@@ -33,25 +22,25 @@ the result is in lowest terms without the GCD of its large terms."
         (bn (numerator b)) (bd (denominator b)))
     (case op
       ((:add :subtract)
-       (let* ((g (%factor ad bd))
-              (x (%without-factor ad g)) (y (%without-factor bd g))
+       (let* ((g (rep:i-gcd ad bd))
+              (x (rep:i-divide ad g)) (y (rep:i-divide bd g))
               (left (rep:i* an y)) (right (rep:i* bn x))
               (sum (if (eq op ':add) (rep:i+ left right) (rep:i- left right))))
          (if (eql g 1)
              (rep:%make-reduced-ratio sum (rep:i* ad bd))
-             (let ((h (%factor sum g)))
-               (rep:%make-reduced-ratio (%without-factor sum h)
-                                        (rep:i* x (%without-factor bd h)))))))
+             (let ((h (rep:i-gcd sum g)))
+               (rep:%make-reduced-ratio (rep:i-divide sum h)
+                                        (rep:i* x (rep:i-divide bd h)))))))
       ((:multiply)
-       (let ((x (%factor an bd)) (y (%factor bn ad)))
-         (rep:%make-reduced-ratio (rep:i* (%without-factor an x) (%without-factor bn y))
-                                  (rep:i* (%without-factor ad y) (%without-factor bd x)))))
+       (let ((x (rep:i-gcd an bd)) (y (rep:i-gcd bn ad)))
+         (rep:%make-reduced-ratio (rep:i* (rep:i-divide an x) (rep:i-divide bn y))
+                                  (rep:i* (rep:i-divide ad y) (rep:i-divide bd x)))))
       (otherwise
        (when (eql bn 0)
          (error 'division-by-zero :operation '/ :operands (list a b)))
-       (let* ((x (%factor an bn)) (y (%factor ad bd))
-              (numerator (rep:i* (%without-factor an x) (%without-factor bd y)))
-              (denominator (rep:i* (%without-factor ad y) (%without-factor bn x))))
+       (let* ((x (rep:i-gcd an bn)) (y (rep:i-gcd ad bd))
+              (numerator (rep:i* (rep:i-divide an x) (rep:i-divide bd y)))
+              (denominator (rep:i* (rep:i-divide ad y) (rep:i-divide bn x))))
          (if (eql (rep:i-compare denominator 0) -1)
              (rep:%make-reduced-ratio (rep:i-negate numerator) (rep:i-negate denominator))
              (rep:%make-reduced-ratio numerator denominator)))))))
@@ -157,29 +146,20 @@ the result is in lowest terms without the GCD of its large terms."
 (mark-specialization #'add2 '#(:add %binary))
 (mark-specialization #'subtract2 '#(:subtract %binary))
 (mark-specialization #'multiply2 '#(:multiply %binary))
-(mark-specialization #'%binary '#(rep::*kinds* %complex-op rep:i+ rep:i- rep:i* %float-op
-                                  %rational-op))
-;; For rationals with fixnum parts: the kinds of integers and ratios.
-(mark-specialization #'%rational-op '#(:add :subtract :multiply 0 1))
-
+(mark-specialization #'%binary '#(rep::*kinds* %complex-op rep:i+ rep:i- rep:i* %float-op))
 (mark-specialization #'%float-op '#(:add :subtract :multiply 2 3))
 (mark-specialization #'%complex-op '#(:add :subtract :multiply 5 6))
 
 (defun divide2 (a b)
   "Divide two numbers, retaining exact rational results."
-  (cond ((and (prim:%typep a ':fixnum) (prim:%typep b ':fixnum))
-         (cond ((eql b 1) a)
-               (t (or (prim:%primitive 'divide-rationals a b)
-                      (%binary ':divide a b)))))
-        ((or (and (prim:%typep a ':double-float) (prim:%typep b ':double-float))
+  (cond ((or (and (prim:%typep a ':double-float) (prim:%typep b ':double-float))
              (and (prim:%typep a ':single-float) (prim:%typep b ':single-float)))
          (prim:%primitive 'float-divide a b))
         ((and (prim:%typep a ':double-float) (prim:%typep b ':fixnum))
          (prim:%primitive 'float-divide a (prim:%primitive 'integer-to-double b)))
         ((and (prim:%typep a ':fixnum) (prim:%typep b ':double-float))
          (prim:%primitive 'float-divide (prim:%primitive 'integer-to-double a) b))
-        (t (or (prim:%primitive 'divide-rationals a b)
-               (%binary ':divide a b)))))
+        (t (%binary ':divide a b))))
 
 (defun %negate (x)
   (rep:check-number x)
@@ -205,6 +185,7 @@ the result is in lowest terms without the GCD of its large terms."
 
 (defun - (number &rest more)
   "Negate NUMBER, or subtract MORE from it in order."
+  (declare (prim:%trusted-dynamic-extent more))
   (cond ((null more) (%negate number))
         (t (let ((result (rep:check-number number)))
              (dolist (x more result)
@@ -212,6 +193,7 @@ the result is in lowest terms without the GCD of its large terms."
 
 (defun / (number &optional (divisor nil supplied-p) &rest more)
   "Return NUMBER's reciprocal, or divide it by DIVISOR and then MORE in order."
+  (declare (prim:%trusted-dynamic-extent more))
   (cond ((not supplied-p) (divide2 1 number))
         (t (let ((result (divide2 number divisor)))
              (dolist (x more result)
@@ -325,13 +307,16 @@ integers A and B, returning -1, 0, or 1."
 
 (defun = (number &optional (next nil supplied-p) &rest more)
   "Return true if every argument has the same mathematical value."
+  (declare (prim:%trusted-dynamic-extent more))
   (%chain ':equal number next supplied-p more))
 
 (defun /= (number &optional (next nil supplied-p) &rest more)
   "Return true if the arguments have pairwise distinct values."
+  (declare (prim:%trusted-dynamic-extent more))
   (cond ((not supplied-p) (rep:check-number number) t)
         ((null more) (not (= number next)))
         (t (let ((numbers (list* number next more)))
+             (declare (prim:%trusted-dynamic-extent numbers))
              (dolist (x numbers) (rep:check-number x))
              (do ((tail numbers (cdr tail)))
                  ((null tail) t)
@@ -340,22 +325,27 @@ integers A and B, returning -1, 0, or 1."
 
 (defun < (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are strictly increasing."
+  (declare (prim:%trusted-dynamic-extent more))
   (%chain ':less number next supplied-p more))
 
 (defun > (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are strictly decreasing."
+  (declare (prim:%trusted-dynamic-extent more))
   (%chain ':greater number next supplied-p more))
 
 (defun <= (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are nondecreasing."
+  (declare (prim:%trusted-dynamic-extent more))
   (%chain ':less-equal number next supplied-p more))
 
 (defun >= (number &optional (next nil supplied-p) &rest more)
   "Return true if the real arguments are nonincreasing."
+  (declare (prim:%trusted-dynamic-extent more))
   (%chain ':greater-equal number next supplied-p more))
 
 (defun min (number &optional (next nil supplied-p) &rest more)
   "Return the least argument unchanged, choosing the first on ties."
+  (declare (prim:%trusted-dynamic-extent more))
   (cond ((not supplied-p) (rep:check-real number))
         (t (let ((result (cond ((> number next) next) (t number))))
              (dolist (x more result)
@@ -364,6 +354,7 @@ integers A and B, returning -1, 0, or 1."
 
 (defun max (number &optional (next nil supplied-p) &rest more)
   "Return the greatest argument unchanged, choosing the first on ties."
+  (declare (prim:%trusted-dynamic-extent more))
   (cond ((not supplied-p) (rep:check-real number))
         (t (let ((result (cond ((< number next) next) (t number))))
              (dolist (x more result)
@@ -479,27 +470,6 @@ as an integer, or as a float of FLOAT's format if FLOATING; and the remainder."
                   (t q))
             r)))
 
-(defun %rational-quotient-remainder (operation number divisor)
-  "Return the quotient of the rational NUMBER by the nonzero rational DIVISOR,
-rounded as OPERATION says, and the remainder."
-  (let ((dn (denominator number)))
-    (cond ((integerp divisor)
-           ;; The remainder by one has the denominator of NUMBER, in lowest terms.
-           (let ((unit (eql divisor 1)))
-             (multiple-value-bind (q r)
-                 (%integer-quotient-remainder operation (numerator number)
-                                              (if unit dn (rep:i* divisor dn)))
-               (values q (cond ((or (eql r 0) (eql dn 1)) r)
-                               (unit (rep:%make-reduced-ratio r dn))
-                               (t (divide2 r dn)))))))
-          (t
-           ;; NUMBER / DIVISOR is A / B, and the remainder that of A by B, scaled.
-           (let ((dd (denominator divisor)))
-             (multiple-value-bind (q r)
-                 (%integer-quotient-remainder operation (rep:i* (numerator number) dd)
-                                              (rep:i* (numerator divisor) dn))
-               (values q (if (eql r 0) 0 (divide2 r (rep:i* dn dd))))))))))
-
 (defun quotient-remainder (operation number divisor &optional floating)
   "Round NUMBER/DIVISOR exactly, optionally returning a float quotient.
 Convert a float remainder only after computing the exact rational result."
@@ -514,25 +484,24 @@ Convert a float remainder only after computing the exact rational result."
   (rep:check-real divisor)
   (when (zerop divisor)
     (error 'division-by-zero :operation operation :operands (list number divisor)))
-  (when (and (rationalp number) (rationalp divisor) (not floating))
-    (return-from quotient-remainder
-      (%rational-quotient-remainder operation number divisor)))
   (let* ((format (rep:float-format (rep:kind number) (rep:kind divisor)))
          (a (rational number))
-         (b (rational divisor)))
-    (multiple-value-bind (q remainder) (%rational-quotient-remainder operation a b)
-      (when floating
-        (let ((result-format (or format 2)))
-          (setq q (rep:to-float q result-format))
-          (when (eql (rep:float-category q) 0)
-            (setq q (float-sign
-                     (%float-op ':multiply (%signed-unit number result-format)
-                                (%signed-unit divisor result-format) result-format)
-                     q)))))
-      (values q
-              (if format
-                  (rep:to-float (if (zerop number) number remainder) format)
-                  remainder)))))
+         (b (rational divisor))
+         (ratio (divide2 a b))
+         (q (%integer-quotient-remainder operation (numerator ratio) (denominator ratio)))
+         (remainder (subtract2 a (multiply2 q b))))
+    (when floating
+      (let ((result-format (or format 2)))
+        (setq q (rep:to-float q result-format))
+        (when (eql (rep:float-category q) 0)
+          (setq q (float-sign
+                   (%float-op ':multiply (%signed-unit number result-format)
+                              (%signed-unit divisor result-format) result-format)
+                   q)))))
+    (values q
+            (if format
+                (rep:to-float (if (zerop number) number remainder) format)
+                remainder))))
 
 (defun generic-arithmetic (operation a b)
   "Handle the VM's arithmetic opcodes without reexecuting the trapping instruction."
@@ -555,8 +524,7 @@ Convert a float remainder only after computing the exact rational result."
 (mark-specialization #'generic-arithmetic
                      '#(#.(miser-internal/layout:opcode 'miser-internal/layout::logand)
                         #.(miser-internal/layout:opcode 'miser-internal/layout::logior)
-                        #.(miser-internal/layout:opcode 'miser-internal/layout::logxor)
-                        #.(miser-internal/layout:opcode 'miser-internal/layout::ash)))
+                        #.(miser-internal/layout:opcode 'miser-internal/layout::logxor)))
 
 (traps:set-trap-handler 'generic-add 'add2)
 (traps:set-trap-handler 'generic-sub 'subtract2)

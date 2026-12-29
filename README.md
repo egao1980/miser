@@ -21,7 +21,7 @@ Executable sizes and launch times:
 
 ![Standalone executable sizes and launch times, ranked smallest to largest for each program](tests/bench/sizes.svg)
 
-The [application benchmarks](tests/bench) use Miser `0e3abdc` on Linux
+The [application benchmarks](tests/bench) use Miser `2b5eab8` on Linux
 x86-64 under WSL2. The [results](tests/bench/comparison.tsv) are medians
 of three runs. Bold numbers mark the lowest values.
 
@@ -98,6 +98,7 @@ and performance.
 - `MISER-JIT`: [native execution controls and diagnostics](docs/manual.md#just-in-time-compilation).
 - `MISER-THREAD`: threads, mutexes, condition variables, semaphores, timeouts,
   atomics, and interrupt control.
+- `MISER-FIBER`: fibers, cooperatively scheduled stacks that a thread switches between.
 - `MISER-MOP`: the metaobject protocol.
 - `MISER-GRAY`: Gray streams.
 - `MISER-SOCKET`: [TCP and UDP sockets](docs/manual.md#sockets) and DNS.
@@ -219,7 +220,8 @@ single-threaded and use Node's filesystem directly, not a browser's.
 `make test` runs the C VM tests, including native loops, calls and exits
 when the JIT is built. `make JIT=0 test` tests the interpreter-only build.
 With SBCL installed, `make test-lisp`
-runs the Lisp tests, `make test-xc` the cross-compiler tests, and
+runs the Lisp tests, `make test-examples` runs the example scripts,
+`make test-xc` the cross-compiler tests, and
 `make test-subsets` the subset builds and delivery checks.
 `make self-host` checks that Miser rebuilds itself byte for byte.
 

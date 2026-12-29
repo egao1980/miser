@@ -68,12 +68,13 @@ and element type, and integers at the limits of the VM's range checks.")
   (cons ':other (remove-duplicates (loop :for entry :in *kind-types* :append (cddr entry))))
   "The complement of a test on a free input includes unmodeled types.")
 
-(defun inputs (entry constants)
+(defun inputs (entry constants &optional required-inputs)
   "Only the required parameters are unconditional inputs. A rest list,
 an unsupplied parameter and a debugger's argument copy are not."
-  (let ((count (ecase (first entry)
-                 ((:entry-exact) (second entry))
-                 ((:entry :debug-entry) (svref (aref constants (second entry)) 0)))))
+  (let ((count (or required-inputs
+                   (ecase (first entry)
+                     ((:entry-exact) (second entry))
+                     ((:entry :debug-entry) (svref (aref constants (second entry)) 0))))))
     (loop :for r :below count :collect (cons r ':any))))
 
 (defstruct (evidence (:constructor make-evidence (kind parts &optional dependent-p)) (:copier nil))
@@ -327,8 +328,19 @@ the last intermediate of its expansion, which can be a predicate."
   (unless (eq (first instruction) ':check-end)
     (when (eq (first instruction) ':check-start)
       (push (list* instruction acc guard) checks))
-    (return-from confirm-note
-      (values acc facts (unless guard (assoc instruction candidates)) guard checks)))
+    (let ((conflict (unless guard (assoc instruction candidates)))
+          (kind (third instruction))
+          (target (fourth instruction))
+          (trusted (sixth instruction)))
+      (when (and trusted (not conflict) kind target)
+        (let* ((class (target:type-specifier-class (ir:the-node-type (second instruction))))
+               (prior (if (eq target ':acc) acc (register-fact target facts)))
+               (refined (%checked-fact prior kind class)))
+          (unless (eq refined ':impossible)
+            (cond ((eq target ':acc) (setq acc refined))
+                  (t (setq facts (assign target refined facts)))))))
+      (return-from confirm-note
+        (values acc facts conflict guard checks))))
   ;; A check on a path that did not return can have no closing
   ;; note. Match the exact opening instruction, not the IR node.
   (destructuring-bind (op start kind target source) instruction

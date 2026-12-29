@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/arrays/access
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/arrays/storage)
+  (:import-from #:miser-internal/kernel/widetags #:+widetag-bit-vector+)
   #+miser (:import-from #:miser-internal/kernel/objects #:mark-specialization)
   (:documentation
    "Access to the elements of arrays (CLHS 15): AREF, ROW-MAJOR-AREF,
@@ -9,8 +10,8 @@ their SETF functions.
 The AREF1 and SET-AREF1 instructions, %AREF1 and %SET-AREF1 in Lisp, reach the
 elements of any vector through its data and displacement, so an access with
 one subscript is one instruction; other arrays compute a row-major index and
-use their data vector. Compiler macros direct calls with two subscripts to
-fixed-arity functions that check each axis without building a list."))
+use their data vector. Compiler macros direct BIT and SBIT with one subscript,
+and AREF with two, to fixed-arity functions without building a list."))
 
 (in-package #:miser-internal/arrays/access)
 
@@ -50,6 +51,7 @@ unless they are valid."
 
 (defun array-row-major-index (array &rest subscripts)
   "Return the index in row-major order of the element of ARRAY at SUBSCRIPTS."
+  (declare (%trusted-dynamic-extent subscripts))
   (%row-major-index array subscripts))
 
 (defun array-in-bounds-p (array &rest subscripts)
@@ -66,12 +68,14 @@ unless they are valid."
 
 (defun aref (array &rest subscripts)
   "Return the element of ARRAY at SUBSCRIPTS."
+  (declare (%trusted-dynamic-extent subscripts))
   (cond ((and (vectorp array) (consp subscripts) (null (cdr subscripts)))
          (%aref1 array (car subscripts)))
         (t (%row-major-ref array (%row-major-index array subscripts)))))
 
 (defun (setf aref) (new-element array &rest subscripts)
   "Store NEW-ELEMENT in ARRAY at SUBSCRIPTS."
+  (declare (%trusted-dynamic-extent subscripts))
   (cond ((and (vectorp array) (consp subscripts) (null (cdr subscripts)))
          (%set-aref1 array (car subscripts) new-element))
         (t (%row-major-set new-element array (%row-major-index array subscripts)))))
@@ -179,22 +183,76 @@ subscripts separately: an invalid column could otherwise index another row."
 (defun %simple-bit-array-p (object)
   (and (simple-array-p object) (bit-array-p object)))
 
+(defun %not-bit-vector (bit-array expected predicate)
+  (%check-type bit-array expected predicate)
+  (%wrong-subscripts bit-array 1))
+
+(declaim (inline %bit-1 %set-bit-1 %sbit-1 %set-sbit-1))
+
+(defun %bit-1 (bit-array index)
+  (unless (or (eq (%type-code bit-array) +widetag-bit-vector+) (bit-vector-p bit-array))
+    (%not-bit-vector bit-array '(array bit) 'bit-array-p))
+  (%aref1 bit-array index))
+
+(defun %set-bit-1 (new-bit bit-array index)
+  (unless (or (eq (%type-code bit-array) +widetag-bit-vector+) (bit-vector-p bit-array))
+    (%not-bit-vector bit-array '(array bit) 'bit-array-p))
+  (%set-aref1 bit-array index new-bit))
+
+(defun %sbit-1 (bit-array index)
+  (unless (eq (%type-code bit-array) +widetag-bit-vector+)
+    (%not-bit-vector bit-array '(simple-array bit) '%simple-bit-array-p))
+  (%aref1 bit-array index))
+
+(defun %set-sbit-1 (new-bit bit-array index)
+  (unless (eq (%type-code bit-array) +widetag-bit-vector+)
+    (%not-bit-vector bit-array '(simple-array bit) '%simple-bit-array-p))
+  (%set-aref1 bit-array index new-bit))
+
 (defun bit (bit-array &rest subscripts)
   "Return the bit of BIT-ARRAY at SUBSCRIPTS."
-  (%check-type bit-array '(array bit) 'bit-array-p)
-  (%row-major-ref bit-array (%row-major-index bit-array subscripts)))
+  (declare (%trusted-dynamic-extent subscripts))
+  (cond ((and (consp subscripts) (null (cdr subscripts)))
+         (%bit-1 bit-array (car subscripts)))
+        (t (%check-type bit-array '(array bit) 'bit-array-p)
+           (%row-major-ref bit-array (%row-major-index bit-array subscripts)))))
 
 (defun (setf bit) (new-bit bit-array &rest subscripts)
   "Store NEW-BIT in BIT-ARRAY at SUBSCRIPTS."
-  (%check-type bit-array '(array bit) 'bit-array-p)
-  (%row-major-set new-bit bit-array (%row-major-index bit-array subscripts)))
+  (declare (%trusted-dynamic-extent subscripts))
+  (cond ((and (consp subscripts) (null (cdr subscripts)))
+         (%set-bit-1 new-bit bit-array (car subscripts)))
+        (t (%check-type bit-array '(array bit) 'bit-array-p)
+           (%row-major-set new-bit bit-array (%row-major-index bit-array subscripts)))))
 
 (defun sbit (bit-array &rest subscripts)
   "Return the bit of the simple BIT-ARRAY at SUBSCRIPTS."
-  (%check-type bit-array '(simple-array bit) '%simple-bit-array-p)
-  (%row-major-ref bit-array (%row-major-index bit-array subscripts)))
+  (declare (%trusted-dynamic-extent subscripts))
+  (cond ((and (consp subscripts) (null (cdr subscripts)))
+         (%sbit-1 bit-array (car subscripts)))
+        (t (%check-type bit-array '(simple-array bit) '%simple-bit-array-p)
+           (%row-major-ref bit-array (%row-major-index bit-array subscripts)))))
 
 (defun (setf sbit) (new-bit bit-array &rest subscripts)
   "Store NEW-BIT in the simple BIT-ARRAY at SUBSCRIPTS."
-  (%check-type bit-array '(simple-array bit) '%simple-bit-array-p)
-  (%row-major-set new-bit bit-array (%row-major-index bit-array subscripts)))
+  (declare (%trusted-dynamic-extent subscripts))
+  (cond ((and (consp subscripts) (null (cdr subscripts)))
+         (%set-sbit-1 new-bit bit-array (car subscripts)))
+        (t (%check-type bit-array '(simple-array bit) '%simple-bit-array-p)
+           (%row-major-set new-bit bit-array (%row-major-index bit-array subscripts)))))
+
+#+miser
+(define-compiler-macro bit (&whole form &rest arguments)
+  (if (= (length arguments) 2) (cons '%bit-1 arguments) form))
+
+#+miser
+(define-compiler-macro (setf bit) (&whole form &rest arguments)
+  (if (= (length arguments) 3) (cons '%set-bit-1 arguments) form))
+
+#+miser
+(define-compiler-macro sbit (&whole form &rest arguments)
+  (if (= (length arguments) 2) (cons '%sbit-1 arguments) form))
+
+#+miser
+(define-compiler-macro (setf sbit) (&whole form &rest arguments)
+  (if (= (length arguments) 3) (cons '%set-sbit-1 arguments) form))

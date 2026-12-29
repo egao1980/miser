@@ -89,9 +89,6 @@ static int is_code(value v)
     return v && is_fixnum(v) && fixnum_value(v) < 0;
 }
 
-/* Make a file, write it, append to it, read it back, find it in a
- * listing, give it a non-ASCII name, and delete it and its directory;
- * the answers for names that do not exist are NIL. */
 /* Links, other names of a linked file, and a missing one, as realpath()
  * has them. */
 static int check_truenames(void)
@@ -122,6 +119,9 @@ static int check_truenames(void)
     return 0;
 }
 
+/* Make a file, write it, append to it, read it back, find it in a
+ * listing, give it a non-ASCII name, and delete it and its directory;
+ * the answers for names that do not exist are NIL. */
 int test_os_files(void)
 {
     static const char *const names[] = {DIRECTORY "/a.txt", DIRECTORY "/\xc3\xa9.txt"};
@@ -692,7 +692,7 @@ int test_os_sockets(void)
     CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(2));
     CHECK(memcmp(obj(buffer) + 1, "yo", 2) == 0 && obj(v)[3] == port_of(client));
     /* Connected UDP send with NIL destination. */
-    CHECK(P(MISER_PRIM_OS_CONNECT, 3, client, here, port_of(server)) == FIX(0));
+    CHECK(P(MISER_PRIM_OS_CONNECT_TIMEOUT, 4, client, here, port_of(server), vm.nil) == FIX(0));
     CHECK(P(MISER_PRIM_OS_SEND_TO, 6, client, S("ok"), FIX(0), FIX(2), vm.nil, vm.nil) == FIX(2));
     v = P(MISER_PRIM_OS_RECEIVE_FROM, 4, server, buffer, FIX(0), FIX(16));
     CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == FIX(2));

@@ -8,11 +8,8 @@
    #:*structure-class-redefined-hook*
    #:structure-constructor
    #:layout-of
-   #:layout-p
    #:layout-name
    #:layout-parent
-   #:layout-inherits
-   #:layout-depth
    #:layout-length
    #:layout-slots
    #:layout-class
@@ -123,14 +120,6 @@ that #S calls, or NIL if NAME names no structure or it has none."
   "Return the layout of the :INCLUDE parent of LAYOUT's structure, or NIL for
 STRUCTURE-OBJECT."
   (%layout-slot (%check-layout layout) 1))
-
-(defun layout-inherits (layout)
-  "Return a simple vector of the layouts from STRUCTURE-OBJECT down to LAYOUT."
-  (%layout-slot (%check-layout layout) +layout-inherits-slot+))
-
-(defun layout-depth (layout)
-  "Return the position of LAYOUT in its LAYOUT-INHERITS vector."
-  (%layout-slot (%check-layout layout) 3))
 
 (defun layout-length (layout)
   "Return the number of slots of the instances of LAYOUT."
@@ -691,17 +680,14 @@ values of VARIABLES."
                    (getf description ':slots) variables)
              `(,(cond ((eq type 'list) 'list) (t 'vector)) ,@elements)))
           (t (let ((instance (gensym "INSTANCE"))
-                   (layout (gensym "LAYOUT"))
                    (word 1))
-               ;; A DEFSTRUCT that is not at top level defines the layout only
-               ;; when it runs, after the LOAD-TIME-VALUE form has been
-               ;; evaluated, so the constructor looks the layout up then. It is
-               ;; at hand before the object is made so that native code can make
-               ;; and fill the object in one step.
-               `(let* ((,layout (or (load-time-value (find-layout ',name) t)
-                                    (find-layout ',name t)))
-                       (,instance (%allocate ':structure-instance ,(length variables))))
-                  (%object-set ,instance ':structure-instance ':layout ,layout)
+               ;; A DEFSTRUCT that is not at top level defines the layout
+               ;; only when it runs, after the LOAD-TIME-VALUE form has been
+               ;; evaluated, so the constructor looks the layout up then.
+               `(let ((,instance (%allocate ':structure-instance ,(length variables))))
+                  (%object-set ,instance ':structure-instance ':layout
+                               (or (load-time-value (find-layout ',name) t)
+                                   (find-layout ',name t)))
                   ,@(mapcar (lambda (variable)
                               (setq word (+ word 1))
                               `(%object-set-x ,instance ,word ,variable))

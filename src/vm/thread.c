@@ -74,7 +74,6 @@ void world_unlock(void)
 
 void world_yield(struct thread *th)
 {
-    NOT_NATIVE(th, "stop");
     while (vm.stopping) {
         th->state = THREAD_STOPPED;
         vm.running--;
@@ -85,6 +84,27 @@ void world_yield(struct thread *th)
         th->state = THREAD_RUNNING;
         vm.running++;
     }
+}
+
+static int in_heap_or_image(const void *p)
+{
+    const struct chunk *c;
+    const struct large *l;
+
+    if (in_image(p)) {
+        return 1;
+    }
+    for (c = vm.heap.chunks; c; c = c->next) {
+        if ((uintptr_t)p - (uintptr_t)c->base < c->bytes) {
+            return 1;
+        }
+    }
+    for (l = vm.heap.large; l; l = l->next) {
+        if (p == (const void *)(l + 1)) {
+            return 1;
+        }
+    }
+    return 0;
 }
 
 static void request_stop(struct thread *th, int flags)
@@ -121,9 +141,13 @@ void sample_world(struct thread *th)
     request_stop(th, PENDING_STOP | PENDING_SAMPLE);
     for (t = vm.threads; t; t = t->next) {
         /* A thread can stop in the allocator or enter the system without
-         * reaching a poll. In that case there is no measured delay. */
+         * reaching a poll. In that case there is no measured delay.
+         * Also drop DX closures, which may have been popped or freed. */
         if (atomic_load(&t->pending) & PENDING_SAMPLE) {
             atomic_fetch_and(&t->pending, ~PENDING_SAMPLE);
+            t->sampled_fn = 0;
+        } else if (t->sampled_fn && is_pointer(t->sampled_fn) &&
+                   !in_heap_or_image(object_address(t->sampled_fn))) {
             t->sampled_fn = 0;
         }
     }
@@ -183,6 +207,7 @@ static struct thread *find_thread(value id)
 static void thread_main(void *arg)
 {
     struct thread *th = arg;
+    struct context orphan;
     int status;
 
     leave_safe(th);
@@ -192,11 +217,13 @@ static void thread_main(void *arg)
         os_exit(status);
     }
     world_lock();
-    heap_reset_regions(th);
+    fiber_thread_detach(th, &orphan);
+    dx_stack_detach_locked(&th->dx);
     th->state = THREAD_EXITED;
     vm.running--;
     os_cond_broadcast(vm.world_changed);
     world_unlock();
+    context_free(&orphan);
     thread_release(th);
     /* A joiner can free th now. A callback from C's thread-specific data
      * finds a thread that Lisp no longer knows. */
@@ -210,7 +237,7 @@ static void thread_main(void *arg)
  * of it as a call with NIL for the function. */
 static void thread_detach(void *arg)
 {
-    struct thread *th = arg, **link;
+    struct thread *th = arg;
     value handler;
 
     leave_safe(th);
@@ -222,17 +249,9 @@ static void thread_detach(void *arg)
             os_exit(status);
         }
     }
-    world_lock();
-    heap_reset_regions(th);
-    th->state = THREAD_EXITED;
-    vm.running--;
-    for (link = &vm.threads; *link != th; link = &(*link)->next) {
-    }
-    *link = th->next;
-    os_cond_broadcast(vm.world_changed);
-    world_unlock();
+    enter_safe(th);
     vm_set_current_thread(0);
-    thread_release(th);
+    thread_free(th);
     free(th);
 }
 
@@ -258,9 +277,8 @@ struct thread *thread_attach(void)
 static int make_thread(struct thread *th, value function, value *result)
 {
     struct thread *t;
-    /* The normal capacity, even if an overflow handler has opened the reserve. */
-    size_t stack_bytes = ((size_t)(th->regs.end - th->regs.base) - th->regs.reserve)
-                         * WORD_BYTES;
+    /* The capacity the thread started with, whatever fiber it runs. */
+    size_t stack_bytes = th->stack_bytes;
     void *handle = 0;
     long code;
     int64_t id;
@@ -369,6 +387,11 @@ static int interrupt_thread(struct thread *th, value id, value *result)
 {
     struct thread *t;
 
+    if (id == vm.nil) {
+        atomic_fetch_or_explicit(&th->pending, PENDING_FINALIZERS, memory_order_relaxed);
+        *result = vm.t;
+        return PRIM_OK;
+    }
     world_lock();
     t = find_thread(id);
     if (t && t->state == THREAD_EXITED) {
@@ -394,7 +417,7 @@ static int changeable_word(const value *p, const struct shape *s, size_t i)
 {
     unsigned w = header_widetag(p[0]);
 
-    return strong_word(p, s, i) && w != MISER_WIDETAG_STRING &&
+    return strong_word(s, i) && w != MISER_WIDETAG_STRING &&
            w != MISER_WIDETAG_STRING_BUFFER && w != MISER_WIDETAG_TEMPLATE &&
            w != MISER_WIDETAG_EXIT_POINT &&
            !(w == MISER_WIDETAG_CLOSURE && i == MISER_CLOSURE_TEMPLATE);
@@ -478,7 +501,7 @@ static int park(struct thread *th, value *args, value *result, int precise)
         if (timed_out <= 0) {
             break;
         }
-        if (th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT)) {
+        if (thread_interrupted(th)) {
             timed_out = 0;
             break;
         }
@@ -508,8 +531,7 @@ void thread_sleep(struct thread *th, int64_t microseconds)
     cond = lot[(unsigned)th->id % BUCKETS].cond;
     os_mutex_lock(mutex);
     enter_safe(th);
-    while ((left = end - os_real_time()) > 0 &&
-           !(th->cleanup_depth == 0 && (atomic_load(&th->pending) & PENDING_INTERRUPT))) {
+    while ((left = end - os_real_time()) > 0 && !thread_interrupted(th)) {
         os_cond_wait(cond, mutex, left > PARK_SLICE ? PARK_SLICE : left);
     }
     os_mutex_unlock(mutex);

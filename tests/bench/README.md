@@ -32,7 +32,8 @@ streams were built in, not a module. Run the same command in both checkouts.
   return to idle each have a 300-second limit (`--timeout`).
 - **Memory** covers the Lisp process, including application loading.
   Peak RSS is the largest of Linux's `VmHWM` and the two `smaps_rollup`
-  readings: before two full collections and one second afterward, at idle.
+  readings: before two full heap collections and one second afterward, at
+  idle.
 - **Compilation** of ASDF and the drivers is untimed. `compile-coalton`
   starts with an empty cache. `load-coalton` reuses the last build or
   prepares one if run alone. If the build times out, the load is blocked.

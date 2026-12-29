@@ -3,9 +3,6 @@
 #ifndef MISER_MISER_H
 #define MISER_MISER_H
 
-#ifdef _MSC_VER
-#include <intrin.h>
-#endif
 #include <stdatomic.h>
 
 #include "value.h"
@@ -23,8 +20,10 @@
 _Static_assert(MISER_CARD_BYTES == 1 << CARD_SHIFT, "card size");
 _Static_assert(LINE_BYTES == 1 << 7, "line size");
 _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
+_Static_assert(LINE_BYTES % (2 * WORD_BYTES) == 0, "a cons lies in one line");
 
 #define REGISTER_RESERVE ((size_t)64 * 1024)
+#define SMALL_RESERVE ((size_t)16 * 1024)
 
 /* Stack sizes are in megabytes; zero in an image selects the default.
  * Byte distances within the stack, including the overflow reserve, must
@@ -40,8 +39,6 @@ static inline int valid_stack_size(uint64_t mb)
 /* Status returned by vm_call when RUN-WORLD asks to replace the world with
  * next_world. */
 #define VM_RUN_WORLD (-3)
-/* Exit status after a trap that has no handler. */
-#define VM_TRAP_EXIT 70
 
 /* Bits of a thread's pending word, polled at safepoints. */
 #define PENDING_INTERRUPT 1
@@ -55,9 +52,10 @@ static inline int valid_stack_size(uint64_t mb)
  * for another thread to restart the world. */
 enum { THREAD_RUNNING, THREAD_SAFE, THREAD_STOPPED, THREAD_EXITED };
 
-/* Control stack entries: seven tagged words. */
+/* Control stack entries: eight tagged words. */
 enum {
-    ENTRY_KIND, ENTRY_FP, ENTRY_FN, ENTRY_PC, ENTRY_BINDINGS, ENTRY_DEPTH, ENTRY_DATUM, ENTRY_WORDS
+    ENTRY_KIND, ENTRY_FP, ENTRY_FN, ENTRY_PC, ENTRY_BINDINGS, ENTRY_DEPTH, ENTRY_DATUM,
+    ENTRY_DX, ENTRY_WORDS
 };
 enum { KIND_CATCH, KIND_PROTECT, KIND_EXIT_POINT };
 
@@ -71,6 +69,7 @@ struct stack {
     value *limit;
     value *end;
     size_t reserve;   /* words in the reserve zone */
+    size_t step;      /* commit and trim granularity in bytes */
 };
 
 /* A run of memory a thread allocates from by bumping a pointer. */
@@ -79,7 +78,7 @@ struct region {
     uintptr_t limit;
     struct block *block;
     unsigned line;    /* the next line of block to look at for a hole */
-    struct block *more;           /* further blocks that the thread has taken */
+    size_t taken;     /* bytes of holes not yet counted as allocated */
 };
 
 #define THREAD_HANDLES 1024
@@ -94,8 +93,9 @@ struct native_code {
     struct call_site *sites;
     size_t nsites;
     /* What a direct call needs. It compares CALLEE with the function, or
-     * with the template of a closure. The clock hand sets it to NO_CALLEE,
-     * so the next call must stop to show that the code is still in use. */
+     * with the template of a closure. The clock hand clears it to a
+     * sentinel value, so the next call must stop to show that the code
+     * is still in use. */
     _Atomic value callee;
     uintptr_t entry;            /* with the arguments in place, or 0 */
     uintptr_t tail_entry;       /* with the arguments still to be moved */
@@ -134,48 +134,15 @@ struct call_site {
     int resumable;              /* whether to come back after interpreting */
 };
 
-/* How a call site finds the methods of the generic function that it calls,
- * without calling the discriminating function. It looks in the generic
- * function's cache on every call, and jumps to the method that it finds as to
- * any function, from a site of its own that passes three arguments more. So
- * nothing here needs to be changed when a class or a method is. Lisp values
- * are weak, and nothing but the target changes once other threads can see it. */
-struct method_site {
-    struct call_site site;      /* first, for a pointer to either */
-    struct call_site *base;
-    value generic, function;    /* the discriminating function that it had */
-    const value *cell;          /* whose first word is the cache */
-    value unbound;              /* the marker of an unbound slot */
-    const value *builtins;      /* the wrappers of built-in classes, by type code */
-    int by_eql;                 /* whether EQL specializers are among the keys */
-    value eqls[2];              /* (object specializer hash)*, for each argument, or NIL */
-    uint32_t argument[2];       /* those to dispatch on, in bytes from FP */
-    uint32_t added;             /* where to add arguments, in bytes from FP */
-    uint32_t keys;              /* whether entries have a list of keywords */
-    uint32_t further;           /* bytes of arguments after the required ones */
-    uint32_t held;              /* the register of the function, if they go over it */
-    uint32_t reader, writer;    /* whether an entry can be a slot location */
-    uint32_t refills;
-    int stale;
-    struct method_site *next;
-};
-
-/* Neither is a Lisp value: tagged pointers at address zero. */
-#define NO_CALLEE ((value)MISER_CONS_LOWTAG)
-#define NON_DIRECT_CALLEE ((value)MISER_OBJECT_LOWTAG)
-
 #define JIT_CALLEES 2048
 #define JIT_SETS 1024
 #define JIT_MIN_BYTES ((size_t)4 * 1024 * 1024)
-#define JIT_MAX_BYTES ((size_t)16 * 1024 * 1024)
 #define JIT_MAX_BLOCKS 8192
-#ifndef JIT_THRESHOLD
 #define JIT_THRESHOLD 128
-#endif
+/* Calls from native code before the callee is compiled too, or 0 to
+ * compile it at the first one. */
 #define JIT_CALLEE_THRESHOLD 8
-#define JIT_REUSE_BYTES 128
 #define JIT_DEPTH 64
-#define JIT_FLOATS 14
 
 struct jit_site {
     const unsigned char *pc;
@@ -214,15 +181,15 @@ struct thread {
     atomic_int pending;
     unsigned nread_deadlines;
     value *mv_buf;      /* values after the first */
-    uint64_t symbol_status; /* where the last FIND-SYMBOL found its symbol */
     value *bsp;         /* top of the binding stack */
     value *csp;         /* top of the control stack */
+    value *dxp;         /* top of the dynamic-extent allocation stack */
     /* The control stack entries that no exit can reach, which belong to
      * the code that called the foreign function now calling back. */
     size_t exit_floor;
     unsigned callbacks;     /* foreign functions now calling back */
     int64_t foreign_errno;  /* errno / GetLastError saved across foreign calls */
-    struct stack regs, binds, ctl;
+    struct stack regs, binds, ctl, dx;
     unsigned nhandles;
     value handles[THREAD_HANDLES];
     value trap_args[3];
@@ -232,6 +199,7 @@ struct thread {
      * and finalizers pending. */
     size_t cleanup_depth;
     int exit_code;
+    int interrupt_hold;     /* resumer holds interrupt deferral across a fiber switch */
     /* Per-frame SO_RCVTIMEO deadlines carried across interrupted socket reads
      * that resume without unwinding past their calling frame. */
 #define THREAD_READ_DEADLINES 8
@@ -268,11 +236,6 @@ struct thread {
     struct jit_return jit_returns[JIT_DEPTH];
     unsigned jit_head;
     uint64_t jit_entries;
-    double jit_floats[JIT_FLOATS];      /* registers during a call of C */
-#ifdef MISER_JIT_ROOM
-    int native;                 /* native code runs, so nothing may collect */
-    size_t room[3];             /* see use_room */
-#endif
 #endif
     /* The thread's values of special variables, by thread-local index,
      * with tls_words of them committed. */
@@ -287,6 +250,68 @@ struct thread {
     /* Scratch for a sampling stop, not GC roots. */
     value sampled_fn;              /* last saved function at the request, or 0 if none */
     int64_t sample_us;             /* request time, then delay to the poll */
+    /* Fibers: the active stack, this thread's own main stack (created lazily),
+     * the unmasked inherited hold and debugger lift depth of the active stack
+     * (interrupt_hold above caches the effective hold for fast checks), and
+     * the usable register stack size this thread started with. */
+    struct fiber *fiber;
+    struct fiber *main_fiber;
+    int raw_hold;
+    unsigned hold_lifted;
+    size_t stack_bytes;
+};
+
+static inline int interrupts_deferred(const struct thread *th)
+{
+    return th->cleanup_depth > 0 || th->interrupt_hold > 0;
+}
+
+/* Suspended execution state of a fiber. Kept separate from struct thread so
+ * thread hot fields and JIT layout assertions stay untouched. */
+struct context {
+    value *fp;
+    value *sp;
+    const unsigned char *pc;
+    value *bsp;
+    value *csp;
+    value *dxp;
+    struct stack regs, binds, ctl, dx;
+    size_t cleanup_depth;
+    unsigned float_traps;
+    int64_t foreign_errno;
+#ifdef MISER_JIT
+    int jit_inhibited;
+#endif
+    int raw_hold;
+    unsigned hold_lifted;
+    unsigned nread_deadlines;
+    struct read_deadline *read_deadlines; /* NULL unless nread_deadlines > 0 */
+};
+
+/* Owning thread id (bits 8..39), active-on-call-chain flag (bit 7), and
+ * MISER_STACK_STATE_* (bits 0..6) share one atomic word. */
+#define FIBER_META_STATE_MASK 0x7Fu
+
+static inline int fiber_meta_state(uint64_t meta)
+{
+    return (int)(meta & FIBER_META_STATE_MASK);
+}
+
+/* A VM fiber backing a MISER_WIDETAG_STACK object. Owned by one OS thread id
+ * at a time. Live fibers sit on vm.fibers so GC can reclaim unreachable parked
+ * fibers and sweep dead ones under stop-the-world. */
+struct fiber {
+    _Atomic uint64_t meta;  /* fiber_meta_pack(owner_id, state, active) */
+    int main;
+    int settled;            /* parked since before the last collection */
+    int own_defer;          /* deferral (0/1/2) held by this fiber while parked in a call */
+    struct fiber *caller;   /* active call-stack caller on owning thread, or NULL */
+    size_t stack_bytes;     /* requested register stack size for NEW, or 0 */
+    size_t charged_bytes;   /* off-heap stack bytes counted in vm.heap.parked_stack_bytes */
+    value fn;               /* entry function (NEW) or saved th->fn (SUSPENDED) */
+    value object;           /* MISER_WIDETAG_STACK heap wrapper (weak on sweep) */
+    struct context context;
+    struct fiber *prev, *next;
 };
 
 /* Heap memory. */
@@ -297,11 +322,12 @@ struct block {
     struct block *next;           /* in a list of blocks with free lines */
     unsigned char kind;
     unsigned char released;       /* pages decommitted since last used */
-    unsigned char cleared;        /* whether the marks are valid */
-    unsigned short free_lines;    /* when a thread took it, or the last sweep saw it */
     unsigned char lines[LINES_PER_BLOCK];        /* line marks */
     uint64_t marks[GRANULES_PER_BLOCK / 64];     /* a mark bit per word */
 };
+
+_Static_assert(BLOCK_BYTES / 4096 <= 8 * sizeof(((struct block *)0)->released),
+               "released page mask fits");
 
 #define FIRST_LINE ((sizeof(struct block) + LINE_BYTES - 1) / LINE_BYTES)
 
@@ -320,7 +346,6 @@ struct large {
     struct large *next;
     size_t bytes;
     uint64_t mark;
-    uint64_t pad;
 };
 
 _Static_assert(sizeof(struct large) % WORD_BYTES == 0, "large objects start on a word boundary");
@@ -328,6 +353,7 @@ _Static_assert(sizeof(struct large) % WORD_BYTES == 0, "large objects start on a
 struct heap {
     struct chunk *chunks;
     struct block *partial[2];     /* blocks with free lines, by kind */
+    struct block *small_partial;  /* partial object blocks skipped for medium holes */
     struct large *large;
     size_t allocated;             /* bytes handed out since the last collection */
     uint64_t total_allocated;     /* bytes handed out before it */
@@ -338,62 +364,17 @@ struct heap {
     int64_t gc_time;              /* microseconds spent collecting */
     int64_t last_gc;              /* when the last collection finished */
     unsigned scale;               /* threshold in half-lives, 1 or 2 */
-    size_t minimum;               /* what to allocate at least before collecting */
-    unsigned percent;             /* and in percent of the live bytes, or 0 for scale */
-    size_t memory;                /* bytes in the machine */
     int verbose;                  /* print a line about each collection */
     int stress;                   /* collect at every allocation */
     /* Debugging: collect whenever this many bytes are allocated, if not
      * 0, and check the write barrier at each collection. */
     size_t fixed_threshold;
     int verify;
+    size_t parked_stack_bytes;
+    size_t parked_stack_threshold;
     size_t old_live;              /* bytes marked by the last collection of all objects */
-    unsigned young_divisor;       /* young collections per threshold; 0 for none */
     int young;                    /* whether the next collection is a young one */
-    unsigned long young_collections;
 };
-
-/* The number of the lowest and of the highest bit that is set in BITS,
- * which is not 0. */
-static inline unsigned lowest_bit(uint64_t bits)
-{
-#ifdef _MSC_VER
-    unsigned long i;
-
-#ifdef _M_IX86
-    if (_BitScanForward(&i, (unsigned long)bits)) {
-        return i;
-    }
-    _BitScanForward(&i, (unsigned long)(bits >> 32));
-    return i + 32;
-#else
-    _BitScanForward64(&i, bits);
-    return i;
-#endif
-#else
-    return (unsigned)__builtin_ctzll(bits);
-#endif
-}
-
-static inline unsigned highest_bit(uint64_t bits)
-{
-#ifdef _MSC_VER
-    unsigned long i;
-
-#ifdef _M_IX86
-    if (_BitScanReverse(&i, (unsigned long)(bits >> 32))) {
-        return i + 32;
-    }
-    _BitScanReverse(&i, (unsigned long)bits);
-    return i;
-#else
-    _BitScanReverse64(&i, bits);
-    return i;
-#endif
-#else
-    return 63 - (unsigned)__builtin_clzll(bits);
-#endif
-}
 
 /* One byte for each line of memory, by address: a store marks it, whatever
  * it stores into. Lines 4 GB apart share a byte. No line holds both old
@@ -433,6 +414,38 @@ struct image {
     size_t control_stack_bytes;   /* the main thread's, or 0 for the default */
 };
 
+#if defined(__EMSCRIPTEN__)
+#define DX_SLOT_SHIFT 17
+#define DX_ARENA_MAX_SLOTS 8
+#elif UINTPTR_MAX <= UINT32_MAX
+#define DX_SLOT_SHIFT 17
+#define DX_ARENA_MAX_SLOTS 256
+#else
+#define DX_SLOT_SHIFT 18
+#define DX_ARENA_MAX_SLOTS 16384
+#endif
+#define DX_SLOT_BYTES ((size_t)1 << DX_SLOT_SHIFT)
+
+struct dx_slot {
+    struct thread *thread;  /* non-NULL when active on this thread */
+    struct fiber *fiber;    /* non-NULL when suspended in this fiber */
+    int next_free;          /* freelist or retired link, or -1 */
+};
+
+/* One contiguous reservation holds every DX stack for the life of the VM so
+ * heap pointers never fall inside it and stale pointers into freed slots are
+ * rejected in O(1) without touching unmapped memory. */
+struct dx_arena {
+    uintptr_t base;
+    size_t bytes;
+    size_t nslots;
+    size_t used;
+    struct dx_slot *slots;
+    int free_head;
+    int retired_head;
+    int initialized;
+};
+
 /* Process-wide state, shared by every thread. */
 struct vm {
     value roots[MISER_ROOT_COUNT];
@@ -454,8 +467,7 @@ struct vm {
 #define STRING_LOCKS (1 << STRING_LOCK_BITS)
     void *string_locks[STRING_LOCKS]; /* striped locks for string mutations */
     /* A version for each lock, odd while a thread that holds it changes a
-     * string that holds its own ASCII characters, each in a cache line of its
-     * own. */
+     * string, each in a cache line of its own. */
     struct {
         value number;
         char pad[128 - sizeof(value)];
@@ -467,13 +479,11 @@ struct vm {
     value *callbacks;             /* the functions that foreign callbacks call */
     size_t callback_count, callback_capacity;
     void *callback_list;          /* the callbacks, which ffi.c frees */
+    struct fiber *fibers;         /* live fibers, guarded by world_lock / STW */
+    struct dx_arena dx_arena;     /* contiguous reservation for all DX stacks */
 #ifdef MISER_JIT
     int jit_enabled;            /* changed only with the world stopped */
-    int jit_log;
-    /* Calls from native code before a function gets it too, or 0 to compile
-     * it at the first one. The C tests choose their own values. */
-    unsigned jit_callee_threshold;
-    size_t jit_min_bytes;
+    unsigned jit_callee_threshold;  /* JIT_CALLEE_THRESHOLD but for the C tests */
     struct native_code **jit;
     _Atomic(struct method_site *) method_sites;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;
@@ -518,17 +528,6 @@ static inline void mark_card(const value *slot)
     }
 }
 
-/* The same for count words from slot, at least one. */
-static inline void mark_cards(const value *slot, size_t count)
-{
-    const value *last = slot + count - 1;
-
-    for (; slot < last; slot += LINE_BYTES / WORD_BYTES) {
-        mark_card(slot);
-    }
-    mark_card(last);
-}
-
 static inline void store(value *slot, value v)
 {
     word_store(slot, v);
@@ -556,6 +555,42 @@ static inline value *special_cell(const struct thread *th, value symbol)
 static inline int in_image(const void *p)
 {
     return image_offset(p) < vm.image.span;
+}
+
+static inline int in_dx_arena(const void *p)
+{
+    return (uintptr_t)p - vm.dx_arena.base < vm.dx_arena.bytes;
+}
+
+static inline struct dx_slot *dx_slot_of(const void *p)
+{
+    return &vm.dx_arena.slots[((uintptr_t)p - vm.dx_arena.base) >> DX_SLOT_SHIFT];
+}
+
+static inline int in_dx_active(const struct stack *dx, const value *dxp, const void *p)
+{
+    return (uintptr_t)p - (uintptr_t)dx->base < (uintptr_t)dxp - (uintptr_t)dx->base;
+}
+
+/* Maximum size of a single object placed on a thread's DX stack;
+ * larger objects fall back to the heap. */
+#define DX_MAX_OBJECT_WORDS ((size_t)65536 / WORD_BYTES)
+
+static inline int dx_eligible_widetag(unsigned widetag)
+{
+    return widetag != MISER_WIDETAG_WEAK_POINTER && widetag != MISER_WIDETAG_WEAK_VECTOR &&
+           widetag != MISER_WIDETAG_TEMPLATE && widetag != MISER_WIDETAG_SYMBOL &&
+           widetag != MISER_WIDETAG_FUNCTION_CELL && widetag != MISER_WIDETAG_STACK;
+}
+
+static inline void dx_restore(struct thread *th, value *to)
+{
+    if (to < th->dxp) {
+        if (vm.heap.stress || vm.heap.verify) {
+            memset(to, 0x5A, (size_t)(th->dxp - to) * WORD_BYTES);
+        }
+        th->dxp = to;
+    }
 }
 
 /* Data vectors hold the elements of arrays. String buffers are the
@@ -651,15 +686,14 @@ static inline value *trap_handler(struct thread *th, unsigned trap, unsigned ari
     return arithmetic_target(word_load(&obj(vector)[1 + trap]), arity, *available);
 }
 
-/* Follow #(operation %binary) to
- * #(*kinds* %complex-op i+ i- i* %float-op %rational-op).
+/* Follow #(operation %binary) to #(*kinds* %complex-op i+ i- i* %float-op).
  * Neither the definition nor the kind table is a compile-time constant. */
 static inline const value *arithmetic_path(const value *handler, size_t available,
                                            value *operation, value *kinds)
 {
     const value *wrapper = specialization(handler, 2);
     const value *binary = wrapper ? arithmetic_target(word_load(&wrapper[1]), 3, available) : NULL;
-    const value *path = binary ? specialization(binary, 7) : NULL;
+    const value *path = binary ? specialization(binary, 6) : NULL;
     value name;
 
     if (!path) {
@@ -674,49 +708,14 @@ static inline const value *arithmetic_path(const value *handler, size_t availabl
     return is_type(*kinds, MISER_WIDETAG_S8_VECTOR) ? path : NULL;
 }
 
-/* A return can expose slots above a smaller callee's sp. Nothing live
- * across a call is above its header, and a collection may have freed the
- * objects in these unscanned slots. */
-static inline void raise_sp(struct thread *th, value *top, value nil)
-{
-    while (th->sp < top) {
-        *th->sp++ = nil;
-    }
-    th->sp = top;
-}
-
 /* Lower bound on the automatic collection threshold, in bytes. */
 #define GC_MIN_THRESHOLD ((size_t)1024 * 1024)
-
-/* Bounds on heap.percent. */
-#define GC_MIN_PERCENT 25
-#define GC_MAX_PERCENT 1000
 
 /* alloc.c */
 void heap_init(void);
 void heap_free(void);
 value *alloc_slow(struct thread *th, size_t bytes);
 value *alloc_cons_slow(struct thread *th);
-#ifdef MISER_JIT_ROOM
-/* For tests: native code can't collect, so whatever it calls has to make sure
- * of room before it allocates. With this defined, a call from native code
- * starts with no room, and may take no more than alloc_room or object_room
- * has said there is, for short objects, longer ones and conses, even if the
- * region happens to have more. MISER_JIT_ROOM=N in the environment also makes
- * every Nth answer be that there is none. */
-enum { ROOM_SHORT, ROOM_LONG, ROOM_CONS };
-void use_room(struct thread *th, int kind, size_t bytes);
-int find_room(struct thread *th, int kind, size_t bytes, int found);
-_Noreturn void no_room(struct thread *th, const char *what, size_t bytes);
-#define USE_ROOM(th, kind, bytes) use_room(th, kind, bytes)
-#define FOUND_ROOM(th, kind, bytes, found) find_room(th, kind, bytes, found)
-#define NOT_NATIVE(th, what) ((th)->native ? no_room(th, what, 0) : (void)0)
-#else
-#define USE_ROOM(th, kind, bytes) ((void)0)
-#define FOUND_ROOM(th, kind, bytes, found) (found)
-#define NOT_NATIVE(th, what) ((void)0)
-#endif
-
 /* Allocate words for an object with the header, which this marks as
  * large if it is; the other words are uninitialized. Return 0 if the
  * system has no memory. */
@@ -730,7 +729,6 @@ static inline value *alloc_raw(struct thread *th, size_t words, value header)
         return 0;
     }
     bytes = words * WORD_BYTES;
-    USE_ROOM(th, bytes > LINE_BYTES ? ROOM_LONG : ROOM_SHORT, bytes);
     if (bytes >= MISER_LARGE_OBJECT_BYTES) {
         object = alloc_slow(th, bytes);
         header |= HEADER_FLAG(MISER_FLAG_LARGE);
@@ -750,7 +748,6 @@ static inline value *try_alloc_cons(struct thread *th)
 {
     uintptr_t p = th->conses.ptr;
 
-    USE_ROOM(th, ROOM_CONS, 2 * WORD_BYTES);
     if (th->conses.limit - p < 2 * WORD_BYTES) {
         return NULL;
     }
@@ -766,36 +763,43 @@ static inline value init_cons(value *cell, value a, value d)
 }
 
 value make_cons(struct thread *th, value car, value cdr);
+value *dx_alloc_raw(struct thread *th, size_t words, value header);
+value dx_make_cons(struct thread *th, value car, value cdr);
+static inline value init_dx_cons(value *slot, value a, value d)
+{
+    slot[0] = 0;
+    slot[1] = a;
+    slot[2] = d;
+    return tag_pointer(slot + 1, MISER_CONS_LOWTAG);
+}
 /* Allocate an object of the widetag with the header info, sized by its
  * layout, with tagged words NIL and other words zero; 0 on failure. A
  * string is an ASCII string of zero bytes. */
 value alloc_object(struct thread *th, unsigned widetag, uint64_t info);
+value dx_alloc_object(struct thread *th, unsigned widetag, uint64_t info);
 /* Return the double as a flonum or a new boxed double; 0 on failure. */
 value make_double(struct thread *th, double d);
-/* Make room for bytes in the region r of th, if that takes no collection.
- * Return whether there is room now. */
-int alloc_room(struct thread *th, struct region *r, size_t bytes);
-/* The same for an object of exactly that size that alloc_raw is to make. */
-int object_room(struct thread *th, size_t bytes);
-/* What a thread can still allocate from r before it takes another block. */
-size_t region_unused(const struct region *r);
 static inline int room_to_box(struct thread *th)
 {
-    return alloc_room(th, &th->small, MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES);
+    return th->small.limit - th->small.ptr >= MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES;
 }
 
+/* Add what th took from its blocks without the world lock to the heap's count
+ * of allocated bytes. The caller holds the lock. */
+void count_taken(struct thread *th);
 void heap_reset_regions(struct thread *th);
 
 /* gc.c */
+void gc_free(void);
 /* The size in words of the headered object at p, header included. */
 size_t object_words(const value *p);
 /* Describe the words of the object at p that hold values. */
 struct shape {
-    uint32_t tagged;    /* bit i: word i (from 1) is tagged */
+    uint32_t tagged;    /* bit i: word i (from 1) is tagged and strong */
     uint32_t weak;      /* bit i: word i is weak */
-    size_t tail_start;  /* the tail's tagged or weak words */
+    size_t tail_start;  /* the tail's weak words [tail_start, weak_end) */
+    size_t weak_end;    /* and strong words [weak_end, tail_end) */
     size_t tail_end;
-    int tail_weak;
     size_t words;
 };
 void object_shape(const value *p, struct shape *s);
@@ -811,14 +815,14 @@ size_t layout_words(unsigned widetag, uint64_t info);
  * is not valid. */
 uint64_t layout_bytes(unsigned widetag, uint64_t info);
 void gc_collect(struct thread *th);
-
-/* Commit the cards of the memory at base: the image, the heap, or a thread's
- * values of special variables. mark_card needs them. Return 0, or -1 if the
- * system has no memory. The first call must come before there are threads. */
+void gc_collect_trim(struct thread *th);
+/* Commit the cards of the memory at base: the image, the heap, a DX stack, or
+ * a thread's values of special variables. mark_card needs them. Return 0, or
+ * -1 if the system has no memory. The first call must come before there are
+ * threads. */
 int add_cards(const void *base, size_t bytes);
 /* Forget the stores into the memory at base. */
 void clear_cards(const char *base, size_t bytes);
-void gc_set_policy(size_t minimum, unsigned percent);
 /* The bytes of the heap that are committed: the blocks in use, less the
  * pages that a trim gave back, the unused blocks kept committed, and the
  * large objects. */
@@ -826,14 +830,17 @@ size_t heap_committed(void);
 /* Collect, having stopped every other thread; if full, find the image
  * objects that nothing refers to as well, which weak objects then lose. */
 void gc_collect_all(struct thread *th, int full);
+#define ROOM_SUMMARY_WORDS 16
+#define ROOM_DETAILED_WORDS (MISER_ROOM_CENSUS_OFFSET + 4 * (MISER_WIDETAG_COUNT + 1))
+void gc_room_statistics(struct thread *th, value detailed, uint64_t *out);
 /* WEAKEN-FROM-ROOTS: having stopped every other thread, clear the entries
  * of weak vectors for what the roots, with initial in place of the
  * initial function, do not reach, and then collect as gc_collect_all
  * does when full. Return 0, or -1 if memory runs out first. */
 int gc_weaken_from_roots(struct thread *th, value initial);
 int gc_is_live(value v);
-/* Whether word i of the object at p, of shape s, is tagged and not weak. */
-int strong_word(const value *p, const struct shape *s, size_t i);
+/* Whether word i of an object of shape s is tagged and not weak. */
+int strong_word(const struct shape *s, size_t i);
 /* Collection and image saving share the handling of weak references.
  * The live predicate tells whether an object is reachable.
  * weak_trace makes live with keep the other half of each pair of the
@@ -857,7 +864,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc);
 int jit_vector_ref(value v, value index, struct thread *th);
 int jit_vector_set(value v, value index, value x, struct thread *th);
 int jit_replace_vector(struct thread *th, const value *args);
-value find_by_eql(const struct method_site *m, const value *fp);
 
 /* Include the low bits: an entry and its loop can be two bytes apart. */
 static inline size_t jit_set_index(const unsigned char *pc)
@@ -941,7 +947,8 @@ int jit_land(struct thread *th);
 void jit_return_to(struct thread *th, const value *fp);
 uintptr_t jit_exit(struct thread *th, value point);     /* interp.c */
 void jit_sweep(int all, size_t live_bytes);
-void jit_clear_stack(struct thread *th);
+void jit_clear_stack(struct thread *th, value *high);
+void jit_clear_context(struct context *c, value *high);
 int jit_prim(struct thread *th, unsigned prim, const value *args, value *result);
 #endif
 
@@ -953,8 +960,9 @@ unsigned class_widetag(unsigned class);
 int fixnum_arithmetic(unsigned op, value a, value b, value *result);
 /* Slots of an instance of NAME (including inherited layouts) with at
  * least NEED accessible slots, or NULL. Pass zero for a type test. */
-int structure_place(value name);
 value *structure_slots(value v, value name, size_t need);
+/* Where STRUCTURE_SLOTS last found NAME among the inherited layouts, or -1. */
+int structure_place(value name);
 /* Collect an even COUNT of keyword arguments, returning the index of
  * the first unrecognized key, or COUNT if the arguments are valid. */
 size_t collect_keywords(const value *args, size_t count, const value *keys, size_t nkeys,
@@ -986,16 +994,49 @@ struct thread *vm_current_thread(void);
 void vm_set_current_thread(struct thread *th);
 /* The function in the trap vector for the trap, or NIL. */
 value vm_trap_handler(unsigned trapno);
+/* Reserve a stack of the given bytes, reserve zone, and commit/trim step;
+ * return 0, or -1 if there is no address space. */
+int stack_init_step(struct stack *s, size_t bytes, size_t reserve, size_t step);
+/* Release the memory of s, if it has any, and clear it. */
+void stack_free(struct stack *s);
+/* DX stack arena management (interp.c). */
+void dx_stack_alloc_locked(struct stack *s, size_t step, struct thread *th, struct fiber *f);
+void dx_stack_detach_locked(const struct stack *s);
+void dx_stack_free_locked(struct stack *s);
+void dx_stack_free(struct stack *s);
+void dx_arena_recycle(void);
+/* Unwind special bindings on th back to to. */
+void unbind_to(struct thread *th, value *to);
+/* The template or closure that calling f runs, or 0 if f is not callable
+ * or names an undefined function. */
+value defined_callable(value f);
 enum { STACK_OK, STACK_OVERFLOW, STACK_EXHAUSTED, STACK_NO_MEMORY };
 /* Make the count words of s from from usable, committing them. Return
  * STACK_OVERFLOW if they pass the limit, which opens the reserve
  * zone, STACK_EXHAUSTED if they cannot be reached at all, or
  * STACK_NO_MEMORY if the system has no memory for them. */
 int stack_reach(struct stack *s, value *from, size_t count);
+/* Highest word reachable by returning to any caller frame on regs. */
+value *stack_high_water(const struct stack *regs, value *fp, value *sp);
 /* Return the committed words of s well above top to the system. */
 void stack_trim(struct stack *s, value *top);
 int float_trap(double result, double x, double y, int division, unsigned mask);
-void print_value(int fd, value v);
+
+/* fiber.c */
+void context_free(struct context *c);
+void context_free_locked(struct context *c);
+/* Committed off-heap stack bytes to charge against vm.heap.parked_stack_bytes. */
+size_t fiber_charge_bytes(const struct fiber *f);
+/* Update f->charged_bytes and vm.heap.parked_stack_bytes (0 refunds);
+ * caller holds world_lock or STW. */
+void fiber_update_charge_locked(struct fiber *f, size_t bytes);
+/* Recompute inherited interrupt holds along th's active caller chain. */
+void fiber_recompute_holds(struct thread *th);
+/* Detach th's fibers under world_lock() before th leaves the STW set;
+ * any suspended main stacks are moved to *orphan to free after unlocking. */
+void fiber_thread_detach(struct thread *th, struct context *orphan);
+void fibers_free(void);
+int fiber_prim(struct thread *th, unsigned prim, value *args, value *result);
 
 /* Only these bits may be set in a tagged unsigned byte. Testing the
  * complement checks both the fixnum tag and the range, including sign. */
@@ -1112,6 +1153,9 @@ static inline unsigned float_operation(unsigned op)
 /* prim.c */
 #define PRIM_OK (-1)
 #define PRIM_EXIT (-2)
+/* SWITCH-STACK changed the thread's stacks and registers: the interpreter
+ * reloads them instead of taking a return value in *result. */
+#define PRIM_SWITCH (-3)
 extern const unsigned char prim_arg_counts[];
 /* Run primitive prim; return PRIM_OK with the result in *result,
  * PRIM_EXIT, or a trap number with its arguments in th->trap_args. */
@@ -1126,11 +1170,6 @@ int prim_index_error(struct thread *th, value object, value index, uint64_t limi
 int prim_check_range(struct thread *th, value object, value start, value end, size_t n);
 int prim_numeric_error(struct thread *th, int trap, unsigned prim, value a, value b);
 /* Numeric dispatchers are called through prim_call, which roots their arguments. */
-int integer_length(struct thread *th, value *args, value *result);
-int integer_logcount(struct thread *th, value *args, value *result);
-int digits_end(struct thread *th, value *args, value *result);
-int number_room(struct thread *th, unsigned prim, const value *args);
-int digit_prim(struct thread *th, unsigned prim, value *args, value *result);
 int integer_prim(struct thread *th, unsigned prim, value *args, value *result);
 int float_prim(struct thread *th, unsigned prim, value *args, value *result);
 /* A float or a fixnum in the exact integer range of a double. */
@@ -1138,10 +1177,7 @@ int comparison_double(value v, double *d);
 /* A guarded shortcut for the Lisp handler of GENERIC-ADD, SUB, or MUL
  * when either operand is a real or complex float. Return zero to run the
  * actual handler. This neither collects nor calls Lisp. */
-int number_dispatch(struct thread *th, unsigned trap, value a, value b, value *result);
-int integer_arithmetic(struct thread *th, unsigned op, value a, value b, value *result);
-int rational_order(value a, value b, int *order);
-int rational_arithmetic(struct thread *th, unsigned op, value a, value b, value *result);
+value float_dispatch(struct thread *th, unsigned trap, value a, value b);
 /* Make the integer x, a fixnum or a bignum, in *result; return PRIM_OK or
  * a trap. */
 int integer_from_s64(struct thread *th, int64_t x, value *result);
@@ -1158,8 +1194,7 @@ static inline void *string_mutex(value s)
     return vm.string_locks[string_lock_index(s)];
 }
 
-/* A store in a string that holds its own ASCII characters goes between these,
- * with its mutex held. */
+/* A store in a string goes between these, with its mutex held. */
 static inline void string_write_begin(value s)
 {
     value *version = &vm.string_versions[string_lock_index(s)].number;
@@ -1175,10 +1210,15 @@ static inline void string_write_end(value s)
     word_store(version, word_load(version) + 1);
 }
 
-static inline value string_version(value s)
-{
-    return word_load_acquire(&vm.string_versions[string_lock_index(s)].number);
-}
+/* One or two strings that a thread reads while others may change them, the
+ * versions of their mutexes, and how often it has tried. */
+struct string_reads {
+    value a, b, version_a, version_b;
+    unsigned tries;
+};
+
+void start_reading(struct string_reads *r);
+int finish_reading(struct string_reads *r);
 
 /* Bits 0..29 of a string's layout fixnum count same-width writes; bits 30..60
  * count character-boundary changes. Cached offsets depend only on the latter. */
@@ -1213,36 +1253,15 @@ struct string_view {
     size_t length;
     value holder;
     value layout;
-    value version; /* of the lock of an ASCII string */
     int ascii;
 };
 void string_snapshot(value s, struct string_view *view);
-/* Whether all that was read of s since string_snapshot is of one moment. */
-int string_unchanged(value s, const struct string_view *view);
-size_t string_view_offset(struct thread *th, value s, const struct string_view *view, size_t i);
 const unsigned char *held_string_bytes(value s, size_t *bytes, value *holder);
 /* The UTF-8 bytes of a string, and their number in *bytes. */
 const unsigned char *string_bytes(value s, size_t *bytes);
-/* Whether two simple strings have the same characters. */
-int same_string(value a, value b);
-/* The primitives on bytes that native code calls directly. */
-int replace_bytes(struct thread *th, value *args, value *result);
-int compare_bytes(struct thread *th, value *args, value *result);
-int encode_string(struct thread *th, value *args, value *result);
-int compare_strings(struct thread *th, value *args, value *result);
-uint32_t name_hash(const unsigned char *bytes, size_t length);
-int hash_name(struct thread *th, value *args, value *result);
-int count_characters(struct thread *th, value *args, value *result);
-int search_string(struct thread *th, value *args, value *result);
-int find_in_table(struct thread *th, value *args, value *result);
-int find_symbol(struct thread *th, value *args, value *result);
-int find_named(struct thread *th, value *args, value *result);
-int probe_string(struct thread *th, value *args, value *result);
-int probe_table(struct thread *th, value *args, value *result);
 /* The length of the UTF-8 sequence that starts with byte, and the code of
  * the character it encodes. */
 size_t utf8_length(unsigned byte);
-uint32_t utf8_decode(const unsigned char *s);
 uint32_t utf8_decode_bounded(const unsigned char *s, size_t avail);
 /* The byte offset and the code of character i of a string, which must
  * exist. */
@@ -1251,12 +1270,10 @@ uint32_t string_char(struct thread *th, value s, size_t i);
 /* Remember that character i of the string s starts at byte offset, as
  * after a store into s. */
 void string_remember_layout(struct thread *th, value s, value layout, size_t i, size_t offset);
-void string_remember(struct thread *th, value s, size_t i, size_t offset);
 /* The layout word of a non-ASCII string identifies the byte offsets of
- * its characters. It holds NIL, a layout number, or an index. Changing
- * the offsets invalidates cached positions by storing a new number. */
+ * its characters. It holds NIL or a layout number. Changing the offsets
+ * invalidates cached positions by storing a new number. */
 value string_layout(value s);
-value string_new_layout(value s);
 
 /* array.c */
 /* A simple or numeric vector with a valid index. As an unsigned word a
@@ -1365,9 +1382,13 @@ static inline int store_element(value v, value index, value x, int simple_only)
  * PRIM_OK or a trap. */
 int vector_ref(struct thread *th, value v, value index, value *result);
 int vector_set(struct thread *th, value v, value index, value x);
+int change_case(struct thread *th, value *args, value *result);
 /* The primitives FILL-VECTOR and REPLACE-VECTOR. */
 int fill_vector(struct thread *th, value *args, value *result);
 int replace_vector(struct thread *th, value *args, value *result);
+int compare_strings(struct thread *th, value *args, value *result);
+int search_string(struct thread *th, value *args, value *result);
+int encode_string(struct thread *th, value *args, value *result);
 int bit_boole(struct thread *th, value *args, value *result);
 /* A new string of the n bytes of text from the system, such as a file
  * name: valid UTF-8 is kept, and each other byte b becomes the lone
@@ -1391,8 +1412,46 @@ int byte_range(struct thread *th, value object, value start, value end, int into
  * the thread has no room for the handle. Leave it after the call. */
 int enter_safe_holding(struct thread *th, value holder);
 void leave_safe_holding(struct thread *th);
+#define SAFE_BYTES_LOCAL 4096
+/* Like byte_range, for a call that enters the safe state: copy the
+ * bytes of a string into local or *copied first, since other threads can
+ * store into it meanwhile. */
+int prepare_safe_bytes(struct thread *th, value object, value start, value end, int into,
+                       size_t max_length, unsigned char local[SAFE_BYTES_LOCAL],
+                       unsigned char **bytes, size_t *length, value *holder,
+                       unsigned char **copied);
 
 /* thread.c */
+static inline int thread_interrupted(const struct thread *th)
+{
+    return !interrupts_deferred(th) && (atomic_load(&th->pending) & PENDING_INTERRUPT) != 0;
+}
+
+/* Compute the next interruptible wait slice (at most 20 ms) before deadline
+ * when has_deadline is nonzero. Return > 0 for the slice in microseconds,
+ * 0 if the deadline has already passed, or os_interrupted_error() (< 0) if
+ * the thread has a pending interrupt it can take. */
+static inline int64_t interruptible_slice(const struct thread *th, int has_deadline,
+                                          int64_t deadline)
+{
+    int64_t slice = 20000;
+
+    if (thread_interrupted(th)) {
+        return os_interrupted_error();
+    }
+    if (has_deadline) {
+        int64_t rem = deadline - os_real_time();
+
+        if (rem <= 0) {
+            return 0;
+        }
+        if (rem < slice) {
+            slice = rem;
+        }
+    }
+    return slice;
+}
+
 int threads_init(void);
 void threads_free(void);
 void world_lock(void);

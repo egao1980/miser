@@ -13,8 +13,8 @@
    #:pprint-fill #:pprint-linear #:pprint-tabular
    #:copy-pprint-dispatch #:set-pprint-dispatch #:pprint-dispatch
    #:dispatch-table-p #:dispatch-table-entries
-   #:call-with-logical-block #:block-check #:block-consumed #:block-pop
-   #:write-object #:%plain-write #:pretty-stream-p #:stream-column #:call-with-output-column #:*contexts*)
+   #:call-with-logical-block #:block-check #:block-consumed
+   #:write-object #:%plain-write #:pretty-stream-p #:stream-column #:call-with-output-column)
   (:documentation
    "A buffered, portable pretty printer implementing CLHS 22.2.
 
@@ -42,12 +42,6 @@ The host-only layout checks run without the target printer or streams."))
 (defvar *depth* 0)
 (defvar *checked-object* nil)
 (defvar *checked-tail* nil)
-(prim:%proclaim-special '*print-right-margin*)
-(prim:%proclaim-special '*print-miser-width*)
-(prim:%proclaim-special '*print-lines*)
-(unless (boundp '*print-right-margin*) (set '*print-right-margin* nil))
-(unless (boundp '*print-miser-width*) (set '*print-miser-width* 40))
-(unless (boundp '*print-lines*) (set '*print-lines* nil))
 
 (defstruct (document (:constructor %document (prefix suffix per-line-p events)))
   prefix suffix per-line-p events)
@@ -628,13 +622,12 @@ The kernel passes CHECKED-P when it has already checked OBJECT for circularity."
                 unwind-protect dolist dotimes do do* loop tagbody progn prog1 prog2 prog prog*
                 setq setf and or multiple-value-bind destructuring-bind))
  '%pprint-code -5 *standard-dispatch*)
-(prim:%proclaim-special '*print-pprint-dispatch*)
 #+miser-xc-host
 (setq *default-dispatch* (copy-pprint-dispatch nil))
 #-miser-xc-host
 (progn
   (setq miser-internal/kernel/printer:*standard-pprint-dispatch* *standard-dispatch*)
-  (when (or (not (boundp '*print-pprint-dispatch*)) (null *print-pprint-dispatch*))
+  (when (null *print-pprint-dispatch*)
     (set '*print-pprint-dispatch* (copy-pprint-dispatch nil))))
 
 ;;;; COMMON-LISP entry points, recorded without modifying the host CL package.

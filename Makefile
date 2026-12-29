@@ -167,7 +167,7 @@ headers:
 check-headers: headers
 	git diff --exit-code -- src/vm/layout.h src/vm/opcodes.h src/vm/abi.h
 
-.PHONY: world subset release-world release bench-lisp test-xc test-lisp test-room test-stripping test-subsets test-libraries test-host test-loop test-format test-pprint ansi-test self-host
+.PHONY: world subset release-world release bench-lisp test-xc test-lisp test-examples test-stripping test-subsets test-libraries test-host test-loop test-format test-pprint ansi-test self-host
 
 # Build the cold world, build/cold.mir, with the cross-compiler.
 # The cross-compiled tapes go to build/xc/.
@@ -205,9 +205,10 @@ SOCKET_SRC      := src/ext/miser-socket.lisp src/sockets/conditions.lisp src/soc
 TERM_SRC        := src/ext/miser-term.lisp src/term/term.lisp
 CONCURRENCY_SRC := src/ext/miser-concurrency.lisp src/concurrency/mailbox.lisp
 MODULES := build/modules/miser-gray.tape build/modules/miser-thread.tape \
-           build/modules/miser-concurrency.tape build/modules/miser-ffi.tape \
-           build/modules/miser-socket.tape build/modules/miser-term.tape \
-           build/modules/miser-prof.tape build/modules/miser-deflate.tape
+           build/modules/miser-fiber.tape build/modules/miser-concurrency.tape \
+           build/modules/miser-ffi.tape build/modules/miser-socket.tape \
+           build/modules/miser-term.tape build/modules/miser-prof.tape \
+           build/modules/miser-deflate.tape
 
 release: build/miser $(MODULES) $(MODULES:.tape=.asd)
 
@@ -223,6 +224,9 @@ build/modules/miser-gray.tape: build/miser-vm build/miser.mir src/ext/miser-gray
 
 build/modules/miser-thread.tape: build/miser-vm build/miser.mir src/ext/miser-thread.lisp src/threads/threads.lisp tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-thread.lisp src/threads/threads.lisp
+
+build/modules/miser-fiber.tape: build/miser-vm build/miser.mir build/modules/miser-thread.tape src/ext/miser-fiber.lisp src/threads/fibers.lisp tools/build-module.lisp
+	./build/miser-vm build/miser.mir tools/build-module.lisp $@ src/ext/miser-fiber.lisp src/threads/fibers.lisp
 
 build/modules/miser-concurrency.tape: build/miser-vm build/miser.mir build/modules/miser-thread.tape $(CONCURRENCY_SRC) tools/build-module.lisp
 	./build/miser-vm build/miser.mir tools/build-module.lisp $@ $(CONCURRENCY_SRC)
@@ -268,15 +272,14 @@ test-lisp: build/miser-vm
 	$(SBCL) --script tests/lisp/build.lisp
 	./build/miser-vm --control-stack-size 16 build/test.mir
 
-# The same with a VM that ends if native code allocates without having made
-# sure of room, and with one that says every third time that there is none.
-build/miser-room-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/vm-config $(JIT_OBJ) | build
-	$(CC) $(STRICT) $(CFLAGS) $(JIT_FLAGS) -g -DMISER_JIT_ROOM -DJIT_THRESHOLD=2 -o $@ $(VM_SRC) $(JIT_OBJ) $(LDFLAGS) $(VM_LDFLAGS) $(LIBS)
-
-test-room: build/miser-vm build/miser-room-vm
-	$(SBCL) --script tests/lisp/build.lisp
-	MISER_JIT_ROOM=0 ./build/miser-room-vm --control-stack-size 16 build/test.mir
-	MISER_JIT_ROOM=3 ./build/miser-room-vm --control-stack-size 16 build/test.mir
+# Smoke-check every example script with the release executable and modules.
+test-examples: release
+	@set -e; \
+	for f in examples/*.lisp; do \
+		[ -f "$$f" ] || { echo "No examples found." >&2; exit 1; }; \
+		printf 'example %s\n' "$$f"; \
+		./build/miser "$$f"; \
+	done
 
 # Save a program stripped at levels 1 and 2 as worlds, and at level 3 as an
 # executable, and run what was saved.

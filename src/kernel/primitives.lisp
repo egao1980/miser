@@ -3,11 +3,9 @@
   (:export
    ;; A special operator beyond the standard ones.
    #:named-lambda
+   ;; Internal trusted dynamic-extent declaration, honored at all safety levels.
+   #:%trusted-dynamic-extent
    ;; Primitive operators, which the compiler open-codes.
-   #:%write-bytes
-   #:%read-bytes
-   #:%exit
-   #:%gc
    #:%object-ref
    #:%object-set
    #:%header-info
@@ -83,10 +81,7 @@
    #:*policy*
    ;; The source file and position of the form being compiled or loaded.
    #:*source-file*
-   #:*source-position*
-   #:%remembered-package
-   #:%remembered-designator
-   #:%make-simple-vector)
+   #:*source-position*)
   (:documentation
    "Names that the compiler, the kernel, and the bootstrap agree on.
 
@@ -94,8 +89,6 @@ NAMED-LAMBDA is a special operator: (named-lambda name lambda-list . body)
 is a function like (lambda lambda-list . body) whose template is named NAME.
 
 The primitive operators compile to single instructions:
-(%write-bytes fd object start end), (%read-bytes fd object start end),
-(%exit code), and (%gc full) call the C primitives of the same names;
 (%object-ref object 'type 'slot) and (%object-set object 'type 'slot value)
 access the slot of a headered object named in src/layout.lisp, with TYPE
 and SLOT quoted keywords; (%header-info object), (%type-code object), and
@@ -181,3 +174,6 @@ COMPILE-FILE and LOAD bind it, so that the optimize proclamations of a file
 end with the file."))
 
 (in-package #:miser-internal/kernel/primitives)
+
+#-miser
+(cl:declaim (cl:declaration %trusted-dynamic-extent))

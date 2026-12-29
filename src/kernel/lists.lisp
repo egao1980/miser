@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/kernel/lists
   (:use #:cl #:miser-internal/kernel/primitives)
-  (:export #:list-remove-if)
+  (:export #:list-remove-if #:simplest-test)
   (:documentation
    "Conses and lists (chapter 14 of the standard), apart from the sequence
 functions, and property lists.
@@ -114,13 +114,9 @@ definitions here serve FUNCALL and APPLY."))
 
 (defun nthcdr (n list)
   "Return the tail of LIST after N conses."
-  (cond ((and (%typep n ':fixnum) (>= n 0))
-         (do ((left n (- left 1)))
-             ((eq left 0) list)
-           (setq list (cdr list))))
-        (t (%check-count n)
-           (dotimes (i n list)
-             (setq list (cdr list))))))
+  (%check-count n)
+  (dotimes (i n list)
+    (setq list (cdr list))))
 
 (defun nth (n list)
   "Return element N of LIST."
@@ -157,15 +153,17 @@ definitions here serve FUNCALL and APPLY."))
 (defun copy-list (list)
   "Return a copy of the conses of LIST."
   (cond ((atom list) list)
-        (t (let* ((result (cons (car list) (cdr list)))
+        (t (let* ((result (cons (car list) nil))
                   (tail result))
+             (setq list (cdr list))
              (loop
-               (setq list (cdr list))
                (when (atom list)
+                 (rplacd tail list)
                  (return result))
-               (let ((cons (cons (car list) (cdr list))))
+               (let ((cons (cons (car list) nil)))
                  (rplacd tail cons)
-                 (setq tail cons)))))))
+                 (setq tail cons
+                       list (cdr list))))))))
 
 (defun revappend (list tail)
   "Return the elements of LIST in reverse order followed by TAIL."
@@ -303,18 +301,26 @@ satisfy TEST-NOT, or are EQL if both are NIL."
   (cond (key (funcall key element))
         (t element)))
 
+(defun simplest-test (item test)
+  "Return the symbol EQL or EQ if comparing ITEM with it is the same as with the
+:TEST argument TEST, or else TEST. For a symbol or a fixnum, EQUAL is EQ."
+  (cond ((or (null test) (eq test 'eql) (eq test #'eql)) 'eql)
+        ((or (eq test 'eq) (eq test #'eq)
+             (and (or (eq test 'equal) (eq test #'equal))
+                  (or (symbolp item) (%typep item ':fixnum))))
+         'eq)
+        (t test)))
+
 (defmacro %scan-by-test (scan item element key test test-not)
   "Choose once, for a whole list, how to compare ITEM with the form ELEMENT as
 KEY, TEST, and TEST-NOT ask. The local macro SCAN makes the loop of each choice
-from the form that compares, which calls no function for EQL and EQ. For a symbol
-or a fixnum, EQUAL is the same as EQ."
+from the form that compares, which calls no function for EQL and EQ."
   `(cond ((or ,key ,test-not) (,scan (satisfies-test-p ,item ,element ,key ,test ,test-not)))
-         ((or (null ,test) (eq ,test 'eql) (eq ,test #'eql)) (,scan (eql ,item ,element)))
-         ((or (eq ,test 'eq) (eq ,test #'eq)
-              (and (or (symbolp ,item) (%typep ,item ':fixnum))
-                   (or (eq ,test #'equal) (eq ,test 'equal))))
-          (,scan (eq ,item ,element)))
-         (t (,scan (funcall ,test ,item ,element)))))
+         ;; Without a call for the default, a search that ends at once is fast.
+         (t (let ((,test (cond (,test (simplest-test ,item ,test)) (t 'eql))))
+              (cond ((eq ,test 'eql) (,scan (eql ,item ,element)))
+                    ((eq ,test 'eq) (,scan (eq ,item ,element)))
+                    (t (,scan (funcall ,test ,item ,element))))))))
 
 (defun member (item list &key key test test-not)
   "Return the tail of LIST whose first element satisfies the test with ITEM."
@@ -478,7 +484,9 @@ or a fixnum, EQUAL is the same as EQ."
 
 (defun subst (new old tree &key key test test-not)
   "Return TREE with the subtrees that satisfy the test with OLD replaced by NEW."
-  (%subst new (lambda (subtree) (satisfies-test-p old subtree nil test test-not)) tree key))
+  (flet ((match (subtree) (satisfies-test-p old subtree nil test test-not)))
+    (declare (%trusted-dynamic-extent #'match))
+    (%subst new #'match tree key)))
 
 (defun subst-if (new predicate tree &key key)
   "Return TREE with the subtrees that satisfy PREDICATE replaced by NEW."
@@ -486,7 +494,9 @@ or a fixnum, EQUAL is the same as EQ."
 
 (defun subst-if-not (new predicate tree &key key)
   "Return TREE with the subtrees that do not satisfy PREDICATE replaced by NEW."
-  (%subst new (lambda (subtree) (not (funcall predicate subtree))) tree key))
+  (flet ((match (subtree) (not (funcall predicate subtree))))
+    (declare (%trusted-dynamic-extent #'match))
+    (%subst new #'match tree key)))
 
 (defun %nsubst (new predicate tree key)
   "Replace the subtrees of TREE that satisfy PREDICATE with NEW in place, and
@@ -509,7 +519,9 @@ TREE, as SUBST's result would not let them see the replacements."
 
 (defun nsubst (new old tree &key key test test-not)
   "Like SUBST, but replace the subtrees of TREE in place."
-  (%nsubst new (lambda (subtree) (satisfies-test-p old subtree nil test test-not)) tree key))
+  (flet ((match (subtree) (satisfies-test-p old subtree nil test test-not)))
+    (declare (%trusted-dynamic-extent #'match))
+    (%nsubst new #'match tree key)))
 
 (defun nsubst-if (new predicate tree &key key)
   "Like SUBST-IF, but replace the subtrees of TREE in place."
@@ -517,7 +529,9 @@ TREE, as SUBST's result would not let them see the replacements."
 
 (defun nsubst-if-not (new predicate tree &key key)
   "Like SUBST-IF-NOT, but replace the subtrees of TREE in place."
-  (%nsubst new (lambda (subtree) (not (funcall predicate subtree))) tree key))
+  (flet ((match (subtree) (not (funcall predicate subtree))))
+    (declare (%trusted-dynamic-extent #'match))
+    (%nsubst new #'match tree key)))
 
 (defun sublis (alist tree &key key test test-not)
   "Return TREE with the subtrees that are keys of ALIST replaced by their data."
@@ -570,20 +584,19 @@ and :NCONC and :TAILS-NCONC splice it in as NCONC does."
     (otherwise end)))
 
 (defun %map1 (function list accumulate)
-  "Call FUNCTION on each element of LIST, or on each tail if ACCUMULATE is one of
-:TAILS, :TAILS-LIST, and :TAILS-NCONC, and return LIST for :EACH and :TAILS,
-or else the values as %ACCUMULATE builds them."
+  "Call FUNCTION on each element of LIST (for :NCONC) or on each tail of LIST
+(for :TAILS, :TAILS-LIST, and :TAILS-NCONC), returning LIST for :TAILS or else
+the values as %ACCUMULATE builds them."
   (let* ((head (list nil))
          (end head)
-         (tails-p (member accumulate '(:tails :tails-list :tails-nconc))))
+         (tails-p (not (eq accumulate ':nconc))))
     (do ((tail list (cdr tail)))
         ((endp tail))
       (setq end (%accumulate end
                              (funcall function (cond (tails-p tail) (t (car tail))))
                              accumulate)))
-    (case accumulate
-      ((:each :tails) list)
-      (otherwise (cdr head)))))
+    (cond ((eq accumulate ':tails) list)
+          (t (cdr head)))))
 
 (defun %map (function lists accumulate)
   (cond ((null (cdr lists)) (%map1 function (car lists) accumulate))
@@ -605,6 +618,7 @@ or else the values as %ACCUMULATE builds them."
 
 (defun mapcar (function list &rest lists)
   "Return a list of the results of FUNCTION on successive elements of the lists."
+  (declare (%trusted-dynamic-extent lists))
   (cond ((null lists)
          (let* ((head (list nil))
                 (end head))
@@ -612,30 +626,47 @@ or else the values as %ACCUMULATE builds them."
              (let ((cell (list (funcall function element))))
                (rplacd end cell)
                (setq end cell)))))
-        (t (%map function (cons list lists) ':list))))
+        (t (let ((all (cons list lists)))
+             (declare (%trusted-dynamic-extent all))
+             (%map function all ':list)))))
 
 (defun mapc (function list &rest lists)
   "Call FUNCTION on successive elements of the lists, and return the first list."
+  (declare (%trusted-dynamic-extent lists))
   (cond ((null lists)
          (%dolist (element list list)
            (funcall function element)))
-        (t (%map function (cons list lists) ':each))))
+        (t (let ((all (cons list lists)))
+             (declare (%trusted-dynamic-extent all))
+             (%map function all ':each)))))
 
 (defun mapcan (function list &rest lists)
   "Return the concatenation of the results of FUNCTION on successive elements."
-  (%map function (cons list lists) ':nconc))
+  (declare (%trusted-dynamic-extent lists))
+  (let ((all (cons list lists)))
+    (declare (%trusted-dynamic-extent all))
+    (%map function all ':nconc)))
 
 (defun maplist (function list &rest lists)
   "Return a list of the results of FUNCTION on successive tails of the lists."
-  (%map function (cons list lists) ':tails-list))
+  (declare (%trusted-dynamic-extent lists))
+  (let ((all (cons list lists)))
+    (declare (%trusted-dynamic-extent all))
+    (%map function all ':tails-list)))
 
 (defun mapl (function list &rest lists)
   "Call FUNCTION on successive tails of the lists, and return the first list."
-  (%map function (cons list lists) ':tails))
+  (declare (%trusted-dynamic-extent lists))
+  (let ((all (cons list lists)))
+    (declare (%trusted-dynamic-extent all))
+    (%map function all ':tails)))
 
 (defun mapcon (function list &rest lists)
   "Return the concatenation of the results of FUNCTION on successive tails."
-  (%map function (cons list lists) ':tails-nconc))
+  (declare (%trusted-dynamic-extent lists))
+  (let ((all (cons list lists)))
+    (declare (%trusted-dynamic-extent all))
+    (%map function all ':tails-nconc)))
 
 ;;;; Property lists
 

@@ -10,11 +10,14 @@
    #:opcode-operands
    #:+short-store-base+
    #:wide-form
+   #:*switch-failures*
    #:operand-size
    #:operand-signed-p
    #:jump-operand-p
    #:named-entry
    #:widetag
+   #:widetag-name
+   #:+array-dimension-limit+
    #:type-class
    #:type-class-name
    #:primitive
@@ -179,6 +182,14 @@ register, constant, or jump operands are wider, as (opcode . wide-form).")
   "Return the number of the widetag NAME."
   (1+ (%position name *widetags* "widetag")))
 
+(defun widetag-name (number)
+  "Return the keyword naming the widetag NUMBER."
+  (nth (1- number) *widetags*))
+
+(defconstant +array-dimension-limit+
+  #.(expt 2 (layout:constant-value 'layout::header-info-bits))
+  "The target's exclusive upper bound on array dimensions.")
+
 (defglobal *type-classes*
   '#.(mapcar (lambda (entry) (%keyword (first entry))) layout:*type-classes*)
   "The type classes. A type class's number is its position.")
@@ -199,6 +210,10 @@ register, constant, or jump operands are wider, as (opcode . wide-form).")
 (defun primitive (name)
   "Return the number of the C primitive NAME."
   (%position name *primitives* "primitive"))
+
+(defglobal *switch-failures* '#.(mapcar 'first layout:*switch-failures*)
+  "Why SWITCH-STACK makes no switch. It then returns -1 minus the position of
+the reason.")
 
 (defglobal *object-slots*
   '#.(mapcar (lambda (entry)

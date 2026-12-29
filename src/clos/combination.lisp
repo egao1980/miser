@@ -5,7 +5,6 @@
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
   (:import-from #:miser-internal/clos/syntax #:next-method-call #:next-method-entry #:define-short
                 #:define-long #:group-methods #:effective-arguments #:effective-option-form)
-  (:local-nicknames (#:mop #:miser-mop))
   (:export #:combination-for #:effective-form #:effective-function #:cached-effective-function #:invoke-method
            #:direct-combination #:lowers-without-compiler-p #:method-combination-defined-p
            #:clear-combination-documentation #:call-with-materialized-combination-documentation)
@@ -287,59 +286,44 @@ decoded by DECODE, restoring them afterward if RESTORE is true."
       (mapcar (lambda (m) (cons (direct-entry m) m)) methods)
       ':none))
 
-(defmacro %arity-case (arity tailp (parameters rest call) form)
+(defmacro %arity-case (arity (parameters) form)
   "Evaluate FORM, a backquoted lambda expression, for each supported ARITY with
-PARAMETERS bound to a list of that many variables. If TAILP, further arguments
-may follow: REST is bound to the parameters for them, and CALL to a function of
-an entry and its arguments that returns a call with them added."
-  (flet ((clauses (lists)
-           `(list* 'ecase ',arity
-                   (mapcar (lambda (,parameters) (list (list (length ,parameters)) ,form))
-                           ',lists))))
-    `(if ,tailp
-         (macrolet ((expand ()
-                      (let ((,rest '(&rest more)))
-                        (declare (ignorable ,rest))
-                        (flet ((,call (entry &rest arguments) `(apply ,entry ,@arguments more)))
-                          ,(clauses '((a) (a b) (a b c)))))))
-           (expand))
-         (macrolet ((expand ()
-                      (let ((,rest '()))
-                        (declare (ignorable ,rest))
-                        (flet ((,call (entry &rest arguments) `(funcall ,entry ,@arguments)))
-                          ,(clauses '((a) (a b) (a b c) (a b c d) (a b c d e)))))))
-           (expand)))))
+PARAMETERS bound to a list of that many variables."
+  `(macrolet ((expand ()
+                (list* 'ecase ',arity
+                       (mapcar (lambda (,parameters) (list (list (length ,parameters)) ,form))
+                               '((a) (a b) (a b c) (a b c d) (a b c d e) (a b c d e f))))))
+     (expand)))
 
-(defun %around-entry (entry method next arity tailp)
-  (%arity-case arity tailp (parameters rest call)
-               `(lambda (,@parameters ignored-next ignored-method context ,@rest)
+(defun %around-entry (entry method next arity)
+  (%arity-case arity (parameters)
+               `(lambda (,@parameters ignored-next ignored-method context)
                   (declare (ignore ignored-next ignored-method))
-                  ,(apply #'call 'entry `(,@parameters next method context)))))
+                  (funcall entry ,@parameters next method context))))
 
-(defun %daemon-entry (entry primary before after arity tailp)
+(defun %daemon-entry (entry primary before after arity)
   (let ((method (car primary)) (next (cdr primary)))
-    (%arity-case arity tailp (parameters rest call)
-                 `(lambda (,@parameters ignored-next ignored-method context ,@rest)
+    (%arity-case arity (parameters)
+                 `(lambda (,@parameters ignored-next ignored-method context)
                     (declare (ignore ignored-next ignored-method))
                     (dolist (call before)
-                      ,(apply #'call '(car call) `(,@parameters nil (cdr call) context)))
+                      (funcall (car call) ,@parameters nil (cdr call) context))
                     (if after
-                        (multiple-value-prog1
-                            ,(apply #'call 'entry `(,@parameters next method context))
+                        (multiple-value-prog1 (funcall entry ,@parameters next method context)
                           (dolist (call after)
-                            ,(apply #'call '(car call) `(,@parameters nil (cdr call) context))))
-                        ,(apply #'call 'entry `(,@parameters next method context)))))))
+                            (funcall (car call) ,@parameters nil (cdr call) context)))
+                        (funcall entry ,@parameters next method context))))))
 
-(defun direct-combination (gf methods arity tailp)
+(defun direct-combination (gf methods arity)
   "Return a direct entry for the standard combination of METHODS, which have
-qualifiers, in a generic function of ARITY required arguments, and others if TAILP,
-or NIL if a method that it would call first takes a list of arguments. It ignores
-the next methods and the method that it is passed."
+qualifiers, in a generic function of ARITY required arguments, or NIL if a method
+that it would call first takes a list of arguments. It ignores the next methods and
+the method that it is passed."
   (flet ((qualified (q) (remove-if-not (lambda (m) (equal q (m-qualifiers m))) methods)))
     (let* ((around (qualified '(:around))) (before (%direct-calls (qualified '(:before))))
            (after (%direct-calls (reverse (qualified '(:after))))) (primary (qualified '()))
            (core (and primary (direct-entry (car primary)) (listp before) (listp after)
-                      (%daemon-entry (direct-entry (car primary)) primary before after arity tailp))))
+                      (%daemon-entry (direct-entry (car primary)) primary before after arity))))
       (cond ((null around) core)
             ((direct-entry (car around))
              (let* ((form (effective-form gf (g-combination gf) methods))
@@ -349,4 +333,4 @@ the next methods and the method that it is passed."
                (when core
                  (let ((code (m-code last)))
                    (setf (m-code last) (list* (car code) (cdr code) core))))
-               (%around-entry (direct-entry (car around)) (car around) next arity tailp)))))))
+               (%around-entry (direct-entry (car around)) (car around) next arity)))))))

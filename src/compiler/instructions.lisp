@@ -2,7 +2,7 @@
   (:use #:cl)
   (:local-nicknames (#:target #:miser-internal/compiler/target))
   (:export
-   #:area #:make-area #:area-p #:area-slots #:area-gap #:area-base #:area-use
+   #:make-area #:area-p #:area-slots #:area-gap #:area-base #:area-use
    #:do-operands #:defining-index #:register-roles #:register-occurrences
    #:control-transfer #:branch-targets #:terminator-p #:plain-jump-p
    #:type-note-p #:accumulator-effect #:loaded-register)
@@ -57,7 +57,7 @@ operand of kind :AREA, even though it occupies two encoded operands."
   "The zero-based index of a single register written by OP, if any.
 MV-BIND writes an entire area instead."
   (case op
-    ((:sta :stld-arg :exit-point :protect :sta-w :protect-w) 0)
+    ((:sta :stld-arg :exit-point :dx-exit-point :dx-save :protect :sta-w :protect-w) 0)
     ((:move :move-w) 1)))
 
 (declaim (inline type-note-p))
@@ -107,7 +107,7 @@ load, so only PRESERVE lets us look through to the previous producer."
     ((:call :call-global :tail-call :tail-call-global
       :call-w :call-global-w :tail-call-w :tail-call-global-w) ':call)
     ((:apply :tail-apply :apply-w :tail-apply-w) ':apply)
-    ((:sta :area-start :check-class :type-note :check-start) ':preserve)
+    ((:sta :area-start :check-class :type-note :check-start :dx-save :dx-restore) ':preserve)
     (otherwise nil)))
 
 (defun loaded-register (instruction)
@@ -124,7 +124,7 @@ Even a tail call falls through if a trap handler returns."
       :jump-if-nil-w :jump-if-not-nil-w :jump-if-eq-w :jump-if-not-eq-w :jump-if-unbound-w)
      ':conditional)
     ((:switch) ':switch)
-    ((:catch :protect :protect-w :exit-point) ':landing)
+    ((:catch :protect :protect-w :exit-point :dx-exit-point) ':landing)
     ((:store-jump :store-jump-w) ':store-jump)
     ((:return :return-mv :throw :exit-to) ':exit)))
 

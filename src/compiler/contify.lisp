@@ -7,10 +7,8 @@ function, entered by jumps, which analysis makes before it decides which
 variables are captured.
 
 A local function that FLET or LABELS binds is a candidate if its lambda list
-has only required parameters and perhaps &REST, none of them special, and
-every reference to it is a call that passes the required ones. As all calls
-are known, a &REST parameter becomes a required one, and each call makes the
-list. The candidates that call one another
+has only required parameters, none of them special, and every reference to
+it is a call with as many arguments. The candidates that call one another
 form groups, the strongly connected components of the call graph, which are
 considered callers first. A group whose functions one FLET or LABELS binds
 is compiled as code in their parent if every call from one of its functions
@@ -53,6 +51,15 @@ in a hash table, or NIL if there are none yet.")
 (defvar *local-functions-p* nil
   "True if %FIND-ESCAPES has found local functions.")
 
+(defvar *self-calls-p* nil
+  "True if %FIND-ESCAPES has found eligible global self-calls.")
+
+(defvar *self-calls* '()
+  "Global self-calls recorded during %WALK, each (call-node caller tail-p self-tail-p wrapper).")
+
+(defvar *result-type* nil
+  "The declared result type of the current function's outer :RESULT check, or NIL.")
+
 ;;;; Exits from other functions
 
 (defun %note-escaping (info)
@@ -66,7 +73,7 @@ in a hash table, or NIL if there are none yet.")
 (defun %find-escapes (node)
   "Record in *ESCAPING* the blocks and tagbodies of NODE, which is in *LAMBDA*,
 that an exit from another function reaches, and note in *LOCAL-FUNCTIONS-P*
-whether NODE binds local functions."
+and *SELF-CALLS-P* whether NODE binds local functions or makes self-calls."
   (typecase node
     (lambda-node
      (let ((*lambda* node))
@@ -84,19 +91,20 @@ whether NODE binds local functions."
      (when (let-node-functions-p node)
        (setq *local-functions-p* t))
      (map-children '%find-escapes node))
+    (call-node
+     (when (call-node-self node)
+       (setq *self-calls-p* t))
+     (map-children '%find-escapes node))
     (t (map-children '%find-escapes node))))
 
 ;;;; Calls
 
 (defun %eligible-p (node)
-  "True if NODE is a lambda-node whose lambda list has only required parameters
-and &REST, none of them special. At high debug qualities calls keep &REST."
+  "True if NODE is a lambda-node whose lambda list has only required parameters,
+none of them special."
   (and (lambda-node-p node)
        (null (lambda-node-optional node))
-       (or (null (lambda-node-rest node))
-           (and (null (lambda-node-rest-inputs node))
-                (not (var-special-p (lambda-node-rest node)))
-                (< (lambda-node-debug node) 2)))
+       (null (lambda-node-rest node))
        (not (lambda-node-key-p node))
        (notany 'var-special-p (lambda-node-required node))))
 
@@ -111,25 +119,28 @@ or LABELS, binds."
               (push candidate *order*))))
         (let-node-vars node) (let-node-values node)))
 
-(defun %note-call (candidate node lambda tail-p)
-  "Record NODE, a call of CANDIDATE in LAMBDA, a tail call if TAIL-P."
-  (let* ((function (candidate-lambda candidate))
-         (given (length (call-node-args node)))
-         (required (length (lambda-node-required function))))
-    (cond ((if (lambda-node-rest function) (>= given required) (= given required))
-           (push (list node lambda tail-p) (candidate-calls candidate)))
-          (t (setf (candidate-escapes-p candidate) t)))))
+(defun %note-call (candidate node lambda tail-p &optional self-tail-p wrapper)
+  "Record NODE, a call of CANDIDATE in LAMBDA, a tail call if TAIL-P, or a tail
+self-call modulo LAMBDA's own :RESULT check if SELF-TAIL-P."
+  (cond ((= (length (call-node-args node)) (length (lambda-node-required (candidate-lambda candidate))))
+         (push (list node lambda tail-p self-tail-p wrapper) (candidate-calls candidate)))
+        (t (setf (candidate-escapes-p candidate) t))))
 
 (defun %plain-p (vars)
-  "True if none of VARS is special, so that binding them adds no dynamic state."
-  (notany 'var-special-p vars))
+  "True if none of VARS adds dynamic state (a special binding or a trusted
+or SAFETY 0 dynamic-extent binding)."
+  (notany (lambda (var)
+            (or (var-special-p var)
+                (member (var-dx-declared var) '(:trusted :user-unsafe))))
+          vars))
 
-(defun %walk (node lambda tail-p clean-p)
-  "Record the references to candidates in NODE, which is in LAMBDA. TAIL-P says
-that NODE is in tail position, and CLEAN-P that no dynamic state lies between
-it and the start of LAMBDA."
-  (flet ((walk (child &optional child-tail-p (child-clean-p clean-p))
-           (%walk child lambda child-tail-p child-clean-p)))
+(defun %walk (node lambda tail-p self-tail-p clean-p)
+  "Record the references to candidates and self-calls in NODE, which is in
+LAMBDA. TAIL-P says that NODE is in tail position, SELF-TAIL-P that NODE is in
+tail position modulo LAMBDA's own :RESULT check, and CLEAN-P that no dynamic
+state lies between it and the start of LAMBDA."
+  (flet ((walk (child &optional child-tail-p child-self-tail-p (child-clean-p clean-p))
+           (%walk child lambda child-tail-p child-self-tail-p child-clean-p)))
     (typecase node
       (ref-node
        (let ((candidate (gethash (ref-node-var node) *candidates*)))
@@ -137,12 +148,13 @@ it and the start of LAMBDA."
            (setf (candidate-escapes-p candidate) t))))
       (if-node
        (walk (if-node-test node))
-       (walk (if-node-then node) tail-p)
-       (walk (if-node-else node) tail-p))
+       (walk (if-node-then node) tail-p self-tail-p)
+       (walk (if-node-else node) tail-p self-tail-p))
       (progn-node
        (do ((forms (progn-node-forms node) (rest forms)))
            ((null forms))
-         (walk (first forms) (and tail-p (null (rest forms))))))
+         (let ((last (null (rest forms))))
+           (walk (first forms) (and tail-p last) (and self-tail-p last)))))
       (let-node
        (when (let-node-functions-p node)
          (%add-candidates node))
@@ -150,54 +162,85 @@ it and the start of LAMBDA."
          (walk value))
        (map-entry-checks #'walk (let-node-vars node))
        (let ((plain (%plain-p (let-node-vars node))))
-         (walk (let-node-body node) (and tail-p plain) (and clean-p plain))))
+         (walk (let-node-body node) (and tail-p plain) (and self-tail-p plain) (and clean-p plain))))
       (lambda-node
-       (map-lambda-initializers (lambda (form) (%walk form node nil nil)) node)
-       (let ((plain (%plain-p (lambda-parameters node))))
-         (%walk (lambda-node-body node) node plain plain)))
+       (map-lambda-initializers (lambda (form) (%walk form node nil nil nil)) node)
+       (let* ((plain (%plain-p (lambda-parameters node)))
+              (body (lambda-node-body node))
+              (result-p (and (the-node-p body) (eq (the-node-contract body) ':result)
+                             (the-node-check body))))
+         (cond (result-p
+                (let ((*result-type* (the-node-type body)))
+                  (%walk (the-node-form body) node nil plain plain))
+                (when (node-p (the-node-check body))
+                  (%walk (the-node-check body) node nil nil nil)))
+               (t (let ((*result-type* nil))
+                    (%walk body node plain plain plain))))))
       (call-node
        (let* ((function (call-node-function node))
               (candidate (and (ref-node-p function)
                               (gethash (ref-node-var function) *candidates*))))
-         (cond (candidate (%note-call candidate node lambda tail-p))
+         (cond (candidate
+                (%note-call candidate node lambda tail-p
+                            (and self-tail-p (eq (candidate-lambda candidate) lambda))))
+               ((call-node-self node)
+                (push (list node lambda tail-p self-tail-p nil) *self-calls*))
                ((node-p function) (walk function)))
          (dolist (argument (call-node-args node))
            (walk argument))))
       (mv-bind-node
        (walk (mv-bind-node-form node))
        (let ((plain (%plain-p (mv-bind-node-vars node))))
-         (walk (mv-bind-node-body node) (and tail-p plain) (and clean-p plain))))
+         (walk (mv-bind-node-body node) (and tail-p plain) (and self-tail-p plain)
+               (and clean-p plain))))
       (block-node
        (let ((info (block-node-block node)))
-         (cond ((%escaping-p info) (walk (block-node-body node) nil nil))
-               (t (when tail-p
-                    (setf (gethash info *tail-blocks*) t))
-                  (walk (block-node-body node) tail-p)))))
+         (cond ((%escaping-p info) (walk (block-node-body node) nil nil nil))
+               (t (cond (tail-p (setf (gethash info *tail-blocks*) ':tail))
+                        (self-tail-p (setf (gethash info *tail-blocks*) ':self-tail)))
+                  (walk (block-node-body node) tail-p self-tail-p)))))
       (return-node
-       (let ((info (return-node-block node)))
-         (walk (return-node-value node)
-               (and clean-p (eq (block-info-lambda info) lambda)
-                    (gethash info *tail-blocks*)))))
+       (let* ((info (return-node-block node))
+              (kind (and clean-p (eq (block-info-lambda info) lambda)
+                         (gethash info *tail-blocks*))))
+         (walk (return-node-value node) (eq kind ':tail) (not (null kind)))))
       (tagbody-node
        (let ((clean (and clean-p (not (%escaping-p (tagbody-node-info node))))))
          (dolist (item (tagbody-node-items node))
            (unless (tag-info-p item)
-             (walk item nil clean)))))
+             (walk item nil nil clean)))))
       (catch-node
        (walk (catch-node-tag node))
-       (walk (catch-node-body node) nil nil))
+       (walk (catch-node-body node) nil nil nil))
       (protect-node
-       (walk (protect-node-form node) nil nil)
+       (walk (protect-node-form node) nil nil nil)
        ;; A cleanup ends with CLEANUP-END, so nothing in it is a tail call.
-       (walk (protect-node-cleanup node) nil nil))
+       (walk (protect-node-cleanup node) nil nil nil))
       (progv-node
        (walk (progv-node-symbols node))
        (walk (progv-node-values node))
-       (walk (progv-node-body node) nil nil))
+       (walk (progv-node-body node) nil nil nil))
       (the-node
-       (walk (the-node-form node) (and tail-p (not (eq (the-node-contract node) ':result))))
-       (when (node-p (the-node-check node))
-         (walk (the-node-check node))))
+       (let* ((form (the-node-form node))
+              (candidate (and (call-node-p form)
+                              (ref-node-p (call-node-function form))
+                              (gethash (ref-node-var (call-node-function form)) *candidates*)))
+              (same-result-p (and (not tail-p) self-tail-p *result-type*
+                                  (null (the-node-contract node))
+                                  (call-node-p form)
+                                  (equal (the-node-type node) *result-type*))))
+         (cond ((and same-result-p candidate (eq (candidate-lambda candidate) lambda))
+                (%note-call candidate form lambda nil t node)
+                (dolist (argument (call-node-args form))
+                  (walk argument)))
+               ((and same-result-p (eq (call-node-self form) lambda))
+                (push (list form lambda nil t node) *self-calls*)
+                (dolist (argument (call-node-args form))
+                  (walk argument)))
+               (t (let ((pass (and tail-p (not (eq (the-node-contract node) ':result)))))
+                    (walk form pass pass))))
+         (when (node-p (the-node-check node))
+           (walk (the-node-check node)))))
       (t (map-children (lambda (child) (walk child)) node)))))
 
 ;;;; Groups
@@ -205,32 +248,13 @@ it and the start of LAMBDA."
 (defun %viable-p (candidate)
   (not (candidate-escapes-p candidate)))
 
-(defun %fix-rest (candidate)
-  "Make the &REST parameter of CANDIDATE a required one, for which its calls pass
-a list of the further arguments. NIL needs no list."
-  (let* ((lambda (candidate-lambda candidate))
-         (rest (lambda-node-rest lambda))
-         (count (length (lambda-node-required lambda))))
-    (when rest
-      (dolist (entry (candidate-calls candidate))
-        (let* ((call (first entry))
-               (args (call-node-args call))
-               (more (nthcdr count args)))
-          (setf (call-node-args call)
-                (append (subseq args 0 count)
-                        (list (if more
-                                  (make-call-node 'list more)
-                                  (make-constant-node nil)))))))
-      (setf (lambda-node-required lambda) (append (lambda-node-required lambda) (list rest))
-            (lambda-node-rest lambda) nil))))
-
-(defun %enclosing-candidate (lambda)
-  "Return the candidate that is LAMBDA, or else the one nearest around it, among
-those that do not escape, or NIL."
+(defun %enclosing-candidate (lambda active)
+  "Return the candidate in ACTIVE that is LAMBDA, or else the one nearest around
+it, or NIL."
   (do ((node lambda (lambda-node-parent node)))
       ((null node) nil)
     (let ((candidate (gethash node *candidates*)))
-      (when (and candidate (%viable-p candidate))
+      (when (and candidate (gethash candidate active))
         (return candidate)))))
 
 (defun %components (candidates)
@@ -276,9 +300,10 @@ lambda-node, or to a call-node, or NIL if that is not yet decided."
           (t lambda))))
 
 (defun %continuation (call)
-  "Return where the function called by CALL, (call-node lambda tail-p), returns:
-as LAMBDA returns if CALL is a tail call, or else to CALL."
-  (destructuring-bind (node lambda tail-p) call
+  "Return where the function called by CALL returns: as LAMBDA returns if CALL
+is a tail call, or else to CALL."
+  (destructuring-bind (node lambda tail-p &rest rest) call
+    (declare (ignore rest))
     (cond (tail-p (%return-continuation lambda))
           (t node))))
 
@@ -290,26 +315,30 @@ as MODE and CONTINUATION say."
       (setf (lambda-node-group (candidate-lambda candidate)) group
             (var-local-function (candidate-var candidate)) (candidate-lambda candidate))
       (dolist (call (candidate-calls candidate))
-        (setf (call-node-jump-p (first call)) t)))))
+        (setf (call-node-jump-p (first call)) t)
+        (when (fifth call)
+          (setf (the-node-check (fifth call)) nil))))))
 
 (defun %decide (component)
   "Compile the functions of COMPONENT as code in their parent if they qualify."
   (let* ((lambdas (mapcar 'candidate-lambda component))
          (parent (lambda-node-parent (first lambdas)))
-         (inside '())
+         (inside-tail-p t)
          (outside '()))
     (dolist (candidate component)
       (setf (candidate-decided-p candidate) t)
       (dolist (call (candidate-calls candidate))
-        (cond ((member (second call) lambdas) (push call inside))
+        (cond ((member (second call) lambdas)
+               (unless (or (third call) (fourth call))
+                 (setq inside-tail-p nil)))
               (t (push call outside)))))
     (when (and outside
+               inside-tail-p
                (< (lambda-node-debug parent) 2)
                (every (lambda (node) (< (lambda-node-debug node) 2)) lambdas)
                (every (lambda (candidate)
                         (eq (candidate-let-node candidate) (candidate-let-node (first component))))
-                      component)
-               (every 'third inside))
+                      component))
       (let ((return (%return-continuation parent)))
         (cond ((and (lambda-node-p return)
                     (every (lambda (call) (eq (%continuation call) return)) outside))
@@ -319,29 +348,96 @@ as MODE and CONTINUATION say."
                     (eq (second (first outside)) parent))
                (%compile-as-code component ':site (first (first outside)))))))))
 
+(defun %mark-self-jumps ()
+  "Mark tail self-calls to fixed-arity functions that stay in their own frame."
+  (dolist (entry *self-calls*)
+    (destructuring-bind (call caller tail-p self-tail-p wrapper) entry
+      (let ((target (call-node-self call)))
+        (cond ((and (%eligible-p target)
+                    (< (lambda-node-debug target) 2)
+                    (null (lambda-node-group target))
+                    (if (eq caller target) self-tail-p tail-p)
+                    (eq (%return-continuation caller) target))
+               (setf (call-node-jump-p call) t
+                     (lambda-node-self-jump-p target) t)
+               (when wrapper
+                 (setf (the-node-check wrapper) nil)))
+              (t (setf (call-node-self call) nil))))))
+  (dolist (candidate *order*)
+    (let ((target (candidate-lambda candidate)))
+      (when (and (null (lambda-node-group target))
+                 (< (lambda-node-debug target) 2))
+        (dolist (call (candidate-calls candidate))
+          (destructuring-bind (node caller tail-p self-tail-p wrapper) call
+            (when (and (if (eq caller target) self-tail-p tail-p)
+                       (eq (%return-continuation caller) target))
+              (setf (call-node-self node) target
+                    (call-node-jump-p node) t
+                    (lambda-node-self-jump-p target) t)
+              (when wrapper
+                (setf (the-node-check wrapper) nil)))))))))
+
+(defun %worker-contifiable-p (candidate component)
+  "True if a split worker CANDIDATE in COMPONENT can be contified into its XEP."
+  (let* ((target (candidate-lambda candidate))
+         (parent (lambda-node-parent target)))
+    (and (null (rest component))
+         (every (lambda (call)
+                  (or (eq (second call) parent)
+                      (third call)
+                      (and (eq (second call) target) (fourth call))))
+                (candidate-calls candidate)))))
+
+(defun %build-call-graph (candidates)
+  "Populate CANDIDATE-CALLS-TO and reset Tarjan state for CANDIDATES."
+  (let ((active (make-hash-table :test 'eq)))
+    (dolist (candidate candidates)
+      (setf (gethash candidate active) t
+            (candidate-calls-to candidate) '()
+            (candidate-index candidate) nil
+            (candidate-low candidate) nil
+            (candidate-on-stack-p candidate) nil))
+    (dolist (candidate candidates)
+      (dolist (call (candidate-calls candidate))
+        (let ((caller (%enclosing-candidate (second call) active)))
+          (when caller
+            (pushnew candidate (candidate-calls-to caller))))))
+    (dolist (candidate candidates)
+      (setf (candidate-calls-to candidate) (reverse (candidate-calls-to candidate))))))
+
 (defun contify (node)
   "Choose the local functions in NODE, an unanalyzed lambda-node, that are
-compiled as code in their parent function, and mark them, their variables,
-and their calls."
+compiled as code in their parent function, and the tail self-calls that jump
+back to their own function's entry, and mark them."
   (let ((*candidates* nil)
         (*order* '())
         (*escaping* nil)
         (*tail-blocks* nil)
-        (*local-functions-p* nil))
+        (*local-functions-p* nil)
+        (*self-calls-p* nil)
+        (*self-calls* '())
+        (*result-type* nil))
     (%find-escapes node)
-    ;; Without local functions there is nothing to decide.
-    (when *local-functions-p*
+    (when (or *local-functions-p* *self-calls-p*)
       (setq *candidates* (make-hash-table :test 'eq)
             *tail-blocks* (make-hash-table :test 'eq))
-      (%walk node node t t)
-      (let ((candidates (remove-if-not '%viable-p (reverse *order*))))
-        (mapc '%fix-rest candidates)
-        (dolist (candidate candidates)
-          (dolist (call (candidate-calls candidate))
-            (let ((caller (%enclosing-candidate (second call))))
-              (when caller
-                (pushnew candidate (candidate-calls-to caller))))))
-        (dolist (candidate candidates)
-          (setf (candidate-calls-to candidate) (reverse (candidate-calls-to candidate))))
-        (mapc '%decide (%components candidates))))
+      (%walk node node t t t)
+      (when *local-functions-p*
+        (let ((candidates (remove-if-not '%viable-p (reverse *order*))))
+          (loop
+            (%build-call-graph candidates)
+            (let ((components (%components candidates))
+                  (dropped '()))
+              (dolist (component components)
+                (dolist (candidate component)
+                  (when (and (worker-name-p (lambda-node-name (candidate-lambda candidate)))
+                             (not (%worker-contifiable-p candidate component)))
+                    (setf (candidate-decided-p candidate) t)
+                    (push candidate dropped))))
+              (cond (dropped
+                     (setq candidates (remove-if (lambda (c) (member c dropped :test #'eq))
+                                                 candidates)))
+                    (t (mapc '%decide components)
+                       (return)))))))
+      (%mark-self-jumps))
     node))

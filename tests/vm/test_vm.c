@@ -330,12 +330,12 @@ int test_gc_stress(void)
     for (i = 0; i < 400; i++) {
         v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5);
         handle_push(th, v);
-        obj(v)[1] = FIX(i);
-        obj(v)[2] = make_double(th, 1e300 * (i + 1));
-        obj(v)[3] = alloc_object(th, MISER_WIDETAG_STRING, (uint64_t)(i % 40));
+        store(&obj(v)[1], FIX(i));
+        store(&obj(v)[2], make_double(th, 1e300 * (i + 1)));
+        store(&obj(v)[3], alloc_object(th, MISER_WIDETAG_STRING, (uint64_t)(i % 40)));
         memset(obj(obj(v)[3]) + 1, 'a', (size_t)(i % 40));
-        obj(v)[4] = make_cons(th, FIX(-i), *chain);
-        obj(v)[5] = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, (uint64_t)(i * 7 % 1300));
+        store(&obj(v)[4], make_cons(th, FIX(-i), *chain));
+        store(&obj(v)[5], alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, (uint64_t)(i * 7 % 1300)));
         *chain = v;
         handle_pop(th, 1);
     }
@@ -353,101 +353,6 @@ int test_gc_stress(void)
         }
     }
     CHECK(v == vm.nil);
-    end();
-    return 0;
-}
-
-/* When to collect next, by the settings and the size of the heap. */
-int test_gc_policy(void)
-{
-    static const struct {
-        const char *minimum, *factor;
-        size_t bytes;
-        unsigned percent;
-    } settings[] = {
-        {NULL, NULL, 1 << 20, 0},       {"", "", 1 << 20, 0},
-        {"5000000", "2", 5000000, 200}, {"64M", "0.25", 64 << 20, 25},
-        {"2048k", "1.5", 2 << 20, 150}, {"1G", "10", 1 << 30, 1000},
-        {"100", "0.2", 1 << 20, 0},     {"M", "10.01", 1 << 20, 0},
-        {"64X", "two", 1 << 20, 0},     {"64MB", "-1", 1 << 20, 0},
-        {"-1", "2x", 1 << 20, 0},
-    };
-    const size_t mb = 1 << 20;
-    unsigned i;
-
-    for (i = 0; i < sizeof settings / sizeof *settings; i++) {
-        CHECK(os_setenv("MISER_GC_MINIMUM", settings[i].minimum) == 0);
-        CHECK(os_setenv("MISER_GC_FACTOR", settings[i].factor) == 0);
-        vm_init();
-        CHECK(vm.heap.minimum == settings[i].bytes && vm.heap.percent == settings[i].percent);
-        CHECK(vm.heap.memory >= 256 * mb);
-        vm_free();
-    }
-    CHECK(os_setenv("MISER_GC_MINIMUM", NULL) == 0);
-    CHECK(os_setenv("MISER_GC_FACTOR", NULL) == 0);
-    vm_init();
-    vm.heap.memory = 1000 * mb;
-    vm.heap.live = 100 * mb;
-    gc_set_policy(0, 0);
-    CHECK(vm.heap.threshold == 50 * mb);
-    vm.heap.scale = 2;
-    gc_set_policy(0, 0);
-    CHECK(vm.heap.threshold == 100 * mb);
-    gc_set_policy(128 * mb, 0);
-    CHECK(vm.heap.threshold == 128 * mb);
-    gc_set_policy(0, 200);
-    CHECK(vm.heap.threshold == 200 * mb);
-    gc_set_policy(0, 25);
-    CHECK(vm.heap.threshold == 25 * mb);
-    /* No more than half of the memory, but never less than without settings. */
-    gc_set_policy(0, 1000);
-    CHECK(vm.heap.threshold == 400 * mb);
-    vm.heap.live = 600 * mb;
-    gc_set_policy(700 * mb, 300);
-    CHECK(vm.heap.threshold == 600 * mb);
-    vm_free();
-    return 0;
-}
-
-/* Native code gets room for small objects without a collection, or none. */
-int test_alloc_room(void)
-{
-    struct region *regions[2];
-    unsigned i;
-    size_t collections;
-
-    test_vm_init(&the_thread, 1 << 20);
-    th = &the_thread;
-    regions[0] = &th->conses;
-    regions[1] = &th->small;
-    vm.heap.threshold = (size_t)1 << 30;
-    collections = vm.heap.collections;
-    for (i = 0; i < 2; i++) {
-        struct region *r = regions[i];
-        unsigned n;
-
-        for (n = 0; n < 1000; n++) {
-            CHECK(alloc_room(th, r, 128));
-            CHECK(r->limit - r->ptr >= 128);
-            memset((void *)r->ptr, 0, 128);
-            r->ptr = r->limit;
-        }
-        CHECK(!alloc_room(th, r, 129));
-        /* When a collection is due, room that is there can still be used. */
-        CHECK(alloc_room(th, r, 16));
-        vm.heap.threshold = 0;
-        CHECK(alloc_room(th, r, 16));
-        r->ptr = r->limit;
-        CHECK(!alloc_room(th, r, 16));
-        vm.heap.threshold = (size_t)1 << 30;
-        vm.stopping = 1;
-        CHECK(!alloc_room(th, r, 16));
-        vm.stopping = 0;
-        vm.heap.stress = 1;
-        CHECK(!alloc_room(th, r, 16));
-        vm.heap.stress = 0;
-    }
-    CHECK(vm.heap.collections == collections);
     end();
     return 0;
 }
@@ -507,7 +412,8 @@ int test_gc_release(void)
     for (n = 0; n < 200000; n++) {
         *l = make_cons(th, FIX(n), *l);
         if (n % 1000 == 0) {
-            obj(*kept)[1 + n / 1000] = make_cons(th, FIX(n), vm.nil);
+            x = make_cons(th, FIX(n), vm.nil);
+            store(&obj(*kept)[1 + n / 1000], x);
         }
     }
     *l = vm.nil;
@@ -533,6 +439,31 @@ int test_gc_release(void)
         CHECK(car(x) == FIX(n));
     }
     CHECK(n == -1);
+    *l = vm.nil;
+
+    /* Medium objects (> LINE_BYTES) reuse large holes in partially used
+     * blocks instead of taking fresh chunks on every pass. */
+    *kept = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 200);
+    for (n = 0; n < 3200; n++) {
+        value v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 24);
+
+        obj(v)[1] = FIX(n);
+        if (n % 16 == 0) {
+            store(&obj(*kept)[1 + n / 16], v);
+        }
+    }
+    gc_collect(th);
+    small = heap_bytes();
+    for (n = 0; n < 6400; n++) {
+        value v = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 24);
+
+        obj(v)[1] = FIX(-n);
+    }
+    gc_collect(th);
+    CHECK(heap_bytes() <= small + 512 * 1024);
+    for (n = 0; n < 200; n++) {
+        CHECK(obj(obj(*kept)[1 + n])[1] == FIX(n * 16));
+    }
     end();
     return 0;
 }
@@ -600,11 +531,10 @@ int test_young_collections(void)
 {
     enum { N = 300, LARGE = 20000 };
     value *all, *large, *pair, old, wp, table, dead;
-    size_t live, young;
+    size_t live;
     int i, k;
 
     boot(1 << 20);
-    vm.heap.young_divisor = 4;
     vm.heap.threshold = (size_t)-1;
     all = root();
     large = root();
@@ -621,7 +551,6 @@ int test_young_collections(void)
         }
     }
     collect();
-    young = vm.heap.young_collections;
     for (k = 0; k < 20; k++) {
         for (i = 0; i < N; i++) {
             /* Only the last word of an old object holds the new one. */
@@ -630,7 +559,6 @@ int test_young_collections(void)
         store(&obj(*large)[1 + k * 977], fresh(k));
         collect_young();
     }
-    CHECK(vm.heap.young_collections == young + 20);
     for (i = 0; i < N; i++) {
         old = obj(obj(*all)[1 + i])[40];
         CHECK(is_cons(old) && car(old) == FIX(i) && intact(cdr(old), 19));
@@ -820,6 +748,96 @@ int test_weak_chain(void)
         CHECK(e1[0] == MISER_TOMBSTONE_MARKER && e1[1] == MISER_TOMBSTONE_MARKER);
         CHECK(e2[0] == MISER_TOMBSTONE_MARKER && e2[1] == MISER_TOMBSTONE_MARKER);
     }
+    end();
+    return 0;
+}
+
+/* ROOM-STATISTICS counts live objects, ephemerons, weak references,
+ * finalizers, large objects, headroom, and holes without collecting or
+ * mutating the heap. */
+int test_room_statistics(void)
+{
+    uint64_t base[ROOM_DETAILED_WORDS], a[ROOM_DETAILED_WORDS], b[ROOM_DETAILED_WORDS];
+    size_t u8_base = MISER_ROOM_CENSUS_OFFSET + 4 * MISER_WIDETAG_U8_VECTOR;
+    size_t sv_base = MISER_ROOM_CENSUS_OFFSET + 4 * MISER_WIDETAG_SIMPLE_VECTOR;
+    size_t cons_base = MISER_ROOM_CENSUS_OFFSET;
+    value *k1, *live_large, *live_cons, first, second, wp_live, wp_dead, dead_target, fin;
+    value *e1, *e2;
+    int i;
+
+    boot(1 << 20);
+    vm.heap.threshold = (size_t)-1;
+    fin = symbol();
+    gc_room_statistics(th, vm.t, base);
+    k1 = root();
+    live_large = root();
+    live_cons = root();
+    *k1 = fresh(1);
+    *live_large = alloc_object(th, MISER_WIDETAG_U8_VECTOR, MISER_LARGE_OBJECT_BYTES);
+    (void)alloc_object(th, MISER_WIDETAG_U8_VECTOR, MISER_LARGE_OBJECT_BYTES);
+    *live_cons = make_cons(th, FIX(10), vm.nil);
+    (void)make_cons(th, FIX(20), vm.nil);
+    obj(fin)[MISER_SYMBOL_VALUE] = make_cons(th, vm.t, make_cons(th, vm.t, vm.nil));
+    dead_target = fresh(99);
+    wp_live = weak_pointer(*k1);
+    wp_dead = weak_pointer(dead_target);
+    first = weak_vector(MISER_WEAKNESS_KEY, 2);
+    second = weak_vector(MISER_WEAKNESS_KEY, 2);
+    e1 = obj(first) + MISER_WEAK_VECTOR_FIXED_WORDS;
+    e2 = obj(second) + MISER_WEAK_VECTOR_FIXED_WORDS;
+    e1[0] = *k1;
+    e1[1] = e2[0] = fresh(2);
+    e2[1] = fresh(3);
+
+    vm.heap.threshold = vm.heap.allocated + 128;
+    gc_room_statistics(th, fin, a);
+    CHECK(vm.heap.collections == base[6]);
+    CHECK(a[3] == 128 && a[25] > 0);
+    vm.heap.threshold = vm.heap.allocated;
+    gc_room_statistics(th, vm.nil, b);
+    CHECK(b[3] == 0);
+    vm.heap.threshold = (size_t)-1;
+
+    CHECK(a[51] == 2 && a[52] == 1);
+    CHECK(a[23] == base[23] + 2 && a[56] == base[56] + 1);
+    CHECK(a[u8_base] == base[u8_base] + 1);
+    CHECK(a[cons_base] == base[cons_base] + 3 &&
+          a[cons_base + 1] == base[cons_base + 1] + 6 * WORD_BYTES);
+    CHECK(a[sv_base] == base[sv_base] + 3);
+    /* wp_dead is pending clearance, not yet broken. */
+    CHECK(a[59] == 1 && a[60] == 0 && a[61] == 1);
+    CHECK(a[62] == 2 && a[63] == 0 && a[64] == 0);
+    CHECK(a[54] * LINE_BYTES >= a[55]);
+    /* Neither weak pointers nor weak vectors were cleared or linked. */
+    CHECK(obj(wp_live)[MISER_WEAK_POINTER_VALUE] == *k1);
+    CHECK(obj(wp_dead)[MISER_WEAK_POINTER_VALUE] == dead_target);
+    CHECK(obj(first)[MISER_WEAK_VECTOR_LINK] == 0);
+    CHECK(e1[0] == *k1 && intact(e2[1], 3));
+
+    /* Dropping k1 makes k1, k2, and v3 unreachable before any GC runs. */
+    *k1 = vm.nil;
+    gc_room_statistics(th, fin, b);
+    CHECK(vm.heap.collections == base[6]);
+    CHECK(b[sv_base] + 3 == a[sv_base]);
+    CHECK(b[59] == 0 && b[60] == 0 && b[61] == 2);
+    CHECK(b[63] == 0 && b[64] == 2);
+    CHECK(e1[0] != MISER_TOMBSTONE_MARKER && e2[0] != MISER_TOMBSTONE_MARKER);
+
+    /* Alternate live and dead runs to produce holes on collection. */
+    for (i = 0; i < 40; i++) {
+        value v = alloc_object(th, MISER_WIDETAG_U8_VECTOR, 160);
+
+        if (i % 2 == 0) {
+            *live_cons = make_cons(th, v, *live_cons);
+        }
+    }
+    collect();
+    gc_room_statistics(th, fin, b);
+    CHECK(b[6] == base[6] + 1);
+    CHECK(b[23] == 1 && b[56] == 1);
+    CHECK(b[59] == 0 && b[60] == 2 && b[61] == 0);
+    CHECK(b[63] == 2 && b[64] == 0);
+    CHECK(b[26] > 0 || b[27] > 0);
     end();
     return 0;
 }
@@ -1044,12 +1062,17 @@ int test_non_tail_calls(void)
     I(UNBIND, 1); I(RETURN);
     CHECK_RESULT(call(asm_end(&a, 3), 0), FIX(16));
     CHECK(obj(x)[MISER_SYMBOL_VALUE] == FIX(-1) && tls_index(x) != 0);
-    vm.tls_count = MISER_TLS_INDEX_LIMIT - 1;
-    g = symbol();
-    asm_begin(&a);
-    I(ENTRY_EXACT, 0); I(LDA_NIL); I(BIND, K(g)); I(UNBIND, 1); I(RETURN);
-    CHECK(call(asm_end(&a, 0), 0) == 100 + MISER_TRAP_SPECIAL_VARIABLES_EXHAUSTED);
-    CHECK(tls_index(g) == 0);
+    {
+        unsigned saved_tls = vm.tls_count;
+
+        vm.tls_count = MISER_TLS_INDEX_LIMIT - 1;
+        g = symbol();
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0); I(LDA_NIL); I(BIND, K(g)); I(UNBIND, 1); I(RETURN);
+        CHECK(call(asm_end(&a, 0), 0) == 100 + MISER_TRAP_SPECIAL_VARIABLES_EXHAUSTED);
+        CHECK(tls_index(g) == 0);
+        vm.tls_count = saved_tls;
+    }
     thread_reset(th);
 
     /* (catch 'b (catch 'a (unwind-protect (throw 'a (values 1 2 3))
@@ -1170,6 +1193,29 @@ int test_non_tail_calls(void)
     I(UNCATCH); I(LDA, 8); I(STA, 2); I(LDA, 9); I(CONS, 2); I(RETURN);
     CHECK_RESULT(call(asm_end(&a, 10), 0), th->acc);
     CHECK(is_cons(th->acc) && car(th->acc) == vm.nil && cdr(th->acc) == vm.nil);
+
+    /* A caller frame spanning > 2 * STACK_STEP above a small callee's sp
+     * keeps its committed stack across a trimming GC, on return and throw. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0); I(LDA_T); I(STA_0); I(CALL_PRIM, MISER_PRIM_GC, 0, 1); I(RETURN);
+    f = asm_end(&a, 1);
+    asm_begin(&a);
+    I(ENTRY_EXACT, 1); I(LDA_T); I(STA_1); I(CALL_PRIM, MISER_PRIM_GC, 1, 1);
+    I(LDA_FIXNUM, 7); I(STA_1); I(VALUES, 1, 1); I(THROW, 0); I(RETURN);
+    g = asm_end(&a, 2);
+    asm_begin(&a);
+    land = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_FIXNUM, 42); I(STA_W, 19999);
+    I(LDA_CONST, K(f)); I(STA_0); I(CALL, 0, 4, 0);
+    I(LDA_W, 19999); I(STA_2);
+    I(LDA_FIXNUM, 99); I(STA_W, 19999);
+    I(LDA_CONST, K(a_tag)); I(STA_1); I(CATCH, 1, land);
+    I(LDA_CONST, K(g)); I(STA_0); I(LDA, 1); I(STA, 7); I(CALL, 0, 7, 1);
+    LABEL(land);
+    I(UNCATCH); I(STA_3); I(LDA_W, 19999); I(CONS, 3); I(CONS, 2); I(RETURN);
+    CHECK(call(asm_end(&a, 20000), 0) == VM_RETURNED && is_cons(th->acc));
+    CHECK(car(th->acc) == vm.nil && car(cdr(th->acc)) == FIX(7) && cdr(cdr(th->acc)) == vm.nil);
     end();
     return 0;
 }
@@ -1753,7 +1799,7 @@ int test_float_shortcuts(void)
     } while (0)
     const int64_t limit = INT64_C(1) << 53;
     value names[NOPERATIONS], handlers[NOPERATIONS], f[NOPERATIONS];
-    value binary, real, complex, rational, kinds, table, z, big, tiny, half, third;
+    value binary, real, complex, kinds, table, z, big, tiny;
     signed char *kind;
     int i;
 
@@ -1762,14 +1808,12 @@ int test_float_shortcuts(void)
     binary = symbol();
     real = symbol();
     complex = symbol();
-    rational = symbol();
     kinds = symbol();
     table = keep(alloc_object(th, MISER_WIDETAG_S8_VECTOR, 256));
     obj(kinds)[MISER_SYMBOL_VALUE] = table;
     kind = (signed char *)(obj(table) + 1);
     memset(kind, -1, 256);
     kind[MISER_TYPE_CODE_FIXNUM] = 0;
-    kind[MISER_WIDETAG_RATIO] = 1;
     kind[MISER_TYPE_CODE_SINGLE_FLOAT] = 2;
     kind[MISER_TYPE_CODE_FLONUM] = kind[MISER_WIDETAG_DOUBLE_FLOAT] = 3;
     kind[MISER_WIDETAG_COMPLEX_SINGLE_FLOAT] = 5;
@@ -1781,17 +1825,9 @@ int test_float_shortcuts(void)
         set_trap_handler(arithmetic_traps[i], handlers[i]);
         f[i] = arithmetic_loop(i);
     }
-    defun(binary, specialize(nil_function(3), 7, kinds, complex, vm.nil, vm.nil, vm.nil, real,
-                             rational));
+    defun(binary, specialize(nil_function(3), 6, kinds, complex, vm.nil, vm.nil, vm.nil, real));
     defun(real, specialize(nil_function(4), 5, names[0], names[1], names[2], FIX(2), FIX(3)));
     defun(complex, specialize(nil_function(5), 5, names[0], names[1], names[2], FIX(5), FIX(6)));
-    defun(rational, specialize(nil_function(3), 5, names[0], names[1], names[2], FIX(0), FIX(1)));
-    half = keep(primitive(MISER_PRIM_DIVIDE_RATIONALS, FIX(-3), FIX(-6), 0, 0));
-    third = keep(primitive(MISER_PRIM_DIVIDE_RATIONALS, FIX(1), FIX(3), 0, 0));
-    CHECK(is_type(half, MISER_WIDETAG_RATIO));
-    CHECK(primitive(MISER_PRIM_DIVIDE_RATIONALS, half, FIX(0), 0, 0) == vm.nil);
-    CHECK(primitive(MISER_PRIM_DIVIDE_RATIONALS, FIX(MISER_MOST_NEGATIVE_FIXNUM), FIX(-1), 0, 0) == vm.nil);
-    CHECK(primitive(MISER_PRIM_DIVIDE_RATIONALS, half, half, 0, 0) == FIX(1));
 
     for (i = 0; i < 2; i++) {
 #ifdef MISER_JIT
@@ -1836,19 +1872,6 @@ int test_float_shortcuts(void)
     tiny = make_complex(D(1.0), D(0x1p-200));
     CHECK_FLOAT(TIMES, tiny, tiny, vm.nil);
 
-    CHECK_FLOAT(PLUS, half, half, FIX(1));
-    CHECK_FLOAT(MINUS, half, half, FIX(0));
-    CHECK_FLOAT(TIMES, FIX(6), third, FIX(2));
-    CHECK_FLOAT(TIMES, FIX(MISER_MOST_NEGATIVE_FIXNUM), half, FIX(MISER_MOST_NEGATIVE_FIXNUM / 2));
-    CHECK_FLOAT(PLUS, FIX(MISER_MOST_NEGATIVE_FIXNUM), half, vm.nil);
-    CHECK_FLOAT(PLUS, half, vm.t, vm.nil);
-    CHECK_FLOAT(PLUS, half, D(1.0), vm.nil);
-    kind[MISER_WIDETAG_RATIO] = 0;
-    CHECK_FLOAT(PLUS, half, half, vm.nil);
-    kind[MISER_WIDETAG_RATIO] = 1;
-    defun(rational, nil_function(3));
-    CHECK_FLOAT(PLUS, half, half, vm.nil);
-
     kind[MISER_TYPE_CODE_FIXNUM] = 1;
     CHECK_FLOAT(TIMES, D(0.5), FIX(2), vm.nil);
     CHECK_FLOAT(TIMES, FIX(2), z, vm.nil);
@@ -1889,7 +1912,7 @@ int test_word_map(void)
     asm_begin(&a);
     I(ENTRY_EXACT, 3); I(CALL_PRIM, MISER_PRIM_INTEGER_LOGXOR, 1, 2); I(RETURN);
     handler = asm_end(&a, 3);
-    ops = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 4));
+    ops = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 3));
     obj(ops)[3] = FIX(MISER_OP_LOGXOR);
     obj(handler)[MISER_TEMPLATE_FLAGS] = ops;
     defun(name, handler);
@@ -1990,82 +2013,6 @@ int test_jit_reduction(void)
     return 0;
 }
 
-/* Two sums stay in registers: x += v[i], y += x. The frame gets both
- * wherever the interpreter goes on. */
-int test_jit_float_registers(void)
-{
-    struct assembler a;
-    int loop, done, i;
-    size_t load, back, span;
-    value f, v, boxed, zero = MISER_FLONUM_POSITIVE_ZERO;
-    const unsigned char *code;
-
-    boot(1 << 20);
-    exit_on_traps();
-    v = keep(alloc_object(th, MISER_WIDETAG_DOUBLE_FLOAT_VECTOR, 1024));
-    for (i = 0; i < 1024; i++) {
-        CHECK(vector_set(th, v, FIX(i), flonum_encode(1.0)) == PRIM_OK);
-    }
-    asm_begin(&a);
-    loop = asm_label(&a);
-    done = asm_label(&a);
-    I(ENTRY_EXACT, 5);
-    LABEL(loop);
-    I(LD_LESS, 1, 3); I(JUMP_IF_NIL, done);
-    load = a.length;
-    I(LD_AREF1_F64, 3, 0); I(ADD_F64, 2); I(STLD4, 0x42); I(ADD_F64, 2);
-    I(STLD4, 0x34); I(ADD_FIXNUM, 1);
-    back = a.length;
-    I(STORE_JUMP, 3, loop);
-    LABEL(done);
-    span = a.length - (size_t)a.labels[loop];
-    I(LD_RETURN, 2);
-    f = asm_end(&a, 5);
-    CHECK_RESULT(call(f, 5, v, FIX(1024), flonum_encode(0.5), FIX(0), zero), flonum_encode(1024.5));
-    code = template_code(template_of(f));
-    th->fp = th->regs.base;
-    th->sp = th->fp + 5;
-    th->fp[0] = v;
-
-    th->fp[1] = FIX(10);
-    th->fp[2] = flonum_encode(1.5);
-    th->fp[3] = FIX(0);
-    th->fp[4] = flonum_encode(-7.0);
-    th->pc = code + a.labels[loop];
-    jit_run(th, template_of(f), span);
-    CHECK(th->pc == code + a.labels[done]);
-    CHECK(th->fp[2] == flonum_encode(11.5) && th->fp[4] == flonum_encode(63.0));
-
-    /* A sum that has to be boxed. */
-    boxed = keep(make_double(th, 1e300));
-    CHECK(vector_set(th, v, FIX(5), boxed) == PRIM_OK);
-    th->fp[2] = flonum_encode(1.5);
-    th->fp[3] = FIX(2);
-    th->fp[4] = zero;
-    th->pc = code + a.labels[loop];
-    jit_run(th, template_of(f), span);
-    CHECK(th->pc == code + load && th->acc == vm.t && th->fp[3] == FIX(5));
-    CHECK(th->fp[2] == flonum_encode(4.5) && th->fp[4] == flonum_encode(10.5));
-
-    /* A variable that is boxed at the start. */
-    th->fp[4] = boxed;
-    th->pc = code + a.labels[loop];
-    jit_run(th, template_of(f), span);
-    CHECK(th->pc == code + a.labels[loop]);
-    CHECK(th->fp[2] == flonum_encode(4.5) && th->fp[4] == boxed);
-
-    /* A stop for the collector. */
-    th->fp[2] = flonum_encode(-1.0);
-    th->fp[3] = FIX(0);
-    th->fp[4] = flonum_encode(0.25);
-    atomic_store(&th->pending, PENDING_STOP);
-    jit_run(th, template_of(f), span);
-    CHECK(th->pc == code + back && th->acc == FIX(1) && th->fp[3] == FIX(0));
-    CHECK(th->fp[2] == zero && th->fp[4] == flonum_encode(0.25));
-    end();
-    return 0;
-}
-
 /* A phase that stops just short of filling the cache must not prevent
  * the next phase from compiling new loops, and active code must keep
  * its site entries across collections and clock evictions. */
@@ -2127,9 +2074,10 @@ int test_jit_cache(void)
     CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
     unit = vm.jit_code_bytes - unit;
     {
-        size_t min_bytes = vm.jit_min_bytes * (unit > 4096 ? unit / 4096 : 1);
+        size_t min_bytes = JIT_MIN_BYTES * (unit > 4096 ? unit / 4096 : 1);
 
-        while (vm.jit_code_bytes + 3 * unit < min_bytes) {
+        while (vm.jit_code_bytes + 3 * unit <
+               min_bytes + (vm.heap.live + vm.heap.allocated) / 16) {
             CHECK_RESULT(call(asm_end(&a, 1), 1, FIX(2 * JIT_THRESHOLD)), FIX(0));
         }
     }
@@ -2184,7 +2132,7 @@ int test_jit_cache(void)
     }
     I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
     I(LD_RETURN, 0);
-    span = (int)((vm.jit_min_bytes * (unit > 4096 ? unit / 4096 : 1)) / unit) + 32;
+    span = (int)((JIT_MIN_BYTES * (unit > 4096 ? unit / 4096 : 1)) / unit) + 32;
     evictions = vm.jit_evictions;
     entries = vm.jit_compilations;
     for (i = 0; i < span; i++) {
@@ -2705,6 +2653,62 @@ int test_jit_shift(void)
     CHECK(is_cons(th->acc) && car(th->acc) == FIX(1) && cdr(th->acc) == FIX(61));
     CHECK(th->jit_entries == 5);
     end();
+    return 0;
+}
+
+/* Divide in native code. What it can't divide reaches the handler with both
+ * operands as they were. */
+int test_jit_division(void)
+{
+    const value least = FIX(MISER_MOST_NEGATIVE_FIXNUM);
+    const value cases[][2] = {
+        {FIX(7), FIX(0)}, {least, FIX(0)}, {FIX(7), make_character('a')},
+        {make_character('a'), FIX(7)}, {least, FIX(-1)},
+    };
+    struct assembler a;
+    value f, handler;
+    int loop, remainder, i;
+
+    for (remainder = 0; remainder < 2; remainder++) {
+        boot(1 << 20);
+        asm_begin(&a);
+        I(ENTRY_EXACT, 3); I(LDA, 2); I(CONS, 1); I(RETURN);
+        handler = asm_end(&a, 3);
+        set_trap_handler(MISER_TRAP_GENERIC_ARITHMETIC, handler);
+        set_trap_handler(MISER_TRAP_DIVISION_BY_ZERO, handler);
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 3);
+        LABEL(loop);
+        I(LDA, 1);
+        if (remainder) {
+            I(REMAINDER, 0);
+        } else {
+            I(QUOTIENT, 0);
+        }
+        I(STA_3);
+        I(LD_ADDI, 2, -1); I(STA_2); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 2, loop);
+        I(LD_RETURN, 3);
+        f = asm_end(&a, 4);
+        CHECK_RESULT(call(f, 3, FIX(-7), FIX(2), FIX(1024)), remainder ? FIX(-1) : FIX(-3));
+        CHECK_RESULT(call(f, 3, FIX(7), FIX(-1), FIX(2)), remainder ? FIX(0) : FIX(-7));
+        CHECK_RESULT(call(f, 3, FIX(7), least, FIX(2)), remainder ? FIX(7) : FIX(0));
+        if (remainder) {
+            CHECK_RESULT(call(f, 3, least, FIX(-1), FIX(2)), FIX(0));
+        }
+        CHECK(th->jit_entries == 3u + remainder);
+        for (i = 0; i < 5 - remainder; i++) {
+            uint64_t entries;
+
+            /* Leaving native code early stops its use for a while. */
+            CHECK(call(f, 3, FIX(7), FIX(2), FIX(1024)) == VM_RETURNED);
+            entries = th->jit_entries;
+            CHECK(call(f, 3, cases[i][0], cases[i][1], FIX(2)) == VM_RETURNED);
+            CHECK(is_cons(th->acc) && car(th->acc) == cases[i][0] && cdr(th->acc) == cases[i][1]);
+            CHECK(th->jit_entries == entries + 1);
+        }
+        end();
+    }
     return 0;
 }
 
@@ -3358,8 +3362,7 @@ int test_jit_dispatch(void)
     return 0;
 }
 
-/* Build a list across cons-region refills, for which native code does not
- * stop. Each element depends on a
+/* Build a list across cons-region refills. Each element depends on a
  * dynamically bound structure and the currently installed template. */
 int test_jit_loads(void)
 {
@@ -3389,7 +3392,7 @@ int test_jit_loads(void)
     I(UNBIND, 1); I(LD_RETURN, 2);
     f = asm_end(&a, 5);
     CHECK(call(f, 2, point, FIX(5000)) == VM_RETURNED);
-    CHECK(th->jit_entries == 1 && th->bsp == th->binds.base);
+    CHECK(th->jit_entries > 1 && th->bsp == th->binds.base);
     collect();
     list = th->acc;
     for (i = 0; i < 5000; i++) {
@@ -3428,11 +3431,7 @@ int test_stack_without_memory(void)
     size_t bytes = (size_t)1 << 20, words = bytes / sizeof(value);
     struct stack s;
 
-    memset(&s, 0, sizeof s);
-    s.base = s.committed = os_reserve(bytes, os_page_size());
-    CHECK(s.base != 0);
-    s.end = s.limit = s.base + words;
-    s.fast = s.committed;
+    CHECK(stack_init_step(&s, bytes, 0, os_page_size()) == 0);
     CHECK(stack_reach(&s, s.base, 1) == STACK_OK && s.committed > s.base);
     CHECK(stack_reach(&s, s.base, words + 1) == STACK_EXHAUSTED);
     /* Nothing can be committed in a range that is not reserved. */
@@ -3749,21 +3748,14 @@ static value line_function(int n, int opcode)
     return asm_end(&a, (unsigned)n);
 }
 
-/* A new function can have the address of a dead one that a site called.
- * It must run its own code, and count its own arguments. */
-/* The settings of a program that is no test: native code calls a function a
- * few times before that is compiled, and more than the small cache of the
- * other tests stays. */
-int test_jit_settings(void)
+/* Outside these tests, native code calls a function a few times before
+ * that is compiled too. */
+int test_jit_callee_threshold(void)
 {
-    struct assembler a;
-    int i;
     value caller, first, f;
-    uint64_t evictions;
 
     boot(1 << 20);
     vm.jit_callee_threshold = JIT_CALLEE_THRESHOLD;
-    vm.jit_min_bytes = JIT_MIN_BYTES;
     caller = countdown();
     first = line_function(1, LDA_T);
     CHECK_RESULT(call(caller, 2, FIX(4 * JIT_THRESHOLD), first), vm.t);
@@ -3773,27 +3765,12 @@ int test_jit_settings(void)
     CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.nil);
     CHECK_RESULT(call(caller, 2, FIX(4 * JIT_CALLEE_THRESHOLD), f), vm.t);
     CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.t);
-    evictions = vm.jit_evictions;
-    while (vm.jit_code_bytes < (size_t)1024 * 1024) {
-        asm_begin(&a);
-        I(ENTRY_EXACT, 1); I(LDA, 0);
-        for (i = 0; i < 64; i++) {
-            I(ADD_FIXNUM, 0);
-        }
-        I(LDA_T); I(RETURN);
-        f = asm_end(&a, 1);
-        /* The interpreter makes the first call, and counts from there. */
-        CHECK_RESULT(call(caller, 2, FIX(JIT_THRESHOLD), f), vm.t);
-        CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, f, 0, 0, 0) == vm.t);
-    }
-    collect();
-    collect();
-    CHECK(vm.jit_evictions == evictions);
-    CHECK(primitive(MISER_PRIM_JIT_COMPILED_P, first, 0, 0, 0) == vm.t);
     end();
     return 0;
 }
 
+/* A new function can have the address of a dead one that a site called.
+ * It must run its own code, and count its own arguments. */
 int test_jit_dead_callee(void)
 {
     value caller, saved, dead, f = 0;
@@ -3943,6 +3920,52 @@ int test_jit_exposed_registers(void)
     entries = th->jit_entries;
     CHECK_LIST(call(caller, 1, FIX(10)), FIX(2), FIX(3));
     CHECK(th->jit_entries == entries + 1 && th->sp == th->regs.base);
+
+#ifndef MISER_NO_FFI
+    /* A collection inside a foreign callback must still clear exposed high
+     * registers of an outer native caller before native execution resumes. */
+    {
+        value sig = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, 1));
+        value empty = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 0));
+        value cb_fn, cb_ptr;
+
+        ((unsigned char *)(obj(sig) + 1))[0] = MISER_FOREIGN_TYPE_S32;
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0); I(LDA_T); I(STA_0);
+        I(CALL_PRIM, MISER_PRIM_GC, 0, 1);
+        I(LDA_FIXNUM, 6); I(RETURN);
+        cb_fn = asm_end(&a, 1);
+        cb_ptr = keep(primitive(MISER_PRIM_FOREIGN_CALLBACK, cb_fn, sig, 0, 0));
+        CHECK(is_type(cb_ptr, MISER_WIDETAG_FOREIGN_POINTER));
+
+        asm_begin(&a);
+        skip = asm_label(&a);
+        I(ENTRY_EXACT, 1); I(LDA_FIXNUM, 1); I(JUMP_IF_NOT_EQ, 0, skip);
+        I(LDA_CONST, K(cb_ptr)); I(STA_1);
+        I(LDA_CONST, K(sig)); I(STA_2);
+        I(LDA_CONST, K(empty)); I(STA_3);
+        I(CALL_PRIM, MISER_PRIM_FOREIGN_CALL, 1, 3); I(RETURN);
+        LABEL(skip);
+        I(LDA_FIXNUM, 5); I(ADD, 0); I(RETURN);
+        defun(name, asm_end(&a, 4));
+
+        asm_begin(&a);
+        loop = asm_label(&a);
+        I(ENTRY_EXACT, 1);
+        LABEL(loop);
+        I(LDA, 0); I(MAKE_CELL); I(STA, 30);
+        I(MOVE, 0, 5); I(CALL_GLOBAL, K(name), 5, 1); I(STA_1);
+        I(LDA, 30); I(STA_2);
+        I(LD_ADDI, 0, -1); I(STA_0); I(LDA_FIXNUM, 0); I(JUMP_IF_NOT_EQ, 0, loop);
+        I(LDA, 2); I(CONS, 1); I(RETURN);
+        caller = asm_end(&a, 31);
+        vm.heap.fixed_threshold = (size_t)-1;
+        CHECK(call(caller, 1, FIX(512)) == VM_RETURNED && is_cons(th->acc));
+        CHECK(car(th->acc) == FIX(6) && cdr(th->acc) == vm.nil);
+        collect();
+        vm.heap.fixed_threshold = 0;
+    }
+#endif
     end();
     return 0;
 }
@@ -4656,8 +4679,9 @@ int test_jit_wide_ops(void)
 
     /* Bind six registers to seven values from a list, then eight to those
      * six, and list the eight, after adding 8 to the first in acc. The region
-     * has room for one such list but is a cons short of a second. The refill
-     * does not leave native code, whether or not only a return is left. */
+     * has room for one such list but is a cons short of a second. After that
+     * refill native code resumes at STA-0. If only a return is left it need
+     * not, but the next call must still be native. */
     seven = vm.nil;
     for (i = 7; i > 0; i--) {
         seven = keep(make_cons(th, FIX(i), seven));
@@ -4688,7 +4712,7 @@ int test_jit_wide_ops(void)
             CHECK_LIST(call(f, 1, seven), FIX(9), FIX(2), FIX(3), FIX(4), FIX(5), FIX(6),
                        vm.nil, vm.nil);
         }
-        CHECK(th->jit_entries == entries + 3);
+        CHECK(th->jit_entries == entries + (kind ? 3 : 4));
         CHECK(call(f, 1, cdr(many)) == VM_RETURNED && nth(1, th->acc) == nth(2, many));
         CHECK(call(f, 1, many) == 100 + MISER_TRAP_TOO_MANY_VALUES);
         reset_preserving_kept();
@@ -5415,7 +5439,7 @@ static value text(const char *s)
  * initial function returns (* (sum-list '(1 2 3 4 5)) *scale*) and has a
  * debug-info record made at run time, and lisp-roots #(vector
  * weak-vector weak-pointer) for check_cards. Return
- * (lambda (path) (let ((*scale* 99)) (save-image path #'main))), which
+ * (lambda (path) (let ((*scale* 99)) (write-image path #'main 0 0))), which
  * saves *scale* with its global value, 10. Saving moves the record to
  * the cold section, keeps the weak vector's first pair, whose key T
  * lives, and clears its second pair and the weak pointer, whose objects
@@ -5475,9 +5499,10 @@ static value build(int garbage)
     I(ENTRY_EXACT, 1);
     I(LDA_FIXNUM, 99); I(BIND, K(scale));
     I(LDA_CONST, K(main)); I(STA, 1);
-    I(CALL_PRIM, MISER_PRIM_SAVE_IMAGE, 0, 2);
+    I(LDA_FIXNUM, 0); I(STA, 2); I(STA, 3);
+    I(CALL_PRIM, MISER_PRIM_WRITE_IMAGE, 0, 4);
     I(UNBIND, 1); I(RETURN);
-    return asm_end(&a, 2);
+    return asm_end(&a, 4);
 }
 
 /* The bytes of the file, and their number in *size, or 0. */
@@ -5852,12 +5877,14 @@ static int image_checks(void)
     CHECK(place);
     save = build(0);
     vm.image.preferred_base = (uint64_t)(uintptr_t)place;
-    CHECK_RESULT(call(save, 1, text("no-such-directory/" IMAGE_FILE)), FIX(-1));
-    CHECK(call(save, 1, text(IMAGE_FILE)) == 0);
+    CHECK(call(save, 1, text("no-such-directory/" IMAGE_FILE)) == VM_RETURNED &&
+          is_fixnum(th->acc) && fixnum_value(th->acc) < 0 &&
+          os_error_kind((long)fixnum_value(th->acc)) == OS_ERROR_MISSING);
+    CHECK_RESULT(call(save, 1, text(IMAGE_FILE)), FIX(0));
     saved = slurp(IMAGE_FILE, &n);
     save = build(100);
     vm.image.preferred_base = (uint64_t)(uintptr_t)place;
-    CHECK(call(save, 1, text(IMAGE_FILE)) == 0);
+    CHECK_RESULT(call(save, 1, text(IMAGE_FILE)), FIX(0));
     again = slurp(IMAGE_FILE, &m);
     CHECK(saved && again && m == n && memcmp(saved, again, n) == 0);
     free(again);
@@ -6255,7 +6282,7 @@ static int relayout_checks(void)
     uint64_t h[MISER_IMAGE_HEADER_WORDS];
 
     save = build(0);
-    CHECK(call(save, 1, text(IMAGE_FILE)) == 0);
+    CHECK_RESULT(call(save, 1, text(IMAGE_FILE)), FIX(0));
     saved = slurp(IMAGE_FILE, &n);
     end();
     vm_init();
@@ -6333,9 +6360,10 @@ static int jit_image_barrier_checks(void)
     main_fn = asm_end(&a, 1);
     asm_begin(&a);
     I(ENTRY_EXACT, 1); I(LDA_CONST, K(main_fn)); I(STA_1);
-    I(CALL_PRIM, MISER_PRIM_SAVE_IMAGE, 0, 2); I(RETURN);
-    save_fn = asm_end(&a, 2);
-    CHECK(call(save_fn, 1, text(IMAGE_FILE)) == 0);
+    I(LDA_FIXNUM, 0); I(STA_2); I(STA_3);
+    I(CALL_PRIM, MISER_PRIM_WRITE_IMAGE, 0, 4); I(RETURN);
+    save_fn = asm_end(&a, 4);
+    CHECK_RESULT(call(save_fn, 1, text(IMAGE_FILE)), FIX(0));
     end();
 
     for (verify_mode = 0; verify_mode <= 1; verify_mode++) {
@@ -6818,70 +6846,155 @@ static int others_wait(void)
     return wait;
 }
 
-/* A thread blocked writing a string to a socket that nothing reads yet
- * keeps the string's buffer live, though meanwhile a store gives the
- * string another buffer and a full collection runs: the reader then
- * receives every byte as it was. */
+/* A thread blocked writing a string (either inline ASCII or already in a
+ * buffer) to a socket that nothing reads yet delivers the original bytes,
+ * though meanwhile stores change them, and move or replace the string's
+ * storage, and a full collection runs. */
 int test_blocked_write(void)
 {
     const size_t n = (size_t)1 << 22;
     char *text = malloc(n);
     unsigned char *got = malloc(n + 2);
-    struct assembler a;
-    value here, server, client, peer, s, id;
-    size_t total = 0, i;
-    int ok, tries;
-    long r;
+    int buffered;
 
     CHECK(text && got);
-    boot(1 << 20);
-    exit_on_traps();
-    memset(text, 'a', n);
-    s = keep(make_string(th, text, n));
-    /* An e with an acute accent gives the string a buffer. */
-    CHECK(primitive(MISER_PRIM_FILL_VECTOR, s, make_character(0xE9), FIX(0), FIX(1)) == s);
-    here = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, 4));
-    memcpy(obj(here) + 1, "\x7f\0\0\x01", 4);
-    server = primitive(MISER_PRIM_OS_SOCKET, FIX(4), vm.nil, 0, 0);
-    CHECK(primitive(MISER_PRIM_OS_BIND, server, here, FIX(0), 0) == FIX(0));
-    CHECK(primitive(MISER_PRIM_OS_LISTEN, server, FIX(1), 0, 0) == FIX(0));
-    client = primitive(MISER_PRIM_OS_SOCKET, FIX(4), vm.nil, 0, 0);
-    id = primitive(MISER_PRIM_OS_SOCKET_ADDRESS, server, vm.nil, 0, 0);
-    CHECK(is_type(id, MISER_WIDETAG_SIMPLE_VECTOR));
-    CHECK(primitive(MISER_PRIM_OS_CONNECT, client, here, obj(id)[2], 0) == FIX(0));
-    peer = primitive(MISER_PRIM_OS_ACCEPT, server, 0, 0, 0);
-    CHECK(is_fixnum(peer) && fixnum_value(peer) >= 0);
-    asm_begin(&a);
-    I(ENTRY_EXACT, 0);
-    I(LDA_CONST, K(client)); I(STA, 0); I(LDA_CONST, K(s)); I(STA, 1);
-    I(LDA_FIXNUM, 0); I(STA, 2); I(LDA_CONST, K(FIX((int64_t)n + 1))); I(STA, 3);
-    I(CALL_PRIM, MISER_PRIM_WRITE_BYTES, 0, 4); I(STA, 4);
-    I(LDA_FIXNUM, 1); I(STA, 1); I(CALL_PRIM, MISER_PRIM_OS_SHUTDOWN, 0, 2);
-    I(LDA, 4); I(RETURN);
-    id = primitive(MISER_PRIM_MAKE_THREAD, keep(asm_end(&a, 5)), 0, 0, 0);
-    for (tries = 0; tries < 5000 && !others_wait(); tries++) {
-        os_sleep(1000);
+    for (buffered = 0; buffered <= 1; buffered++) {
+        struct assembler a;
+        size_t expected = n + (size_t)buffered, total = 0, i;
+        value here, server, client, peer, s, id, fds, v;
+        int ok, tries;
+        long r;
+
+        boot(1 << 20);
+        exit_on_traps();
+        memset(text, 'a', n);
+        s = keep(make_string(th, text, n));
+        if (buffered) {
+            /* An e with an acute accent gives the string a buffer. */
+            CHECK(primitive(MISER_PRIM_FILL_VECTOR, s, make_character(0xE9), FIX(0), FIX(1)) == s);
+        }
+        here = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, 4));
+        memcpy(obj(here) + 1, "\x7f\0\0\x01", 4);
+        server = primitive(MISER_PRIM_OS_SOCKET, FIX(4), vm.nil, 0, 0);
+        CHECK(primitive(MISER_PRIM_OS_BIND, server, here, FIX(0), 0) == FIX(0));
+        CHECK(primitive(MISER_PRIM_OS_LISTEN, server, FIX(1), 0, 0) == FIX(0));
+        client = primitive(MISER_PRIM_OS_SOCKET, FIX(4), vm.nil, 0, 0);
+        id = primitive(MISER_PRIM_OS_SOCKET_ADDRESS, server, vm.nil, 0, 0);
+        CHECK(is_type(id, MISER_WIDETAG_SIMPLE_VECTOR));
+        CHECK(primitive(MISER_PRIM_OS_CONNECT_TIMEOUT, client, here, obj(id)[2], vm.nil) == FIX(0));
+        fds = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1));
+        obj(fds)[1] = server;
+        v = primitive(MISER_PRIM_OS_POLL, fds, FIX(5000000), 0, 0);
+        CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == vm.t);
+        peer = primitive(MISER_PRIM_OS_ACCEPT_NONBLOCKING, server, 0, 0, 0);
+        CHECK(is_fixnum(peer) && fixnum_value(peer) >= 0);
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0);
+        I(LDA_CONST, K(client)); I(STA, 0); I(LDA_CONST, K(s)); I(STA, 1);
+        I(LDA_FIXNUM, 0); I(STA, 2); I(LDA_CONST, K(FIX((int64_t)expected))); I(STA, 3);
+        I(CALL_PRIM, MISER_PRIM_WRITE_BYTES, 0, 4); I(STA, 4);
+        I(LDA_FIXNUM, 1); I(STA, 1); I(CALL_PRIM, MISER_PRIM_OS_SHUTDOWN, 0, 2);
+        I(LDA, 4); I(RETURN);
+        id = primitive(MISER_PRIM_MAKE_THREAD, keep(asm_end(&a, 5)), 0, 0, 0);
+        for (tries = 0; tries < 5000 && !others_wait(); tries++) {
+            os_sleep(1000);
+        }
+        os_sleep(50000);
+        /* Characters of as many bytes as before go into the same storage. */
+        CHECK(primitive(MISER_PRIM_FILL_VECTOR, s, make_character('b'), FIX(1),
+                        FIX((int64_t)n)) == s);
+        /* Characters of four bytes move inline bytes or replace the buffer. */
+        CHECK(primitive(MISER_PRIM_FILL_VECTOR, s, make_character(0x10000), FIX(0),
+                        FIX((int64_t)n / 4)) == s);
+        CHECK(primitive(MISER_PRIM_GC, vm.t, 0, 0, 0) == vm.nil);
+        while ((r = os_read((long)fixnum_value(peer), got + total, expected + 1 - total)) > 0) {
+            total += (size_t)r;
+        }
+        CHECK(primitive(MISER_PRIM_JOIN_THREAD, id, 0, 0, 0) == vm.t);
+        ok = total == expected &&
+             (!buffered || (got[0] == 0xC3 && got[1] == 0xA9));
+        for (i = buffered ? 2 : 0; ok && i < total; i++) {
+            ok = got[i] == 'a';
+        }
+        CHECK(ok);
+        CHECK(primitive(MISER_PRIM_OS_CLOSE, peer, 0, 0, 0) == FIX(0));
+        CHECK(primitive(MISER_PRIM_OS_CLOSE, client, 0, 0, 0) == FIX(0));
+        CHECK(primitive(MISER_PRIM_OS_CLOSE, server, 0, 0, 0) == FIX(0));
+        end();
     }
-    os_sleep(50000);
-    /* Characters of four bytes need more than the buffer's room. */
-    CHECK(primitive(MISER_PRIM_FILL_VECTOR, s, make_character(0x10000), FIX(0),
-                    FIX((int64_t)n / 4)) == s);
-    CHECK(primitive(MISER_PRIM_GC, vm.t, 0, 0, 0) == vm.nil);
-    while ((r = os_read((long)fixnum_value(peer), got + total, n + 2 - total)) > 0) {
-        total += (size_t)r;
+    /* Concurrent inline-string fills under string_mutex never tear a
+     * WRITE_BYTES snapshot between two characters. */
+    {
+        const size_t chunk = 32768;
+        struct assembler a;
+        unsigned loop, done;
+        value here, server, client, peer, s, stop, id, fds, v;
+        int round;
+
+        boot(1 << 20);
+        exit_on_traps();
+        memset(text, 'A', chunk);
+        s = keep(make_string(th, text, chunk));
+        stop = keep(alloc_object(th, MISER_WIDETAG_VALUE_CELL, 0));
+        obj(stop)[MISER_VALUE_CELL_VALUE] = vm.nil;
+        here = keep(alloc_object(th, MISER_WIDETAG_U8_VECTOR, 4));
+        memcpy(obj(here) + 1, "\x7f\0\0\x01", 4);
+        server = primitive(MISER_PRIM_OS_SOCKET, FIX(4), vm.nil, 0, 0);
+        CHECK(primitive(MISER_PRIM_OS_BIND, server, here, FIX(0), 0) == FIX(0));
+        CHECK(primitive(MISER_PRIM_OS_LISTEN, server, FIX(1), 0, 0) == FIX(0));
+        client = primitive(MISER_PRIM_OS_SOCKET, FIX(4), vm.nil, 0, 0);
+        id = primitive(MISER_PRIM_OS_SOCKET_ADDRESS, server, vm.nil, 0, 0);
+        CHECK(primitive(MISER_PRIM_OS_CONNECT_TIMEOUT, client, here, obj(id)[2], vm.nil) == FIX(0));
+        fds = keep(alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 1));
+        obj(fds)[1] = server;
+        v = primitive(MISER_PRIM_OS_POLL, fds, FIX(5000000), 0, 0);
+        CHECK(is_type(v, MISER_WIDETAG_SIMPLE_VECTOR) && obj(v)[1] == vm.t);
+        peer = primitive(MISER_PRIM_OS_ACCEPT_NONBLOCKING, server, 0, 0, 0);
+        asm_begin(&a);
+        loop = asm_label(&a);
+        done = asm_label(&a);
+        I(ENTRY_EXACT, 0);
+        LABEL(loop);
+        I(LDA_CONST, K(stop)); I(CELL_REF); I(JUMP_IF_NOT_NIL, done);
+        I(LDA_CONST, K(s)); I(STA, 0);
+        I(LDA_CONST, K(make_character('B'))); I(STA, 1);
+        I(LDA_FIXNUM, 0); I(STA, 2);
+        I(LDA_CONST, K(FIX((int64_t)chunk))); I(STA, 3);
+        I(CALL_PRIM, MISER_PRIM_FILL_VECTOR, 0, 4);
+        I(LDA_CONST, K(s)); I(STA, 0);
+        I(LDA_CONST, K(make_character('A'))); I(STA, 1);
+        I(LDA_FIXNUM, 0); I(STA, 2);
+        I(LDA_CONST, K(FIX((int64_t)chunk))); I(STA, 3);
+        I(CALL_PRIM, MISER_PRIM_FILL_VECTOR, 0, 4);
+        I(JUMP, loop);
+        LABEL(done);
+        I(LDA_NIL); I(RETURN);
+        id = primitive(MISER_PRIM_MAKE_THREAD, keep(asm_end(&a, 4)), 0, 0, 0);
+        for (round = 0; round < 32; round++) {
+            size_t total = 0, i;
+
+            CHECK(primitive(MISER_PRIM_WRITE_BYTES, client, s, FIX(0),
+                            FIX((int64_t)chunk)) == FIX((int64_t)chunk));
+            while (total < chunk) {
+                long r = os_read((long)fixnum_value(peer), got + total, chunk - total);
+
+                CHECK(r > 0);
+                total += (size_t)r;
+            }
+            CHECK(got[0] == 'A' || got[0] == 'B');
+            for (i = 1; i < chunk; i++) {
+                CHECK(got[i] == got[0]);
+            }
+        }
+        word_store(&obj(stop)[MISER_VALUE_CELL_VALUE], vm.t);
+        CHECK(primitive(MISER_PRIM_JOIN_THREAD, id, 0, 0, 0) == vm.t);
+        CHECK(primitive(MISER_PRIM_OS_CLOSE, peer, 0, 0, 0) == FIX(0));
+        CHECK(primitive(MISER_PRIM_OS_CLOSE, client, 0, 0, 0) == FIX(0));
+        CHECK(primitive(MISER_PRIM_OS_CLOSE, server, 0, 0, 0) == FIX(0));
+        end();
     }
-    CHECK(primitive(MISER_PRIM_JOIN_THREAD, id, 0, 0, 0) == vm.t);
-    ok = total == n + 1 && got[0] == 0xC3 && got[1] == 0xA9;
-    for (i = 2; ok && i < total; i++) {
-        ok = got[i] == 'a';
-    }
-    CHECK(ok);
-    CHECK(primitive(MISER_PRIM_OS_CLOSE, peer, 0, 0, 0) == FIX(0));
-    CHECK(primitive(MISER_PRIM_OS_CLOSE, client, 0, 0, 0) == FIX(0));
-    CHECK(primitive(MISER_PRIM_OS_CLOSE, server, 0, 0, 0) == FIX(0));
     free(text);
     free(got);
-    end();
     return 0;
 }
 
@@ -6955,6 +7068,258 @@ static int time_runs(const char *name, value f, int64_t n, value expected, doubl
         printf("  %5.1f ns/call", best * 1e9 / calls);
     }
     printf("\n");
+    return 0;
+}
+
+/* Dynamic-extent stack allocation: opcodes, GC marking (including cycles
+ * and heap references), nonlocal exits, DX &rest entry, large-object heap
+ * fallback, and image-save rejection. */
+int test_dx(void)
+{
+    struct assembler a;
+    value inner, fn, tag, desc, dx_rest_fn, caller, cell;
+    int loop, done, land, exit_land;
+
+    boot(1 << 20);
+    exit_on_traps();
+
+    /* Basic loop allocating DX cons, cell, closure, vector, and mv-list
+     * in each iteration must not grow the DX stack, and must survive a
+     * GC triggered with cyclic DX objects pointing to heap objects. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CLOSED, 0); I(CELL_REF); I(RETURN);
+    inner = asm_end(&a, 0);
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(STA, 1); /* sum */
+    I(LDA_FIXNUM, 0); I(STA, 12); /* index 0 */
+    LABEL(loop);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(DX_SAVE, 2);
+    /* DX value cell holding a heap cons, captured by a DX closure. */
+    I(LDA, 0); I(CONS, 0);
+    I(DX_MAKE_CELL); I(STA, 3);
+    I(DX_MAKE_CLOSURE, K(inner), 3, 1); I(STA, 4);
+    /* Cyclic DX cons pointing to the DX cell. */
+    I(LDA_NIL); I(DX_CONS, 3); I(STA, 5);
+    I(LDA, 5); I(SET_CDR, 5);
+    /* DX simple vector holding the DX closure at index 0. */
+    I(LDA_FIXNUM, 2); I(DX_ALLOCATE_VECTOR, MISER_WIDETAG_SIMPLE_VECTOR); I(STA, 6);
+    I(LDA, 4); I(SET_SVREF, 6, 12);
+    /* Trigger GC while DX objects are live. */
+    I(LDA_NIL); I(STA, 10);
+    I(CALL_PRIM, MISER_PRIM_GC, 10, 1);
+    /* Read the DX closure back from the DX vector, call it, and check the heap cons. */
+    I(LDA, 12); I(SVREF, 6); I(STA, 7);
+    I(CALL, 7, 16, 0);
+    I(CAR); I(ADD, 1); I(STA, 1);
+    /* DX-MV-LIST with 2 values. */
+    I(LDA_FIXNUM, 1); I(STA, 8);
+    I(LDA_FIXNUM, 2); I(STA, 9);
+    I(VALUES, 8, 2);
+    I(DX_MV_LIST);
+    I(CDR); I(CAR); I(ADD, 1); I(STA, 1);
+    I(DX_RESTORE, 2);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 0);
+    I(JUMP, loop);
+    LABEL(done);
+    I(LDA, 1); I(RETURN);
+    fn = asm_end(&a, 16);
+    CHECK_RESULT(call(fn, 1, FIX(5)), FIX(15 + 10));
+    CHECK(th->dxp == th->dx.base);
+
+    /* Nonlocal THROW and DX-EXIT-POINT unwind and restore dxp. */
+    tag = symbol();
+    asm_begin(&a);
+    land = asm_label(&a);
+    exit_land = asm_label(&a);
+    I(ENTRY_EXACT, 0);
+    I(LDA_CONST, K(tag)); I(STA, 0);
+    I(CATCH, 0, land);
+    I(DX_SAVE, 1);
+    I(DX_EXIT_POINT, 2, exit_land);
+    I(LDA_FIXNUM, 7); I(DX_CONS, 0); I(STA, 3);
+    I(LDA_FIXNUM, 99); I(STA, 4);
+    I(VALUES, 4, 1);
+    I(THROW, 0);
+    LABEL(exit_land);
+    I(EXIT_POINT_END, 2);
+    I(DX_RESTORE, 1);
+    LABEL(land);
+    I(UNCATCH);
+    I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 6), 0), FIX(99));
+    CHECK(th->dxp == th->dx.base);
+
+    /* DX &rest entry (negative rest-p = -2, allowing APPLY tail sharing). */
+    desc = alloc_object(th, MISER_WIDETAG_SIMPLE_VECTOR, 5);
+    obj(desc)[1] = FIX(0);
+    obj(desc)[2] = FIX(0);
+    obj(desc)[3] = FIX(-2);
+    obj(desc)[4] = vm.nil;
+    obj(desc)[5] = vm.nil;
+    desc = keep(desc);
+
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    /* Register 0: &rest, register 1: saved dx_mark, register 2: sum. */
+    I(ENTRY, K(desc));
+    I(LDA_FIXNUM, 0); I(STA, 2);
+    LABEL(loop);
+    I(LDA, 0); I(JUMP_IF_NIL, done);
+    I(CAR); I(ADD, 2); I(STA, 2);
+    I(LDA, 0); I(CDR); I(STA, 0);
+    I(JUMP, loop);
+    LABEL(done);
+    I(LDA, 2);
+    I(DX_RESTORE, 1);
+    I(RETURN);
+    dx_rest_fn = asm_end(&a, 3);
+
+    /* Run enough times to exercise JIT native_call + supply_arguments too. */
+    asm_begin(&a);
+    loop = asm_label(&a);
+    done = asm_label(&a);
+    I(ENTRY_EXACT, 1);
+    I(LDA_FIXNUM, 0); I(STA, 1);
+    I(LDA_CONST, K(dx_rest_fn)); I(STA, 2);
+    LABEL(loop);
+    I(LDA_FIXNUM, 0); I(JUMP_IF_EQ, 0, done);
+    I(LDA_FIXNUM, 1); I(STA, 6);
+    I(LDA_FIXNUM, 2); I(STA, 7);
+    I(LDA_FIXNUM, 3); I(STA, 8);
+    I(CALL, 2, 6, 3);
+    I(ADD, 1); I(STA, 1);
+    I(LDA, 0); I(ADD_FIXNUM, -1); I(STA, 0);
+    I(JUMP, loop);
+    LABEL(done);
+    I(LDA, 1); I(RETURN);
+    caller = asm_end(&a, 10);
+    CHECK_RESULT(call(caller, 1, FIX(300)), FIX(1800));
+    CHECK(th->dxp == th->dx.base);
+
+    /* Large DX allocation (> 64 KB) falls back to the heap cleanly. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(DX_SAVE, 0);
+    I(LDA_CONST, K(FIX(16384)));
+    I(DX_ALLOCATE_VECTOR, MISER_WIDETAG_SIMPLE_VECTOR);
+    I(VECTOR_LENGTH);
+    I(DX_RESTORE, 0);
+    I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 2), 0), FIX(16384));
+    CHECK(th->dxp == th->dx.base);
+
+    /* Stale DX cons pointer left in a register while the same DX address
+     * is reused by a raw u8-vector containing pointer-like bytes, plus a
+     * DX ASCII string promoted to indirect, must survive GC cleanly. */
+    asm_begin(&a);
+    I(ENTRY_EXACT, 0);
+    I(DX_SAVE, 0);
+    I(LDA_NIL); I(DX_CONS, 0); I(STA, 1); /* stale cons ptr kept in r1 */
+    I(DX_RESTORE, 0);
+    I(DX_SAVE, 0);
+    I(LDA_FIXNUM, 24); I(DX_ALLOCATE_VECTOR, MISER_WIDETAG_U8_VECTOR); I(STA, 2);
+    I(LDA_FIXNUM, 0); I(STA, 3);
+    I(LDA_FIXNUM, 3); I(BYTE_SET, 2, 3); /* lowtag 3 inside raw bytes */
+    I(LDA_FIXNUM, 16); I(DX_ALLOCATE_VECTOR, MISER_WIDETAG_STRING); I(STA, 4);
+    I(LDA_CONST, K(make_character(0x03BB))); I(SET_AREF1, 4, 3); /* promote to indirect */
+    I(LDA_NIL); I(STA, 5);
+    I(CALL_PRIM, MISER_PRIM_GC, 5, 1);
+    I(LDA, 3); I(SCHAR, 4);
+    I(DX_RESTORE, 0);
+    I(RETURN);
+    CHECK_RESULT(call(asm_end(&a, 8), 0), make_character(0x03BB));
+    CHECK(th->dxp == th->dx.base);
+
+    /* image_save refuses to save a root pointing into a DX stack. */
+    cell = dx_make_cons(th, FIX(1), vm.nil);
+    CHECK(in_dx_active(&th->dx, th->dxp, object_address(cell)));
+    CHECK(image_save("miser-test-dx.mir", cell, 0, 0) < 0);
+    dx_restore(th, th->dx.base);
+    CHECK(th->dxp == th->dx.base);
+
+    /* APPLY with a DX list must not forward it to a heap &rest callee,
+     * while forwarding into a DX &rest callee allocates no heap memory. */
+    {
+        value d_heap, d_dx, heap_rest, dx_rest, caller_heap, caller_dx;
+        size_t before;
+
+        d_heap = descriptor(0, 0, 1, 0, 0, 0);
+        obj(d_heap)[3] = FIX(0);
+        asm_begin(&a);
+        I(ENTRY, K(d_heap));
+        I(LD_RETURN, 0);
+        heap_rest = keep(asm_end(&a, 1));
+
+        d_dx = descriptor(0, 0, 1, 0, 0, 0);
+        obj(d_dx)[3] = FIX(-2);
+        asm_begin(&a);
+        I(ENTRY, K(d_dx));
+        I(LD_CAR, 0); I(DX_RESTORE, 1); I(RETURN);
+        dx_rest = keep(asm_end(&a, 2));
+
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0);
+        I(DX_SAVE, 0);
+        I(LDA_FIXNUM, 77); I(STA, 1);
+        I(LDA_NIL); I(DX_CONS, 1); I(STA, 5);
+        I(LDA_CONST, K(heap_rest)); I(STA, 2);
+        I(APPLY, 2, 5, 1);
+        I(DX_RESTORE, 0);
+        I(RETURN);
+        caller_heap = asm_end(&a, 6);
+
+        CHECK(call(caller_heap, 0) == VM_RETURNED && is_cons(th->acc));
+        CHECK(!in_dx_arena(object_address(th->acc)));
+        CHECK(car(th->acc) == FIX(77) && cdr(th->acc) == vm.nil);
+        CHECK(th->dxp == th->dx.base);
+
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0);
+        I(DX_SAVE, 0);
+        I(LDA_FIXNUM, 88); I(STA, 1);
+        I(LDA_NIL); I(DX_CONS, 1); I(STA, 5);
+        I(LDA_CONST, K(dx_rest)); I(STA, 2);
+        I(APPLY, 2, 5, 1);
+        I(DX_RESTORE, 0);
+        I(RETURN);
+        caller_dx = asm_end(&a, 6);
+
+        before = vm.heap.allocated;
+        CHECK_RESULT(call(caller_dx, 0), FIX(88));
+        CHECK(vm.heap.allocated == before && th->dxp == th->dx.base);
+    }
+
+    /* Empty (exhausted-arena) DX stack falls back to heap and trims safely. */
+    {
+        struct stack saved_dx = th->dx;
+        value *saved_dxp = th->dxp;
+
+        memset(&th->dx, 0, sizeof th->dx);
+        th->dxp = 0;
+        asm_begin(&a);
+        I(ENTRY_EXACT, 0);
+        I(DX_SAVE, 0);
+        I(LDA_FIXNUM, 91); I(STA, 1);
+        I(LDA_NIL); I(DX_CONS, 1); I(STA, 2);
+        I(LDA, 2); I(CAR);
+        I(DX_RESTORE, 0);
+        I(RETURN);
+        fn = asm_end(&a, 3);
+        CHECK_RESULT(call(fn, 0), FIX(91));
+        stack_trim(&th->dx, th->dxp);
+        gc_collect_all(th, 1);
+        th->dx = saved_dx;
+        th->dxp = saved_dxp;
+    }
+
+    end();
     return 0;
 }
 

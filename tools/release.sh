@@ -192,6 +192,13 @@ package() {
         cat build/package/thread.log >&2
         die "cannot compile MISER-THREAD"
     fi
+    if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-fiber.tape" \
+           src/ext/miser-fiber.lisp src/threads/fibers.lisp \
+           > build/package/fiber.log 2>&1 \
+       || [ ! -f "$directory/modules/miser-fiber.tape" ]; then
+        cat build/package/fiber.log >&2
+        die "cannot compile MISER-FIBER"
+    fi
     if ! "./$directory/miser$exe" tools/build-module.lisp "$directory/modules/miser-concurrency.tape" \
            src/ext/miser-concurrency.lisp src/concurrency/mailbox.lisp \
            > build/package/concurrency.log 2>&1 \
@@ -262,7 +269,7 @@ check() {
     mkdir -p build/check
     miser=build/check/miser
     expected="NOTICES README.md miser$exe modules/asdf.tape "
-    for module in miser-concurrency miser-deflate miser-ffi miser-gray miser-prof miser-socket miser-term miser-thread; do
+    for module in miser-concurrency miser-deflate miser-ffi miser-fiber miser-gray miser-prof miser-socket miser-term miser-thread; do
         expected="${expected}modules/$module.asd modules/$module.tape "
     done
     expected="${expected}toolkit/cl.mir toolkit/miser-vm$exe "
@@ -299,8 +306,8 @@ check() {
     mkdir -p build/check/system
     cat > build/check/system/hello.asd <<'EOF'
 (asdf:defsystem "hello"
-  :depends-on ("miser-concurrency" "miser-deflate" "miser-ffi" "miser-gray"
-               "miser-prof" "miser-socket" "miser-term")
+  :depends-on ("miser-concurrency" "miser-deflate" "miser-ffi" "miser-fiber"
+               "miser-gray" "miser-prof" "miser-socket" "miser-term")
   :components ((:file "hello")))
 EOF
     cat > build/check/system/hello.lisp <<'EOF'
@@ -312,6 +319,7 @@ EOF
     (assert (= 7 (miser-concurrency:receive-message-no-hang mb))))
   (assert (equalp #(42) (miser-deflate:inflate (miser-deflate:deflate #(42)))))
   (assert (= 4 (miser-ffi:foreign-type-size ':int32)))
+  (assert (fboundp 'miser-fiber:make-fiber))
   (assert (typep (make-instance 'miser-gray:fundamental-stream) 'stream))
   (assert (fboundp 'miser-prof:make-recording))
   (assert (= 42 (miser-thread:join-thread (miser-thread:make-thread (lambda () 42)))))
@@ -344,6 +352,9 @@ EOF
     expect "$got" T
     got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-thread")' \
               -e '(princ (miser-thread:join-thread (miser-thread:make-thread (lambda () 42))))')
+    expect "$got" 42
+    got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-fiber")' \
+              -e '(princ (miser-fiber:with-fiber-thread () (miser-fiber:with-fiber (f (lambda () 42)) (miser-fiber:join-fiber f))))')
     expect "$got" 42
     got=$(cd build/check && output ./miser/miser$exe -e '(require "miser-concurrency")' \
               -e '(let ((mb (miser-concurrency:make-mailbox))) (miser-concurrency:send-message mb 9) (princ (miser-concurrency:receive-message-no-hang mb)))')

@@ -11,11 +11,12 @@
  * structure, on a 32-bit VM, when it must relocate them, or before
  * RUN-WORLD or --relayout commits to a world.
  *
- * Saving lays out the objects reachable from the roots in the order a
- * breadth-first traversal finds them, then writes them there, so that
- * an image depends only on its objects and not on their addresses. With
- * a profile of a session, it lays out the objects that the session used
- * first, in that order too.
+ * Saving lays out the objects reachable from the roots at the loaded
+ * image's preferred base (or MISER_IMAGE_BASE when none is loaded) in
+ * the order a breadth-first traversal finds them, then writes them
+ * there, so that an image depends only on its objects and not on their
+ * addresses. With a profile of a session, it lays out the objects that
+ * the session used first, in that order too.
  */
 
 #include <stdio.h>
@@ -152,12 +153,11 @@ static void relocate(struct image *im, uint64_t from, uint64_t delta)
     value *p = (value *)im->base;
     value *end = (value *)(im->base + im->objects_bytes);
     value *conses = (value *)(im->base + im->conses_offset);
+    struct shape s;
     uint32_t mask;
     size_t i;
 
-    for (; p < end; p += object_words(p)) {
-        struct shape s;
-
+    for (; p < end; p += s.words) {
         object_shape(p, &s);
         for (mask = (s.tagged | s.weak) >> 1, i = 1; mask && i < s.words; i++, mask >>= 1) {
             if (mask & 1) {
@@ -483,6 +483,12 @@ struct extents {
     uint64_t objects, starts, cold;
 };
 
+static int valid_preferred_base(uint64_t base, size_t span)
+{
+    return base && base % MISER_SEGMENT_ALIGNMENT == 0 &&
+           base + span >= base && base <= UINT64_MAX - MISER_SEGMENT_ALIGNMENT;
+}
+
 /* Set the sizes of the sections of im and where they are in a file or
  * buffer of size bytes in *e from the header h at offset start, checking
  * every extent without overflow, since a mapping that passes the end of
@@ -523,12 +529,11 @@ static const char *parse_header(const uint64_t *h, uint64_t size, uint64_t start
     im->cold_bytes = (size_t)h[MISER_IMAGE_HEADER_COLD_BYTES];
     im->control_stack_bytes = (size_t)h[MISER_IMAGE_HEADER_CONTROL_STACK_SIZE] * 1024 * 1024;
     im->span = im->conses_bytes ? im->conses_offset + im->conses_bytes : im->objects_bytes;
-    if (!base || base % MISER_SEGMENT_ALIGNMENT || start % WORD_BYTES ||
+    if (!valid_preferred_base(base, im->span) || start % WORD_BYTES ||
         h[MISER_IMAGE_HEADER_OBJECTS_FILE_OFFSET] % MISER_SEGMENT_ALIGNMENT ||
         im->conses_offset % MISER_CARD_BYTES || im->objects_bytes % WORD_BYTES ||
         im->conses_bytes % (2 * WORD_BYTES) || e->starts % 4 || !im->span ||
         (im->conses_bytes && im->conses_offset < im->objects_bytes) ||
-        base + im->span < base || base > UINT64_MAX - MISER_SEGMENT_ALIGNMENT ||
         e->objects < start || e->starts < start || e->cold < start ||
         !in_file(e->objects, im->span, size) ||
         im->starts_count < ((uint64_t)im->objects_bytes + MISER_CARD_BYTES - 1) / MISER_CARD_BYTES ||
@@ -566,6 +571,28 @@ static int image_symbol(const struct image *im, value v)
            is_type(v, MISER_WIDETAG_SYMBOL);
 }
 
+static const char *validate_image_objects(const struct image *im, uint64_t from, const uint64_t *h)
+{
+    uint64_t delta = (uint64_t)(uintptr_t)im->base - from;
+
+    if (!check_objects(im, from, h)) {
+        return "malformed object segment";
+    }
+    if (!image_symbol(im, h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_NIL] + delta) ||
+        !image_symbol(im, h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_T] + delta)) {
+        return "NIL or T is not a symbol of the image";
+    }
+    return 0;
+}
+
+static int report_image_problem(const char *problem, char *why, size_t bytes)
+{
+    if (problem && problem != why) {
+        snprintf(why, bytes, "%s", problem);
+    }
+    return problem == 0;
+}
+
 int image_check(long fd, uint64_t start, char *why, size_t bytes)
 {
     uint64_t h[MISER_IMAGE_HEADER_WORDS];
@@ -584,14 +611,7 @@ int image_check(long fd, uint64_t start, char *why, size_t bytes)
         if (!im.base || (im.starts_count && !im.starts)) {
             problem = "cannot map the image";
         } else {
-            uint64_t delta = (uint64_t)(uintptr_t)im.base - im.preferred_base;
-
-            if (!check_objects(&im, im.preferred_base, h)) {
-                problem = "malformed object segment";
-            } else if (!image_symbol(&im, h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_NIL] + delta) ||
-                       !image_symbol(&im, h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_T] + delta)) {
-                problem = "NIL or T is not a symbol of the image";
-            }
+            problem = validate_image_objects(&im, im.preferred_base, h);
         }
         if (im.base) {
             unmap_objects(im.base, im.span, im.copied);
@@ -600,10 +620,7 @@ int image_check(long fd, uint64_t start, char *why, size_t bytes)
             os_unmap_file(starts_map, starts_map_bytes);
         }
     }
-    if (problem && problem != why) {
-        snprintf(why, bytes, "%s", problem);
-    }
-    return problem == 0;
+    return report_image_problem(problem, why, bytes);
 }
 
 int image_rebase(unsigned char *data, size_t size, uint64_t new_base, char *why, size_t bytes)
@@ -619,24 +636,16 @@ int image_rebase(unsigned char *data, size_t size, uint64_t new_base, char *why,
         memcpy(h, data, sizeof h);
         problem = parse_header(h, size, 0, &im, &e, why, bytes);
     }
-    if (!problem && (!new_base || new_base % MISER_SEGMENT_ALIGNMENT ||
-                     new_base + im.span < new_base ||
-                     new_base > UINT64_MAX - MISER_SEGMENT_ALIGNMENT)) {
+    if (!problem && !valid_preferred_base(new_base, im.span)) {
         problem = "invalid preferred base";
     }
     if (!problem) {
         uint64_t from = im.preferred_base;
-        uint64_t to_buf;
 
         im.base = (char *)(data + (size_t)e.objects);
         im.starts = (const void *)(data + (size_t)e.starts);
-        to_buf = (uint64_t)(uintptr_t)im.base - from;
-        if (!check_objects(&im, from, h)) {
-            problem = "malformed object segment";
-        } else if (!image_symbol(&im, h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_NIL] + to_buf) ||
-                   !image_symbol(&im, h[MISER_IMAGE_HEADER_ROOTS + MISER_ROOT_T] + to_buf)) {
-            problem = "NIL or T is not a symbol of the image";
-        } else if (new_base != from) {
+        problem = validate_image_objects(&im, from, h);
+        if (!problem && new_base != from) {
             uint64_t delta = new_base - from;
             size_t i;
 
@@ -649,10 +658,7 @@ int image_rebase(unsigned char *data, size_t size, uint64_t new_base, char *why,
             memcpy(data, h, sizeof h);
         }
     }
-    if (problem && problem != why) {
-        snprintf(why, bytes, "%s", problem);
-    }
-    return problem == 0;
+    return report_image_problem(problem, why, bytes);
 }
 
 /* Profiles. A VM built with
@@ -845,10 +851,8 @@ static int map_image(long fd, const char *path, uint64_t start)
     im->cards_count = 1 + (im->span - 1) / MISER_CARD_BYTES;
     im->cards_bytes = (im->cards_count + page - 1) / page * page;
     im->cards = (atomic_uchar *)os_reserve(im->cards_bytes, page);
-    if (!im->cards || os_commit((void *)im->cards, im->cards_bytes) != 0) {
-        return fail(path, "cannot allocate the card table");
-    }
-    if (add_cards(im->base, im->span) != 0) {
+    if (!im->cards || os_commit((void *)im->cards, im->cards_bytes) != 0 ||
+        add_cards(im->base, im->span) != 0) {
         return fail(path, "cannot allocate the card table");
     }
     clear_cards(im->base, im->span);
@@ -1061,6 +1065,10 @@ static int place(value v)
     if (sv.failed || placed(v)) {
         return 0;
     }
+    if (is_pointer(v) && in_dx_arena((const void *)key)) {
+        failure(os_invalid());
+        return 0;
+    }
     if (make_room() != 0 || add(is_cons(v) ? &sv.conses : &sv.objects, v) != 0) {
         sv.failed = 1;
         return 0;
@@ -1104,10 +1112,14 @@ static void scan_object(value *p)
 {
     unsigned w = header_widetag(p[0]);
     struct shape s;
+    uint32_t mask;
     size_t i;
 
     object_shape(p, &s);
-    for (i = 1; i < s.words && (i < 32 || i < s.tail_end); i++) {
+    for (mask = s.tagged >> 1, i = 1; mask; i++, mask >>= 1) {
+        if (!(mask & 1)) {
+            continue;
+        }
         if (record_word(p, w, i)) {
             if (!sv.omit_cold && !sv.rebuild_cold) {
                 sv.records_bytes += header_info(obj(p[i])[0]);
@@ -1115,9 +1127,12 @@ static void scan_object(value *p)
                     sv.failed = 1;
                 }
             }
-        } else if (strong_word(p, &s, i)) {
+        } else {
             place(p[i]);
         }
+    }
+    for (i = s.weak_end; i < s.tail_end; i++) {
+        place(p[i]);
     }
     if (w == MISER_WIDETAG_WEAK_VECTOR &&
         add(&sv.weak_vectors, tag_pointer(p, MISER_OBJECT_LOWTAG)) != 0) {
@@ -1350,11 +1365,7 @@ static int skip_datum(const unsigned char *buf, size_t *at, size_t end)
                 return 0;
             }
             *at += (size_t)len;
-            if (!read_varint(buf, at, end, &len) || len > end - *at) {
-                return 0;
-            }
-            *at += (size_t)len;
-            break;
+            /* fall through */
         case 3: /* uninterned symbol: name string */
         case 5: /* string */
             if (!read_varint(buf, at, end, &len) || len > end - *at) {
@@ -1383,7 +1394,7 @@ static int rewrite_debug_info(const unsigned char *src, size_t src_len, value *o
     static const unsigned char nil_datum = 0;
     static const unsigned char object_datum = 7;
     static const unsigned char version = 1;
-    size_t pos = 0, end, d_start[5], d_end[5];
+    size_t pos = 0, end;
     const unsigned char *part[5];
     size_t part_len[5];
     uint64_t body_len, new_body_len;
@@ -1400,50 +1411,39 @@ static int rewrite_debug_info(const unsigned char *src, size_t src_len, value *o
         return 0;
     }
     for (k = 0; k < 5; k++) {
-        d_start[k] = pos;
+        size_t start = pos;
+
         if (!skip_datum(src, &pos, end)) {
             failure(os_invalid());
             return 0;
         }
-        d_end[k] = pos;
+        part[k] = src + start;
+        part_len[k] = pos - start;
     }
     if (pos != end) {
         failure(os_invalid());
         return 0;
     }
-    has_source = !sv.omit_sources && src[d_start[1]] != 0;
-    has_lambda_list = !sv.omit_lambda_lists && (src[d_start[3]] == 0 || src[d_start[3]] == 1);
-    has_doc = !sv.omit_docstrings && src[d_start[4]] != 0;
+    has_source = !sv.omit_sources && part[1][0] != 0;
+    has_lambda_list = !sv.omit_lambda_lists && (part[3][0] == 0 || part[3][0] == 1);
+    has_doc = !sv.omit_docstrings && part[4][0] != 0;
     if (!has_source && !has_lambda_list && !has_doc) {
         *out = vm.nil;
         return 1;
     }
-    part[0] = src + d_start[0];
-    part_len[0] = d_end[0] - d_start[0];
     if (sv.omit_sources) {
         part[1] = &nil_datum;
         part_len[1] = 1;
         part[2] = &nil_datum;
         part_len[2] = 1;
-    } else {
-        part[1] = src + d_start[1];
-        part_len[1] = d_end[1] - d_start[1];
-        part[2] = src + d_start[2];
-        part_len[2] = d_end[2] - d_start[2];
     }
     if (sv.omit_lambda_lists) {
         part[3] = &object_datum;
         part_len[3] = 1;
-    } else {
-        part[3] = src + d_start[3];
-        part_len[3] = d_end[3] - d_start[3];
     }
     if (sv.omit_docstrings) {
         part[4] = &nil_datum;
         part_len[4] = 1;
-    } else {
-        part[4] = src + d_start[4];
-        part_len[4] = d_end[4] - d_start[4];
     }
     new_body_len = 1;
     for (k = 0; k < 5; k++) {
@@ -1579,6 +1579,8 @@ static size_t write_object(value *p)
         weak_clear(q, placed);
     } else if (w == MISER_WIDETAG_FOREIGN_POINTER) {
         q[MISER_FOREIGN_POINTER_ADDRESS] = 0;
+    } else if (w == MISER_WIDETAG_STACK) {
+        q[MISER_STACK_CONTEXT] = 0;
     } else if (w == MISER_WIDETAG_TEMPLATE && sv.omit_cold) {
         q[MISER_TEMPLATE_DEBUG_INFO] = vm.nil;
     } else if (w == MISER_WIDETAG_TEMPLATE && sv.rebuild_cold) {
@@ -1698,6 +1700,9 @@ long image_save(const char *path, value function, unsigned flags, uint64_t contr
     sv.rebuild_cold = !sv.omit_cold &&
                       (sv.omit_docstrings || sv.omit_sources || sv.omit_lambda_lists);
     sv.control_stack_mb = control_stack_mb;
+    /* Keep the loaded image's preferred base (1 TB inside a Mach-O
+     * executable, 64 GB in genesis worlds); WRITE-PROGRAM rebases when
+     * packaging for another container. */
     sv.base = vm.image.preferred_base ? vm.image.preferred_base : MISER_IMAGE_BASE;
     memcpy(sv.roots, vm.roots, sizeof sv.roots);
     sv.roots[MISER_ROOT_INITIAL_FUNCTION] = function;

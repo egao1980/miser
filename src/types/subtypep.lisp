@@ -1,7 +1,5 @@
 (defpackage #:miser-internal/types/subtypep
   (:use #:cl)
-  (:import-from #:miser-internal/kernel/primitives
-                #:%defun)
   (:import-from #:miser-internal/types/deftype
                 #:type-expand)
   (:import-from #:miser-internal/types/classes
@@ -20,11 +18,8 @@
                 #:ctype-has-uncertain-class-clause-p
                 #:*class-clause-overflow-p*
                 #:*unknown-types-uncertain-p*
-                #:spec-equal-p
-                #:target-upgraded-array-element-type
-                #:target-upgraded-complex-part-type)
+                #:spec-equal-p)
   (:export
-   #:target-subtypep
    #:type=
    #:types-disjoint-p)
   (:documentation
@@ -53,21 +48,22 @@
 the file being compiled defines, whose superclasses are not known yet."
   (and env (symbolp exp) (not (class-specifier-p exp nil))))
 
-(defun target-subtypep (type-1 type-2 &optional environment)
-  "Determine whether TYPE-1 is a recognizable subtype of TYPE-2.
-Return (values subtype-p valid-p)."
+(defun subtypep (type-1 type-2 &optional environment)
+  "Return true if TYPE-1 is a subtype of TYPE-2, whose type names are looked up in
+ENVIRONMENT, and as a second value true if that answer is certain. NIL and NIL
+mean that it cannot be determined."
   (when (and (null environment) (symbolp type-1) (symbolp type-2))
     (when (or (eq type-1 type-2) (eq type-2 't) (eq type-1 'nil))
-      (return-from target-subtypep (values t t)))
+      (return-from subtypep (values t t)))
     (let ((l1 (pure-struct-layout type-1)))
       (when l1
         (cond ((eq type-2 'atom)
-               (return-from target-subtypep (values t t)))
+               (return-from subtypep (values t t)))
               ((eq type-2 'structure-object)
-               (return-from target-subtypep (values (not (non-structure-layout-p l1)) t)))
+               (return-from subtypep (values (not (non-structure-layout-p l1)) t)))
               (t (let ((l2 (pure-struct-layout type-2)))
                    (when l2
-                     (return-from target-subtypep
+                     (return-from subtypep
                        (values (or (eq l1 l2) (layout-includes-p l1 l2)) t)))))))))
   (let ((exp1 (type-expand type-1 environment))
         (exp2 (type-expand type-2 environment)))
@@ -116,9 +112,9 @@ Return (values subtype-p valid-p)."
   "Determine whether TYPE-1 and TYPE-2 denote the same type.
 Return (values equal-p valid-p)."
   (multiple-value-bind (sub1 sure1)
-      (target-subtypep type-1 type-2 environment)
+      (subtypep type-1 type-2 environment)
     (multiple-value-bind (sub2 sure2)
-        (target-subtypep type-2 type-1 environment)
+        (subtypep type-2 type-1 environment)
       (cond ((and sub1 sure1 sub2 sure2)
              (values t t))
             ((or (and (not sub1) sure1)
@@ -130,21 +126,5 @@ Return (values equal-p valid-p)."
 (defun types-disjoint-p (type-1 type-2 &optional environment)
   "Determine whether TYPE-1 and TYPE-2 have no common inhabitants.
 Return (values disjoint-p valid-p)."
-  (target-subtypep (list 'and type-1 type-2) 'nil environment))
-
-;;;; Install target COMMON-LISP entry points
-
-(let ((install '%defun))
-  (funcall install 'subtypep
-    (lambda (type-1 type-2 &optional environment)
-      "Return true if TYPE-1 is a subtype of TYPE-2, whose type names are looked up in
-ENVIRONMENT, and as a second value true if that answer is certain. NIL and NIL
-mean that it cannot be determined."
-      (target-subtypep type-1 type-2 environment)))
-  (funcall install 'upgraded-array-element-type
-    (lambda (typespec &optional environment)
-      (target-upgraded-array-element-type typespec environment)))
-  (funcall install 'upgraded-complex-part-type
-    (lambda (typespec &optional environment)
-      (target-upgraded-complex-part-type typespec environment))))
+  (subtypep (list 'and type-1 type-2) 'nil environment))
 

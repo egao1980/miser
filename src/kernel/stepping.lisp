@@ -35,8 +35,11 @@ may have the same name as a global function."
 
 ;;;; Breakpoints
 
-(defstruct (breakpoint (:constructor %make-breakpoint (function position test)))
-  function position test)
+(defstruct (breakpoint (:constructor %make-breakpoint (function position test))
+                       (:copier nil) (:predicate nil))
+  (function nil :read-only t)
+  (position nil :read-only t)
+  (test nil :read-only t))
 
 (defvar *breakpoints* '())
 

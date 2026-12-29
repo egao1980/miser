@@ -183,13 +183,6 @@ standard does.
   type. The suite flags these tests with a note (`loop.1.39` through
   `loop.1.43`).
 
-### CLOS and compilation
-
-- When `compile-file` saves objects using `make-load-form`, the creation
-  and initialization forms do not run in the order their dependencies
-  require (`make-load-form.order.8`, `make-load-form.order.13`,
-  `make-load-form.order.14`).
-
 ### Types
 
 - `upgraded-array-element-type` does not preserve the subtype relationship

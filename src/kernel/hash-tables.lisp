@@ -3,19 +3,18 @@
   (:import-from #:miser-internal/kernel/defstruct #:layout-of #:layout-name #:layout-length #:find-layout)
   (:import-from #:miser-internal/kernel/objects #:pathname-key-length)
   (:import-from #:miser-internal/conditions/types #:conditionp)
-  (:import-from #:miser-internal/kernel/symbols
-                #:name-hash #:*pending-documented-symbols* #:*documented-symbol-recorder*)
+  (:import-from #:miser-internal/kernel/symbols #:name-hash)
   (:import-from #:miser-internal/kernel/environment
                 #:*init-global-hook*
                 #:*pending-definition-sources*
                 #:*definition-source-recorder*
                 #:*pending-source-file-handles*
                 #:*source-file-interner*
-                #:*pending-inline-symbols*
-                #:*inline-symbol-recorder*)
+                #:*pending-documented-symbols*
+                #:*documented-symbol-recorder*)
   (:import-from #:miser-internal/kernel/lists #:list-remove-if)
   (:import-from #:miser-internal/kernel/locks
-                #:make-lock #:lock-owner #:lock-payload #:call-with-lock)
+                #:make-lock #:lock-owner #:lock-payload #:grab-lock #:release-lock #:call-with-lock)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string #:non-simple-string-p)
   (:import-from #:miser-ext
                 #:defglobal
@@ -23,8 +22,9 @@
                 #:with-locked-hash-table #:weak-pointer #:make-weak-pointer #:weak-pointer-p
                 #:weak-pointer-value #:weak-vector #:make-weak-vector #:weak-vector-p
                 #:weak-vector-ref #:weak-vector-length
-                #:finalize #:cancel-finalization #:gc #:gc-minimum #:gc-factor #:get-bytes-consed)
+                #:finalize #:cancel-finalization #:gc #:get-bytes-consed)
   (:export
+   #:*finalizers*
    #:refresh-relocation-epoch
    #:run-pending-finalizers
    #:call-saving
@@ -177,8 +177,22 @@ followed by a fence, which acquires what the compare-and-swap released."
 (defvar *finalizers* '()
   "The registered finalizers, as (weak-pointer function . dont-save).")
 
+(defvar *due-finalizers* '()
+  "Detached dead finalizer entries waiting to run, in registration order.")
+
 (defvar *running-finalizers* nil
-  "True while the current thread runs finalizers, defers them, or saves a world.")
+  "True while the current thread runs finalizers, defers them, or saves a world:
+T inside RUN-PENDING-FINALIZERS or CALL-DEFERRING-FINALIZERS, :DEFERRED while a
+hash table operation defers them, or :PENDING if finalizers became due then.")
+
+(defun %flush-pending-at-cleanup ()
+  (when (eql (%primitive 'cleanup-depth) 1)
+    (let ((pending (eq *running-finalizers* ':pending)))
+      ;; Clear :DEFERRED before CLEANUP-END and re-arm PENDING_FINALIZERS so the
+      ;; VM's cleanup_depth and fiber interrupt_hold checks govern delivery.
+      (setq *running-finalizers* nil)
+      (when pending
+        (%primitive 'interrupt-thread nil)))))
 
 (defun finalize (object function &key dont-save)
   "Arrange for FUNCTION, of no arguments, to be called after OBJECT dies, and
@@ -203,56 +217,67 @@ DONT-SAVE, the finalizer is dropped when a world is saved."
   "Call the finalizers of the objects that have died, each once, warning of the
 errors they signal, and return NIL. Within a finalizer, return at once; the
 finalizers of the objects that die meanwhile are called after it."
-  (unless *running-finalizers*
-    (let ((*running-finalizers* t))
-      (loop
-        (let* ((old (published *finalizers*))
-               (due '())
-               (new (list-remove-if (lambda (entry)
-                                      (unless (nth-value 1 (weak-pointer-value (car entry)))
-                                        (push (car (cdr entry)) due)
-                                        t))
-                                    old)))
-          (when (eq (%primitive 'cas-symbol-value '*finalizers* old new) old)
-            (when (null due)
-              (return nil))
-            (dolist (function due)
-              (handler-case (funcall function)
-                (error (condition)
-                  (warn "The finalizer ~S signaled an error: ~A" function condition))))))))))
+  (cond (*running-finalizers*
+         (when (eq *running-finalizers* ':deferred)
+           (setq *running-finalizers* ':pending))
+         nil)
+        (t (let ((*running-finalizers* t)
+                 (due '())
+                 (fresh '()))
+             (unwind-protect
+                  (loop
+                    (loop
+                      (let ((old (published *due-finalizers*)))
+                        (unless old
+                          (return))
+                        (when (eq (%primitive 'cas-symbol-value '*due-finalizers* old '()) old)
+                          (setq due old)
+                          (return))))
+                    (loop
+                      (let* ((old (published *finalizers*))
+                             (batch '())
+                             (new (list-remove-if
+                                   (lambda (entry)
+                                     (unless (nth-value 1 (weak-pointer-value (car entry)))
+                                       (push entry batch)
+                                       t))
+                                   old)))
+                        (when (null batch)
+                          (return))
+                        (when (eq (%primitive 'cas-symbol-value '*finalizers* old new) old)
+                          (setq fresh batch)
+                          (return))))
+                    (when fresh
+                      (setq due (cond ((null due) fresh)
+                                      (t (append due fresh)))
+                            fresh '()))
+                    (unless due
+                      (return nil))
+                    (loop
+                      (unless due
+                        (return))
+                      (let ((function (car (cdr (pop due)))))
+                        (handler-case (funcall function)
+                          (error (condition)
+                            (warn "The finalizer ~S signaled an error: ~A"
+                                  function condition))))))
+               (when (or due fresh)
+                 (let ((rest (cond ((null fresh) due)
+                                   ((null due) fresh)
+                                   (t (append due fresh)))))
+                   (loop
+                     (let ((old *due-finalizers*))
+                       (when (eq (%primitive 'cas-symbol-value '*due-finalizers* old
+                                             (append rest old))
+                                 old)
+                         (return)))))))))))
 
 (defun gc (&key full)
   "Collect garbage, including the image if FULL, then run the finalizers of the
 objects that died. Return NIL."
-  (%gc full)
+  (%primitive 'gc full)
   (run-pending-finalizers)
   nil)
-
-(defun gc-minimum ()
-  "Return the number of bytes that the program allocates at least before the next
-collection. SETF of it to a larger number makes collections rarer and the program
-larger. Miser never uses less than 1 MB, and ignores the setting where the heap
-would fill more than half of the machine's memory."
-  (%primitive 'gc-setting 0 nil))
-
-(defun (setf gc-minimum) (bytes)
-  (unless (typep bytes '(and fixnum unsigned-byte))
-    (error 'type-error :datum bytes :expected-type '(and fixnum unsigned-byte)))
-  (%primitive 'gc-setting 0 bytes)
-  bytes)
-
-(defun gc-factor ()
-  "Return the number of bytes to allocate before the next collection as a multiple
-of the bytes that the last one found live, or NIL if Miser chooses it, from 1/2 to
-1. SETF of it accepts NIL or a real number from 1/4 to 10, rounded to 1/100."
-  (let ((percent (%primitive 'gc-setting 1 nil)))
-    (and (plusp percent) (/ percent 100))))
-
-(defun (setf gc-factor) (factor)
-  (unless (or (null factor) (and (realp factor) (<= 1/4 factor 10)))
-    (error 'type-error :datum factor :expected-type '(or null (real 1/4 10))))
-  (%primitive 'gc-setting 1 (if factor (values (round (* 100 factor))) 0))
-  factor)
 
 (defun get-bytes-consed ()
   "Return the number of bytes that the program has allocated since it started,
@@ -298,7 +323,12 @@ linear probing then walks."
 
 (defun %integer-hash (integer)
   "Fold the bits of INTEGER into a hash, which for a fixnum is its EQ hash."
-  (%primitive 'integer-hash integer))
+  (let ((hash 0))
+    (loop
+      (when (%typep integer ':fixnum)
+        (return (%mix hash (logand integer #xFFFFFFF))))
+      (setq hash (%mix hash (logand integer #xFFFFFFF))
+            integer (ash integer -28)))))
 
 (defun %number-hash (number)
   "Return a hash of NUMBER that is the same for EQL numbers."
@@ -352,9 +382,10 @@ elements of ARRAY, and return the hash and true if one depends on an address."
               address (or address element-address))))))
 
 (defun %string-hash (string fold)
-  "Return the hash of the simple STRING for EQUAL, or for EQUALP if FOLD: the one
-that %ARRAY-HASH gives a vector of the same characters."
-  (cond (fold (%primitive 'folded-hash string))
+  (cond (fold
+         (let ((hash 0))
+           (dotimes (i (%header-info string) hash)
+             (setq hash (%mix hash (char-code (char-upcase (schar string i))))))))
         (t (logand (name-hash string) #xFFFFFFF))))
 
 (defun %equal-hash (object depth)
@@ -409,13 +440,27 @@ that %ARRAY-HASH gives a vector of the same characters."
 ;;;; Tables
 
 (defstruct (hash-table (:constructor %make-hash-table
-                                     (test test-function hash-function kind weakness size
-                                       rehash-size rehash-threshold offset lock probe))
+                           (test test-function hash-function kind weakness size
+                            rehash-size rehash-threshold offset lock))
                        (:predicate hash-table-p) (:copier nil) (:conc-name %table-)
                        (:print-object %print-hash-table))
-  test test-function hash-function kind weakness size rehash-size rehash-threshold
-  (count 0) (fill 0) (vector nil) (index nil) (offset 1) (epoch 0) (address-p nil) (lock nil)
-  (probe 0))
+  (test nil :read-only t)
+  (test-function nil :read-only t)
+  (hash-function nil :read-only t)
+  (kind nil :read-only t)
+  (weakness nil :read-only t)
+  (size nil :read-only t)
+  (rehash-size nil :read-only t)
+  (rehash-threshold nil :read-only t)
+  (count 0 :read-only t)
+  (fill 0 :read-only t)
+  (vector nil :read-only t)
+  (index nil :read-only t)
+  (offset 1 :read-only t)
+  (epoch 0 :read-only t)
+  (address-p nil :read-only t)
+  (lock nil :read-only t)
+  (generation 0 :read-only t))
 
 ;;; SIZE is the number of entries of the index, and FILL the number of pairs in
 ;;; use, holes included. A table's offset is the word of its vector that holds
@@ -427,11 +472,10 @@ that %ARRAY-HASH gives a vector of the same characters."
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (defun %slot-word (slot)
     "Return the word of a hash table that holds SLOT, in the order of the
-DEFSTRUCT above. C code knows some of them: HASH-TABLE-SIZE-SLOT and so on in
-src/layout.lisp."
+DEFSTRUCT above."
     (+ 2 (position slot '(test test-function hash-function kind weakness size rehash-size
                           rehash-threshold count fill vector index offset epoch address-p
-                          lock probe)))))
+                          lock generation)))))
 
 (defmacro %slot (table slot)
   "Read SLOT of TABLE, a hash table."
@@ -440,6 +484,11 @@ src/layout.lisp."
 (defmacro %set-slot (table slot value)
   "Set SLOT of TABLE, a hash table, to VALUE."
   `(%object-set-x ,table ,(%slot-word slot) ,value))
+
+(eval-when (:compile-toplevel :execute)
+  (defmacro %bump-generation (table)
+    `(%set-slot ,table generation
+                (logand (+ (%slot ,table generation) 1) most-positive-fixnum))))
 
 (defmacro %cas-slot (table slot old new)
   "Set SLOT of TABLE, a hash table, to NEW if it is OLD, atomically, and return
@@ -458,9 +507,6 @@ its previous value."
 ;;; it holds the lock, rather than only WITH-LOCKED-HASH-TABLE. An operation
 ;;; that must hold the lock calls itself again holding it.
 
-(defun %make-lock (synchronized)
-  (make-lock synchronized))
-
 (declaim (inline %must-lock-p))
 (defun %must-lock-p (table)
   "True if TABLE, a hash table, is synchronized and the current thread does not
@@ -472,18 +518,36 @@ hold its lock."
 
 (defun %call-locked (table function)
   "Call FUNCTION holding the lock of TABLE, which gets one if it has none, and
-return its values."
+return its values, deferring finalizers until the lock is released."
   (%check-table table)
   (let ((lock (or (%slot table lock)
-                  (let ((new (%make-lock nil)))
-                    (or (%cas-slot table lock nil new) new)))))
-    (call-with-lock lock function)))
+                  (let ((new (make-lock nil)))
+                    (or (%cas-slot table lock nil new) new))))
+        (self (%primitive 'current-thread)))
+    (cond ((eql (lock-owner lock) self)
+           (funcall function))
+          (*running-finalizers*
+           (unwind-protect
+                (progn
+                  (grab-lock lock self)
+                  (funcall function))
+             (release-lock lock self)))
+          (t (let ((*running-finalizers* ':deferred))
+               (unwind-protect
+                    (progn
+                      (grab-lock lock self)
+                      (funcall function))
+                 (release-lock lock self)
+                 (%flush-pending-at-cleanup)))))))
 
 (defmacro with-locked-hash-table ((table) &body body)
   "Evaluate BODY holding the lock of TABLE, and return its values. Meanwhile,
 no other thread uses TABLE in WITH-LOCKED-HASH-TABLE, or at all if TABLE is
 synchronized."
-  `(%call-locked ,table (lambda () ,@body)))
+  (let ((fn (gensym "HT-LOCK")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (%call-locked ,table #',fn))))
 
 (defun hash-table-synchronized-p (table)
   "True if every operation on TABLE holds its lock, as for a table made with
@@ -518,7 +582,9 @@ a world starts.")
 
 (defun refresh-relocation-epoch ()
   "Update *RELOCATION-EPOCH* from the VM's relocation counter."
-  (setq *relocation-epoch* (%primitive 'relocation-counter)))
+  ;; Give *RUNNING-FINALIZERS* a thread-local slot before callers compile.
+  (let ((*running-finalizers* *running-finalizers*))
+    (setq *relocation-epoch* (%primitive 'relocation-counter))))
 
 (declaim (inline %epoch))
 (defun %epoch ()
@@ -594,39 +660,55 @@ whose first key is at word OFFSET, has that pair."
 (defun %tombstone-p (object)
   (= (%type-code object) +type-code-tombstone-marker+))
 
-(defun %rebuild (table size)
-  "Give TABLE new vectors, for an index of SIZE entries, with its entries in
-order, and return its vector of pairs. TABLE keeps its old vectors until the
-new ones are complete, so that it stays whole if a hash function exits. A table
-whose index CALL-SAVING dropped returns to *ADDRESS-TABLES*."
-  (let* ((old (%slot table vector))
-         (offset (%slot table offset))
-         (kind (%weakness-kind (%slot table weakness)))
-         (vector (cond (kind (%primitive 'make-weak-vector (* 2 (%limit size)) kind))
-                       (t (%allocate-vector ':simple-vector (* 2 (%limit size))))))
-         (index (cond ((<= size 256) (%allocate-vector ':u8-vector size))
-                      ((<= size 65536) (%allocate-vector ':u16-vector size))
-                      (t (%allocate-vector ':u32-vector size))))
-         (fill 0))
-    (when old
-      (dotimes (i (%pairs-held old (%slot table fill)))
-        (let ((key (%object-ref-x old (+ offset (* 2 i))))
-              (value (%object-ref-x old (+ offset (* 2 i) 1))))
-          (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
-            (let ((word (%checked-word vector offset (+ offset (* 2 fill)))))
-              (%object-set-x vector word key)
-              (%object-set-x vector (+ word 1) value))
-            (setq fill (+ fill 1))
-            (%set-aref1 index (%empty-slot index (- size 1) (%hash table key)) fill)))))
-    (when (eql (%slot table epoch) -1)
-      (%register-address-table table))
-    (%set-slot table vector vector)
-    (%set-slot table index index)
-    (%set-slot table size size)
-    (%set-slot table fill fill)
-    (%set-slot table count fill)
-    (%set-slot table epoch (%epoch))
-    vector))
+(defun %rebuild (table grow-p)
+  "Give TABLE new vectors, doubling its index when GROW-P and more than half its
+limit is live, with its entries in order, and return its vector of pairs. TABLE
+keeps its old vectors until the new ones are complete, and retries if a
+finalizer or hash function mutates TABLE meanwhile."
+  (loop
+    (let* ((gen (%slot table generation))
+           (old (%slot table vector))
+           (old-size (%slot table size))
+           (size (cond ((and grow-p (> (* 2 (%slot table count)) (%limit old-size)))
+                        (* 2 old-size))
+                       (t old-size)))
+           (offset (%slot table offset))
+           (kind (%weakness-kind (%slot table weakness)))
+           (vector (cond (kind (%primitive 'make-weak-vector (* 2 (%limit size)) kind))
+                         (t (%allocate-vector ':simple-vector (* 2 (%limit size))))))
+           (index (cond ((<= size 256) (%allocate-vector ':u8-vector size))
+                        ((<= size 65536) (%allocate-vector ':u16-vector size))
+                        (t (%allocate-vector ':u32-vector size))))
+           (aborted nil)
+           (fill 0))
+      (when old
+        (dotimes (i (%pairs-held old (%slot table fill)))
+          (unless (eql (%slot table generation) gen)
+            (setq aborted t)
+            (return))
+          (let ((key (%object-ref-x old (+ offset (* 2 i))))
+                (value (%object-ref-x old (+ offset (* 2 i) 1))))
+            (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
+              (let ((hash (%hash table key)))
+                (unless (eql (%slot table generation) gen)
+                  (setq aborted t)
+                  (return))
+                (%object-set-x vector (%checked-word vector offset (+ offset (* 2 fill))) key)
+                (%object-set-x vector (+ offset (* 2 fill) 1) value)
+                (setq fill (+ fill 1))
+                (%set-aref1 index (%empty-slot index (- size 1) hash) fill))))))
+      (when (and (not aborted) (eql (%slot table generation) gen))
+        (let ((dropped (eql (%slot table epoch) -1)))
+          (%set-slot table vector vector)
+          (%set-slot table index index)
+          (%set-slot table size size)
+          (%set-slot table fill fill)
+          (%set-slot table count fill)
+          (%set-slot table epoch (%epoch))
+          (%bump-generation table)
+          (when dropped
+            (%register-address-table table))
+          (return (%slot table vector)))))))
 
 (defun make-hash-table (&key (test 'eql) (size 16) (rehash-size 2.0 rehash-size-p)
                              (rehash-threshold 0.75 rehash-threshold-p)
@@ -677,13 +759,7 @@ of pairs is made when it gets its first entry."
                             (custom (cdr (cdr custom))))
                       kind weakness (%capacity size) rehash-size rehash-threshold
                       (cond ((%weakness-kind weakness) 3) (t 1))
-                      (and synchronized (%make-lock t))
-                      (cond (weakness 0)
-                            (t (case kind
-                                 ((:eq) 1)
-                                 ((:eql) 2)
-                                 ((:equal) 3)
-                                 (otherwise 0)))))))
+                      (and synchronized (make-lock t)))))
 
 (defun hash-table-size (table)
   "Return the number of entries TABLE can hold before it grows."
@@ -721,7 +797,7 @@ depends on addresses and is out of date."
                 (or (and (%slot table weakness)
                          (not (eq (%object-ref vector ':weak-vector ':dead-count) 0)))
                     (and (%slot table address-p) (not (eq (%slot table epoch) (%epoch))))))
-           (%rebuild table (%slot table size)))
+           (%rebuild table nil))
           (t vector))))
 
 (defun hash-table-count (table)
@@ -746,8 +822,8 @@ with EQ, or with EQL and KEY is not a number other than a fixnum."
 (declaim (inline %eq-probe))
 (defun %eq-probe (vector index mask key hash)
   "Return the word of VECTOR, the simple vector of pairs of a table for which
-%EQ-KEY-P is true of KEY, that holds KEY, or NIL and the empty slot for it.
-INDEX is the table's index, of MASK + 1 entries, and HASH is KEY's."
+%EQ-KEY-P is true of KEY, that holds KEY, or NIL, and the index slot. INDEX is
+the table's index, of MASK + 1 entries, and HASH is KEY's."
   (let ((slot (%home hash mask)))
     (loop
       (let ((entry (%aref1 index slot)))
@@ -755,13 +831,15 @@ INDEX is the table's index, of MASK + 1 entries, and HASH is KEY's."
           (return (values nil slot)))
         (let ((word (%checked-word vector 1 (- (* 2 entry) 1))))
           (when (eq (%object-ref-x vector word) key)
-            (return word))))
+            (return (values word slot)))))
       (setq slot (logand (+ slot 1) mask)))))
 
-(defun %find (table vector key hash)
-  "Return the word of VECTOR, TABLE's vector of pairs, that holds KEY, whose
-hash is HASH, or NIL; and the entry of TABLE's index for KEY's pair, or else the
-empty entry that ends the run of entries from HASH."
+(defun %find (table gen vector key hash)
+  "Return the word of VECTOR, TABLE's vector of pairs at generation GEN, that
+holds KEY, whose hash is HASH, or NIL; and the entry of TABLE's index for KEY's
+pair, or else the empty entry that ends the run of entries from HASH."
+  (unless (eql (%slot table generation) gen)
+    (return-from %find (values nil nil)))
   (let* ((index (%slot table index))
          (mask (- (%slot table size) 1))
          (offset (%slot table offset))
@@ -776,17 +854,19 @@ empty entry that ends the run of entries from HASH."
             (return (values word slot)))))
       (setq slot (logand (+ slot 1) mask)))))
 
-(defun %insert (table key value hash address slot)
-  "Add a pair of KEY, which is not in TABLE, and VALUE, rebuilding TABLE first
-if its vector of pairs is full or not made, and return VALUE. HASH is KEY's
-hash, and ADDRESS is true if it depends on KEY's address. SLOT is the empty
-slot where the search ended, valid until the index changes."
-  (let ((size (%slot table size)))
-    (cond ((null (%slot table vector)) (%rebuild table size))
-          ((= (%slot table fill) (%limit size))
-           (setq slot nil)
-           (%rebuild table (cond ((<= (* 2 (%slot table count)) (%limit size)) size)
-                                 (t (* 2 size)))))))
+(defun %try-insert (table gen key value hash address slot)
+  "Add a pair of KEY, which was absent at generation GEN, and VALUE, rebuilding
+TABLE first if its vector of pairs is full or not made. Return T if inserted, or
+NIL if TABLE changed so the caller must re-probe."
+  (unless (eql (%slot table generation) gen)
+    (return-from %try-insert nil))
+  (when (or (null (%slot table vector))
+            (= (%slot table fill) (%limit (%slot table size))))
+    (setq slot nil)
+    (%rebuild table (not (null (%slot table vector))))
+    (unless (eql (%slot table generation)
+                 (logand (+ gen 1) most-positive-fixnum))
+      (return-from %try-insert nil)))
   (let* ((index (%slot table index))
          (vector (or (%slot table vector) (%signal-changed-table)))
          (fill (%slot table fill))
@@ -797,112 +877,127 @@ slot where the search ended, valid until the index changes."
     (%set-aref1 index (or slot (%empty-slot index (- (%slot table size) 1) hash)) (+ fill 1))
     (%set-slot table fill (+ fill 1))
     (%set-slot table count (+ (%slot table count) 1))
+    (%bump-generation table)
     (when (and address (not (%slot table address-p)))
       ;; The index was valid at any epoch until now.
       (%set-slot table epoch (%epoch))
       (%set-slot table address-p t)
       (%register-address-table table))
-    value))
+    t))
 
 (defun %string-probe (vector index mask key hash)
   "Return the word of VECTOR, the simple vector of pairs of a non-weak EQUAL
 table, that holds simple string KEY (whose FNV-1a hash is HASH), or NIL and
 the empty slot for it."
-  (let* ((slot (%home hash mask))
-         (found (%primitive 'probe-string vector index mask slot key)))
-    (cond ((null found)
-           (loop
-             (let ((entry (%aref1 index slot)))
-               (when (eql entry 0)
-                 (return (values nil slot)))
-               (let* ((word (%checked-word vector 1 (- (* 2 entry) 1)))
-                      (other (%object-ref-x vector word)))
-                 (when (or (eq other key)
-                           (cond ((simple-string-p other) (%primitive 'same-string-p key other))
-                                 (t (and (non-simple-string-p other) (equal key other)))))
-                   (return word))))
-             (setq slot (logand (+ slot 1) mask))))
-          ((< found 0) (values nil (- -1 found)))
-          (t found))))
-
-(defun %gethash (key table default)
-  "GETHASH for what PROBE-TABLE cannot tell."
-  (when (%must-lock-p table)
-    (return-from %gethash (%call-locked table (lambda () (%gethash key table default)))))
-  (let ((vector (%prepare table)))
-    (cond ((null vector) (values default nil))
-          ((%eq-key-p table key)
-           (let ((word (%eq-probe vector (%slot table index) (- (%slot table size) 1) key
-                                  (%eq-hash key))))
-             (cond (word (values (%object-ref-x vector (+ word 1)) t))
-                   (t (values default nil)))))
-          ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
-           (let ((word (%string-probe vector (%slot table index) (- (%slot table size) 1) key
-                                      (logand (%primitive 'name-hash key 0 nil)
-                                              #xFFFFFFF))))
-             (cond (word (values (%object-ref-x vector (+ word 1)) t))
-                   (t (values default nil)))))
-          (t (let* ((word (%find table vector key (%hash table key)))
-                    (value (and word (%object-ref-x vector (+ word 1)))))
-               (cond ((or (null word) (%tombstone-p value)) (values default nil))
-                     (t (values value t))))))))
+  (let ((slot (%home hash mask))
+        (n (%byte-length key)))
+    (loop
+      (let ((entry (%aref1 index slot)))
+        (when (eql entry 0)
+          (return (values nil slot)))
+        (let* ((word (%checked-word vector 1 (- (* 2 entry) 1)))
+               (other (%object-ref-x vector word)))
+          (when (or (eq other key)
+                    (and (simple-string-p other)
+                         (= (%byte-length other) n)
+                         (= (%primitive 'compare-strings key 0 nil other 0 nil nil) 0))
+                    (and (non-simple-string-p other)
+                         (equal key other)))
+            (return word))))
+      (setq slot (logand (+ slot 1) mask)))))
 
 (defun gethash (key table &optional default)
   "Return the value of KEY in TABLE and true, or DEFAULT and NIL."
   (%check-table table)
-  (let* ((vector (%slot table vector))
-         (word (%primitive 'probe-table table vector key)))
-    (cond ((null word)
-           (cond ((and (consp key) (eq (%slot table probe) 3) (not (%must-lock-p table)))
-                  ;; A list in an EQUAL table, which only Lisp code can find.
-                  (let* ((vector (%prepare table))
-                         (word (and vector (%find table vector key (%equal-hash key 4)))))
-                    (cond (word (values (%object-ref-x vector (+ word 1)) t))
-                          (t (values default nil)))))
-                 (t (%gethash key table default))))
-          ((< word 0) (values default nil))
-          (t (values (%object-ref-x vector (+ word 1)) t)))))
-
-(defun %puthash-slowly (key table value)
-  "%PUTHASH for a new KEY, and for what PROBE-TABLE cannot tell."
   (when (%must-lock-p table)
-    (return-from %puthash-slowly
-      (%call-locked table (lambda () (%puthash-slowly key table value)))))
-  (let ((vector (%prepare table)))
-    (cond ((%eq-key-p table key)
-           (multiple-value-bind (hash address) (%eq-hash key)
-             (multiple-value-bind (word slot)
-                 (and vector (%eq-probe vector (%slot table index) (- (%slot table size) 1) key hash))
-               (cond (word (%object-set-x vector (+ word 1) value)
-                           value)
-                     (t (%insert table key value hash address slot))))))
-          ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
-           (let ((hash (logand (%primitive 'name-hash key 0 nil) #xFFFFFFF)))
-             (multiple-value-bind (word slot)
-                 (and vector (%string-probe vector (%slot table index) (- (%slot table size) 1) key hash))
-               (cond (word (%object-set-x vector (+ word 1) value)
-                           value)
-                     (t (%insert table key value hash nil slot))))))
-          (t (multiple-value-bind (hash address) (%hash table key)
-               (multiple-value-bind (word slot) (and vector (%find table vector key hash))
-                 (cond (word (%object-set-x vector (+ word 1) value)
-                             value)
-                       (t (%insert table key value hash address slot)))))))))
+    (return-from gethash (%call-locked table (lambda () (gethash key table default)))))
+  (cond ((%eq-key-p table key)
+         (let ((hash (%eq-hash key)))
+           (loop
+             (let ((vector (%prepare table)))
+               (unless vector
+                 (return (values default nil)))
+               (let* ((gen (%slot table generation))
+                      (word (%eq-probe vector (%slot table index) (- (%slot table size) 1)
+                                       key hash)))
+                 (when (eql (%slot table generation) gen)
+                   (return (cond (word (values (%object-ref-x vector (+ word 1)) t))
+                                 (t (values default nil))))))))))
+        ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
+         (let ((hash (logand (%primitive 'fnv1a-bytes key 0 nil) #xFFFFFFF)))
+           (loop
+             (let ((vector (%prepare table)))
+               (unless vector
+                 (return (values default nil)))
+               (let* ((gen (%slot table generation))
+                      (word (%string-probe vector (%slot table index) (- (%slot table size) 1)
+                                           key hash)))
+                 (when (eql (%slot table generation) gen)
+                   (return (cond (word (values (%object-ref-x vector (+ word 1)) t))
+                                 (t (values default nil))))))))))
+        (t (let ((hash (%hash table key)))
+             (loop
+               (let ((vector (%prepare table)))
+                 (unless vector
+                   (return (values default nil)))
+                 (let* ((gen (%slot table generation))
+                        (word (%find table gen vector key hash)))
+                   (when (eql (%slot table generation) gen)
+                     (let ((value (and word (%object-ref-x vector (+ word 1)))))
+                       (return (cond ((or (null word) (%tombstone-p value))
+                                      (values default nil))
+                                     (t (values value t)))))))))))))
 
 (defun %puthash (key table value)
   (%check-table table)
-  (let* ((vector (%slot table vector))
-         (word (%primitive 'probe-table table vector key)))
-    (cond ((or (null word) (null vector)) (%puthash-slowly key table value))
-          ((< 0 word)
-           (%object-set-x vector (+ word 1) value)
-           value)
-          ;; The key is new, and the index has room for it at this slot.
-          ((and (simple-string-p key) (eq (%slot table kind) ':equal))
-           (%insert table key value (logand (%primitive 'name-hash key 0 nil) #xFFFFFFF) nil
-                    (- -1 word)))
-          (t (multiple-value-bind (hash address) (%eq-hash key)
-               (%insert table key value hash address (- -1 word)))))))
+  (when (%must-lock-p table)
+    (return-from %puthash (%call-locked table (lambda () (%puthash key table value)))))
+  (cond ((%eq-key-p table key)
+         (multiple-value-bind (hash address) (%eq-hash key)
+           (loop
+             (let* ((vector (%prepare table))
+                    (gen (%slot table generation)))
+               (multiple-value-bind (word slot)
+                   (and vector (%eq-probe vector (%slot table index) (- (%slot table size) 1)
+                                          key hash))
+                 (when (eql (%slot table generation) gen)
+                   (cond (word
+                          (%object-set-x vector (+ word 1) value)
+                          (%bump-generation table)
+                          (return value))
+                         ((%try-insert table gen key value hash address slot)
+                          (return value)))))))))
+        ((and (null (%slot table weakness)) (eq (%slot table kind) ':equal) (simple-string-p key))
+         (let ((hash (logand (%primitive 'fnv1a-bytes key 0 nil) #xFFFFFFF)))
+           (loop
+             (let* ((vector (%prepare table))
+                    (gen (%slot table generation)))
+               (multiple-value-bind (word slot)
+                   (and vector (%string-probe vector (%slot table index) (- (%slot table size) 1)
+                                              key hash))
+                 (when (eql (%slot table generation) gen)
+                   (cond (word
+                          (%object-set-x vector (+ word 1) value)
+                          (%bump-generation table)
+                          (return value))
+                         ((%try-insert table gen key value hash nil slot)
+                          (return value)))))))))
+        (t (multiple-value-bind (hash address) (%hash table key)
+             (loop
+               (let* ((vector (%prepare table))
+                      (gen (%slot table generation)))
+                 (multiple-value-bind (word slot) (and vector (%find table gen vector key hash))
+                   (when (eql (%slot table generation) gen)
+                     (cond (word
+                            ;; A collection during %SAME-KEY-P can tombstone both words
+                            ;; when an old weak value or non-EQ key dies.
+                            (when (%tombstone-p (%object-ref-x vector word))
+                              (%object-set-x vector word key))
+                            (%object-set-x vector (+ word 1) value)
+                            (%bump-generation table)
+                            (return value))
+                           ((%try-insert table gen key value hash address slot)
+                            (return value)))))))))))
 
 (defsetf gethash (key table &optional default) (value)
   (declare (ignore default))
@@ -919,38 +1014,109 @@ expander above."
   (%check-table table)
   (when (%must-lock-p table)
     (return-from remhash (%call-locked table (lambda () (remhash key table)))))
-  (let ((vector (%prepare table)))
-    (cond ((null vector) nil)
-          (t (multiple-value-bind (word slot) (%find table vector key (%hash table key))
-               (cond ((null word) nil)
-                     (t (%remove table vector word slot)
-                        t)))))))
+  (cond ((%eq-key-p table key)
+         (let ((hash (%eq-hash key)))
+           (loop
+             (let* ((vector (%prepare table))
+                    (gen (%slot table generation)))
+               (unless vector
+                 (return nil))
+               (multiple-value-bind (word slot)
+                   (%eq-probe vector (%slot table index) (- (%slot table size) 1) key hash)
+                 (when (eql (%slot table generation) gen)
+                   (unless word
+                     (return nil))
+                   (when (%try-remove table gen vector word slot)
+                     (return t))))))))
+        (t (let ((hash (%hash table key)))
+             (loop
+               (let* ((vector (%prepare table))
+                      (gen (%slot table generation)))
+                 (unless vector
+                   (return nil))
+                 (multiple-value-bind (word slot) (%find table gen vector key hash)
+                   (when (eql (%slot table generation) gen)
+                     (unless word
+                       (return nil))
+                     (when (%try-remove table gen vector word slot)
+                       (return t))))))))))
 
-(defun %remove (table vector word slot)
+(declaim (inline %shift-hole))
+(defun %shift-hole (index hole pos home)
+  (let ((entry (%aref1 index pos)))
+    (cond ((cond ((<= hole pos) (and (< hole home) (<= home pos)))
+                 (t (or (< hole home) (<= home pos))))
+           hole)
+          (t (%set-aref1 index hole entry)
+             pos))))
+
+(defun %try-remove (table gen vector word slot)
   "Make the pair at WORD of VECTOR, TABLE's vector of pairs, a hole, and empty
 its entry SLOT of TABLE's index, moving back the entries after it that its
-removal would make unreachable."
-  (let ((index (%slot table index))
-        (mask (- (%slot table size) 1))
-        (offset (%slot table offset))
-        (hole slot)
-        (next slot))
-    (loop
-      (setq next (logand (+ next 1) mask))
-      (let ((entry (%aref1 index next)))
-        (when (eql entry 0)
-          (return))
-        (let* ((key (%object-ref-x vector (%checked-word vector offset (+ offset (* 2 (- entry 1))))))
-               (home (cond ((%tombstone-p key) next)
-                           (t (%home (%hash table key) mask)))))
-          (unless (cond ((<= hole next) (and (< hole home) (<= home next)))
-                        (t (or (< hole home) (<= home next))))
-            (%set-aref1 index hole entry)
-            (setq hole next)))))
-    (%set-aref1 index hole 0)
+removal would make unreachable. Return T, or NIL without modifying TABLE if its
+generation changed."
+  (unless (eql (%slot table generation) gen)
+    (return-from %try-remove nil))
+  (let* ((index (%slot table index))
+         (mask (- (%slot table size) 1))
+         (offset (%slot table offset))
+         (next (logand (+ slot 1) mask)))
+    (cond ((or (eql (%aref1 index next) 0)
+               (eq (%slot table kind) ':eq))
+           (let ((hole slot))
+             (loop
+               (let ((entry (%aref1 index next)))
+                 (when (eql entry 0)
+                   (return))
+                 (let* ((key (%object-ref-x vector (%checked-word vector offset (+ offset (* 2 (- entry 1))))))
+                        (home (cond ((%tombstone-p key) next)
+                                    (t (%home (%eq-hash key) mask)))))
+                   (setq hole (%shift-hole index hole next home))))
+               (setq next (logand (+ next 1) mask)))
+             (%set-aref1 index hole 0)))
+          (t
+           (let ((h0 0) (h1 0) (h2 0) (h3 0)
+                 (more '())
+                 (n 0)
+                 (scan next))
+             (loop
+               (let ((entry (%aref1 index scan)))
+                 (when (eql entry 0)
+                   (return))
+                 (let* ((key (%object-ref-x vector (%checked-word vector offset (+ offset (* 2 (- entry 1))))))
+                        (home (cond ((%tombstone-p key) scan)
+                                    (t (%home (%hash table key) mask)))))
+                   (unless (eql (%slot table generation) gen)
+                     (return-from %try-remove nil))
+                   (case n
+                     ((0) (setq h0 home))
+                     ((1) (setq h1 home))
+                     ((2) (setq h2 home))
+                     ((3) (setq h3 home))
+                     (otherwise (push home more)))))
+               (setq n (+ n 1)
+                     scan (logand (+ scan 1) mask)))
+             (when more
+               (setq more (nreverse more)))
+             (unless (eql (%slot table generation) gen)
+               (return-from %try-remove nil))
+             (let ((hole slot)
+                   (pos next))
+               (dotimes (i n)
+                 (let ((home (case i
+                               ((0) h0)
+                               ((1) h1)
+                               ((2) h2)
+                               ((3) h3)
+                               (otherwise (pop more)))))
+                   (setq hole (%shift-hole index hole pos home)
+                         pos (logand (+ pos 1) mask))))
+               (%set-aref1 index hole 0)))))
     (%object-set-x vector word (%unbound-marker))
     (%object-set-x vector (+ word 1) nil)
-    (%set-slot table count (- (%slot table count) 1))))
+    (%set-slot table count (- (%slot table count) 1))
+    (%bump-generation table)
+    t))
 
 (defun clrhash (table)
   "Remove every entry of TABLE, and return it."
@@ -961,6 +1127,7 @@ removal would make unreachable."
   (%set-slot table index nil)
   (%set-slot table fill 0)
   (%set-slot table count 0)
+  (%bump-generation table)
   table)
 
 (defun maphash (function table)
@@ -970,31 +1137,14 @@ given, or remove it."
   (%check-table table)
   (when (%must-lock-p table)
     (return-from maphash (%call-locked table (lambda () (maphash function table)))))
-  (let ((next (%iterator table)))
-    (loop
-      (multiple-value-bind (more key value) (funcall next)
-        (unless more
-          (return nil))
-        (funcall function key value)))))
-
-(defun %iterator (table)
-  "Return a function that returns the entries of TABLE one by one, in the order
-they were added, as true, the key, and the value, and then NIL. Between calls,
-the entry returned last may be removed, or its value changed."
-  (%check-table table)
   (let* ((vector (%prepare table))
          (offset (%slot table offset))
-         (fill (cond (vector (%pairs-held vector (%slot table fill))) (t 0)))
-         (next 0))
-    (lambda ()
-      (loop
-        (when (>= next fill)
-          (return nil))
-        (let ((key (%object-ref-x vector (+ offset (* 2 next))))
-              (value (%object-ref-x vector (+ offset (* 2 next) 1))))
-          (setq next (+ next 1))
-          (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
-            (return (values t key value))))))))
+         (fill (cond (vector (%pairs-held vector (%slot table fill))) (t 0))))
+    (dotimes (i fill nil)
+      (let ((key (%object-ref-x vector (+ offset (* 2 i))))
+            (value (%object-ref-x vector (+ offset (* 2 i) 1))))
+        (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
+          (funcall function key value))))))
 
 (defun make-load-form (object &optional environment)
   "Return the forms that make an object like OBJECT when a compiled file is
@@ -1018,18 +1168,38 @@ by MAKE-LOAD-FORM-SAVING-SLOTS; other objects signal an error."
 (defmacro with-hash-table-iterator ((name table) &body body)
   "Evaluate BODY with NAME a local macro that returns the next entry of TABLE:
 true, its key, and its value, or NIL when there are no more."
-  (let ((iterator (gensym "ITERATOR")))
-    `(%call-with-iterator ,table (lambda (,iterator)
-                                   (macrolet ((,name () '(funcall ,iterator)))
-                                     ,@body)))))
+  (let ((iterator (gensym "ITERATOR"))
+        (body-fn (gensym "ITER-BODY")))
+    `(flet ((,body-fn (,iterator)
+              (macrolet ((,name () '(funcall ,iterator)))
+                ,@body)))
+       (declare (%trusted-dynamic-extent #',body-fn))
+       (%call-with-iterator ,table #',body-fn))))
 
 (defun %call-with-iterator (table function)
-  "Call FUNCTION with an iterator of TABLE, as %ITERATOR returns, holding TABLE's
-lock if it is synchronized, and return its values."
+  "Call FUNCTION with a dynamic-extent iterator of TABLE, holding TABLE's lock
+if it is synchronized, and return its values."
   (%check-table table)
   (cond ((%must-lock-p table)
-         (%call-locked table (lambda () (%call-with-iterator table function))))
-        (t (funcall function (%iterator table)))))
+         (flet ((locked () (%call-with-iterator table function)))
+           (declare (%trusted-dynamic-extent #'locked))
+           (%call-locked table #'locked)))
+        (t
+         (let* ((vector (%prepare table))
+                (offset (%slot table offset))
+                (fill (cond (vector (%pairs-held vector (%slot table fill))) (t 0)))
+                (next 0))
+           (flet ((step ()
+                    (loop
+                      (when (>= next fill)
+                        (return nil))
+                      (let ((key (%object-ref-x vector (+ offset (* 2 next))))
+                            (value (%object-ref-x vector (+ offset (* 2 next) 1))))
+                        (setq next (+ next 1))
+                        (unless (or (%unboundp key) (%tombstone-p key) (%tombstone-p value))
+                          (return (values t key value)))))))
+             (declare (%trusted-dynamic-extent #'step))
+             (funcall function #'step))))))
 
 ;;;; SXHASH
 
@@ -1066,9 +1236,7 @@ deep."
 
 (defun sxhash (object)
   "Return a hash code of OBJECT, a nonnegative fixnum, equal for EQUAL objects."
-  (cond ((simple-string-p object) (logand (name-hash object) #xFFFFFFF))
-        ((symbolp object) (logand (%header-info object) #xFFFFFFF))
-        (t (%sxhash object 4))))
+  (%sxhash object 4))
 
 ;;;; Saving
 
@@ -1120,6 +1288,7 @@ that are saved."
   (setq *address-tables* '()
         *address-table-count* 0)
   (let ((all (%object-ref '*finalizers* ':symbol ':value))
+        (due (%object-ref '*due-finalizers* ':symbol ':value))
         (epoch *relocation-epoch*)
         (*running-finalizers* t))
     (%object-set '*finalizers* ':symbol ':value
@@ -1127,9 +1296,12 @@ that are saved."
                                    (or (cdr (cdr entry))
                                        (not (nth-value 1 (weak-pointer-value (car entry))))))
                                  all))
+    (%object-set '*due-finalizers* ':symbol ':value
+                 (list-remove-if (lambda (entry) (cdr (cdr entry))) due))
     (setq *relocation-epoch* 0)
     (unwind-protect (funcall function)
       (setq *relocation-epoch* epoch)
+      (%object-set '*due-finalizers* ':symbol ':value due)
       (%object-set '*finalizers* ':symbol ':value all))))
 
 ;;;; Coordinated global variable initialization
@@ -1315,8 +1487,7 @@ uninterned, copied, and package-deleted symbols.")
 (defun %record-documented-symbol (symbol)
   (let ((table (%global-registry '*documented-symbols*)))
     (when table
-      (with-locked-hash-table (table)
-        (setf (gethash symbol table) t)))))
+      (setf (gethash symbol table) t))))
 
 (defun map-documented-symbols (function)
   "Call FUNCTION on each live symbol tracked in the global *DOCUMENTED-SYMBOLS*."
@@ -1336,22 +1507,17 @@ uninterned, copied, and package-deleted symbols.")
 
 (let ((pending-handles (reverse *pending-source-file-handles*))
       (pending (reverse *pending-definition-sources*))
-      (pending-docs (reverse *pending-documented-symbols*))
-      (pending-inline (reverse *pending-inline-symbols*)))
+      (pending-docs (reverse *pending-documented-symbols*)))
   (setq *pending-source-file-handles* '()
         *source-file-interner* '%intern-handle
         *pending-definition-sources* '()
         *definition-source-recorder* '%record-definition-source
         *pending-documented-symbols* '()
-        *documented-symbol-recorder* '%record-documented-symbol
-        *pending-inline-symbols* '()
-        *inline-symbol-recorder* '%record-documented-symbol)
+        *documented-symbol-recorder* '%record-documented-symbol)
   (dolist (handle pending-handles)
     (when (car handle)
       (setf (gethash (car handle) *source-file-handles*) handle)))
   (dolist (entry pending)
     (apply '%record-definition-source entry))
   (dolist (symbol pending-docs)
-    (%record-documented-symbol symbol))
-  (dolist (symbol pending-inline)
     (%record-documented-symbol symbol)))

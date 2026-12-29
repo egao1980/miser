@@ -307,6 +307,16 @@ static inline int is_type(value v, unsigned widetag)
     return is_headered(v) && widetag_of(v) == widetag;
 }
 
+static inline int is_double_float(value v)
+{
+    return is_flonum(v) || is_type(v, MISER_WIDETAG_DOUBLE_FLOAT);
+}
+
+static inline uint64_t double_float_bits(value v)
+{
+    return is_flonum(v) ? double_bits(flonum_value(v)) : obj(v)[MISER_DOUBLE_FLOAT_BITS];
+}
+
 /* The widetag of a headered object, or the code of any other value. */
 static inline unsigned type_code(value v)
 {

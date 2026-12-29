@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/clos/dispatch
   (:use #:cl #:miser-internal/clos/storage #:miser-internal/clos/metaobjects)
   (:import-from #:miser-ext #:defglobal #:make-weak-pointer #:weak-pointer-value #:simple-program-error
-                #:make-weak-vector #:weak-vector-ref)
+                #:weak-vector-ref)
+  (:import-from #:miser-internal/kernel/objects #:weak-vector-from-list)
   (:import-from #:miser-internal/kernel/hash-tables #:make-ephemeron #:object-definition-source #:published)
   (:import-from #:miser-internal/kernel/locks #:cas-car)
   (:import-from #:miser-internal/conditions/types #:*condition-class-names* #:find-condition-class)
@@ -15,7 +16,7 @@
            #:method-keys #:initialize-method #:install-method-entry #:standard-construction-p
            #:standard-ensure-generic #:initialize-generic #:standard-add #:standard-remove #:standard-find-method
            #:applicable #:applicable-classes #:effective-method-function #:discriminator #:warm-dispatch
-           #:*boot-generics* #:accessor-methods #:precheck-accessor-name #:standard-make-instance-p)
+           #:*boot-generics* #:accessor-methods #:precheck-accessor-name #:eql-specialized-p)
   (:documentation "Generic functions, specializers, method maintenance and bounded dispatch caches."))
 
 (in-package #:miser-internal/clos/dispatch)
@@ -39,13 +40,6 @@
 
 ;;;; Stripping
 
-(defun %weak-list (list)
-  (let ((vector (make-weak-vector (length list)))
-        (index 0))
-    (dolist (item list vector)
-      (setf (weak-vector-ref vector index) item)
-      (setq index (+ index 1)))))
-
 (defun %strong-list (vector)
   (let ((list '()))
     (dotimes (i (prim:%header-info vector) (nreverse list))
@@ -65,7 +59,7 @@ meanwhile."
   (forget-built-in-wrappers)
   (let ((specializers '())
         (classes (make-hash-table :test 'eq :weakness ':key))
-        (conditions (%weak-list *condition-class-names*)))
+        (conditions (weak-vector-from-list *condition-class-names*)))
     (map-classes (lambda (name class)
                    (setf (gethash name classes) class)
                    (push class specializers)))
@@ -79,8 +73,8 @@ meanwhile."
           (mapcar (lambda (specializer)
                     (let* ((class-p (instance-of-p specializer 'class))
                            (holder (vector (make-weak-pointer specializer)
-                                           (%weak-list (direct-methods specializer))
-                                           (and class-p (%weak-list (c-subs specializer))))))
+                                           (weak-vector-from-list (direct-methods specializer))
+                                           (and class-p (weak-vector-from-list (c-subs specializer))))))
                       (setf (direct-methods specializer) '())
                       (when class-p
                         (setf (c-subs specializer) '()))
@@ -216,7 +210,8 @@ without them."
   (let ((holders '())
         (generics '()))
     (map-generics (lambda (gf)
-                    (push (vector (%weak-list (list gf)) (%weak-list (g-methods gf))
+                    (push (vector (weak-vector-from-list (list gf))
+                                  (weak-vector-from-list (g-methods gf))
                                   (%held-methods gf))
                           holders)
                     (push (list gf (g-methods gf) (g-inline-methods gf) (%eql-profile-p gf))
@@ -305,6 +300,11 @@ of those that lost methods or dispatched on EQL specializers."
                            (copy-list (g-methods gf)))
             (mapcar 'class-of (subseq args 0 (length (g-indices gf))))))
 
+(defun eql-specialized-p (gf object)
+  "True if a method of GF has an EQL specializer for OBJECT as its first argument."
+  (dolist (spec (cdr (assoc 0 (g-profile gf))) nil)
+    (when (eql (e-object spec) object) (return t))))
+
 (defun applicable-classes (gf classes)
   "Return ordered methods and true when CLASSES alone determine applicability."
   (let ((methods nil) (definite t))
@@ -384,47 +384,26 @@ of those that lost methods or dispatched on EQL specializers."
   (and (eq (class-of gf) (find-class 'standard-generic-function))
        (notany (lambda (s) (%applicable-p s gf)) *dispatch-overrides*)))
 
-(defun %kernel-call (gf &rest classes)
-  "Return true if calls of GF with instances of CLASSES call just an original kernel
-method and :AFTER methods, these in the order to call, and all the methods."
+(defun %kernel-call-p (gf &rest classes)
   ;; APPLICABLE-CLASSES returns no methods if an EQL match is uncertain.
   (let ((entry (assoc gf *constructor-generics*)))
-    (when (and entry (eq (second entry) (callable-function gf))
-               (%standard-protocol-p gf)
-               (eq (mc-name (g-combination gf)) 'standard))
-      (let* ((methods (applicable-classes gf classes))
-             (afters (remove-if-not (lambda (m) (equal (m-qualifiers m) '(:after))) methods))
-             (others (set-difference methods afters)))
-        (when (and others (null (rest others)) (member (first others) (cdddr entry)))
-          (values t (reverse afters) methods))))))
-
-(defun %kernel-call-p (gf &rest classes)
-  (multiple-value-bind (kernelp afters) (apply #'%kernel-call gf classes)
-    (and kernelp (null afters))))
-
-(defun standard-make-instance-p (class)
-  "True if MAKE-INSTANCE of CLASS or its name calls only the original kernel methods."
-  (let ((meta (class-of class)))
-    (and (eq meta *standard-class*)
-         (%kernel-call-p #'make-instance (find-class 'symbol))
-         (%kernel-call-p #'make-instance meta))))
+    (and entry (eq (second entry) (callable-function gf))
+         (%standard-protocol-p gf)
+         (eq (mc-name (g-combination gf)) 'standard)
+         (let ((methods (applicable-classes gf classes)))
+           (and methods (null (rest methods)) (member (first methods) (cdddr entry)))))))
 
 (defun standard-construction-p (class)
-  "Return :DIRECT if constructing CLASS by name calls only the original kernel methods
-and :AFTER methods of INITIALIZE-INSTANCE and SHARED-INITIALIZE, with the :AFTER
-methods and all methods of both, as %KERNEL-CALL returns them. Return :GENERAL if these
-two have other methods, or NIL if other functions do."
-  (let ((meta (class-of class)))
-    (when (and (standard-make-instance-p class)
-               (c-fast-slots meta)
-               (%kernel-call-p #'mop:class-prototype meta)
-               (%kernel-call-p #'allocate-instance meta))
-      (multiple-value-bind (kernelp afters methods) (%kernel-call #'initialize-instance class)
-        (multiple-value-bind (shared-kernel-p shared-afters shared-methods)
-            (%kernel-call #'shared-initialize class (find-class 'symbol))
-          (if (and kernelp shared-kernel-p)
-              (values ':direct afters methods shared-afters shared-methods)
-              ':general))))))
+  "True if constructing CLASS by name calls only the original kernel methods."
+  (let ((meta (class-of class)) (symbol (find-class 'symbol)))
+    (and (eq meta *standard-class*)
+         (c-fast-slots meta)
+         (%kernel-call-p #'make-instance symbol)
+         (%kernel-call-p #'make-instance meta)
+         (%kernel-call-p #'mop:class-prototype meta)
+         (%kernel-call-p #'allocate-instance meta)
+         (%kernel-call-p #'initialize-instance class)
+         (%kernel-call-p #'shared-initialize class symbol))))
 
 (defun %begin-invalidation (gf)
   "Stamp GF's cache cell and clear G-CACHE before changing its methods or interface."
@@ -451,7 +430,8 @@ two have other methods, or NIL if other functions do."
     (when (or (eq (g-name gf) 'mop:compute-discriminating-function)
               (member (g-name gf) *fast-meta-names*))
       (flush-dispatch-caches))
-    (when (member (g-name gf) '(allocate-instance initialize-instance shared-initialize))
+    (when (member (g-name gf) '(allocate-instance initialize-instance reinitialize-instance
+                                shared-initialize))
       (next-initarg-epoch))
     (when (assoc gf *constructor-generics*)
       (flush-constructor-caches))
@@ -660,30 +640,24 @@ two have other methods, or NIL if other functions do."
   ;; The contextual entry is used for calls through the MOP and for
   ;; arbitrary method combinations. Preserve the actual current method,
   ;; even if it is not the first method in CONTEXT.
-  (let ((req (length (required-args ll))))
-    (cond ((= req (length ll))
-           (ecase req
-             ((1) (lambda (args next self context)
-                    (funcall direct (car args) next self context)))
-             ((2) (lambda (args next self context)
-                    (funcall direct (car args) (cadr args) next self context)))
-             ((3) (lambda (args next self context)
-                    (funcall direct (car args) (cadr args) (third args) next self context)))
-             ((4) (lambda (args next self context)
-                    (let ((more (cddr args)))
-                      (funcall direct (car args) (cadr args) (car more) (cadr more) next self context))))
-             ((5) (lambda (args next self context)
-                    (let ((more (cddr args)))
-                      (funcall direct (car args) (cadr args) (car more) (cadr more) (caddr more)
-                               next self context))))))
-          (t
-           (ecase req
-             ((1) (lambda (args next self context)
-                    (apply direct (car args) next self context (cdr args))))
-             ((2) (lambda (args next self context)
-                    (apply direct (car args) (cadr args) next self context (cddr args))))
-             ((3) (lambda (args next self context)
-                    (apply direct (car args) (cadr args) (third args) next self context (cdddr args)))))))))
+  (macrolet ((adapter (count call &rest more)
+               `(lambda (args next self context)
+                  (,call direct ,@(loop :repeat count :collect '(pop args))
+                         next self context ,@more))))
+    (let ((req (length (required-args ll))))
+      (cond ((%restp ll)
+             (ecase req
+               ((1) (adapter 1 apply args))
+               ((2) (adapter 2 apply args))
+               ((3) (adapter 3 apply args))))
+            (t
+             (ecase req
+               ((1) (adapter 1 funcall))
+               ((2) (adapter 2 funcall))
+               ((3) (adapter 3 funcall))
+               ((4) (adapter 4 funcall))
+               ((5) (adapter 5 funcall))
+               ((6) (adapter 6 funcall))))))))
 
 (defun install-method-entry (gf class ll specializers entry &optional qualifiers extra)
   "Add ENTRY to GF, using raw method allocation until MAKE-INSTANCE can dispatch."
@@ -786,32 +760,36 @@ two have other methods, or NIL if other functions do."
   (let ((keys (car entry)))
     (and (eq (car keys) k1) (eq (cadr keys) k2) (or (null rest) (equal (cddr keys) rest)))))
 
-(defun %probe (cache k1 k2 rest)
-  ;; The effective method function of the entry of CACHE, a vector, for the keys.
-  (let* ((mask (1- (prim:%header-info cache)))
-         (start (logand mask (%hash k1 k2 rest)))
-         (entry (svref cache start)))
-    (cond ((null entry) nil)
-          ((null rest)
-           (let ((keys (car entry)))
-             (cond ((and (eq (car keys) k1) (eq (cadr keys) k2)) (cdr entry))
-                   (t (let ((i start))
-                        (loop
-                          (setq i (logand mask (1+ i)))
-                          (when (= i start) (return nil))
-                          (setq entry (svref cache i))
-                          (cond ((null entry) (return nil))
-                                (t (let ((keys (car entry)))
-                                     (when (and (eq (car keys) k1) (eq (cadr keys) k2))
-                                       (return (cdr entry))))))))))))
-          ((%match-p entry k1 k2 rest) (cdr entry))
-          (t (let ((i start))
-               (loop
-                 (setq i (logand mask (1+ i)))
-                 (when (= i start) (return nil))
-                 (setq entry (svref cache i))
-                 (cond ((null entry) (return nil))
-                       ((%match-p entry k1 k2 rest) (return (cdr entry))))))))))
+(macrolet ((probe-cache (cache hash-expr entry-var match-expr)
+             (let ((mask (gensym "MASK"))
+                   (start (gensym "START"))
+                   (i (gensym "I")))
+               `(let* ((,mask (1- (prim:%header-info ,cache)))
+                       (,start (logand ,mask ,hash-expr))
+                       (,entry-var (svref ,cache ,start)))
+                  (cond ((null ,entry-var) nil)
+                        (,match-expr (cdr ,entry-var))
+                        (t (let ((,i ,start))
+                             (loop
+                               (setq ,i (logand ,mask (1+ ,i)))
+                               (when (= ,i ,start) (return nil))
+                               (setq ,entry-var (svref ,cache ,i))
+                               (cond ((null ,entry-var) (return nil))
+                                     (,match-expr (return (cdr ,entry-var))))))))))))
+  (defun %probe (cache k1 k2 rest)
+    ;; The effective method function of the entry of CACHE, a vector, for the keys.
+    (cond ((null rest)
+           (probe-cache cache (%hash k1 k2 nil) entry
+                        (let ((keys (car entry)))
+                          (and (eq (car keys) k1) (eq (cadr keys) k2)))))
+          (t
+           (probe-cache cache (%hash k1 k2 rest) entry
+                        (%match-p entry k1 k2 rest)))))
+
+  (defun %probe-single-key (cache key)
+    ;; With only one key, %HASH is just %KEY-HASH. The cache can be full.
+    (probe-cache cache (%key-hash key) entry
+                 (eq key (caar entry)))))
 
 (defun %place (cache entry)
   (let* ((mask (1- (length cache))) (keys (car entry))
@@ -898,17 +876,12 @@ Return FUNCTION."
                       (list ':allow-other-keys))
               :test #'eq :from-end t)))))
 
-(defun %checks-keys-p (gf)
-  "True if GF, or a method of it, has keyword parameters."
-  (let ((ll (g-lambda-list gf)))
-    (and (%restp ll)
-         (or (member '&key ll)
-             (some (lambda (m) (member '&key (m-lambda-list m))) (g-methods gf)))
-         t)))
-
 (defun %keyword-checker (gf methods fn)
   (let ((ll (g-lambda-list gf)))
-    (cond ((not (%checks-keys-p gf)) fn)
+    (cond ((or (not (%restp ll))
+               (not (or (member '&key ll)
+                        (some (lambda (m) (member '&key (m-lambda-list m))) (g-methods gf)))))
+           fn)
           (t
            (let ((start (+ (length (g-indices gf)) (length (section-parameters ll '&optional))))
                  (keys (%allowed-keys gf methods))
@@ -972,18 +945,12 @@ Return FUNCTION."
   ;; METHODS as its next methods. Keep that context even after invalidation.
   (when (and mode methods (eq (mc-name (g-combination gf)) 'standard))
     (let* ((primary (car methods))
-           (tailp (eq mode ':tail))
-           (entry (if (some #'m-qualifiers methods)
-                      (comb:direct-combination gf methods (length (g-indices gf)) tailp)
-                      (direct-entry primary))))
-      (cond ((null entry) nil)
-            ;; The keys to accept, or NIL if there are none to check.
-            (tailp
-             (let ((checkp (%checks-keys-p gf)))
-               (unless (and checkp (section-parameters (g-lambda-list gf) '&optional))
-                 (list* entry (and checkp (%allowed-keys gf methods)) gf methods))))
-            ((some #'m-qualifiers methods) (list* entry gf methods))
-            (t
+           (entry (direct-entry primary)))
+      (cond ((some #'m-qualifiers methods)
+             (let ((entry (and (not (eq mode ':key))
+                               (comb:direct-combination gf methods (length (g-indices gf))))))
+               (and entry (list* entry gf methods))))
+            (entry
              (case mode
                ((:reader)
                 (or (%accessor-slot-location primary (car args) (car keys) nil)
@@ -991,6 +958,8 @@ Return FUNCTION."
                ((:writer)
                 (or (%accessor-slot-location primary (cadr args) (car keys) t)
                     (list* entry gf methods)))
+               ((:key)
+                (list* entry (%allowed-keys gf methods) gf methods))
                (otherwise
                 (list* entry gf methods))))))))
 
@@ -1083,29 +1052,14 @@ Return FUNCTION."
     (when (eq cell (g-cache gf))
       (%single-key-hit key (published (car cell))))))
 
-(defun %fixed-lookup-2 (gf cell a1 a2)
+(defun %fixed-lookup-2 (gf cell a1 a2 &optional eqls1 (desc2 '(1)))
   ;; Slow-path lookup for fixed 2-key discriminators. Revalidate A1 after A2
   ;; in case migrating A2 changed A1's class via UPDATE-INSTANCE-FOR-REDEFINED-CLASS.
-  (let ((k1 (%key a1 nil))
-        (k2 (%key a2 nil)))
-    (when (and (eq k1 (%key a1 nil))
+  (let ((k1 (%key a1 eqls1))
+        (k2 (and desc2 (%key a2 (cdr desc2)))))
+    (when (and (eq k1 (%key a1 eqls1))
                (eq cell (g-cache gf)))
       (%two-key-hit k1 k2 (published (car cell))))))
-
-(defun %probe-single-key (cache key)
-  ;; With only one key, %HASH is just %KEY-HASH. The cache can be full.
-  (let* ((mask (1- (prim:%header-info cache)))
-         (start (logand mask (%key-hash key)))
-         (entry (svref cache start)))
-    (cond ((null entry) nil)
-          ((eq key (caar entry)) (cdr entry))
-          (t (let ((i start))
-               (loop
-                 (setq i (logand mask (1+ i)))
-                 (when (= i start) (return nil))
-                 (setq entry (svref cache i))
-                 (cond ((null entry) (return nil))
-                       ((eq key (caar entry)) (return (cdr entry))))))))))
 
 (defun %dispatch (gf profile cell args)
   ;; Compute each key once, revalidate earlier keys if multiple arguments were
@@ -1198,15 +1152,7 @@ slot location directly for standard reader and writer effective methods."
                ((nil) (fixed-none (x y z)))
                ((0) (fixed (x y z) x))
                ((1) (fixed (x y z) y))
-               (otherwise (fixed (x y z) z))))
-        ((4) (case pos
-               ((nil) (fixed-none (x y z u)))
-               ((0) (fixed (x y z u) x))
-               (otherwise (fixed (x y z u) (case pos ((1) y) ((2) z) (otherwise u))))))
-        ((5) (case pos
-               ((nil) (fixed-none (x y z u v)))
-               ((0) (fixed (x y z u v) x))
-               (otherwise (fixed (x y z u v) (case pos ((1) y) ((2) z) ((3) u) (otherwise v))))))))))
+               (otherwise (fixed (x y z) z))))))))
 
 (defun %fixed-discriminator-2 (gf min profile cell)
   "Pass ordinary arguments on a direct hit for 2-key generic functions without
@@ -1229,13 +1175,7 @@ EQL specializers, avoiding &REST list consing on every dispatch."
                  (fixed2 (x y) y x)))
         ((3) (fixed2 (x y z)
                      (case pos1 ((0) x) ((1) y) (otherwise z))
-                     (case pos2 ((0) x) ((1) y) (otherwise z))))
-        ((4) (fixed2 (x y z u)
-                     (case pos1 ((0) x) ((1) y) ((2) z) (otherwise u))
-                     (case pos2 ((0) x) ((1) y) ((2) z) (otherwise u))))
-        ((5) (fixed2 (x y z u v)
-                     (case pos1 ((0) x) ((1) y) ((2) z) ((3) u) (otherwise v))
-                     (case pos2 ((0) x) ((1) y) ((2) z) ((3) u) (otherwise v))))))))
+                     (case pos2 ((0) x) ((1) y) (otherwise z))))))))
 
 (declaim (inline %current-key))
 
@@ -1253,50 +1193,39 @@ specializer) pairs of the position; unless NUMBERP, EQ is enough to compare them
   (values (mapcar (lambda (s) (cons (e-object s) s)) eqls)
           (some (lambda (s) (numberp (e-object s))) eqls)))
 
-(defun %eql-lookup (gf cell a1 eqls1 a2 desc2)
-  ;; The slow path, as %FIXED-LOOKUP-2: updating A2 can change the class of A1.
-  (let ((k1 (%key a1 eqls1))
-        (k2 (and desc2 (%key a2 (cdr desc2)))))
-    (when (and (or (null desc2) (eq k1 (%key a1 eqls1)))
-               (eq cell (g-cache gf)))
-      (%two-key-hit k1 k2 (published (car cell))))))
-
 (defun %eql-discriminator (gf min profile cell)
-  "Pass ordinary arguments on a direct hit for generic functions with one or two
-dispatched positions, of which at least one has EQL specializers."
-  (let* ((pos1 (caar profile)) (eqls1 (cdar profile))
-         (desc2 (cadr profile))
-         (pos2 (car desc2)))
+  "Pass arguments on a direct hit for one or two positions to dispatch on, of which
+at least one has EQL specializers."
+  (let* ((pos1 (caar profile)) (eqls1 (cdar profile)) (desc2 (cadr profile)) (pos2 (car desc2)))
     (multiple-value-bind (pairs1 number1) (%eql-pairs eqls1)
       (multiple-value-bind (pairs2 number2) (%eql-pairs (cdr desc2))
-        (macrolet ((fixed-eql (&rest parameters)
-                     (flet ((argument (position)
-                              `(case ,position
-                                 ,@(let ((i -1))
-                                     (mapcar (lambda (p) (list (list (incf i)) p))
-                                             (butlast parameters)))
-                                 (otherwise ,(car (last parameters))))))
-                       `(lambda ,parameters
-                          (let* ((a1 ,(argument 'pos1))
-                                 (a2 (and desc2 ,(argument 'pos2)))
+        (macrolet ((fixed (&rest parameters)
+                     `(lambda ,parameters
+                        (flet ((argument (position)
+                                 (case position
+                                   ,@(loop :for p :in parameters :for i :from 0
+                                           :collect `((,i) ,p)))))
+                          (declare (inline argument))
+                          (let* ((a1 (argument pos1)) (a2 (argument pos2))
                                  (key1 (%current-key a1 pairs1 number1))
                                  (key2 (and desc2 (%current-key a2 pairs2 number2)))
                                  (hit (cond ((not (and key1 (or key2 (null desc2))))
-                                             (%eql-lookup gf cell a1 eqls1 a2 desc2))
+                                             (%fixed-lookup-2 gf cell a1 a2 eqls1 desc2))
                                             ((eq cell (g-cache gf))
                                              (%two-key-hit key1 key2 (published (car cell)))))))
                             (cond ((consp hit)
                                    (let ((context (cdr hit)))
-                                     (funcall (car hit) ,@parameters (cddr context) (cadr context)
-                                              context)))
+                                     (funcall (car hit) ,@parameters
+                                              (cddr context) (cadr context) context)))
                                   (t (let ((args (list ,@parameters)))
                                        (funcall (or hit (%miss gf args cell ':direct)) args)))))))))
           (ecase min
-            ((1) (fixed-eql x))
-            ((2) (fixed-eql x y))
-            ((3) (fixed-eql x y z))
-            ((4) (fixed-eql x y z u))
-            ((5) (fixed-eql x y z u v))))))))
+            ((1) (fixed a))
+            ((2) (fixed a b))
+            ((3) (fixed a b c))
+            ((4) (fixed a b c d))
+            ((5) (fixed a b c d e))
+            ((6) (fixed a b c d e f))))))))
 
 (defconstant +missing-arg+
   (if (boundp '+missing-arg+) (symbol-value '+missing-arg+) (make-symbol "MISSING")))
@@ -1312,32 +1241,14 @@ dispatched positions, of which at least one has EQL specializers."
   (or (and (consp keys) (eq key (car keys)))
       (%valid-key-rest-p key keys)))
 
-(defun %valid-tail-p (plist keys)
-  "True if PLIST has a value for each of its names, and KEYS includes them."
-  (do ((tail plist (cddr tail)))
-      ((null tail) t)
-    (unless (and (cdr tail) (%valid-key-p (car tail) keys)) (return nil))))
-
-(defun %given-arguments (first more)
-  "Cut the new list FIRST off at the first missing argument, or add MORE to it."
-  (let ((last nil))
-    (do ((tail first (cdr tail)))
-        ((or (null tail) (eq (car tail) +missing-arg+))
-         (cond (last (setf (cdr last) (and (null tail) more)) first)
-               (t (and (null tail) more))))
-      (setf last tail))))
-
-(defun %tail-slow (gf cell limit hit req first more)
-  "Call GF on REQ and further arguments, those in FIRST up to the first missing
-one and MORE, checking them all. A cache hit HIT takes them directly."
-  (let* ((tail (%given-arguments first more)))
-    (when (> (length tail) limit)
-      (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
-                                   :format-arguments (list (g-name gf) (+ (length req) (length tail)))))
+(defun %key-slow (gf cell hit req k1 v1 more)
+  (let ((tail (cond (more (list* k1 v1 more))
+                    ((not (eq v1 +missing-arg+)) (list k1 v1))
+                    ((not (eq k1 +missing-arg+)) (list k1))
+                    (t nil))))
     (cond ((consp hit)
+           (%check-keys (g-name gf) tail (cadr hit) nil)
            (let ((context (cddr hit)))
-             (when (cadr hit)
-               (%check-keys (g-name gf) tail (cadr hit) (every #'%rest-only-method-p (cdr context))))
              (ecase (length req)
                ((1) (apply (car hit) (car req) (cddr context) (cadr context) context tail))
                ((2) (apply (car hit) (car req) (cadr req) (cddr context) (cadr context) context tail))
@@ -1345,7 +1256,7 @@ one and MORE, checking them all. A cache hit HIT takes them directly."
                            (cddr context) (cadr context) context tail)))))
           (t
            (let ((args (nconc req tail)))
-             (funcall (or hit (%miss gf args cell ':tail)) args))))))
+             (funcall (or hit (%miss gf args cell ':key)) args))))))
 
 (defun %lookup-other (gf cell pos1 pos2 a0 a1 a2)
   (macrolet ((pick (p) `(case ,p ((0) a0) ((1) a1) (otherwise a2))))
@@ -1361,84 +1272,66 @@ one and MORE, checking them all. A cache hit HIT takes them directly."
           ((eq cell (g-cache gf))
            (%unspecialized-hit cell)))))
 
-(defun %tail-discriminator (gf min limit profile cell)
-  "Pass the required arguments and up to four keywords with their values, or as
-many others, of which there may be LIMIT, directly on a cache hit."
+(defun %key-discriminator (gf min profile cell)
+  "Pass required and up to one keyword pair directly on a cache hit."
   (let* ((pos1 (caar profile))
          (pos2 (caadr profile))
          (fast2 (and pos2 (eql pos1 0))))
-    (declare (fixnum limit))
-    (macrolet ((tail-body (req lookup-form)
-                 (let ((all '(k1 v1 k2 v2 k3 v3 k4 v4)))
-                   (labels ((pass (n)
-                              `(funcall (car hit) ,@req (cddr context) (cadr context) context
-                                        ,@(subseq all 0 n)))
-                            (valid (n)
-                              (loop :for (k) :on all :by #'cddr :repeat (floor n 2)
-                                    :collect `(%valid-key-p ,k keys)))
-                            (branch (n)
-                              `(if (let ((keys (cadr hit)))
-                                     ,(if (evenp n)
-                                          `(if keys (and ,@(valid n)) (<= ,n limit))
-                                          `(and (null keys) (<= ,n limit))))
-                                   ,(pass n)
-                                   (slow))))
-                     `(lambda (,@req &optional ,@(mapcar (lambda (p) `(,p +missing-arg+)) all)
-                               &rest more)
-                        (declare (optimize (debug 1)))
-                        (let ((hit ,lookup-form))
-                          (block call
-                            (tagbody
-                              (macrolet ((slow () '(go slow)))
-                                (when (consp hit)
-                                  (return-from call
-                                    (let ((context (cddr hit)))
-                                      (cond ((eq k1 +missing-arg+) ,(pass 0))
-                                            ,@(loop :for p :in (cdr all) :for n :from 1
-                                                    :collect `((eq ,p +missing-arg+) ,(branch n)))
-                                            ((null more) ,(branch (length all)))
-                                            ((let ((keys (cadr hit)))
-                                               (if keys
-                                                   (and ,@(valid (length all)) (%valid-tail-p more keys))
-                                                   (eql limit most-positive-fixnum)))
-                                             (apply (car hit) ,@req (cddr context) (cadr context) context
-                                                    ,@all more))
-                                            (t (slow)))))))
-                              ;; Other effective methods take a list.
-                              (when (and hit (eq k1 +missing-arg+))
-                                (return-from call (funcall hit (list ,@req))))
-                              slow
-                              (return-from call
-                                (%tail-slow gf cell limit hit (list ,@req) (list ,@all) more)))))))))
+    (macrolet ((key-body (req lookup-form)
+                 `(lambda (,@req &optional (k1 +missing-arg+) (v1 +missing-arg+) &rest more)
+                    (declare (optimize (debug 1)))
+                    (let ((hit ,lookup-form))
+                      (if (consp hit)
+                          (let ((context (cddr hit)))
+                            (cond ((eq k1 +missing-arg+)
+                                   (funcall (car hit) ,@req (cddr context) (cadr context) context))
+                                  ((and (null more)
+                                        (not (eq v1 +missing-arg+))
+                                        (%valid-key-p k1 (cadr hit)))
+                                   (funcall (car hit) ,@req (cddr context) (cadr context) context k1 v1))
+                                  (t (%key-slow gf cell hit (list ,@req) k1 v1 more))))
+                          (%key-slow gf cell hit (list ,@req) k1 v1 more)))))
                (lookup-1 (arg)
                  `(let ((h (prim:%primitive 'clos-lookup-1 cell *built-in-wrappers* ,arg)))
                     (if (eq h t) (%fixed-lookup-1 gf cell ,arg) h)))
                (lookup-2 (a1 a2)
                  `(let ((h (prim:%primitive 'clos-lookup-2 cell *built-in-wrappers* ,a1 ,a2)))
                     (if (eq h t) (%fixed-lookup-2 gf cell ,a1 ,a2) h))))
-      (if (or (cdar profile) (cdadr profile))
-          (let ((eqls1 (cdar profile)) (desc2 (cadr profile)))
-            (macrolet ((lookup (&rest req)
-                         (flet ((pick (position)
-                                  `(case ,position
-                                     ((0) ,(first req))
-                                     ((1) ,(second req))
-                                     (otherwise ,(third req)))))
-                           `(%eql-lookup gf cell ,(pick 'pos1) eqls1
-                                         (and desc2 ,(pick 'pos2)) desc2))))
-              (ecase min
-                ((1) (tail-body (x) (lookup x)))
-                ((2) (tail-body (x y) (lookup x y)))
-                ((3) (tail-body (x y z) (lookup x y z))))))
-          (ecase min
-            ((1) (if pos1
-                     (tail-body (x) (lookup-1 x))
-                     (tail-body (x) (%lookup-other gf cell nil nil x nil nil))))
-            ((2) (cond (fast2 (tail-body (x y) (lookup-2 x y)))
-                       ((and (eql pos1 0) (null pos2)) (tail-body (x y) (lookup-1 x)))
-                       (t (tail-body (x y) (%lookup-other gf cell pos1 pos2 x y nil)))))
-            ((3) (tail-body (x y z)
-                            (%lookup-other gf cell pos1 pos2 x y z))))))))
+      (ecase min
+        ((1) (key-body (x)
+                       (if pos1
+                           (lookup-1 x)
+                           (%lookup-other gf cell nil nil x nil nil))))
+        ((2) (key-body (x y)
+                       (if fast2
+                           (lookup-2 x y)
+                           (%lookup-other gf cell pos1 pos2 x y nil))))
+        ((3) (key-body (x y z)
+                       (%lookup-other gf cell pos1 pos2 x y z)))))))
+
+(defun %fixed-discriminator-6 (gf min profile cell)
+  "Pass four to six arguments on a direct hit. Which of them to dispatch on is not
+compiled in, as most calls come from native code, which finds the method itself."
+  (let ((pos1 (caar profile)) (pos2 (caadr profile)))
+    (macrolet ((fixed (&rest parameters)
+                 `(lambda ,parameters
+                    (flet ((argument (position)
+                             (case position
+                               ,@(loop :for p :in parameters :for i :from 0
+                                       :collect `((,i) ,p)))))
+                      (declare (inline argument))
+                      (let ((hit (%lookup-other gf cell (and pos1 0) (and pos2 1)
+                                                (argument pos1) (argument pos2) nil)))
+                        (cond ((consp hit)
+                               (let ((context (cdr hit)))
+                                 (funcall (car hit) ,@parameters
+                                          (cddr context) (cadr context) context)))
+                              (t (let ((args (list ,@parameters)))
+                                   (funcall (or hit (%miss gf args cell ':direct)) args)))))))))
+      (ecase min
+        ((4) (fixed a b c d))
+        ((5) (fixed a b c d e))
+        ((6) (fixed a b c d e f))))))
 
 (defun %discriminator (gf)
   "Return a discriminating function for GF closing over its profile and bounded cache."
@@ -1448,22 +1341,22 @@ many others, of which there may be LIMIT, directly on a cache hit."
          (max (and (not restp) (+ min opt)))
          (profile (g-profile gf))
          (1-key-p (and (null (cdr profile)) (null (cdar profile))))
-         (2-key-p (and (<= 2 min 5)
-                       (consp profile) (consp (cdr profile)) (null (cddr profile))
+         (2-key-p (and (consp profile) (consp (cdr profile)) (null (cddr profile))
                        (null (cdar profile)) (null (cdadr profile))))
          (eqlp (and (null (cddr profile)) (or (cdar profile) (cdadr profile))))
-         (directp (and (direct-method-arity-p min) (or 1-key-p 2-key-p eqlp)
+         (directp (and (direct-method-arity-p min restp) (or 1-key-p 2-key-p eqlp)
                        (some #'direct-entry (g-methods gf))))
          (cell (or (g-cache gf) (setf (g-cache gf) (list *dispatch-epoch*)))))
     (flet ((count-error (args)
              (error 'simple-program-error :format-control "Wrong argument count for ~S: ~D."
                     :format-arguments (list (g-name gf) (length args)))))
       (cond ((and directp (eql min max))
-             (cond (1-key-p (%fixed-discriminator gf min profile cell))
-                   (2-key-p (%fixed-discriminator-2 gf min profile cell))
-                   (t (%eql-discriminator gf min profile cell))))
-            ((and directp (direct-method-arity-p min t) (not (eql min max)))
-             (%tail-discriminator gf min (if restp most-positive-fixnum opt) profile cell))
+             (cond (eqlp (%eql-discriminator gf min profile cell))
+                   ((> min 3) (%fixed-discriminator-6 gf min profile cell))
+                   (1-key-p (%fixed-discriminator gf min profile cell))
+                   (t (%fixed-discriminator-2 gf min profile cell))))
+            ((and directp (not eqlp) restp (zerop opt))
+             (%key-discriminator gf min profile cell))
             ;; With one required argument only the first position can contribute a key.
             ((and (= min 1) (or (null max) (= max 1)))
              (lambda (&rest args)
@@ -1497,56 +1390,32 @@ many others, of which there may be LIMIT, directly on a cache hit."
 (defglobal *native-dispatch* (vector *unbound* *built-in-wrappers*)
   "What native code needs to know to find methods in a cache, the same for all.")
 
-(defun %native-eqls (eqls)
-  "Return what native code needs to find the key of an argument among the specializers
-EQLS, a vector of each one's object, the specializer, and its hash; NIL if there are
-none, or T if comparing them takes more than EQ, or there are too many to try each."
-  (cond ((null eqls) nil)
-        ((or (nthcdr 32 eqls)
-             (some (lambda (s) (and (numberp (e-object s))
-                                    (not (prim:%typep (e-object s) ':fixnum))))
-                   eqls))
-         t)
-        (t (coerce (mapcan (lambda (s) (list (e-object s) s (%key-hash s))) eqls)
-                   'simple-vector))))
-
 (defun %dispatch-code (gf)
   "Return a number that tells native code how calls of GF find a method in its cache,
-or NIL if it can't do that, and the vectors of %NATIVE-EQLS for the two arguments.
-From the lowest bits: the positions of the two arguments whose classes or EQL
-specializers are the keys, 3 bits each, or 7 for none; the number of required arguments,
-3 bits; whether entries hold keywords; whether they can be slot locations of readers, or
-of writers; and how many further arguments there can be."
+or NIL if the discriminating function has to. From the lowest bits: the positions of the
+two arguments whose classes are the keys, 3 bits each, or 7 for none; the number of
+required arguments, 3 bits; whether there can be more, and entries hold keywords; and
+whether entries can be slot locations of readers, or of writers."
   (let* ((profile (g-profile gf)) (ll (g-lambda-list gf)) (min (length (g-indices gf)))
-         (tailp (not (= min (length ll))))
-         (eqls1 (and (null (cddr profile)) (%native-eqls (cdar profile))))
-         (eqls2 (and (null (cddr profile)) (%native-eqls (cdadr profile))))
-         (eqlp (or eqls1 eqls2)))
-    (when (and (null (cddr profile)) (not (eq eqls1 t)) (not (eq eqls2 t))
-               (direct-method-arity-p min tailp)
+         (restp (%restp ll)))
+    (when (and (null (cddr profile)) (null (cdar profile)) (null (cdadr profile))
+               (null (section-parameters ll '&optional))
+               (direct-method-arity-p min restp)
                (some #'direct-entry (g-methods gf)))
-      (values (logior (or (caar profile) 7) (ash (or (caadr profile) 7) 3) (ash min 6)
-                      (if tailp 512 0)
-                      (if (and (= min 1) profile (not tailp) (not eqlp)) 1024 0)
-                      (if (and (= min 2) (eql (caar profile) 1) (not tailp) (not eqlp)) 2048 0)
-                      (ash (cond ((%restp ll) 255)
-                                 (t (length (section-parameters ll '&optional))))
-                           12))
-              eqls1 eqls2))))
+      (logior (or (caar profile) 7) (ash (or (caadr profile) 7) 3) (ash min 6)
+              (cond (restp 512)
+                    ((and (= min 1) profile) 1024)
+                    ((and (= min 2) (eql (caar profile) 1)) 2048)
+                    (t 0))))))
 
 (defun discriminator (gf)
   "Build the standard discriminator and remember it for constructor eligibility."
   (let ((function (%discriminator gf))
+        (code (%dispatch-code gf))
         (entry (assoc gf *constructor-generics*)))
     (when entry (setf (second entry) function))
     ;; Native call sites find this through FUNCTION.
-    (multiple-value-bind (code eqls1 eqls2) (%dispatch-code gf)
-      (setf (cdr (g-cache gf))
-            (and code
-                 (list* function code
-                        (if (or eqls1 eqls2)
-                            (vector *unbound* *built-in-wrappers* eqls1 eqls2)
-                            *native-dispatch*)))))
+    (when code (setf (cdr (g-cache gf)) (list* function code *native-dispatch*)))
     function))
 
 (defun warm-dispatch (gf)

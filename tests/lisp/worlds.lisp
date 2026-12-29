@@ -590,14 +590,20 @@ __LINKEDIT segments to PATH, and return PATH."
 
 (deftest write-program-rebases-for-container
   ;; WRITE-PROGRAM rebases the embedded image to 1 TB for Mach-O and back to
-  ;; the target container's preferred base when packaging for this VM.
+  ;; 64 GB for non-Mach-O containers.
   (let* ((vm (%primitive 'os-executable-path))
          (world (native-namestring (exe:save-the-world (%file "rebase-src") :toplevel '%other-toplevel)))
          (world-length (length (%file-bytes world)))
          (stub (%macho-stub (native-namestring (%file "macho-stub"))))
          (macho (native-namestring (%file "macho-program")))
          (rebased (native-namestring (%file "rebased.mir")))
+         (plain-stub (native-namestring (%file "plain-stub")))
+         (plain (native-namestring (%file "plain-program")))
          (native (%program-name "rebased-native")))
+    (with-open-file (stream (parse-native-namestring plain-stub)
+                            :direction ':output :element-type '(unsigned-byte 8)
+                            :if-exists ':supersede)
+      (write-sequence #(1 2 3 4) stream))
     (miser-internal/ext/executables:write-program macho world stub)
     (let ((macho-bytes (%file-bytes macho)))
       (check (= (%u64 macho-bytes (+ 65536 16))
@@ -606,7 +612,10 @@ __LINKEDIT segments to PATH, and return PATH."
                               :direction ':output :element-type '(unsigned-byte 8)
                               :if-exists ':supersede)
         (write-sequence macho-bytes stream :start 65536 :end (+ 65536 world-length))))
+    (miser-internal/ext/executables:write-program plain rebased plain-stub)
+    (check (= (%u64 (%file-bytes plain) (+ 65536 16))
+              miser-internal/ext/executables::+image-base+))
     (miser-internal/ext/executables:write-program native rebased vm)
     (check (eql (%run native) 7))
-    (dolist (file (list world stub macho rebased native))
+    (dolist (file (list world stub macho rebased plain-stub plain native))
       (delete-file (parse-native-namestring file)))))

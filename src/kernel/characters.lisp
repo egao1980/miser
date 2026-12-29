@@ -37,8 +37,7 @@ or a symbol whose name is one, designates."
 
 (defun %lower-code-p (code)
   (or (<= 97 code 122)
-      (and (<= #xDF code #xFF) (/= code #xF7) (/= code #xDF) (/= code #xFF))
-      (= code #xFF)
+      (and (<= #xE0 code #xFF) (/= code #xF7))
       (= code #xB5)))
 
 (defun upper-case-p (character)
@@ -136,7 +135,10 @@ or a symbol whose name is one, designates."
 (macrolet ((define-comparison (name predicate key documentation)
              `(defun ,name (character &rest characters)
                 ,documentation
-                (%codes-satisfy-p ',predicate (cons character characters) ',key))))
+                (declare (%trusted-dynamic-extent characters))
+                (let ((all (cons character characters)))
+                  (declare (%trusted-dynamic-extent all))
+                  (%codes-satisfy-p ',predicate all ',key)))))
   (define-comparison char= %equal %code "True if the characters are all the same.")
   (define-comparison char< %less %code "True if the codes of the characters increase.")
   (define-comparison char> %greater %code "True if the codes of the characters decrease.")
@@ -153,11 +155,17 @@ or a symbol whose name is one, designates."
 
 (defun char/= (character &rest characters)
   "True if the characters are all different."
-  (%all-different-p (cons character characters) '%code))
+  (declare (%trusted-dynamic-extent characters))
+  (let ((all (cons character characters)))
+    (declare (%trusted-dynamic-extent all))
+    (%all-different-p all '%code)))
 
 (defun char-not-equal (character &rest characters)
   "True if the characters are all different, ignoring case."
-  (%all-different-p (cons character characters) '%folded-code))
+  (declare (%trusted-dynamic-extent characters))
+  (let ((all (cons character characters)))
+    (declare (%trusted-dynamic-extent all))
+    (%all-different-p all '%folded-code)))
 
 ;;;; Names
 

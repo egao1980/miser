@@ -18,7 +18,6 @@
    #:+debug-info-version+
    #:read-tape
    #:miser-object
-   #:tape-file-p
    #:utf-8-decode
    #:bits-single-float
    #:bits-double-float
@@ -64,7 +63,7 @@ running executable, if there is one, found when the world starts."))
 (defglobal *tape-magic* "MISERTAP"
   "The bytes at the start of every tape file.")
 
-(defconstant +tape-version+ 3
+(defconstant +tape-version+ 4
   "The version of the tape format.")
 
 (defconstant +tape-abi-fingerprint+
@@ -78,7 +77,7 @@ running executable, if there is one, found when the world starts."))
   '(:end :ref :save :nil :t :integer :ratio :single-float :double-float :complex :character
     :string :package :symbol :uninterned :cons :list :list* :vector :template
     :unbound-marker :cell :patch :thunk :call :function-cell :create :init :array :pathname
-    :cold-string :structure :slots :hash-table :entries)
+    :cold-string :structure :slots :hash-table :entries :store)
   "Tape operations; an operation's code is its position.")
 
 (defun tape-opcode (name)
@@ -424,10 +423,13 @@ tape's file in turn."
                       (%operation-case code
                         ((:ref) (svref table (uint)))
                         ((:nil) nil)
-                        ((:save)
+                        ((:save :store)
                          (when (= saved (length table))
                            (setf table (%grown table)))
-                         (setf (svref table saved) (svref stack (1- top)))
+                         (setf (svref table saved)
+                               (if (= code #.(tape-opcode ':store))
+                                   (pop-item)
+                                   (svref stack (1- top))))
                          (incf saved)
                          (return-from operation))
                         ((:structure) (funcall make ':structure (pop-item) (uint)))
@@ -726,9 +728,21 @@ debug info when no explicit source (including :UNKNOWN) was recorded."
 (defun %package-source (package)
   (%unpack-source (miser-internal/kernel/symbols:package-source package)))
 
-#-(or miser-xc-host miser-no-clos)
-(defun %class-object-source (class)
-  (%object-source class))
+#-miser-xc-host
+(defun %resolved-function (object)
+  "Return OBJECT if it is a function, or its global FDEFINITION if it names a
+defined function, or NIL."
+  (cond ((functionp object) object)
+        ((and (%function-name-p object)
+              (miser-internal/kernel/symbols:function-defined-p object))
+         (fdefinition object))))
+
+#-miser-xc-host
+(defun %function-source (function)
+  "Return the recorded source for FUNCTION, a function or generic function."
+  (cond #-miser-no-clos
+        ((typep function 'generic-function) (%object-source function))
+        (t (%object-or-template-source function))))
 
 #-(or miser-xc-host miser-no-clos)
 (defun %method-source (method)
@@ -747,36 +761,27 @@ debug info when no explicit source (including :UNKNOWN) was recorded."
 (defun %definition-source-by-kind (object kind)
   (case kind
     ((:function)
-     (cond ((functionp object)
-            (cond #-(or miser-xc-host miser-no-clos)
-                  ((typep object 'generic-function) (values nil nil))
-                  (t (%object-or-template-source object))))
-           ((and (%function-name-p object)
-                 (miser-internal/kernel/symbols:function-defined-p object))
-            (let ((function (fdefinition object)))
-              (cond #-(or miser-xc-host miser-no-clos)
-                    ((typep function 'generic-function) (values nil nil))
-                    (t (%object-or-template-source function)))))
-           (t (values nil nil))))
+     (let ((function (%resolved-function object)))
+       (cond ((null function) (values nil nil))
+             #-miser-no-clos
+             ((typep function 'generic-function) (values nil nil))
+             (t (%object-or-template-source function)))))
     ((:macro)
      (let ((function (and (symbolp object) (prim:%global-macro object))))
        (cond (function (%object-or-template-source function))
              (t (values nil nil)))))
     ((:generic-function)
-     #-(or miser-xc-host miser-no-clos)
-     (cond ((typep object 'generic-function) (%object-source object))
-           ((and (%function-name-p object)
-                 (miser-internal/kernel/symbols:function-defined-p object)
-                 (typep (fdefinition object) 'generic-function))
-            (%object-source (fdefinition object)))
-           (t (values nil nil)))
-     #+(or miser-xc-host miser-no-clos)
+     #-miser-no-clos
+     (let ((function (%resolved-function object)))
+       (cond ((typep function 'generic-function) (%object-source function))
+             (t (values nil nil))))
+     #+miser-no-clos
      (values nil nil))
     ((:method)
-     #-(or miser-xc-host miser-no-clos)
+     #-miser-no-clos
      (cond ((typep object 'method) (%method-source object))
            (t (values nil nil)))
-     #+(or miser-xc-host miser-no-clos)
+     #+miser-no-clos
      (values nil nil))
     ((:compiler-macro)
      (let ((function (and (%function-name-p object) (prim:%global-compiler-macro object))))
@@ -797,24 +802,19 @@ debug info when no explicit source (including :UNKNOWN) was recorded."
             (%symbol-source object ':symbol-macro))
            (t (values nil nil))))
     ((:class)
-     #-(or miser-xc-host miser-no-clos)
-     (cond ((and (typep object 'class)
-                 (not (typep object 'structure-class))
-                 (not (typep object 'miser-internal/clos/classes:condition-class)))
-            (%object-source object))
-           ((symbolp object)
-            (let ((class (find-class object nil)))
-              (cond ((and class
-                          (not (typep class 'structure-class))
-                          (not (typep class 'miser-internal/clos/classes:condition-class)))
-                     (%object-source class))
-                    (t (values nil nil)))))
-           (t (values nil nil)))
-     #+(or miser-xc-host miser-no-clos)
+     #-miser-no-clos
+     (let ((class (cond ((typep object 'class) object)
+                        ((symbolp object) (find-class object nil)))))
+       (cond ((and class
+                   (not (typep class 'structure-class))
+                   (not (typep class 'miser-internal/clos/classes:condition-class)))
+              (%object-source class))
+             (t (values nil nil))))
+     #+miser-no-clos
      (values nil nil))
     ((:structure)
-     (cond #-(or miser-xc-host miser-no-clos)
-           ((typep object 'structure-class) (%class-object-source object))
+     (cond #-miser-no-clos
+           ((typep object 'structure-class) (%object-source object))
            ((symbolp object)
             (cond ((miser-internal/kernel/defstruct:typed-structure-p object)
                    (%symbol-source object ':typed-structure))
@@ -825,8 +825,8 @@ debug info when no explicit source (including :UNKNOWN) was recorded."
                   (t (values nil nil))))
            (t (values nil nil))))
     ((:condition)
-     (cond #-(or miser-xc-host miser-no-clos)
-           ((typep object 'miser-internal/clos/classes:condition-class) (%class-object-source object))
+     (cond #-miser-no-clos
+           ((typep object 'miser-internal/clos/classes:condition-class) (%object-source object))
            ((symbolp object)
             (let ((desc (miser-internal/conditions/types:find-condition-class object)))
               (cond (desc (%object-source desc))
@@ -842,12 +842,12 @@ debug info when no explicit source (including :UNKNOWN) was recorded."
        (cond (expander (%object-or-template-source expander))
              (t (values nil nil)))))
     ((:method-combination)
-     #-(or miser-xc-host miser-no-clos)
+     #-miser-no-clos
      (cond ((and (symbolp object)
                  (miser-internal/clos/combination:method-combination-defined-p object))
             (%symbol-source object ':method-combination))
            (t (values nil nil)))
-     #+(or miser-xc-host miser-no-clos)
+     #+miser-no-clos
      (values nil nil))
     ((:package)
      (let ((package (cond ((packagep object) object)
@@ -855,14 +855,7 @@ debug info when no explicit source (including :UNKNOWN) was recorded."
                            (find-package object))
                           (t nil))))
        (cond (package (%package-source package))
-             (t (values nil nil)))))
-    (otherwise
-     (error 'type-error
-            :datum kind
-            :expected-type '(member nil :function :macro :generic-function :method
-                             :compiler-macro :variable :constant :symbol-macro
-                             :class :structure :condition :type :setf-expander
-                             :method-combination :package)))))
+             (t (values nil nil)))))))
 
 #-miser-xc-host
 (defparameter *definition-source-kinds*
@@ -1093,13 +1086,12 @@ BEST-TO and prefix length BEST-FROM-LEN."
                    :version (pathname-version source))))
 
 (defun %translate-source-pathname (source translations)
-  "Translate physical or logical pathname SOURCE using TRANSLATIONS, returning
-(values translated-pathname matched)."
+  "Translate physical or logical pathname SOURCE using TRANSLATIONS."
   (multiple-value-bind (best-to tail-len best-from-len)
       (%find-best-translation source translations)
     (declare (ignore tail-len))
-    (cond (best-to (values (%apply-translation source best-to best-from-len) t))
-          (t (values source nil)))))
+    (cond (best-to (%apply-translation source best-to best-from-len))
+          (t source))))
 
 (defun %default-source-name (pathspec default-path)
   (cond (default-path (namestring default-path))
@@ -1180,7 +1172,7 @@ DEFINITION-SOURCE."
              (error 'type-error :datum file :expected-type '(or null string pathname)))
            (let ((path (pathname file)))
              (cond ((null *source-lookup-translations*) path)
-                   (t (values (%translate-source-pathname path *source-lookup-translations*))))))))
+                   (t (%translate-source-pathname path *source-lookup-translations*)))))))
 
 #-miser-xc-host
 (defun definition-source (object &optional kind)
@@ -1208,24 +1200,18 @@ COMPILE-AND-LOAD-STRING is returned verbatim and need not be a path."
   (unless miser-internal/kernel/environment:*definition-sources-enabled*
     (return-from definition-source (values nil nil)))
   (cond (kind (%definition-source-by-kind object kind))
-        ((functionp object)
-         (cond #-(or miser-xc-host miser-no-clos)
-               ((typep object 'generic-function) (%object-source object))
-               (t (%object-or-template-source object))))
-        #-(or miser-xc-host miser-no-clos)
+        ((functionp object) (%function-source object))
+        #-miser-no-clos
         ((typep object 'method) (%method-source object))
-        #-(or miser-xc-host miser-no-clos)
-        ((typep object 'class) (%class-object-source object))
+        #-miser-no-clos
+        ((typep object 'class) (%object-source object))
         ((packagep object) (%package-source object))
         ((%function-name-p object)
          (cond ((miser-internal/kernel/symbols:function-defined-p object)
-                (cond #-(or miser-xc-host miser-no-clos)
-                      ((typep (fdefinition object) 'generic-function)
-                       (%definition-source-by-kind object ':generic-function))
-                      (t (%definition-source-by-kind object ':function))))
-               ((and (symbolp object) (prim:%global-macro object))
-                (%definition-source-by-kind object ':macro))
-               (t (values nil nil))))
+                (%function-source (fdefinition object)))
+               (t (let ((macro (and (symbolp object) (prim:%global-macro object))))
+                    (cond (macro (%object-or-template-source macro))
+                          (t (values nil nil)))))))
         (t (values nil nil))))
 
 #-miser-xc-host
@@ -1302,6 +1288,7 @@ NIL."
   (let ((truename (probe-file pathname)))
     (and truename (pathname-name truename) truename)))
 
+#-miser-xc-host
 (defun %load-path (filespec)
   "Return the pathname of the file that LOAD loads for FILESPEC: FILESPEC merged
 with the defaults, or if that has no type and names no file, the newer of the

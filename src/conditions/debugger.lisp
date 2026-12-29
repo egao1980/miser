@@ -84,7 +84,7 @@ and return no values. The format of what is printed may change."
 ;;;; Reporting without the printer
 
 (defun %write-raw (string)
-  (%write-bytes 2 string 0 nil))
+  (%primitive 'write-bytes 2 string 0 (%byte-length string)))
 
 (defun %write-raw-name (name)
   "Write NAME, a symbol or a list such as (SETF FOO), on file descriptor 2 by
@@ -126,16 +126,11 @@ or may not be set up yet."
 
 ;;;; The standard debugger
 
-(defun %end-program (code)
-  "Exit with status CODE, or leave the callback that failed on a foreign thread."
+(defun %quit ()
+  "Exit with status 1, or leave the callback that failed on a foreign thread."
   (when *abandon-callback*
     (funcall *abandon-callback*))
-  (%exit code))
-
-(defun %quit (code)
-  (finish-output *standard-output*)
-  (finish-output *error-output*)
-  (%exit code))
+  (%primitive 'exit 1))
 
 (defun %princ-safely (object stream)
   "Write OBJECT to STREAM as PRINC does, or a note if that signals an error."
@@ -167,7 +162,7 @@ or may not be set up yet."
       (format stream "~&End of input in the debugger.~%")
       (finish-output *standard-output*)
       (finish-output *error-output*)
-      (%end-program 1))
+      (%quit))
     line))
 
 (defun %named-restart (name restarts)
@@ -270,18 +265,22 @@ printer and exit with status 1."
          (stream (handler-case (%banner condition restarts *debug-io*)
                    (serious-condition ()
                      (%raw-report condition)
-                     (%end-program 1)))))
+                     (%quit)))))
     ;; The commands run outside any cleanup that the error interrupted, where
-    ;; the VM would hold Ctrl-C back; leaving the debugger, which is always a
-    ;; transfer of control, restores the cleanup depth where it lands.
+    ;; the VM would hold Ctrl-C back (including a cleanup-sourced fiber hold).
+    ;; Restore a lifted fiber hold on exit so CONTINUE inside a cleanup keeps
+    ;; the rest of the cleanup protected.
     (%primitive 'set-cleanup-depth 0)
-    (call-with-debugging-environment
-     (lambda ()
-       (loop
-         (with-simple-restart (abort "Return to debug level ~D." level)
-           (format stream "~&~D] " level)
-           (finish-output stream)
-           (%command restarts stream)))))))
+    (%primitive 'fiber-cleanup-hold nil)
+    (unwind-protect
+         (call-with-debugging-environment
+          (lambda ()
+            (loop
+              (with-simple-restart (abort "Return to debug level ~D." level)
+                (format stream "~&~D] " level)
+                (finish-output stream)
+                (%command restarts stream)))))
+      (%primitive 'fiber-cleanup-hold t))))
 
 ;;;; Entering the debugger
 
@@ -301,7 +300,7 @@ status 1."
                   (finish-output stream))
     (serious-condition ()
       (%raw-report condition)))
-  (%end-program 1))
+  (%quit))
 
 (defun disable-debugger ()
   "Make INVOKE-DEBUGGER report the condition and a backtrace on *ERROR-OUTPUT*
@@ -324,7 +323,7 @@ fails, and exit with status 70."
   (%write-raw " and the last of type ")
   (%write-raw-condition condition)
   (%write-raw #.(string #\Newline))
-  (%exit 70))
+  (%primitive 'exit 70))
 
 (defun invoke-debugger (condition)
   "Call *INVOKE-DEBUGGER-HOOK* and then *DEBUGGER-HOOK* with CONDITION and the

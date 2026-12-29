@@ -3,11 +3,11 @@
   (:import-from #:miser-ext #:defglobal)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives) (#:st #:miser-internal/kernel/defstruct)
                     (#:mop #:miser-mop))
-  (:export #:instance-kind #:instance-slots #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of #:fixnum-wrapper
+  (:export #:instance-kind #:instance-slots #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of
            #:*built-in-wrappers* #:note-built-in-wrapper #:forget-built-in-wrappers #:allocate-slots
            #:copy-slot-template #:constant-initfunction-value
            #:storage-class-name #:replace-wrapper #:replace-slots #:callable-function #:copy-callable-function
-           #:*constructor-generics* #:*constructor-epoch* #:next-constructor-epoch
+           #:increment-epoch #:*constructor-generics* #:*constructor-epoch* #:next-constructor-epoch
            #:*constructor-cache-flusher* #:constructor-bindings-p)
   (:documentation "The CLOS boundary with the VM. No dispatch or class lookup here."))
 
@@ -29,11 +29,6 @@
 (defglobal *built-in-wrappers* (make-array 256 :initial-element nil)
   "The wrappers of the classes of objects without one of their own, by type code,
 with NIL under 0, since its type code is that of symbols.")
-
-(declaim (inline fixnum-wrapper))
-(defun fixnum-wrapper ()
-  "The built-in wrapper for a known fixnum, or NIL before its first miss."
-  (svref *built-in-wrappers* +type-code-fixnum+))
 
 (declaim (inline wrapper-of))
 (defun wrapper-of (object)
@@ -178,21 +173,17 @@ without side effects, return that value and T; otherwise return NIL and NIL."
 (defglobal *constructor-epoch* 0
   "Changes when a class name, a class precedence list, or a constructor's
 dispatch changes. MAKE-INSTANCE and TYPEP both cache class bindings.")
-(defun next-constructor-epoch ()
-  "Atomically advance and return *CONSTRUCTOR-EPOCH*."
+(defun increment-epoch (symbol)
+  "Atomically advance and return the epoch counter stored in SYMBOL."
   (loop
-    (let* ((old *constructor-epoch*)
+    (let* ((old (prim:%object-ref symbol ':symbol ':value))
            (new (1+ old)))
-      (when (eql (prim:%primitive 'cas-symbol-value '*constructor-epoch* old new) old)
+      (when (eql (prim:%primitive 'cas-symbol-value symbol old new) old)
         (return new)))))
 
 (defun next-constructor-epoch ()
   "Atomically advance and return *CONSTRUCTOR-EPOCH*."
-  (loop
-    (let* ((old *constructor-epoch*)
-           (new (1+ old)))
-      (when (eql (prim:%primitive 'cas-symbol-value '*constructor-epoch* old new) old)
-        (return new)))))
+  (increment-epoch '*constructor-epoch*))
 
 (defun constructor-bindings-p ()
   "False if a function has been replaced or wrapped, for example by TRACE."

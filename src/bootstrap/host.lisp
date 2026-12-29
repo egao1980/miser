@@ -5,7 +5,6 @@
    #:*root*
    #:host-package-name
    #:rewrite-defpackage
-   #:host-load-file
    #:load-cross-compiler)
   (:documentation
    "The host phase of the build.

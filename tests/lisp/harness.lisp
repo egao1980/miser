@@ -3,6 +3,7 @@
   (:export
    #:deftest
    #:check
+   #:check-module-package
    #:run-tests)
   (:documentation
    "The harness of the Lisp tests that run on the VM.
@@ -64,6 +65,33 @@ of a function, its arguments are evaluated once and shown in the failure."
                        (cdr failure)))))
     (null *failures*)))
 
+(defun check-module-package (name)
+  "Check that the package NAME of an on-demand module is locked and
+documented, and that each of its external symbols is its own, is defined, and
+is documented as what it is defined as."
+  (let ((package (find-package name))
+        (strays '())
+        (missing '()))
+    (check (packagep package))
+    (check (miser-ext:package-locked-p name))
+    (check (documentation package t))
+    (do-external-symbols (symbol package)
+      (unless (eq (symbol-package symbol) package)
+        (push symbol strays))
+      (let ((has-fn (fboundp symbol))
+            (has-var (or (boundp symbol) (nth-value 1 (macroexpand-1 symbol))))
+            (has-type (find-class symbol nil)))
+        (unless (or has-fn has-var has-type)
+          (push (list symbol ':undefined) missing))
+        (when (and has-fn (not (documentation symbol 'function)))
+          (push (list symbol 'function) missing))
+        (when (and has-var (not (documentation symbol 'variable)))
+          (push (list symbol 'variable) missing))
+        (when (and has-type (not (documentation symbol 'type)))
+          (push (list symbol 'type) missing))))
+    (check (null strays))
+    (check (null missing))))
+
 (defun run-tests ()
   "Run every test, report the results, and exit."
   (let ((tests (revappend *tests* '()))
@@ -73,4 +101,4 @@ of a function, its arguments are evaluated once and shown in the failure."
         (setq failed (+ failed 1))))
     (format t "~D of ~D tests failed.~%" failed (list-length tests))
     (finish-output)
-    (miser-internal/kernel/primitives:%exit (cond ((= failed 0) 0) (t 1)))))
+    (miser-internal/kernel/primitives:%primitive 'exit (cond ((= failed 0) 0) (t 1)))))

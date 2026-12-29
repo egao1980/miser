@@ -6,7 +6,6 @@
    #:subset-omissions
    #:target-features
    #:tape-abi-fingerprint
-   #:*stages*
    #:stage-files
    #:build-files)
   (:documentation
@@ -142,7 +141,8 @@ worlds of every subset, so their image headers must not change."
     ("clos/syntax.lisp" :host t :target nil)
     ("clos/" :host nil :target t :feature :clos)
     ("reader/" :host t :target t)
-    ("compiler/" :host t :target t :except ("disassemble"))
+    ("compiler/" :host t :target t :except ("disassemble" "eval"))
+    ("compiler/eval.lisp" :host nil :target t)
     ("compiler/disassemble.lisp" :host t :target t :feature :development-tools)
     ("kernel/stepping.lisp" :host nil :target t)
     ("kernel/tools.lisp" :host nil :target t :feature :development-tools)
@@ -160,9 +160,10 @@ expander needed by the rest of the build.
 
 The public packages of src/ext/ in the base world, MISER-EXT, MISER-DEBUG,
 MISER-SYS, MISER-MOP, MISER-EXE, and MISER-JIT, come first, so that they own the
-symbols they export; the files that define those symbols import them. MISER-GRAY and
-MISER-THREAD are compiled into on-demand modules (modules/miser-gray.tape and
-modules/miser-thread.tape). The host loads the base public packages too, since
+symbols they export; the files that define those symbols import them. MISER-GRAY,
+MISER-THREAD, and MISER-FIBER are compiled into on-demand modules
+(modules/miser-gray.tape, modules/miser-thread.tape, and
+modules/miser-fiber.tape). The host loads the base public packages too, since
 files that it loads, such as the reader, import from them. The
 reader and the compiler are both loaded into the host, where they make
 up the cross-compiler, and cross-compiled, so that Miser can read, evaluate,

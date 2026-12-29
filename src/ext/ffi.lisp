@@ -158,7 +158,6 @@ supported by this VM build."))
       "Return the error message of CONDITION, a FOREIGN-LIBRARY-ERROR.")
 
 (deftype foreign-pointer ()
-  "A native memory address. Saved worlds zero every foreign pointer's address."
   '(satisfies foreign-pointer-p))
 (setf (documentation 'foreign-pointer 'type)
       "A native memory address. Saved worlds zero every foreign pointer's address.")
@@ -385,16 +384,19 @@ Do not modify the string or its bytes during BODY."
             (%foreign-library-path library)
             (%foreign-library-open-p library))))
 
-(defun foreign-library-path (library)
-  "Return the path designator passed to OPEN-FOREIGN-LIBRARY for LIBRARY, or NIL."
+(defun %check-foreign-library (library)
   (unless (foreign-library-p library)
     (error 'type-error :datum library :expected-type 'foreign-library))
+  library)
+
+(defun foreign-library-path (library)
+  "Return the path designator passed to OPEN-FOREIGN-LIBRARY for LIBRARY, or NIL."
+  (%check-foreign-library library)
   (%foreign-library-path library))
 
 (defun foreign-library-open-p (library)
   "Return true if LIBRARY is currently open."
-  (unless (foreign-library-p library)
-    (error 'type-error :datum library :expected-type 'foreign-library))
+  (%check-foreign-library library)
   (%foreign-library-open-p library))
 
 (defvar *library-lock* (make-lock))
@@ -438,8 +440,7 @@ current process) and return a FOREIGN-LIBRARY handle."
 
 (defun close-foreign-library (library)
   "Close LIBRARY, returning T if it was open and closed or NIL if already closed."
-  (unless (foreign-library-p library)
-    (error 'type-error :datum library :expected-type 'foreign-library))
+  (%check-foreign-library library)
   (with-lock (*library-lock*)
     (cond ((not (%foreign-library-open-p library)) nil)
           (t (let ((handle (%foreign-library-handle library)))
@@ -484,8 +485,7 @@ memcpy, memmove, and memset if the search fails or there is no dynamic loader."
     (error 'type-error :datum name :expected-type 'string))
   (let ((simple (ensure-simple-string name)))
     (cond (library
-           (unless (foreign-library-p library)
-             (error 'type-error :datum library :expected-type 'foreign-library))
+           (%check-foreign-library library)
            (with-lock (*library-lock*)
              (unless (%foreign-library-open-p library)
                (error 'foreign-library-error :path (%foreign-library-path library)
@@ -512,29 +512,14 @@ CALL-ARGUMENTS-LIMIT elements."
       (error 'unsupported-foreign-type :datum arg-types))
     (let* ((ret (%encode-type return-type t))
            (encoded-args (mapcar (lambda (type) (%encode-type type nil)) arg-types))
-           (has-struct (or (simple-vector-p ret) (some #'simple-vector-p encoded-args))))
-      (cond (has-struct
-             (let ((sig (make-array (1+ count)))
-                   (index 1))
-               (setf (svref sig 0) ret)
-               (dolist (arg encoded-args sig)
-                 (setf (svref sig index) arg)
-                 (setq index (1+ index)))))
-            (t
-             (let ((sig (make-array (1+ count) :element-type '(unsigned-byte 8)))
-                   (index 1))
-               (setf (aref sig 0) ret)
-               (dolist (arg encoded-args sig)
-                 (setf (aref sig index) arg)
-                 (setq index (1+ index)))))))))
-
-(defun %arguments-vector (arguments)
-  (let* ((count (length arguments))
-         (vector (make-array count))
-         (index 0))
-    (dolist (arg arguments vector)
-      (setf (svref vector index) arg)
-      (setq index (1+ index)))))
+           (has-struct (or (simple-vector-p ret) (some #'simple-vector-p encoded-args)))
+           (sig (make-array (1+ count)
+                            :element-type (cond (has-struct t) (t '(unsigned-byte 8)))))
+           (index 1))
+      (setf (aref sig 0) ret)
+      (dolist (arg encoded-args sig)
+        (setf (aref sig index) arg)
+        (setq index (1+ index))))))
 
 (defun foreign-call-vector (pointer signature arguments &optional result-buffer)
   "Call the foreign function at POINTER with SIGNATURE and simple-vector
@@ -549,7 +534,7 @@ return RESULT-BUFFER."
 
 (defun foreign-call (pointer signature &rest arguments)
   "Call the foreign function at POINTER with SIGNATURE and ARGUMENTS."
-  (foreign-call-vector pointer signature (%arguments-vector arguments)))
+  (foreign-call-vector pointer signature (coerce arguments 'simple-vector)))
 
 (define-compiler-macro foreign-call (&whole form &rest arguments)
   (if (>= (length arguments) 2)
@@ -560,7 +545,7 @@ return RESULT-BUFFER."
 (defun foreign-call-into (result-buffer pointer signature &rest arguments)
   "Call the foreign function at POINTER with SIGNATURE and ARGUMENTS, writing
 its struct return value into RESULT-BUFFER and returning RESULT-BUFFER."
-  (foreign-call-vector pointer signature (%arguments-vector arguments) result-buffer))
+  (foreign-call-vector pointer signature (coerce arguments 'simple-vector) result-buffer))
 
 (define-compiler-macro foreign-call-into (&whole form &rest arguments)
   (if (>= (length arguments) 3)
@@ -582,7 +567,7 @@ the result into RESULT-BUFFER and return RESULT-BUFFER."
 (defun foreign-call-var (pointer signature fixed-count &rest arguments)
   "Call the variadic foreign function at POINTER with SIGNATURE, FIXED-COUNT
 fixed arguments, and ARGUMENTS."
-  (foreign-call-var-vector pointer signature fixed-count (%arguments-vector arguments)))
+  (foreign-call-var-vector pointer signature fixed-count (coerce arguments 'simple-vector)))
 
 (define-compiler-macro foreign-call-var (&whole form &rest arguments)
   (if (>= (length arguments) 3)
@@ -605,7 +590,7 @@ Windows) captured by the most recent foreign call."
 
 (defun foreign-callbacks-supported-p ()
   "Return true if this VM was built with libffi and supports foreign callbacks."
-  (not (zerop (logand *ffi-caps* +cap-libffi+))))
+  (logtest *ffi-caps* +cap-libffi+))
 
 (defun make-foreign-callback (function signature)
   "Return a foreign pointer to a C function with SIGNATURE that calls FUNCTION.

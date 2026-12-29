@@ -14,7 +14,6 @@
    #:logical-host-entry
    #:*logical-hosts*
    #:flip-case
-   #:windows-syntax-p
    #:wild-component-p
    #:parse-native-namestring
    #:native-namestring)

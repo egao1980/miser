@@ -1,18 +1,16 @@
 (defpackage #:miser-internal/kernel/locks
   (:use #:cl #:miser-internal/kernel/primitives)
   (:export
-   #:cas-word
    #:cas-car
-   #:cas-cdr
    #:make-lock
    #:lock-owner
    #:lock-payload
-   #:grab-lock
    #:try-grab-lock
    #:release-lock
    #:wait-lock-released
    #:call-with-lock
    #:with-lock
+   #:with-deferred-interrupts
    #:call-with-system-lock)
   (:documentation
    "Low-level atomic compare-and-swap helpers and futex-backed internal locks
@@ -23,22 +21,26 @@ primitives, usable without loading MISER-THREAD."))
 
 ;;;; Atomic compare-and-swap
 
-(declaim (inline cas-word cas-car cas-cdr))
-
-(defun cas-word (object word old new)
-  "Atomically replace word WORD of OBJECT with NEW if it is EQ to OLD, and
-return the word's previous value."
-  (%primitive 'compare-and-swap object word old new))
+(declaim (inline cas-car))
 
 (defun cas-car (cons old new)
   "Atomically replace the CAR of CONS with NEW if it is EQ to OLD, and return
 the previous CAR."
   (%primitive 'compare-and-swap cons 0 old new))
 
-(defun cas-cdr (cons old new)
-  "Atomically replace the CDR of CONS with NEW if it is EQ to OLD, and return
-the previous CDR."
-  (%primitive 'compare-and-swap cons 1 old new))
+;;;; Interrupt deferral
+
+(defmacro with-deferred-interrupts (&body body)
+  "Evaluate BODY with asynchronous interrupts and finalizers deferred,
+restoring the previous deferral depth and polling pending interrupts on exit."
+  (let ((depth (gensym "DEPTH")))
+    `(let ((,depth (%primitive 'cleanup-depth)))
+       (unwind-protect
+            (progn
+              (%primitive 'set-cleanup-depth (+ ,depth 1))
+              ,@(or body '(nil)))
+         ;; CLEANUP-END decrements cleanup-depth by 1 after this cleanup form.
+         (%primitive 'set-cleanup-depth (+ ,depth 1))))))
 
 ;;;; Internal locks
 ;;;
@@ -71,19 +73,25 @@ the previous CDR."
   "Try once to take LOCK for VM thread id SELF; return T if acquired, else NIL."
   (null (%primitive 'compare-and-swap lock +lock-owner+ nil self)))
 
+(defun %park-lock (lock owner &optional timeout)
+  "Park on LOCK while its owner remains OWNER, for at most TIMEOUT internal
+time units (or indefinitely if NIL), maintaining the waiter count even on
+nonlocal exit."
+  (let ((waiting nil))
+    (unwind-protect
+         (progn
+           (setq waiting (%primitive 'atomic-add lock +lock-waiters+ 1))
+           (%primitive 'park lock +lock-owner+ owner timeout))
+      (when waiting
+        (%primitive 'atomic-add lock +lock-waiters+ -1)))))
+
 (defun grab-lock (lock self)
   "Take LOCK for VM thread id SELF, parking while another thread holds it."
   (loop
     (let ((owner (%primitive 'compare-and-swap lock +lock-owner+ nil self)))
       (when (null owner)
         (return t))
-      (let ((waiting nil))
-        (unwind-protect
-             (progn
-               (setq waiting (%primitive 'atomic-add lock +lock-waiters+ 1))
-               (%primitive 'park lock +lock-owner+ owner nil))
-          (when waiting
-            (%primitive 'atomic-add lock +lock-waiters+ -1)))))))
+      (%park-lock lock owner))))
 
 (defun release-lock (lock self)
   "Release LOCK if VM thread id SELF holds it, waking any waiters."
@@ -102,13 +110,7 @@ if LOCK became free, or NIL if TIMEOUT elapsed first."
         (let ((left (- deadline (get-internal-real-time))))
           (when (<= left 0)
             (return nil))
-          (let ((waiting nil))
-            (unwind-protect
-                 (progn
-                   (setq waiting (%primitive 'atomic-add lock +lock-waiters+ 1))
-                   (%primitive 'park lock +lock-owner+ owner left))
-              (when waiting
-                (%primitive 'atomic-add lock +lock-waiters+ -1)))))))))
+          (%park-lock lock owner left))))))
 
 (defun call-with-lock (lock function &key (wait-p t))
   "Call FUNCTION while holding LOCK (re-entrant for the owning thread) and
@@ -130,7 +132,10 @@ without calling FUNCTION."
 (defmacro with-lock ((lock &key (wait-p t)) &body body)
   "Evaluate BODY while holding LOCK, returning its values (or NIL if WAIT-P is
 false and LOCK is held by another thread)."
-  `(call-with-lock ,lock (lambda () ,@body) :wait-p ,wait-p))
+  (let ((fn (gensym "LOCK-BODY")))
+    `(flet ((,fn () ,@body))
+       (declare (%trusted-dynamic-extent #',fn))
+       (call-with-lock ,lock #',fn :wait-p ,wait-p))))
 
 (defun call-with-system-lock (lock function)
   "Call FUNCTION while holding LOCK (re-entrant for the owning thread), with
@@ -150,10 +155,7 @@ while still parking interruptibly if another thread holds LOCK."
                             (setq taken t)
                             (return))
                           (%primitive 'set-cleanup-depth depth)
-                          (%primitive 'atomic-add lock +lock-waiters+ 1)
-                          (unwind-protect
-                               (%primitive 'park lock +lock-owner+ owner nil)
-                            (%primitive 'atomic-add lock +lock-waiters+ -1))))
+                          (%park-lock lock owner)))
                       (funcall function))
                  (when taken
                    (release-lock lock self))))))))

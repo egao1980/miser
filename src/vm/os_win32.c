@@ -25,10 +25,20 @@
 
 size_t os_page_size(void)
 {
-    SYSTEM_INFO info;
+    static size_t size;
 
-    GetSystemInfo(&info);
-    return info.dwPageSize;
+    if (!size) {
+        SYSTEM_INFO info;
+
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+    }
+    return size;
+}
+
+size_t os_address_space_limit(void)
+{
+    return 0;
 }
 
 void *os_reserve(size_t bytes, size_t align)
@@ -773,6 +783,18 @@ static HANDLE my_interrupt(void)
     return GetCurrentThreadId() == interrupted_thread ? interrupted : 0;
 }
 
+/* Sleep for ms milliseconds, returning 1 if Ctrl-C interrupted the wait. */
+static int sleep_interruptible(DWORD ms)
+{
+    HANDLE ev = my_interrupt();
+
+    if (ev) {
+        return WaitForSingleObject(ev, ms) == WAIT_OBJECT_0;
+    }
+    Sleep(ms);
+    return 0;
+}
+
 /* WTF-8 read from the console and not yet returned, and a high
  * surrogate read without the low one that the next read brings. */
 static char typed[4096];
@@ -1086,7 +1108,6 @@ typedef LONG(NTAPI *nt_create_file)(PHANDLE, ACCESS_MASK, nt_object *, nt_status
 typedef ULONG(NTAPI *nt_status_to_error)(LONG);
 
 #define NT_FILE_OPEN 1
-#define NT_DIRECTORY_FILE 0x1
 #define NT_SYNCHRONOUS_IO_NONALERT 0x20
 #define NT_OPEN_FOR_BACKUP_INTENT 0x4000
 #define NT_OPEN_REPARSE_POINT 0x200000
@@ -1583,14 +1604,6 @@ long os_truename(const char *path, char **name)
 
 /* Time. */
 
-int64_t os_unix_time(void)
-{
-    FILETIME now;
-
-    GetSystemTimeAsFileTime(&now);
-    return filetime_seconds(now);
-}
-
 int64_t os_unix_time_microseconds(void)
 {
     FILETIME now;
@@ -1662,27 +1675,9 @@ int64_t os_run_time(void)
                       ((uint64_t)user.dwHighDateTime << 32 | user.dwLowDateTime)) / 10);
 }
 
-size_t os_memory(void)
-{
-    MEMORYSTATUSEX status;
-
-    status.dwLength = sizeof status;
-    if (GlobalMemoryStatusEx(&status) && status.ullTotalPhys > 0) {
-        return status.ullTotalPhys > SIZE_MAX ? SIZE_MAX : (size_t)status.ullTotalPhys;
-    }
-    return (size_t)1 << 30;
-}
-
 void os_sleep(int64_t microseconds)
 {
-    int64_t ms = (microseconds + 999) / 1000;
-    DWORD wait = ms > 0x7FFFFFFE ? 0x7FFFFFFE : (DWORD)ms;
-
-    if (my_interrupt()) {
-        WaitForSingleObject(my_interrupt(), wait);
-    } else {
-        Sleep(wait);
-    }
+    sleep_interruptible((DWORD)os_ms_timeout(microseconds, 0x7FFFFFFE));
 }
 
 /* Other processes. */
@@ -2155,26 +2150,6 @@ long os_connect_timeout(long fd, const struct os_address *a, int64_t microsecond
     return code;
 }
 
-long os_connect(long fd, const struct os_address *a)
-{
-    return os_connect_timeout(fd, a, -1);
-}
-
-long os_accept(long fd)
-{
-    SOCKET s = socket_of(fd), c;
-
-    if (s == INVALID_SOCKET) {
-        return NOT_SOCKET;
-    }
-    c = accept(s, 0, 0);
-    if (c == INVALID_SOCKET) {
-        return net_fail();
-    }
-    SetHandleInformation((HANDLE)c, HANDLE_FLAG_INHERIT, 0);
-    return new_descriptor((HANDLE)c, 1, 0);
-}
-
 long os_accept_nonblocking(long fd)
 {
     SOCKET s = socket_of(fd), c;
@@ -2298,6 +2273,46 @@ long os_reverse_lookup(const struct os_address *a, char **name)
     return *name ? 0 : -(long)ERROR_NOT_ENOUGH_MEMORY;
 }
 
+/* Merge WSAPoll revents (when have_events is nonzero) with local
+ * read-shutdown flags into ready[0..n-1]. Return the count of ready
+ * sockets, or -(long)WSAEBADF if any socket reported POLLNVAL. */
+static long poll_collect_ready(const long *fds, const WSAPOLLFD *p, size_t n, int have_events,
+                               unsigned char *ready)
+{
+    long merged = 0;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        if (have_events && (p[i].revents & POLLNVAL)) {
+            return -(long)WSAEBADF;
+        }
+        ready[i] = (unsigned char)(((have_events &&
+                                     (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR))) ||
+                                    socket_shutdown_read(fds[i]))
+                                       ? 1
+                                       : 0);
+        merged += ready[i];
+    }
+    return merged;
+}
+
+/* If any socket has been shut down for reading locally, poll once without
+ * waiting to merge any also-ready sockets and return the combined count
+ * (or -(long)WSAEBADF). Otherwise return 0. */
+static long poll_shutdown_ready(const long *fds, WSAPOLLFD *p, size_t n, unsigned char *ready)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        if (socket_shutdown_read(fds[i])) {
+            int pr = WSAPoll(p, (ULONG)n, 0);
+
+            return poll_collect_ready(fds, p, n, pr > 0, ready);
+        }
+    }
+    return 0;
+}
+
 long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *ready)
 {
     WSAPOLLFD *p;
@@ -2310,15 +2325,11 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
             return 0;
         }
         for (;;) {
-            int64_t rem = microseconds < 0 ? 100000 : deadline - os_real_time();
-            DWORD wait = rem <= 0 ? 0 : rem > 100000 ? 100 : (DWORD)((rem + 999) / 1000);
+            DWORD wait = microseconds < 0 ? 100
+                         : (DWORD)os_ms_timeout(deadline - os_real_time(), 100);
 
-            if (my_interrupt()) {
-                if (WaitForSingleObject(my_interrupt(), wait) == WAIT_OBJECT_0) {
-                    return -(long)ERROR_OPERATION_ABORTED;
-                }
-            } else {
-                Sleep(wait);
+            if (sleep_interruptible(wait)) {
+                return -(long)ERROR_OPERATION_ABORTED;
             }
             if (microseconds >= 0 && os_real_time() >= deadline) {
                 return 0;
@@ -2378,69 +2389,28 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
         count = p[i].fd == INVALID_SOCKET ? NOT_SOCKET : count;
     }
     if (count == 0) {
-        long ready_shut = 0;
+        long shut = poll_shutdown_ready(fds, p, n, ready);
 
-        for (i = 0; i < n; i++) {
-            ready[i] = (unsigned char)(socket_shutdown_read(fds[i]) ? 1 : 0);
-            ready_shut += ready[i];
-        }
-        if (ready_shut > 0) {
-            int pr = WSAPoll(p, (ULONG)n, 0);
-            long merged = 0;
-
-            for (i = 0; i < n; i++) {
-                if (pr > 0 && (p[i].revents & POLLNVAL)) {
-                    free(p);
-                    return -(long)WSAEBADF;
-                }
-                if (pr > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR))) {
-                    ready[i] = 1;
-                }
-                merged += ready[i];
-            }
+        if (shut != 0) {
             free(p);
-            return merged;
+            return shut;
         }
     }
     /* Wait in slices, so that Ctrl-C and local shutdown can end the wait. */
     while (count == 0) {
-        int slice;
+        int slice = microseconds < 0 ? 100
+                    : microseconds == 0 ? 0
+                    : (int)os_ms_timeout(deadline - os_real_time(), 100);
 
-        if (microseconds < 0) {
-            slice = 100;
-        } else if (microseconds == 0) {
-            slice = 0;
-        } else {
-            int64_t rem = deadline - os_real_time();
-
-            slice = rem <= 0 ? 0 : rem > 100000 ? 100 : (int)((rem + 999) / 1000);
-        }
         count = WSAPoll(p, (ULONG)n, slice);
         if (count < 0) {
             count = net_fail();
         } else if (count == 0) {
-            long ready_shut = 0;
+            long shut = poll_shutdown_ready(fds, p, n, ready);
 
-            for (i = 0; i < n; i++) {
-                ready[i] = (unsigned char)(socket_shutdown_read(fds[i]) ? 1 : 0);
-                ready_shut += ready[i];
-            }
-            if (ready_shut > 0) {
-                int pr = WSAPoll(p, (ULONG)n, 0);
-                long merged = 0;
-
-                for (i = 0; i < n; i++) {
-                    if (pr > 0 && (p[i].revents & POLLNVAL)) {
-                        free(p);
-                        return -(long)WSAEBADF;
-                    }
-                    if (pr > 0 && (p[i].revents & (POLLRDNORM | POLLHUP | POLLERR))) {
-                        ready[i] = 1;
-                    }
-                    merged += ready[i];
-                }
+            if (shut != 0) {
                 free(p);
-                return merged;
+                return shut;
             }
             if (my_interrupt() && WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
                 count = -(long)ERROR_OPERATION_ABORTED;
@@ -2450,21 +2420,9 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
         }
     }
     if (count > 0) {
-        long merged = 0;
-
-        for (i = 0; i < n; i++) {
-            if (p[i].revents & POLLNVAL) {
-                free(p);
-                return -(long)WSAEBADF;
-            }
-            ready[i] = (unsigned char)(((p[i].revents & (POLLRDNORM | POLLHUP | POLLERR)) ||
-                                        socket_shutdown_read(fds[i]))
-                                           ? 1
-                                           : 0);
-            merged += ready[i];
-        }
+        count = poll_collect_ready(fds, p, n, 1, ready);
         free(p);
-        return merged;
+        return count;
     }
     for (i = 0; i < n; i++) {
         ready[i] = 0;
@@ -2473,58 +2431,10 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
     return count;
 }
 
-static int socket_option_ids(int option, int *level, int *name)
-{
-    switch (option) {
-    case MISER_SOCKET_REUSE_ADDRESS:
-        *level = SOL_SOCKET;
-        *name = SO_REUSEADDR;
-        return 1;
-    case MISER_SOCKET_NODELAY:
-        *level = IPPROTO_TCP;
-        *name = TCP_NODELAY;
-        return 1;
-    case MISER_SOCKET_KEEPALIVE:
-        *level = SOL_SOCKET;
-        *name = SO_KEEPALIVE;
-        return 1;
-    case MISER_SOCKET_BROADCAST:
-        *level = SOL_SOCKET;
-        *name = SO_BROADCAST;
-        return 1;
-    case MISER_SOCKET_IPV6_ONLY:
-        *level = IPPROTO_IPV6;
-        *name = IPV6_V6ONLY;
-        return 1;
-    case MISER_SOCKET_RECEIVE_TIMEOUT:
-        *level = SOL_SOCKET;
-        *name = SO_RCVTIMEO;
-        return 1;
-    case MISER_SOCKET_SEND_TIMEOUT:
-        *level = SOL_SOCKET;
-        *name = SO_SNDTIMEO;
-        return 1;
-    case MISER_SOCKET_RECEIVE_BUFFER:
-        *level = SOL_SOCKET;
-        *name = SO_RCVBUF;
-        return 1;
-    case MISER_SOCKET_SEND_BUFFER:
-        *level = SOL_SOCKET;
-        *name = SO_SNDBUF;
-        return 1;
-    case MISER_SOCKET_EXCLUSIVE_ADDRESS:
-        *level = SOL_SOCKET;
-        *name = SO_EXCLUSIVEADDRUSE;
-        return 1;
-    default:
-        return 0;
-    }
-}
-
 long os_socket_option(long fd, int option, int64_t value)
 {
     SOCKET s = socket_of(fd);
-    int level, name;
+    int level, name, v;
 
     if (s == INVALID_SOCKET) {
         return NOT_SOCKET;
@@ -2533,43 +2443,29 @@ long os_socket_option(long fd, int option, int64_t value)
         return -(long)WSAEINVAL;
     }
     if (option == MISER_SOCKET_RECEIVE_TIMEOUT || option == MISER_SOCKET_SEND_TIMEOUT) {
-        uint64_t uval, ms64;
         DWORD ms;
 
-        if (value < 0) {
+        if (value < 0 || (uint64_t)value > (uint64_t)UINT32_MAX * 1000) {
             return -(long)WSAEINVAL;
         }
-        uval = (uint64_t)value;
-        if (uval > UINT64_MAX - 999) {
-            return -(long)WSAEINVAL;
-        }
-        ms64 = uval == 0 ? 0 : (uval + 999) / 1000;
-        if (ms64 > UINT32_MAX) {
-            return -(long)WSAEINVAL;
-        }
-        ms = (DWORD)ms64;
+        ms = (DWORD)(((uint64_t)value + 999) / 1000);
         return setsockopt(s, level, name, (const char *)&ms, (int)sizeof ms) == 0 ? 0 : net_fail();
     }
     if (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER) {
-        int v;
-
         if (value < 0 || value > INT_MAX) {
             return -(long)WSAEINVAL;
         }
         v = (int)value;
-        return setsockopt(s, level, name, (const char *)&v, (int)sizeof v) == 0 ? 0 : net_fail();
+    } else {
+        v = value != 0;
     }
-    {
-        int on = value != 0 ? 1 : 0;
-
-        return setsockopt(s, level, name, (const char *)&on, (int)sizeof on) == 0 ? 0 : net_fail();
-    }
+    return setsockopt(s, level, name, (const char *)&v, (int)sizeof v) == 0 ? 0 : net_fail();
 }
 
 long os_get_socket_option(long fd, int option, int64_t *value)
 {
     SOCKET s = socket_of(fd);
-    int level, name;
+    int level, name, v = 0, len = (int)sizeof v;
 
     if (s == INVALID_SOCKET) {
         return NOT_SOCKET;
@@ -2579,25 +2475,20 @@ long os_get_socket_option(long fd, int option, int64_t *value)
     }
     if (option == MISER_SOCKET_RECEIVE_TIMEOUT || option == MISER_SOCKET_SEND_TIMEOUT) {
         DWORD ms = 0;
-        int len = (int)sizeof ms;
+        int mslen = (int)sizeof ms;
 
-        if (getsockopt(s, level, name, (char *)&ms, &len) != 0) {
+        if (getsockopt(s, level, name, (char *)&ms, &mslen) != 0) {
             return net_fail();
         }
         *value = (int64_t)ms * 1000;
         return 0;
     }
-    {
-        int v = 0;
-        int len = (int)sizeof v;
-
-        if (getsockopt(s, level, name, (char *)&v, &len) != 0) {
-            return net_fail();
-        }
-        *value = (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER)
-                     ? (int64_t)v : (v != 0 ? 1 : 0);
-        return 0;
+    if (getsockopt(s, level, name, (char *)&v, &len) != 0) {
+        return net_fail();
     }
+    *value = (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER)
+                 ? (int64_t)v : (v != 0);
+    return 0;
 }
 
 long os_socket_descriptor(long fd, uintptr_t *native)
@@ -2700,7 +2591,7 @@ long os_socket_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, 
     SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
     SOCKET s = INVALID_SOCKET;
     WSAPOLLFD pfd;
-    int r, got;
+    int shut = 0, r, got;
     long code;
 
     *would_block = 0;
@@ -2714,13 +2605,14 @@ long os_socket_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, 
     AcquireSRWLockShared(&tables);
     if (fd < nfiles && files[fd].used && files[fd].socket && files[fd].gen == gen) {
         s = (SOCKET)files[fd].handle;
+        shut = files[fd].shutdown_read;
     }
     ReleaseSRWLockShared(&tables);
     if (s == INVALID_SOCKET) {
         ReleaseSRWLockExclusive(lock);
         return -(long)ERROR_INVALID_HANDLE;
     }
-    if (socket_shutdown_read(fd)) {
+    if (shut) {
         ReleaseSRWLockExclusive(lock);
         return 0;
     }
@@ -2748,11 +2640,62 @@ long os_socket_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, 
     return code;
 }
 
+/* Try a non-blocking read from pipe handle h while holding its read lock.
+ * Sets *would_block to 1 and returns 0 when no bytes are buffered; otherwise
+ * sets *would_block to 0 and returns bytes read (0 on EOF or zero-length
+ * probe, with *eof set on EOF when non-null) or a negative OS error code. */
+static long pipe_try_read_locked(HANDLE h, void *buf, size_t bytes, int *would_block, int *eof)
+{
+    DWORD avail = 0, want, got = 0;
+
+    *would_block = 0;
+    if (eof) {
+        *eof = 0;
+    }
+    if (!PeekNamedPipe(h, 0, 0, 0, &avail, 0)) {
+        DWORD err = GetLastError();
+
+        if (err == ERROR_BROKEN_PIPE) {
+            if (eof) {
+                *eof = 1;
+            }
+            return 0;
+        }
+        return -(long)err;
+    }
+    if (avail == 0) {
+        *would_block = 1;
+        return 0;
+    }
+    want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
+    if (want == 0) {
+        return 0;
+    }
+    if (avail < want) {
+        want = avail;
+    }
+    if (!ReadFile(h, buf, want, &got, 0)) {
+        DWORD err = GetLastError();
+
+        if (err == ERROR_BROKEN_PIPE) {
+            if (eof) {
+                *eof = 1;
+            }
+            return 0;
+        }
+        return -(long)err;
+    }
+    if (got == 0 && eof) {
+        *eof = 1;
+    }
+    return (long)got;
+}
+
 long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block)
 {
     SRWLOCK *lock = &fd_read_locks[(unsigned)fd & 63u];
     HANDLE h = 0;
-    DWORD avail = 0, want, got = 0;
+    long n;
 
     *would_block = 0;
     if (fd < 0) {
@@ -2779,35 +2722,9 @@ long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, in
         ReleaseSRWLockExclusive(lock);
         return -(long)ERROR_INVALID_HANDLE;
     }
-    if (!PeekNamedPipe(h, 0, 0, 0, &avail, 0)) {
-        DWORD err = GetLastError();
-
-        ReleaseSRWLockExclusive(lock);
-        if (err == ERROR_BROKEN_PIPE) {
-            return 0;
-        }
-        return -(long)err;
-    }
-    if (avail == 0) {
-        ReleaseSRWLockExclusive(lock);
-        *would_block = 1;
-        return 0;
-    }
-    want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
-    if (avail < want) {
-        want = avail;
-    }
-    if (!ReadFile(h, buf, want, &got, 0)) {
-        DWORD err = GetLastError();
-
-        ReleaseSRWLockExclusive(lock);
-        if (err == ERROR_BROKEN_PIPE) {
-            return 0;
-        }
-        return -(long)err;
-    }
+    n = pipe_try_read_locked(h, buf, bytes, would_block, 0);
     ReleaseSRWLockExclusive(lock);
-    return (long)got;
+    return n;
 }
 
 /* Threads. */
@@ -2979,8 +2896,7 @@ int os_cond_wait(void *cond, void *mutex, int64_t microseconds)
 {
     struct condition *c = cond;
     DWORD ms = microseconds < 0 ? INFINITE
-               : microseconds / 1000 >= INFINITE - 1 ? INFINITE - 1
-               : (DWORD)((microseconds + 999) / 1000);
+               : (DWORD)os_ms_timeout(microseconds, (int64_t)(INFINITE - 1));
 
     return !SleepConditionVariableSRW(&c->cv, mutex, ms, 0) && GetLastError() == ERROR_TIMEOUT;
 }
@@ -3340,8 +3256,6 @@ static void reset_term_input_buffer(void)
     ReleaseSRWLockExclusive(&term_read_lock);
 }
 
-static long drain_term_buffered(void *buf, size_t bytes, int *event);
-
 long os_term_size(int *rows, int *cols)
 {
     HANDLE hout = GetStdHandle(STD_OUTPUT_HANDLE);
@@ -3491,53 +3405,22 @@ static long term_read_pipe(HANDLE hin, void *buf, size_t bytes, int64_t microsec
     int64_t deadline = microseconds < 0 ? 0 : os_real_time() + microseconds;
 
     for (;;) {
-        DWORD avail = 0;
+        int would_block = 0, eof = 0;
+        long n;
 
         /* Serialize PeekNamedPipe + ReadFile under fd_read_locks[0] (shared
          * with ordinary stdin pipe reads) so competing readers cannot both see
          * avail > 0 and block past their timeout. */
         AcquireSRWLockExclusive(&fd_read_locks[0]);
-        if (!PeekNamedPipe(hin, 0, 0, 0, &avail, 0)) {
-            DWORD err = GetLastError();
-
-            ReleaseSRWLockExclusive(&fd_read_locks[0]);
-            if (err == ERROR_BROKEN_PIPE) {
-                *event = OS_TERM_EOF;
-                return 0;
-            }
-            return -(long)err;
-        }
-        if (avail > 0) {
-            DWORD want = bytes > 0x40000000 ? 0x40000000 : (DWORD)bytes;
-            DWORD got = 0;
-
-            if (want == 0) {
-                ReleaseSRWLockExclusive(&fd_read_locks[0]);
-                *event = OS_TERM_DATA;
-                return 0;
-            }
-            if (avail < want) {
-                want = avail;
-            }
-            if (!ReadFile(hin, buf, want, &got, 0)) {
-                DWORD err = GetLastError();
-
-                ReleaseSRWLockExclusive(&fd_read_locks[0]);
-                if (err == ERROR_BROKEN_PIPE) {
-                    *event = OS_TERM_EOF;
-                    return 0;
-                }
-                return -(long)err;
-            }
-            ReleaseSRWLockExclusive(&fd_read_locks[0]);
-            if (got > 0) {
-                *event = OS_TERM_DATA;
-                return (long)got;
-            }
-            *event = OS_TERM_EOF;
-            return 0;
-        }
+        n = pipe_try_read_locked(hin, buf, bytes, &would_block, &eof);
         ReleaseSRWLockExclusive(&fd_read_locks[0]);
+        if (!would_block) {
+            if (n < 0) {
+                return n;
+            }
+            *event = eof ? OS_TERM_EOF : OS_TERM_DATA;
+            return n;
+        }
         if (my_interrupt() && WaitForSingleObject(my_interrupt(), 0) == WAIT_OBJECT_0) {
             return -(long)ERROR_OPERATION_ABORTED;
         }
@@ -3549,22 +3432,14 @@ static long term_read_pipe(HANDLE hin, void *buf, size_t bytes, int64_t microsec
             DWORD slice = 5;
 
             if (microseconds > 0) {
-                int64_t rem_ms = (deadline - os_real_time() + 999) / 1000;
-
-                if (rem_ms <= 0) {
+                slice = (DWORD)os_ms_timeout(deadline - os_real_time(), 5);
+                if (slice == 0) {
                     *event = OS_TERM_TIMEOUT;
                     return 0;
                 }
-                if (rem_ms < (int64_t)slice) {
-                    slice = (DWORD)rem_ms;
-                }
             }
-            if (my_interrupt()) {
-                if (WaitForSingleObject(my_interrupt(), slice) == WAIT_OBJECT_0) {
-                    return -(long)ERROR_OPERATION_ABORTED;
-                }
-            } else {
-                Sleep(slice);
+            if (sleep_interruptible(slice)) {
+                return -(long)ERROR_OPERATION_ABORTED;
             }
         }
     }
@@ -3602,21 +3477,9 @@ static long term_read_console(HANDLE hin, void *buf, size_t bytes, int64_t micro
             waits[1] = my_interrupt();
             nwaits = 2;
         }
-        if (microseconds < 0) {
-            wait_ms = INFINITE;
-        } else if (microseconds == 0) {
-            wait_ms = 0;
-        } else {
-            int64_t rem = deadline - os_real_time();
-
-            if (rem <= 0) {
-                wait_ms = 0;
-            } else if (rem / 1000 >= INFINITE - 1) {
-                wait_ms = INFINITE - 1;
-            } else {
-                wait_ms = (DWORD)((rem + 999) / 1000);
-            }
-        }
+        wait_ms = microseconds < 0 ? INFINITE
+                  : microseconds == 0 ? 0
+                  : (DWORD)os_ms_timeout(deadline - os_real_time(), (int64_t)(INFINITE - 1));
         r = WaitForMultipleObjects(nwaits, waits, FALSE, wait_ms);
         if (r == WAIT_FAILED) {
             return fail();

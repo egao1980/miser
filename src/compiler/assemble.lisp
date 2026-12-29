@@ -144,8 +144,8 @@ ENTRY has no wide form. Give the next indices to frequently used names."
     ((:lda-special :sta-special :lda-global :sta-global :lda-function :bind :struct-ref :struct-typep)
      (values (second instruction) 1))
     ((:struct-set :struct-set-w) (values (third instruction) 1))
-    ((:switch :lda-const :call-global :tail-call-global :make-closure
-      :lda-const-w :call-global-w :tail-call-global-w :make-closure-w
+    ((:switch :lda-const :call-global :tail-call-global :make-closure :dx-make-closure
+      :lda-const-w :call-global-w :tail-call-global-w :make-closure-w :dx-make-closure-w
       :lda-special-w :sta-special-w :lda-global-w :sta-global-w
       :lda-function-w :bind-w :struct-ref-w :struct-typep-w)
      (values (second instruction) 2))
@@ -386,7 +386,8 @@ could let control enter a pair in the middle keeps the instructions apart."
       (setf (first tail) (%compact first)))))
 
 (defun assemble (template instructions frame-size constants &key virtual-register-count
-                                                             type-flow-p)
+                                                             type-flow-p entry-label
+                                                             required-inputs)
   "Fill in TEMPLATE with the bytecode of INSTRUCTIONS and its constants.
 With VIRTUAL-REGISTER-COUNT, take ownership of the instructions and list
 spine. FRAME-SIZE then counts just the parameters. Propagate types on the
@@ -395,7 +396,8 @@ reachable code before assigning the rest of the frame."
       (%control-flow (if virtual-register-count instructions (copy-list instructions)))
     (when virtual-register-count
       (when type-flow-p
-        (setq code (flow:specialize code constants (length uses) virtual-register-count)))
+        (setq code (flow:specialize code constants (length uses) virtual-register-count
+                                    entry-label required-inputs)))
       (multiple-value-setq (code frame-size)
         (regalloc:allocate-registers code virtual-register-count frame-size)))
     (setq code (%remove-useless code uses))

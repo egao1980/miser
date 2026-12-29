@@ -30,9 +30,8 @@ number uses SQRT."))
     (return-from integer-power
       (cond ((or (rationalp base) (eql (rep:kind base) 4)) 1)
             ((floatp base) (float 1 base))
-            ((complexp base) (complex (float 1 (realpart base))
-                                     (float 0 (realpart base))))
-            (t 1))))
+            (t (complex (float 1 (realpart base))
+                        (float 0 (realpart base)))))))
   (when (minusp exponent)
     ;; Squaring a rounded reciprocal compounds its error. Use POW when
     ;; conversion to the base's format cannot lose the exponent's parity.

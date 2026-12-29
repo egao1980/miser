@@ -43,6 +43,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #ifdef __linux__
@@ -79,6 +80,23 @@ size_t os_page_size(void)
         size = (size_t)sysconf(_SC_PAGESIZE);
     }
     return size;
+}
+
+size_t os_address_space_limit(void)
+{
+#if defined(RLIMIT_AS) && !defined(__EMSCRIPTEN__)
+    struct rlimit rl;
+
+    if (getrlimit(RLIMIT_AS, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+#if SIZE_MAX < UINT64_MAX
+        if ((uint64_t)rl.rlim_cur > (uint64_t)SIZE_MAX) {
+            return 0;
+        }
+#endif
+        return (size_t)rl.rlim_cur;
+    }
+#endif
+    return 0;
 }
 
 static void *reserve_pages(void *at, size_t bytes, int flags)
@@ -140,6 +158,13 @@ void os_decommit(void *p, size_t bytes)
 #endif
     /* On macOS MADV_DONTNEED does not free the pages at once. */
     if (reserve_pages(p, bytes, MAP_FIXED) == MAP_FAILED) {
+#ifdef __linux__
+        /* If vm.max_map_count refused to split the VMA, MADV_DONTNEED
+         * still frees and zeroes private anonymous pages in place. */
+        if (madvise(p, bytes, MADV_DONTNEED) == 0) {
+            return;
+        }
+#endif
         perror("miser: cannot decommit pages");
         abort();
     }
@@ -348,6 +373,12 @@ static void init_fd_read_locks(void)
     }
 }
 
+static pthread_mutex_t *fd_read_lock(long fd)
+{
+    pthread_once(&fd_read_locks_once, init_fd_read_locks);
+    return &fd_read_locks[(unsigned)fd & 63u];
+}
+
 static atomic_uint_least64_t *fd_gen_slot(long fd, int allocate)
 {
     size_t page_idx, offset;
@@ -473,8 +504,7 @@ long os_socket_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, 
     if (fd < 0) {
         return -EBADF;
     }
-    pthread_once(&fd_read_locks_once, init_fd_read_locks);
-    lock = &fd_read_locks[(unsigned)fd & 63u];
+    lock = fd_read_lock(fd);
     pthread_mutex_lock(lock);
     if (os_fd_generation(fd) != gen) {
         pthread_mutex_unlock(lock);
@@ -501,55 +531,42 @@ long os_socket_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, 
     return (long)n;
 }
 
-long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block)
+/* Perform a non-blocking read from fd while holding fd_read_lock(fd).
+ * Sets *would_block to 1 and returns 0 when no data is ready; otherwise
+ * sets *would_block to 0 and returns bytes read (0 on EOF) or a negative
+ * errno code. */
+static long read_nonblocking_locked(int fd, void *buf, size_t bytes, int *would_block)
 {
     struct pollfd pfd;
     int flags, changed = 0, saved_errno = 0, r;
     ssize_t n;
-    pthread_mutex_t *lock;
 
     *would_block = 0;
-    if (fd < 0) {
-        return -EBADF;
-    }
-    pthread_once(&fd_read_locks_once, init_fd_read_locks);
-    lock = &fd_read_locks[(unsigned)fd & 63u];
-    pthread_mutex_lock(lock);
-    if (os_fd_generation(fd) != gen) {
-        pthread_mutex_unlock(lock);
-        return -EBADF;
-    }
-    pfd.fd = (int)fd;
+    pfd.fd = fd;
     pfd.events = POLLIN;
     pfd.revents = 0;
     r = poll(&pfd, 1, 0);
     if (r < 0) {
-        saved_errno = errno;
-        pthread_mutex_unlock(lock);
-        errno = saved_errno;
         return fail();
     }
     if (r == 0) {
-        pthread_mutex_unlock(lock);
         *would_block = 1;
         return 0;
     }
     if (pfd.revents & POLLNVAL) {
-        pthread_mutex_unlock(lock);
         return -EBADF;
     }
-    flags = fcntl((int)fd, F_GETFL, 0);
+    flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0 && !(flags & O_NONBLOCK)) {
-        if (fcntl((int)fd, F_SETFL, flags | O_NONBLOCK) == 0) {
+        if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0) {
             changed = 1;
         }
     }
-    n = read((int)fd, buf, bytes);
+    n = read(fd, buf, bytes);
     saved_errno = errno;
     if (changed) {
-        fcntl((int)fd, F_SETFL, flags);
+        fcntl(fd, F_SETFL, flags);
     }
-    pthread_mutex_unlock(lock);
     if (n < 0) {
         if (saved_errno == EAGAIN
 #if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
@@ -563,6 +580,26 @@ long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, in
         return fail();
     }
     return (long)n;
+}
+
+long os_pipe_read_nonblocking(long fd, uint64_t gen, void *buf, size_t bytes, int *would_block)
+{
+    pthread_mutex_t *lock;
+    long n;
+
+    *would_block = 0;
+    if (fd < 0) {
+        return -EBADF;
+    }
+    lock = fd_read_lock(fd);
+    pthread_mutex_lock(lock);
+    if (os_fd_generation(fd) != gen) {
+        pthread_mutex_unlock(lock);
+        return -EBADF;
+    }
+    n = read_nonblocking_locked((int)fd, buf, bytes, would_block);
+    pthread_mutex_unlock(lock);
+    return n;
 }
 
 long os_open(const char *path, unsigned flags)
@@ -624,25 +661,28 @@ long os_socket_descriptor(long fd, uintptr_t *native)
 
 long os_socket_detach(long fd, uintptr_t native)
 {
+    pthread_mutex_t *lock;
+
     if (fd < 0 || (uintptr_t)fd != native || os_fd_kind(fd) != OS_FD_SOCKET) {
         return -ENOTSOCK;
     }
-    pthread_once(&fd_read_locks_once, init_fd_read_locks);
-    pthread_mutex_lock(&fd_read_locks[(unsigned)fd & 63u]);
+    lock = fd_read_lock(fd);
+    pthread_mutex_lock(lock);
     retire_fd(fd);
-    pthread_mutex_unlock(&fd_read_locks[(unsigned)fd & 63u]);
+    pthread_mutex_unlock(lock);
     return 0;
 }
 
 long os_close(long fd)
 {
+    pthread_mutex_t *lock;
     long code;
 
     if (fd < 0) {
         return -EBADF;
     }
-    pthread_once(&fd_read_locks_once, init_fd_read_locks);
-    pthread_mutex_lock(&fd_read_locks[(unsigned)fd & 63u]);
+    lock = fd_read_lock(fd);
+    pthread_mutex_lock(lock);
     retire_fd(fd);
     /* Descriptors 0 to 2 stay open, on the null device, so that a file
      * opened later is not taken for standard input or output. */
@@ -651,7 +691,7 @@ long os_close(long fd)
     } else {
         code = close((int)fd) == 0 ? 0 : fail();
     }
-    pthread_mutex_unlock(&fd_read_locks[(unsigned)fd & 63u]);
+    pthread_mutex_unlock(lock);
     return code;
 }
 
@@ -937,25 +977,18 @@ long os_delete_directory(const char *path)
 
 static long delete_entry(int parent, const char *name);
 
-/* Delete everything in the directory open as fd, which this closes,
- * without following links. The names are read first, since a directory
- * changed while it is read may not list every name. */
-static long empty_directory(int fd)
+/* Read all entry names other than . and .. from d into *names and *count.
+ * On failure, frees any names collected so far and returns a negative errno. */
+static long read_dir_names(DIR *d, char ***names, size_t *count)
 {
-    DIR *d = fdopendir(fd);
-    char **names = 0;
-    size_t n = 0, capacity = 0, i;
-    struct dirent *e;
+    char **list = 0;
+    size_t n = 0, capacity = 0;
     long code = 0;
+    struct dirent *e;
 
-    if (!d) {
-        code = fail();
-        close(fd);
-        return code;
-    }
     for (errno = 0; (e = readdir(d)) != 0; errno = 0) {
         if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0 &&
-            os_add_string(&names, &n, &capacity, strdup(e->d_name)) != 0) {
+            os_add_string(&list, &n, &capacity, strdup(e->d_name)) != 0) {
             code = -ENOMEM;
             break;
         }
@@ -963,6 +996,31 @@ static long empty_directory(int fd)
     if (!code && errno) {
         code = fail();
     }
+    if (code) {
+        os_free_strings(list, n);
+        return code;
+    }
+    *names = list;
+    *count = n;
+    return 0;
+}
+
+/* Delete everything in the directory open as fd, which this closes,
+ * without following links. The names are read first, since a directory
+ * changed while it is read may not list every name. */
+static long empty_directory(int fd)
+{
+    DIR *d = fdopendir(fd);
+    char **names = 0;
+    size_t n = 0, i;
+    long code;
+
+    if (!d) {
+        code = fail();
+        close(fd);
+        return code;
+    }
+    code = read_dir_names(d, &names, &n);
     for (i = 0; i < n && !code; i++) {
         code = delete_entry(dirfd(d), names[i]);
     }
@@ -1008,32 +1066,14 @@ long os_delete_tree(const char *path)
 long os_list_directory(const char *path, char ***names, size_t *count)
 {
     DIR *d = opendir(path);
-    char **list = 0;
-    size_t n = 0, capacity = 0;
-    long status = 0;
-    struct dirent *e;
+    long status;
 
     if (!d) {
         return fail();
     }
-    for (errno = 0; (e = readdir(d)) != 0; errno = 0) {
-        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0 &&
-            os_add_string(&list, &n, &capacity, strdup(e->d_name)) != 0) {
-            status = -ENOMEM;
-            break;
-        }
-    }
-    if (!status && errno) {
-        status = fail();
-    }
+    status = read_dir_names(d, names, count);
     closedir(d);
-    if (status) {
-        os_free_strings(list, n);
-        return status;
-    }
-    *names = list;
-    *count = n;
-    return 0;
+    return status;
 }
 
 long os_current_directory(char **name)
@@ -1119,11 +1159,6 @@ static int64_t clock_microseconds(clockid_t clock)
     return (int64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
 }
 
-int64_t os_unix_time(void)
-{
-    return clock_microseconds(CLOCK_REALTIME) / 1000000;
-}
-
 int64_t os_unix_time_microseconds(void)
 {
     return clock_microseconds(CLOCK_REALTIME);
@@ -1137,18 +1172,6 @@ int64_t os_real_time(void)
 int64_t os_run_time(void)
 {
     return clock_microseconds(CLOCK_PROCESS_CPUTIME_ID);
-}
-
-size_t os_memory(void)
-{
-#ifdef _SC_PHYS_PAGES
-    long pages = sysconf(_SC_PHYS_PAGES), size = sysconf(_SC_PAGESIZE);
-
-    if (pages > 0 && size > 0) {
-        return (size_t)pages > SIZE_MAX / (size_t)size ? SIZE_MAX : (size_t)pages * (size_t)size;
-    }
-#endif
-    return (size_t)1 << 30;
 }
 
 long os_time_zone(int64_t time, int64_t *seconds_west, int *dst)
@@ -1513,10 +1536,7 @@ static long wait_connect(long fd, int64_t microseconds)
         } else if (microseconds == 0) {
             wait_ms = 0;
         } else {
-            int64_t rem = deadline - os_real_time();
-
-            wait_ms = rem <= 0 ? 0
-                      : rem / 1000 >= INT_MAX ? INT_MAX : (int)((rem + 999) / 1000);
+            wait_ms = (int)os_ms_timeout(deadline - os_real_time(), INT_MAX);
         }
         pfd.fd = (int)fd;
         pfd.events = POLLOUT;
@@ -1573,32 +1593,6 @@ long os_connect_timeout(long fd, const struct os_address *a, int64_t microsecond
         code = fail();
     }
     return code;
-}
-
-long os_connect(long fd, const struct os_address *a)
-{
-    return os_connect_timeout(fd, a, -1);
-}
-
-long os_accept(long fd)
-{
-    int s;
-
-#if defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
-    s = accept4((int)fd, 0, 0, SOCK_CLOEXEC);
-    if (s < 0) {
-        return fail();
-    }
-#else
-    s = accept((int)fd, 0, 0);
-    if (s < 0) {
-        return fail();
-    }
-    close_on_exec(s);
-#endif
-    bump_fd_generation(s);
-    note_fd_kind(s, FD_CACHE_SOCKET);
-    return s;
 }
 
 long os_accept_nonblocking(long fd)
@@ -1723,8 +1717,7 @@ long os_reverse_lookup(const struct os_address *a, char **name)
 long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *ready)
 {
     struct pollfd *p = malloc(n * sizeof *p + 1);
-    int timeout = microseconds < 0 ? -1
-                  : microseconds / 1000 >= INT_MAX ? INT_MAX : (int)((microseconds + 999) / 1000);
+    int timeout = microseconds < 0 ? -1 : (int)os_ms_timeout(microseconds, INT_MAX);
     long count;
     size_t i;
 
@@ -1752,132 +1745,64 @@ long os_poll(const long *fds, size_t n, int64_t microseconds, unsigned char *rea
     return count;
 }
 
-static int socket_option_ids(int option, int *level, int *name)
-{
-    switch (option) {
-    case MISER_SOCKET_REUSE_ADDRESS:
-        *level = SOL_SOCKET;
-        *name = SO_REUSEADDR;
-        return 1;
-    case MISER_SOCKET_NODELAY:
-        *level = IPPROTO_TCP;
-        *name = TCP_NODELAY;
-        return 1;
-    case MISER_SOCKET_KEEPALIVE:
-        *level = SOL_SOCKET;
-        *name = SO_KEEPALIVE;
-        return 1;
-    case MISER_SOCKET_BROADCAST:
-        *level = SOL_SOCKET;
-        *name = SO_BROADCAST;
-        return 1;
-    case MISER_SOCKET_IPV6_ONLY:
-        *level = IPPROTO_IPV6;
-        *name = IPV6_V6ONLY;
-        return 1;
-    case MISER_SOCKET_RECEIVE_TIMEOUT:
-        *level = SOL_SOCKET;
-        *name = SO_RCVTIMEO;
-        return 1;
-    case MISER_SOCKET_SEND_TIMEOUT:
-        *level = SOL_SOCKET;
-        *name = SO_SNDTIMEO;
-        return 1;
-    case MISER_SOCKET_RECEIVE_BUFFER:
-        *level = SOL_SOCKET;
-        *name = SO_RCVBUF;
-        return 1;
-    case MISER_SOCKET_SEND_BUFFER:
-        *level = SOL_SOCKET;
-        *name = SO_SNDBUF;
-        return 1;
-    default:
-        return 0;
-    }
-}
-
 long os_socket_option(long fd, int option, int64_t value)
 {
-    int level, name;
+    int level, name, v;
 
     if (option == MISER_SOCKET_EXCLUSIVE_ADDRESS) {
-        int reuse = value != 0 ? 0 : 1;
-
-        return setsockopt((int)fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof reuse) == 0 ? 0
-                                                                                        : fail();
-    }
-    if (!socket_option_ids(option, &level, &name)) {
+        level = SOL_SOCKET;
+        name = SO_REUSEADDR;
+        v = value == 0;
+    } else if (!socket_option_ids(option, &level, &name)) {
         return -EINVAL;
-    }
-    if (option == MISER_SOCKET_RECEIVE_TIMEOUT || option == MISER_SOCKET_SEND_TIMEOUT) {
+    } else if (option == MISER_SOCKET_RECEIVE_TIMEOUT || option == MISER_SOCKET_SEND_TIMEOUT) {
         struct timeval tv;
-        int64_t secs;
+        int64_t secs = value / 1000000;
 
-        if (value < 0) {
-            return -EINVAL;
-        }
-        secs = value / 1000000;
-        if ((int64_t)(time_t)secs != secs) {
+        if (value < 0 || (int64_t)(time_t)secs != secs) {
             return -EINVAL;
         }
         tv.tv_sec = (time_t)secs;
         tv.tv_usec = (suseconds_t)(value % 1000000);
         return setsockopt((int)fd, level, name, &tv, sizeof tv) == 0 ? 0 : fail();
-    }
-    if (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER) {
-        int v;
-
+    } else if (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER) {
         if (value < 0 || value > INT_MAX) {
             return -EINVAL;
         }
         v = (int)value;
-        return setsockopt((int)fd, level, name, &v, sizeof v) == 0 ? 0 : fail();
+    } else {
+        v = value != 0;
     }
-    {
-        int on = value != 0 ? 1 : 0;
-
-        return setsockopt((int)fd, level, name, &on, sizeof on) == 0 ? 0 : fail();
-    }
+    return setsockopt((int)fd, level, name, &v, sizeof v) == 0 ? 0 : fail();
 }
 
 long os_get_socket_option(long fd, int option, int64_t *value)
 {
-    int level, name;
+    int level, name, v = 0;
+    socklen_t len = sizeof v;
 
     if (option == MISER_SOCKET_EXCLUSIVE_ADDRESS) {
-        int v = 0;
-        socklen_t len = sizeof v;
-
-        if (getsockopt((int)fd, SOL_SOCKET, SO_REUSEADDR, &v, &len) != 0) {
-            return fail();
-        }
-        *value = v ? 0 : 1;
-        return 0;
-    }
-    if (!socket_option_ids(option, &level, &name)) {
+        level = SOL_SOCKET;
+        name = SO_REUSEADDR;
+    } else if (!socket_option_ids(option, &level, &name)) {
         return -EINVAL;
-    }
-    if (option == MISER_SOCKET_RECEIVE_TIMEOUT || option == MISER_SOCKET_SEND_TIMEOUT) {
+    } else if (option == MISER_SOCKET_RECEIVE_TIMEOUT || option == MISER_SOCKET_SEND_TIMEOUT) {
         struct timeval tv;
-        socklen_t len = sizeof tv;
+        socklen_t tvlen = sizeof tv;
 
-        if (getsockopt((int)fd, level, name, &tv, &len) != 0) {
+        if (getsockopt((int)fd, level, name, &tv, &tvlen) != 0) {
             return fail();
         }
         *value = (int64_t)tv.tv_sec * 1000000 + (int64_t)tv.tv_usec;
         return 0;
     }
-    {
-        int v = 0;
-        socklen_t len = sizeof v;
-
-        if (getsockopt((int)fd, level, name, &v, &len) != 0) {
-            return fail();
-        }
-        *value = (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER)
-                     ? (int64_t)v : (v != 0 ? 1 : 0);
-        return 0;
+    if (getsockopt((int)fd, level, name, &v, &len) != 0) {
+        return fail();
     }
+    *value = option == MISER_SOCKET_EXCLUSIVE_ADDRESS ? (v == 0)
+             : (option == MISER_SOCKET_RECEIVE_BUFFER || option == MISER_SOCKET_SEND_BUFFER)
+                 ? (int64_t)v : (v != 0);
+    return 0;
 }
 
 long os_shutdown(long fd, int how)
@@ -1940,25 +1865,21 @@ void os_thread_yield(void)
     sched_yield();
 }
 
-static pthread_key_t exit_key;
-static void (*exit_run)(void *);
-static int exit_error;
-
-static void make_exit_key(void)
-{
-    exit_error = pthread_key_create(&exit_key, exit_run);
-}
-
 long os_thread_at_exit(void (*run)(void *), void *arg)
 {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-    int e;
+    static pthread_key_t key;
+    static int made;
+    int e = 0;
 
     pthread_mutex_lock(&lock);
-    exit_run = run;
-    pthread_once(&once, make_exit_key);
-    e = exit_error ? exit_error : pthread_setspecific(exit_key, arg);
+    if (!made) {
+        e = pthread_key_create(&key, run);
+        made = e == 0;
+    }
+    if (e == 0) {
+        e = pthread_setspecific(key, arg);
+    }
     pthread_mutex_unlock(&lock);
     return -(long)e;
 }
@@ -2177,10 +2098,7 @@ long os_environ(char ***list, size_t *count)
 #ifdef __APPLE__
     env = *_NSGetEnviron();
 #else
-    {
-        extern char **environ;
-        env = environ;
-    }
+    env = environ;
 #endif
     for (; env && *env; env++) {
         if (os_add_string(&out, &n, &room, strdup(*env)) != 0) {
@@ -2577,7 +2495,7 @@ long os_term_read(void *buf, size_t bytes, int64_t microseconds, int *event)
                 *event = OS_TERM_TIMEOUT;
                 return 0;
             }
-            timeout = rem / 1000 >= INT_MAX ? INT_MAX : (int)((rem + 999) / 1000);
+            timeout = (int)os_ms_timeout(rem, INT_MAX);
         }
 
         fds[0].fd = 0;
@@ -2613,66 +2531,30 @@ long os_term_read(void *buf, size_t bytes, int64_t microseconds, int *event)
             return 0;
         }
         if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
-            struct pollfd check_fd;
-            int flags, changed = 0, saved_errno = 0, ready;
-            ssize_t n;
+            pthread_mutex_t *lock;
+            int would_block = 0;
+            long n;
 
             if (bytes == 0) {
                 *event = OS_TERM_DATA;
                 return 0;
             }
-            pthread_once(&fd_read_locks_once, init_fd_read_locks);
-            pthread_mutex_lock(&fd_read_locks[0]);
-            check_fd.fd = 0;
-            check_fd.events = POLLIN;
-            check_fd.revents = 0;
-            ready = poll(&check_fd, 1, 0);
-            if (ready <= 0) {
-                saved_errno = errno;
-                pthread_mutex_unlock(&fd_read_locks[0]);
-                if (ready < 0) {
-                    errno = saved_errno;
-                    return fail();
-                }
+            lock = fd_read_lock(0);
+            pthread_mutex_lock(lock);
+            n = read_nonblocking_locked(0, buf, bytes, &would_block);
+            pthread_mutex_unlock(lock);
+            if (would_block) {
                 if (microseconds == 0 || (microseconds > 0 && os_real_time() >= deadline)) {
                     *event = OS_TERM_TIMEOUT;
                     return 0;
                 }
                 continue;
             }
-            flags = fcntl(0, F_GETFL, 0);
-            if (flags >= 0 && !(flags & O_NONBLOCK)) {
-                if (fcntl(0, F_SETFL, flags | O_NONBLOCK) == 0) {
-                    changed = 1;
-                }
+            if (n < 0) {
+                return n;
             }
-            n = read(0, buf, bytes);
-            saved_errno = errno;
-            if (changed) {
-                fcntl(0, F_SETFL, flags);
-            }
-            pthread_mutex_unlock(&fd_read_locks[0]);
-            if (n > 0) {
-                *event = OS_TERM_DATA;
-                return (long)n;
-            }
-            if (n == 0) {
-                *event = OS_TERM_EOF;
-                return 0;
-            }
-            if (saved_errno == EAGAIN
-#if defined(EWOULDBLOCK) && EWOULDBLOCK != EAGAIN
-                || saved_errno == EWOULDBLOCK
-#endif
-            ) {
-                if (microseconds == 0 || (microseconds > 0 && os_real_time() >= deadline)) {
-                    *event = OS_TERM_TIMEOUT;
-                    return 0;
-                }
-                continue;
-            }
-            errno = saved_errno;
-            return fail();
+            *event = n > 0 ? OS_TERM_DATA : OS_TERM_EOF;
+            return n;
         }
         *event = OS_TERM_TIMEOUT;
         return 0;

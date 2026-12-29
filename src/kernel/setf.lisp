@@ -8,7 +8,8 @@
    #:set-vm-root
    #:layout-number
    #:setf-expander
-   #:remove-setf-expander)
+   #:remove-setf-expander
+   #:constant-form-p)
   (:documentation
    "Generalized reference (section 5.1 of the standard): SETF and the macros
 built on it, DEFSETF, DEFINE-SETF-EXPANDER, GET-SETF-EXPANSION, and the
@@ -222,12 +223,12 @@ last place, and return the old value of the first place."
                 ,(%shift expansions (car (cdr (cdr (cdr (cdr (car expansions)))))))
                 nil)))))
 
-(defun %constant-form-p (form)
+(defun constant-form-p (form)
   "True if evaluating FORM has no effect and always gives the same value."
   (or (and (atom form) (not (symbolp form)))
       (keywordp form)
-      (member form '(t nil))
-      (and (consp form) (eq (car form) 'quote))))
+      (or (eq form t) (null form))
+      (and (consp form) (eq (car form) 'quote) (consp (cdr form)) (null (cdr (cdr form))))))
 
 (defun %modify (place environment arguments function)
   "Return a form that evaluates the subforms of PLACE and then the forms
@@ -235,7 +236,7 @@ ARGUMENTS, reads PLACE, stores in it the value of the form that FUNCTION makes
 from the place's access form and forms for the values of ARGUMENTS, and returns
 that value. This is the order of section 5.1.3 of the standard."
   (let* ((variables (mapcar (lambda (argument)
-                              (cond ((%constant-form-p argument) argument)
+                              (cond ((constant-form-p argument) argument)
                                     (t (gensym "ARGUMENT"))))
                             arguments))
          (bindings (mapcan (lambda (variable argument)
@@ -300,16 +301,15 @@ true if it was there."
            ,store-form
            ,removed)))))
 
-(defun %modify-macro-lambda-list (lambda-list)
-  "Return LAMBDA-LIST, that of a modify macro, with the initforms of its
-optional parameters quoted, so that a macro gets each as a form, which is
-evaluated where the macro is used."
-  (let ((optional nil))
+(defun %quote-defaults (lambda-list)
+  "Return LAMBDA-LIST with the default of each optional and key parameter quoted,
+since a modify macro or long-form DEFSETF binds its parameters to forms."
+  (let ((state ':required))
     (mapcar (lambda (item)
               (cond ((member item lambda-list-keywords)
-                     (setq optional (eq item '&optional))
+                     (setq state item)
                      item)
-                    ((and optional (consp item) (cdr item))
+                    ((and (member state '(&optional &key)) (consp item) (cdr item))
                      (list* (car item) (list 'quote (car (cdr item))) (cdr (cdr item))))
                     (t item)))
             lambda-list)))
@@ -328,7 +328,7 @@ place's value and the arguments of LAMBDA-LIST."
              (setq rest (car (cdr tail)))
              (return))
             (t (push (cond ((consp (car tail)) (car (car tail))) (t (car tail))) arguments))))
-    `(defmacro ,name (,place ,@(%modify-macro-lambda-list lambda-list) &environment ,environment)
+    `(defmacro ,name (,place ,@(%quote-defaults lambda-list) &environment ,environment)
        ,@(and documentation (list documentation))
        (%modify ,place ,environment (list* ,@(reverse arguments) ,rest)
                 (lambda (access arguments)
@@ -354,19 +354,6 @@ name keyword parameters, are passed as they are."
     (values (reverse temporaries) (reverse values) stores
             (apply function (append stores parameters))
             (cons (car place) parameters))))
-
-(defun %quote-defaults (lambda-list)
-  "Return LAMBDA-LIST with the default of each optional and key parameter quoted,
-since a long-form DEFSETF binds its parameters to forms."
-  (let ((state ':required))
-    (mapcar (lambda (item)
-              (cond ((member item lambda-list-keywords)
-                     (setq state item)
-                     item)
-                    ((and (member state '(&optional &key)) (consp item) (cdr item))
-                     (list* (car item) (list 'quote (car (cdr item))) (cdr (cdr item))))
-                    (t item)))
-            lambda-list)))
 
 (defun %without-environment (lambda-list)
   "Return LAMBDA-LIST without &environment and its variable, and that variable."
@@ -485,14 +472,6 @@ and whether it was there."
                       (return (values plist t)))
             (t (return (values (cdr (cdr tail)) t)))))))
 
-(defun %set-car (cons value)
-  (rplaca cons value)
-  value)
-
-(defun %set-cdr (cons value)
-  (rplacd cons value)
-  value)
-
 (defun %set-nth (n list value)
   (rplaca (nthcdr n list) value)
   value)
@@ -501,7 +480,7 @@ and whether it was there."
 
 (defun %cxr-expander (store accessors)
   "Return the setf expander of a place (cxr list): its value form applies
-ACCESSORS, innermost last, to the list, and STORE, %set-car or %set-cdr,
+ACCESSORS, innermost last, to the list, and STORE, rplaca or rplacd,
 stores in the result."
   (lambda (place environment)
     (declare (ignore environment))
@@ -511,23 +490,23 @@ stores in the result."
       (dolist (accessor (reverse accessors))
         (setq form (list accessor form)))
       (values (list object) (list form) (list new)
-              (list store object new)
-              (list (cond ((eq store '%set-car) 'car) (t 'cdr)) object)))))
+              `(progn (,store ,object ,new) ,new)
+              (list (cond ((eq store 'rplaca) 'car) (t 'cdr)) object)))))
 
-(dolist (entry '((car %set-car) (cdr %set-cdr) (first %set-car) (rest %set-cdr)
-                 (caar %set-car car) (cadr %set-car cdr) (cdar %set-cdr car)
-                 (cddr %set-cdr cdr) (caaar %set-car car car) (caadr %set-car car cdr)
-                 (cadar %set-car cdr car) (caddr %set-car cdr cdr) (cdaar %set-cdr car car)
-                 (cdadr %set-cdr car cdr) (cddar %set-cdr cdr car) (cdddr %set-cdr cdr cdr)
-                 (caaaar %set-car car car car) (caaadr %set-car car car cdr)
-                 (caadar %set-car car cdr car) (caaddr %set-car car cdr cdr)
-                 (cadaar %set-car cdr car car) (cadadr %set-car cdr car cdr)
-                 (caddar %set-car cdr cdr car) (cadddr %set-car cdr cdr cdr)
-                 (cdaaar %set-cdr car car car) (cdaadr %set-cdr car car cdr)
-                 (cdadar %set-cdr car cdr car) (cdaddr %set-cdr car cdr cdr)
-                 (cddaar %set-cdr cdr car car) (cddadr %set-cdr cdr car cdr)
-                 (cdddar %set-cdr cdr cdr car) (cddddr %set-cdr cdr cdr cdr)
-                 (second %set-car cdr) (third %set-car cdr cdr) (fourth %set-car cdr cdr cdr)))
+(dolist (entry '((car rplaca) (cdr rplacd) (first rplaca) (rest rplacd)
+                 (caar rplaca car) (cadr rplaca cdr) (cdar rplacd car)
+                 (cddr rplacd cdr) (caaar rplaca car car) (caadr rplaca car cdr)
+                 (cadar rplaca cdr car) (caddr rplaca cdr cdr) (cdaar rplacd car car)
+                 (cdadr rplacd car cdr) (cddar rplacd cdr car) (cdddr rplacd cdr cdr)
+                 (caaaar rplaca car car car) (caaadr rplaca car car cdr)
+                 (caadar rplaca car cdr car) (caaddr rplaca car cdr cdr)
+                 (cadaar rplaca cdr car car) (cadadr rplaca cdr car cdr)
+                 (caddar rplaca cdr cdr car) (cadddr rplaca cdr cdr cdr)
+                 (cdaaar rplacd car car car) (cdaadr rplacd car car cdr)
+                 (cdadar rplacd car cdr car) (cdaddr rplacd car cdr cdr)
+                 (cddaar rplacd cdr car car) (cddadr rplacd cdr car cdr)
+                 (cdddar rplacd cdr cdr car) (cddddr rplacd cdr cdr cdr)
+                 (second rplaca cdr) (third rplaca cdr cdr) (fourth rplaca cdr cdr cdr)))
   (%install-setf-expander (car entry) (%cxr-expander (car (cdr entry)) (cdr (cdr entry)))))
 
 (defun %nth-expander (n)

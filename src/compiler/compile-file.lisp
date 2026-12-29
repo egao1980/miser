@@ -278,7 +278,10 @@ referred to only by calls that are open-coded."
 functions that code compiled within it refers to and that are still
 undefined are reported at its end, or at the end of the unit in progress
 unless OVERRIDE is true."
-  `(call-with-compilation-unit (lambda () ,@forms) ,override))
+  (let ((fn (gensym "COMPILATION-UNIT")))
+    `(flet ((,fn () ,@forms))
+       (declare (prim:%trusted-dynamic-extent #',fn))
+       (call-with-compilation-unit #',fn ,override))))
 
 ;;;; Compiling a source stream
 

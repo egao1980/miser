@@ -1,5 +1,6 @@
 (defpackage #:miser-internal/streams/external-formats
   (:use #:cl #:miser-internal/kernel/primitives)
+  (:import-from #:miser-internal/streams/base #:checked-end)
   (:import-from #:miser-internal/kernel/widetags #:+widetag-u8-vector+)
   (:import-from #:miser-internal/kernel/strings
                 #:ensure-simple-string #:string-octets #:make-builder #:builder-add-char
@@ -15,9 +16,7 @@
    #:encode-code
    #:decode-code
    #:stream-encoding-error
-   #:stream-encoding-error-code
-   #:stream-decoding-error
-   #:stream-decoding-error-octets)
+   #:stream-decoding-error)
   (:documentation
    "External formats: how file streams encode characters as bytes.
 
@@ -233,12 +232,7 @@ needed to decide, if more may follow."
 elements START to END of OCTETS."
   (unless (vectorp octets)
     (error 'type-error :datum octets :expected-type '(vector (unsigned-byte 8))))
-  (let* ((length (length octets))
-         (end (or end length)))
-    (unless (and (integerp start) (<= 0 start length))
-      (error 'type-error :datum start :expected-type `(integer 0 ,length)))
-    (unless (and (integerp end) (<= start end length))
-      (error 'type-error :datum end :expected-type `(integer ,start ,length)))
+  (let ((end (checked-end (length octets) start end)))
     (cond ((= (%type-code octets) +widetag-u8-vector+)
            (values octets start end))
           (t (let* ((count (- end start))
@@ -277,12 +271,7 @@ returning a (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (*))."
   (unless (stringp string)
     (error 'type-error :datum string :expected-type 'string))
   (let* ((s (ensure-simple-string string))
-         (length (%header-info s))
-         (end (or end length)))
-    (unless (and (integerp start) (<= 0 start length))
-      (error 'type-error :datum start :expected-type `(integer 0 ,length)))
-    (unless (and (integerp end) (<= start end length))
-      (error 'type-error :datum end :expected-type `(integer ,start ,length)))
+         (end (checked-end (%header-info s) start end)))
     (multiple-value-bind (codec newline replacement) (parse-external-format external-format)
       (cond ((and (eq codec ':utf-8) (eq newline ':lf))
              (string-octets s start end))

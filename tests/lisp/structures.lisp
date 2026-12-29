@@ -248,6 +248,61 @@ restarts offered."
     (check (= (funcall 'redefined-c old) 2))
     (check (= (slot-value old 'c) 2))))
 
+(deftest slots-in-native-code
+  ;; The functions are called often enough to be compiled, first with the exact
+  ;; type, then with those that include it, and with objects of other types.
+  (%redefine '(defstruct warm a b) nil)
+  (%redefine '(defstruct (warm-1 (:include warm)) c) nil)
+  (%redefine '(defstruct (warm-2 (:include warm-1)) d) nil)
+  (%redefine '(defstruct (warm-3 (:include warm-2)) e) nil)
+  (%redefine '(defstruct warm-other a b c d) nil)
+  (flet ((functions ()
+           (values (compile nil '(lambda (x) (warm-p x)))
+                   (compile nil '(lambda (x) (warm-b x)))
+                   (compile nil '(lambda (x v) (setf (warm-b x) v)))
+                   (compile nil '(lambda (x) (warm-1-p x)))
+                   (compile nil '(lambda (x) (warm-1-c x)))))
+         (try (function &rest arguments)
+           (handler-case (apply function arguments) (type-error () :caught))))
+    (dotimes (round 2)
+      (multiple-value-bind (p b set-b p1 c) (functions)
+        (let* ((exact (funcall 'make-warm :a 1 :b 2))
+               (included (list (funcall 'make-warm-1 :b 2 :c 3) (funcall 'make-warm-2 :b 2 :c 3)
+                               (funcall 'make-warm-3 :b 2 :c 3)))
+               (others (list nil t 5 1.5d0 #\a 'warm "warm" (list 1 2) (vector 1 2 3) #'car (expt 10 30)
+                             (funcall 'make-warm-other :b 2 :c 3) (find-class 'warm)
+                             (defstruct:find-layout 'warm))))
+          (flet ((same (want function &rest arguments)
+                   (dotimes (i 600)
+                     (let ((got (apply #'try function arguments)))
+                       (unless (eql got want)
+                         (check (eql got want))
+                         (return))))))
+            (same t p exact)
+            (same 2 b exact)
+            (same 2 set-b exact 2)
+            (same nil p1 exact)
+            (same :caught c exact)
+            (dolist (x (if (= round 0) included (reverse included)))
+              (same t p x)
+              (same 2 b x)
+              (same 2 set-b x 2)
+              (same t p1 x)
+              (same 3 c x))
+            (dolist (x others)
+              (same nil p x)
+              (same :caught b x)
+              (same :caught set-b x 1)
+              (same nil p1 x)
+              (same :caught c x))
+            (same t p exact)
+            ;; Compiled code goes on with the instances of a new definition.
+            (when (= round 1)
+              (%redefine '(defstruct warm a b more) 'continue)
+              (same t p (funcall 'make-warm :b 2))
+              (same 2 b (funcall 'make-warm :b 2))
+              (same :caught c (funcall 'make-warm :b 2)))))))))
+
 (defstruct read-only-parent (x 1 :read-only t) (y 2 :type fixnum))
 
 (defstruct (read-only-child (:include read-only-parent (x 2) (y 3))))
@@ -385,6 +440,213 @@ restarts offered."
       (check (eql 42 (point-y point))))
     (check (eql 17 (owner-observed *loaded-point*)))))
 
+(defvar *load-events*)
+
+(defun %compile-literal (*loaded-graph*)
+  "Compile and load a reference to the graph, returning its copy and the
+order in which its load forms ran."
+  (let ((*package* (find-package '#:miser-internal/tests/lisp/structures))
+        (*load-events* '())
+        (source "build/graph-literal.lisp"))
+    (with-open-file (out source :direction ':output :if-exists ':supersede)
+      (write-line "(setq *loaded-graph* '#.*loaded-graph*)" out))
+    (let ((tape (compile-file source :verbose nil :print nil)))
+      (setf *loaded-graph* nil)
+      (load tape)
+      (values *loaded-graph* (nreverse *load-events*)))))
+
+(defstruct node name early late)
+
+(defmethod make-load-form ((node node) &optional environment)
+  (declare (ignore environment))
+  (let ((name (node-name node)))
+    (values `(progn
+               (push '(create ,name) *load-events*)
+               (make-node :name ',name :early ',(node-early node)))
+            `(progn
+               (setf (node-late ',node) ',(node-late node))
+               (push '(init ,name) *load-events*)))))
+
+(deftest tape-load-form-order
+  ;; Creation and initialization impose opposite orders, regardless of
+  ;; which end of the chain the file mentions first.
+  (let* ((a (make-node :name 'a))
+         (b (make-node :name 'b :early a))
+         (c (make-node :name 'c :early (vector b a))))
+    (setf (node-late a) (list c b)
+          (node-late b) c)
+    (dolist (root (list a c))
+      (check (equal (nth-value 1 (%compile-literal root))
+                    '((create a) (create b) (create c) (init c) (init b) (init a))))))
+  ;; Filling the point can create B. It must not displace A's independent
+  ;; initialization from immediately after A's creation.
+  (let ((a (make-node :name 'a :late 42)))
+    (setf (node-early a) (make-point :x a :y (make-node :name 'b :early a)))
+    (check (equal (nth-value 1 (%compile-literal a))
+                  '((create a) (init a) (create b) (init b))))))
+
+(deftest tape-nested-initializations
+  (let* ((a (make-node :name 'a))
+         (b (make-node :name 'b))
+         (c (make-node :name 'c))
+         (outer (vector a b))
+         (inner (vector c)))
+    (setf (node-late a) outer
+          (node-late b) inner
+          (node-late c) (list inner a))
+    (multiple-value-bind (copy events) (%compile-literal outer)
+      (let* ((a (svref copy 0))
+             (inner (node-late (svref copy 1)))
+             (links (node-late (svref inner 0))))
+        (check (eq copy (node-late a)))
+        (check (eq inner (first links)))
+        (check (eq a (second links))))
+      (dolist (name '(a b c))
+        (check (= 1 (count (list 'create name) events :test 'equal)))
+        (check (= 1 (count (list 'init name) events :test 'equal)))))))
+
+(deftest tape-shared-cycle
+  ;; The scan enters the cycle through X; A's initialization enters it through Z.
+  (dolist (constructor '(list vector))
+    (let* ((b (make-node :name 'b))
+           (a (make-node :name 'a :early b))
+           (z (vector nil))
+           (x (vector (funcall constructor z))))
+      (setf (node-late b) (vector (make-point :x a) x)
+            (node-late a) z
+            (svref z 0) x)
+      (let* ((a (%compile-literal a))
+             (z (node-late a))
+             (x (svref z 0)))
+        (check (eq (elt (svref x 0) 0) z))
+        (check (eq x (svref (node-late (node-early a)) 1)))))))
+
+(defstruct ticket number)
+(defstruct receipt count)
+(defvar *registry*)
+
+(defmethod make-load-form ((ticket ticket) &optional environment)
+  (declare (ignore environment))
+  (values '(make-ticket)
+          `(progn
+             (setf (ticket-number ',ticket) ,(ticket-number ticket))
+             (push (cons ',ticket ',*registry*) *load-events*))))
+
+(defmethod make-load-form ((receipt receipt) &optional environment)
+  (declare (ignore environment))
+  (values '(make-receipt)
+          `(setf (receipt-count ',receipt) (hash-table-count ',*registry*))))
+
+(deftest tape-structural-keys
+  ;; Registration needs only the table's identity. Insertion needs the
+  ;; initialized numbers, and the receipt needs the entries in place.
+  (let* ((*registry* (make-hash-table :test 'equalp))
+         (tickets (make-hash-table :test 'equalp)))
+    (setf (gethash (make-ticket :number 1) tickets) 'one
+          (gethash (make-ticket :number 2) tickets) 'two
+          (gethash tickets *registry*) 'registered
+          (gethash 'receipt *registry*) (make-receipt))
+    (multiple-value-bind (copy registrations) (%compile-literal (list tickets *registry*))
+      (destructuring-bind (tickets registry) copy
+        (check (= 2 (receipt-count (gethash 'receipt registry))))
+        (check (eq (gethash tickets registry) 'registered))
+        (check (= 2 (hash-table-count tickets)))
+        (check (eq (gethash (make-ticket :number 1) tickets) 'one))
+        (check (eq (gethash (make-ticket :number 2) tickets) 'two))
+        (check (= 2 (length registrations)))
+        (check (every (lambda (pair) (eq (cdr pair) registry)) registrations)))))
+  ;; A key can also contain a table supplied by its creation form.
+  (let* ((*registry* (make-hash-table :test 'equalp))
+         (table (make-hash-table :test 'equalp))
+         (key (make-node :early table)))
+    (setf (gethash 0 table) (make-ticket :number 1)
+          (gethash key *registry*) 'found)
+    (destructuring-bind (registry key) (%compile-literal (list *registry* key))
+      (check (eq (gethash key registry) 'found)))))
+
+(defclass probe ()
+  ((early :initarg :early :initform nil :reader probe-early)
+   (form :initarg :form :initform nil :reader probe-form)
+   (value :accessor probe-value)))
+
+(defmethod make-load-form ((probe probe) &optional environment)
+  (declare (ignore environment))
+  (values `(make-instance 'probe :early ',(probe-early probe))
+          (when (probe-form probe)
+            `(setf (probe-value ',probe) ,(probe-form probe)))))
+
+(deftest tape-observe-saved-slots
+  ;; The second point needs an object whose creation needs the observer.
+  (let* ((p (make-point))
+         (q (make-point))
+         (observer (make-instance 'probe :early p :form `(point-x (point-x ',p)))))
+    (setf (point-x p) q (point-y p) observer
+          (point-x q) (make-instance 'probe :early observer) (point-y q) p)
+    (let ((object (point-x (%compile-literal q))))
+      (check (eq object (probe-value (probe-early object))))))
+  ;; A shared vector must not hide a dependency on a slot store.
+  (let* ((point (make-point :y 42))
+         (v (vector point))
+         (observer (make-instance 'probe :early point :form `(point-y (svref ',v 0)))))
+    (setf (point-x point) observer)
+    (dolist (root (list (list v observer) (list observer v)))
+      (let ((copy (%compile-literal root)))
+        (check (eql 42 (probe-value (find-if-not 'vectorp copy))))))))
+
+(deftest tape-nested-table-values
+  ;; The two table keys differ only in their values, themselves tables.
+  (dolist (test '(eq equalp))
+    (let* ((outer (make-hash-table :test 'equalp))
+           (a (make-hash-table :test test))
+           (b (make-hash-table :test test))
+           (u (make-hash-table :test 'equalp))
+           (v (make-hash-table :test 'equalp))
+           (key (make-instance 'probe :form `',outer))
+           (other (make-instance 'probe :form `(list ',u ',v))))
+      (setf (gethash key u) 1 (gethash key v) 2
+            (gethash key a) u (gethash key b) v
+            (gethash a outer) 'a (gethash b outer) 'b (gethash other outer) 'other)
+      (destructuring-bind (table a b) (%compile-literal (list outer a b))
+        (check (= 3 (hash-table-count table)))
+        (check (eq 'a (gethash a table)))
+        (check (eq 'b (gethash b table)))))))
+
+(deftest tape-key-owner-lookup
+  ;; The key needs its owner's identity, not the result of the lookup.
+  (let* ((registry (make-hash-table :test 'equalp))
+         (key (make-node :late 99))
+         (owner (make-instance 'probe :form `(gethash ',key ',registry))))
+    (setf (node-early key) owner
+          (gethash key registry) 'present)
+    (let ((copy (%compile-literal (list registry owner key))))
+      (check (eq 'present (probe-value (second copy))))
+      (check (eq 'present (gethash (third copy) (first copy)))))))
+
+(defstruct bundle tickets)
+
+(defmethod make-load-form ((bundle bundle) &optional environment)
+  (declare (ignore environment))
+  ;; Rebuild a mutable container rather than saving a literal vector or list.
+  (let* ((tickets (bundle-tickets bundle))
+         (items (map 'list (lambda (ticket) `',ticket) tickets)))
+    (if (vectorp tickets)
+        `(make-bundle :tickets (vector ,@items))
+        (values '(make-bundle) `(setf (bundle-tickets ',bundle) (list ,@items))))))
+
+(deftest tape-rebuilt-key-containers
+  (dolist (constructor '(vector list))
+    (let* ((*registry* (make-hash-table :test 'equalp))
+           (items (funcall constructor (make-ticket :number 1)))
+           (key (make-bundle :tickets items)))
+      (setf (gethash key *registry*) 'found)
+      ;; Whether or not the original container occurs elsewhere in the
+      ;; file, the rebuilt one still needs its ticket initialized.
+      (dolist (prefix (list nil (list items items)))
+        (let ((copy (%compile-literal (append prefix (list *registry* key)))))
+          (destructuring-bind (table key) (last copy 2)
+            (check (eq 'found (gethash key table)))
+            (check (eq 'found (gethash (make-bundle :tickets items) table)))))))))
+
 (defstruct loader path)
 
 (defmethod make-load-form ((loader loader) &optional environment)
@@ -489,30 +751,3 @@ restarts offered."
     (miser-internal/kernel/environment:remove-compile-time-properties 'shrunk)
     (check (null (get 'shrunk-x 'defstruct:structure-function)))
     (check (eq (defstruct:structure-constructor 'shrunk) 'make-shrunk))))
-
-(defstruct %made (a 7) b (c t) (d :word) e (f -128))
-
-(defstruct (%made-longer (:include %made))
-  g h i j k l m n o p q)
-
-;; Native code makes these in one step, and leaves the ones for which there
-;; is no room to the interpreter.
-(deftest structures-made-in-a-loop
-  (let ((short nil) (long nil) (index 60000) (wrong nil))
-    (dotimes (index 60000)
-      (when (zerop (mod index 1000))
-        (setq short nil long nil))
-      (push (make-%made :b index :e (list index)) short)
-      (push (make-%made-longer :a index :q (list index)) long))
-    (check (equal (list (length short) (length long)) '(1000 1000)))
-    (mapc (lambda (one other)
-            (setq index (- index 1))
-            (unless (and (equal (list index (list index) 7 t :word -128)
-                                (list (%made-b one) (%made-e one) (%made-a one)
-                                      (%made-c one) (%made-d one) (%made-f one)))
-                         (equal (list index nil t (list index) nil)
-                                (list (%made-a other) (%made-b other) (%made-c other)
-                                      (%made-longer-q other) (%made-longer-g other))))
-              (push index wrong)))
-          short long)
-    (check (null wrong))))

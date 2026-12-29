@@ -299,16 +299,23 @@ the result of calling FUNCTION on it."
 (defconstant +narrow-limit+ (ash 1 (* 8 (target:operand-size ':reg)))
   "The number of frame registers that a narrow register operand can name.")
 
-(defun %routed-p (instruction)
-  "True if INSTRUCTION, with frame registers, has a register operand beyond the
-narrow registers and no wide register form, so that a scratch register must
-carry the operand. A wide branch widens only its displacement."
+(defun %routed-p (instruction &optional registers)
+  "True if INSTRUCTION has a register operand beyond the narrow registers
+and no wide register form, so that a scratch register must carry the
+operand. A wide branch widens only its displacement. When REGISTERS is
+given, look up each virtual register operand in it instead of assuming
+frame registers."
   (let* ((op (first instruction))
          (wide (target:wide-form op)))
     (and (not (eq op ':label))
+         (not (eq op ':area-start))
          (not (and wide (member ':reg16 (target:opcode-operands wide))))
          (do-operands (operand kind instruction)
-           (when (and (eq kind ':reg) (>= operand +narrow-limit+)) (return t))))))
+           (when (and (eq kind ':reg)
+                      (>= (cond (registers (svref registers operand))
+                                (t operand))
+                          +narrow-limit+))
+             (return t))))))
 
 (defun %route (instruction scratch)
   "Return instructions that do what INSTRUCTION, with frame registers, does, with
@@ -341,12 +348,9 @@ least PARAMETER-COUNT."
 (defun %scratch-needed-p (code registers)
   "True if, with the assignments REGISTERS, an instruction of CODE needs a scratch
 register to carry an operand."
-  (let ((frame-register (lambda (vreg) (svref registers vreg))))
-    (dotimes (position (length code) nil)
-      (let ((instruction (svref code position)))
-        (when (and (not (eq (first instruction) ':area-start))
-                   (%routed-p (%map-registers instruction frame-register)))
-          (return t))))))
+  (dotimes (position (length code) nil)
+    (when (%routed-p (svref code position) registers)
+      (return t))))
 
 (defun %assign-with-scratch (code vreg-count parameter-count starts ends fixed-start)
   "Assign frame registers to CODE again with two more virtual registers, for
@@ -390,13 +394,6 @@ virtual registers and the position of the first instruction after the moves."
             next
             (1+ (length renames)))))
 
-(defun %code-vector (instructions)
-  (let ((code (make-array (length instructions)))
-        (position 0))
-    (dolist (instruction instructions code)
-      (setf (svref code position) instruction)
-      (setq position (+ position 1)))))
-
 (defun %remove-round-trips (instructions starts ends)
   "Splice out STA R, LDA R when they span R's entire live interval. Use
 virtual registers: a later instruction can reuse the same frame register."
@@ -424,7 +421,7 @@ of parameters, the two highest narrow registers become scratch registers once
 %RELOCATE-PARAMETERS moves the parameters in them; RELOCATED is the position
 after the moves once it has. Return the instructions, the assignments, and a
 list of the scratch registers, if any."
-  (let ((code (%code-vector instructions)))
+  (let ((code (coerce instructions 'simple-vector)))
     (multiple-value-bind (starts ends) (%intervals code vreg-count parameter-count)
       (let ((registers (%assign code vreg-count parameter-count starts ends)))
         (cond ((not (and (> (%frame-size registers parameter-count) +narrow-limit+)

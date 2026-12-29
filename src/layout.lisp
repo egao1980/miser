@@ -10,21 +10,15 @@
    #:*opcodes*
    #:*traps*
    #:*primitives*
+   #:*switch-failures*
    #:*roots*
    #:*image-header*
    #:constant-value
    #:widetag
    #:type-code
    #:object-slot-index
-   #:type-class
    #:operand-kind-bytes
-   #:operand-kind-signed-p
    #:opcode
-   #:opcode-operands
-   #:trap
-   #:primitive
-   #:root
-   #:image-header-index
    #:abi-fingerprint)
   (:documentation
    "The single source of truth for the boundary between the C VM and Lisp.
@@ -77,7 +71,6 @@ this file."
     (fixnum-tag-mask 3 "Mask selecting the fixnum and flonum tag bits.")
     (fixnum-tag 0 "Low two bits of a fixnum.")
     (flonum-tag 2 "Low two bits of a flonum, an immediate double-float.")
-    (lowtag-bits 3 "Low bits of a word that tag a pointer or immediate.")
     (lowtag-mask 7 "Mask selecting the low three tag bits.")
     (cons-lowtag 1 "Low three bits of a pointer to a cons.")
     (object-lowtag 3 "Low three bits of a pointer to a headered object.")
@@ -106,6 +99,7 @@ this file."
     (header-info-shift 16 "Shift of the 48-bit info field of a header.")
     (header-info-bits 48 "Width of the info field of a header.")
     (flag-large 0 "Header flag: the object is a large object with its own allocation.")
+    (flag-dx 1 "Header flag: the object lives on a dynamic-extent stack.")
     (flag-ascii 2 "Header flag of a string: every character is below 128.")
     (flag-indirect 3 "Header flag of a string: its first data word points to a string buffer.")
     (flag-global 7 "Header flag of a symbol: the symbol is a global variable (DEFGLOBAL) and cannot be dynamically bound.")
@@ -115,9 +109,6 @@ this file."
     (weakness-value 3 "Weakness kind: pairs whose value is weak.")
     (weakness-key-and-value 4 "Weakness kind: pairs that need both key and value live.")
     (weakness-key-or-value 5 "Weakness kind: pairs that need either key or value live.")
-
-    ;; Strings.
-    (string-index-stride 32 "Characters between entries of a non-ASCII string's index, which is not built yet.")
 
     ;; Frames and calls.
     (frame-header-words 3 "Words of frame header below a frame's first register.")
@@ -137,7 +128,9 @@ room left for the others its body needs.")
     (large-object-bytes 8192 "Size from which an object gets its own allocation.")
     (card-bytes 512 "Bytes of image covered by one card byte.")
     (segment-alignment 65536 "Alignment of the image mapping in the file and in memory.")
-    (image-base #x1000000000 "The preferred base of portable images, 64 GB.")
+    (image-base #x1000000000
+     "The default preferred base of images, 64 GB, used by genesis and by executables other than
+Mach-O. Saving a running world keeps the loaded image's preferred base.")
     (macos-image-base #x10000000000
      "The preferred base of images in Mach-O executables, 1 TB. macOS reserves 64 GB to 448 GB for
 the GPU and often uses the addresses just above for itself.")
@@ -213,6 +206,12 @@ the image to the trailer.")
     (no-binding-marker #x25
      "The word in a thread's slot for a special variable that the thread has not bound.")
 
+    ;; Fiber stack states returned by STACK-STATE.
+    (stack-state-new 0 "STACK-STATE: the stack holds an entry function and has not run yet.")
+    (stack-state-suspended 1 "STACK-STATE: the stack is suspended and can be switched to.")
+    (stack-state-running 2 "STACK-STATE: a thread is running on this stack.")
+    (stack-state-dead 3 "STACK-STATE: the stack has ended, was released, or came from a saved world.")
+
     ;; Images.
     (image-omit-cold 1 "WRITE-IMAGE flag: write an empty cold section.")
     (image-omit-docstrings 2 "WRITE-IMAGE flag: omit docstrings from template debug info and rebuild the cold section.")
@@ -256,19 +255,10 @@ includes, and itself.")
      "The slot of a CLOS wrapper that holds its replacement wrapper, or NIL.")
     (wrapper-hash-slot 4
      "The slot of a CLOS wrapper that holds its dispatch hash fixnum.")
-    (package-use-list-slot 2 "The slot of a package that holds the list of the packages it uses.")
-    (package-internal-slot 6 "The slot of a package that holds the table of its internal symbols.")
-    (package-external-slot 7 "The slot of a package that holds the table of its external symbols.")
-    (hash-table-size-slot 5 "The slot of a hash table that holds the number of entries of its index.")
-    (hash-table-index-slot 11 "The slot of a hash table that holds its index.")
-    (hash-table-epoch-slot 13
-                           "The slot of a hash table that holds the relocation counter its index is good for.")
-    (hash-table-address-slot 14
-                             "The slot of a hash table that is true if its index depends on addresses.")
-    (hash-table-lock-slot 15 "The slot of a hash table that holds its lock, or NIL.")
-    (hash-table-probe-slot 16
-                           "The slot of a hash table that tells PROBE-TABLE how to compare keys: 1 with EQ, 2 with EQL,
-3 with EQUAL, or 0 if only Lisp code can."))
+
+    ;; ROOM-STATISTICS census start index.
+    (room-census-offset 65
+     "Index in (ROOM-STATISTICS DETAILED) where per-type (heap-count heap-bytes image-count image-bytes) entries start."))
   "Named integer constants, in order, as (name value docstring).")
 
 ;;;; Widetags and object layouts
@@ -306,7 +296,8 @@ includes, and itself.")
     weak-vector
     foreign-pointer
     exit-point
-    function-cell)
+    function-cell
+    stack)
   "Widetags of headered objects. A widetag's number is its position plus 1,
 so that a zero word is never a header.")
 
@@ -362,7 +353,8 @@ header. Their numbers follow the widetags, starting at 200.")
      (:slots (link :untraced) (dead-count :tagged)) (:tail :weak))
     (foreign-pointer (:slots (address :raw)))
     (exit-point (:slots (entry :tagged) (state :tagged)))
-    (function-cell (:slots (name :tagged) (function :tagged))))
+    (function-cell (:slots (name :tagged) (function :tagged)))
+    (stack (:slots (context :raw))))
   "Object layouts, as (widetag option...). Options:
 
   (:info doc)              What the header's 48-bit info field holds.
@@ -480,8 +472,12 @@ byte in order, little-endian.")
 
     ;; Function entry.
     (entry-exact (count) "Check that exactly count arguments were passed, and set up the frame.")
-    ;; REST-P is a generalized boolean. A register number permits APPLY
-    ;; to share its tail; T always requires a fresh rest list.
+    ;; REST-P is a generalized boolean. A nonnegative fixnum permits APPLY
+    ;; to share its tail; T always requires a fresh rest list. A negative
+    ;; fixnum allocates the rest list on the DX stack (saving the prior DX
+    ;; stack offset in the register after the parameters): -1 forbids APPLY
+    ;; tail sharing, and -(N + 2) permits sharing when at least N fixed
+    ;; arguments are supplied.
     (entry (const)
      "Parse the arguments with the lambda-list descriptor constant, a simple vector:
 #(required optional rest-p key-p allow-other-keys-p defaults...), where defaults
@@ -728,7 +724,23 @@ then u16. Probe linearly by name hash; take the earliest matching arm.")
     (logand-word (reg class) "LOGAND of machine integers.")
     (logior-word (reg class) "LOGIOR of machine integers.")
     (logxor-word (reg class) "LOGXOR of machine integers.")
-    (stld-arg (reg reg) "STLD into a temporary used only as the left operand after the next AREF1."))
+    (stld-arg (reg reg) "STLD into a temporary used only as the left operand after the next AREF1.")
+
+    ;; Dynamic-extent stack allocation. Each allocating instruction falls
+    ;; back to the heap if the object does not fit on the thread's DX stack.
+    (dx-save (reg) "Store the current DX stack word offset as a fixnum in register.")
+    (dx-restore (reg) "Restore the DX stack pointer to the fixnum word offset in register.")
+    (dx-cons (reg) "acc := (cons register acc), on the DX stack if it fits, else the heap.")
+    (dx-make-cell () "acc := a new value cell holding acc, on the DX stack if it fits, else the heap.")
+    (dx-make-closure (const reg count)
+     "acc := a closure of the template constant over count registers, on the DX stack if it fits.")
+    (dx-make-closure-w (const16 reg16 count16) "Wide DX-MAKE-CLOSURE.")
+    (dx-allocate (widetag) "Like ALLOCATE, on the DX stack if eligible and it fits, else the heap.")
+    (dx-allocate-vector (widetag)
+     "Like ALLOCATE-VECTOR, on the DX stack if eligible and it fits, else the heap.")
+    (dx-mv-list () "Like MV-LIST, on the DX stack if it fits, else the heap.")
+    (dx-exit-point (reg jump32)
+     "Like EXIT-POINT, allocating the token on the DX stack if it fits, else the heap."))
   "Instructions, as (name operands doc). An opcode's number is its position.")
 
 ;;;; Traps
@@ -888,10 +900,6 @@ including subnormals. Overflow obeys the thread's float trap mask.")
     (float-classify (float)
      "Return a fixnum category: 0 zero, 1 subnormal, 2 normal, 3 infinity, 4 NaN;
 add 8 if the sign bit is set. Classification does not signal float exceptions.")
-    (save-image (path function)
-     "Write the objects reachable from the roots to an image file named by the string PATH,
-with FUNCTION as its initial function, and exit with status 0. Return -1 if the image
-cannot be written.")
     (relocation-counter ()
      "Return the relocation counter, a fixnum that changes when objects move.")
     (make-template (name frame-size constants bytecode) "A new template with the constants of the simple vector and the bytes of the u8-vector.")
@@ -979,10 +987,6 @@ FAMILY is 4 or IPv6 if it is 6. A socket's address is a u8-vector of 4 or 16 byt
     (os-bind (fd address port)
      "Give socket FD the ADDRESS and PORT, where port 0 picks a free one, and return 0.")
     (os-listen (fd backlog) "Make socket FD accept connections, BACKLOG of them waiting, and return 0.")
-    (os-connect (fd address port) "Connect socket FD to ADDRESS and PORT, and return 0.")
-    (os-accept (fd)
-     "Return the descriptor of a new socket for the next connection to socket FD, or NIL if an
-interrupt came first.")
     (os-socket-address (fd peer)
      "Return #(address port) of socket FD, or with PEER true, of the socket connected to it.")
     (os-send-to (fd object start end address port)
@@ -1031,7 +1035,8 @@ join.")
     (thread-yield () "Let other threads run, and return NIL.")
     (interrupt-thread (id)
      "Make thread ID take an INTERRUPT trap at its next safepoint at cleanup depth 0, ending a PARK
-that it waits in at that depth, and return T; NIL if there is no such thread.")
+that it waits in at that depth, and return T (or, when ID is NIL, re-arm FINALIZERS-PENDING on the
+current thread); NIL if there is no such thread.")
     (park (object index expected timeout)
      "Wait while word INDEX of OBJECT, numbered as OBJECT-REF numbers them, is EQ to EXPECTED,
 until UNPARK of that word, an interrupt at cleanup depth 0, or TIMEOUT microseconds unless it is
@@ -1050,9 +1055,10 @@ the sum is not a fixnum, and return the sum.")
      "Make every memory access before it come before every one after it, for every thread, and
 return NIL.")
     (write-image (path function flags control-stack-size)
-     "Write an image as SAVE-IMAGE does, with FLAGS a sum of IMAGE- flags, whose main thread gets
-a control stack of the fixnum CONTROL-STACK-SIZE megabytes, or the VM's default if it is 0, and
-return 0, or a negative error code, instead of exiting.")
+     "Write the objects reachable from the roots to an image file named by the string PATH, with
+FUNCTION as its initial function, FLAGS a sum of IMAGE- flags, and a main thread control stack
+of the fixnum CONTROL-STACK-SIZE megabytes, or the VM's default if it is 0. Return 0, or a
+negative error code.")
     (os-executable-path ()
      "Return the absolute name of the running VM's file, or a negative error code.")
     (os-process-id () "Return the id of the VM's process.")
@@ -1196,14 +1202,9 @@ or a negative error code.")
      "Wait up to TIMEOUT microseconds (NIL to wait indefinitely, 0 to poll) for raw terminal input into
 bytes START to END of the u8-vector OBJECT. Return a positive fixnum byte count on data, 0 on EOF,
 NIL on timeout, T on terminal resize, a cons on interrupt, or a negative OS error code.")
-    (compare-bytes (a a-start a-end b b-start b-end)
-                   "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
-string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B
-at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. Here and in the other
-primitives that read bytes, NIL as the end stands for all bytes.")
-    (name-hash (object start end)
-               "Return the 32-bit hash of bytes START to END of the string or u8-vector OBJECT, as the header of
-a symbol with that name holds it.")
+    (fnv1a-bytes (object start end)
+     "Return the 32-bit FNV-1a hash of bytes START to END of the string or u8-vector OBJECT.
+END can be NIL for the end of a string.")
     (clos-lookup-1 (cell builtins arg)
      "Look up ARG's current wrapper in the 1-key CLOS dispatch cache held in CELL; return the entry's value, T if ARG needs the Lisp wrapper fallback, or NIL.")
     (clos-lookup-2 (cell builtins arg1 arg2)
@@ -1237,101 +1238,70 @@ open socket.")
      "Relocate the image in the u8-vector BYTES in place to preferred base BASE, a nonnegative
 fixnum multiple of SEGMENT-ALIGNMENT, and return NIL, or a string describing why BYTES cannot be
 rebased.")
-    (gc-setting (which value)
-     "Return the least number of bytes to allocate between collections if WHICH is 0, or that
-number as a percentage of the live bytes, 0 if automatic, if WHICH is 1. Unless VALUE is NIL,
-set it to the fixnum VALUE first.")
-    (substring (string start end)
-               "Return a new string of characters START to END, or to the last if END is NIL, of the simple
-STRING.")
-    (mapped-string (string map start end)
-                   "Return a new string of the characters of the simple STRING, with those from START to END, or to
-the last if END is NIL, in upper case if MAP is 1, in lower case if MAP is 2, or in reverse
-order if MAP is 3.")
-    (filled-string (length character)
-                   "Return a new simple string of LENGTH characters, each CHARACTER.")
-    (same-string-p (a b) "Return T if the simple strings A and B have the same characters, or NIL.")
+    (room-statistics (detailed)
+     "Snapshot memory statistics without forcing a collection, and return a new simple vector
+of fixnums: 16 summary words when DETAILED is NIL, or heap layout, hole, stack, image, weak,
+finalizer (if DETAILED is a symbol naming the finalizer list), and non-destructive
+reachable-object census entries starting at ROOM-CENSUS-OFFSET when DETAILED is true.")
+    (make-stack (function stack-size)
+     "Return a new STACK object. If FUNCTION is NIL, return the current thread's main stack
+(creating it once lazily). Otherwise create a new fiber stack owned by the current thread that will
+call FUNCTION with one argument when first switched to, with a register stack of STACK-SIZE bytes
+(a positive fixnum) or NIL for the VM default. The function must not return.")
+    (switch-stack (stack value mode)
+     "Switch the current thread from its active stack to STACK, passing VALUE. If STACK is new, its
+stacks are allocated (starting at cleanup depth 1) and its function is called with VALUE; if
+suspended, its SWITCH-STACK returns VALUE. MODE controls suspension and interrupt deferral: NIL
+suspends and restores STACK's saved interrupt hold (yield); fixnum 0 or 1 suspends and sets STACK's
+interrupt hold for a resume (1 if Lisp interrupts are deferred, else inheriting the caller's hold or
+nonzero cleanup depth); T (any other non-NIL value) unwinds the outgoing non-main stack's bindings,
+frees its OS stacks immediately, and restores STACK's saved interrupt hold. Return a negative fixnum
+from *SWITCH-FAILURES*, having changed nothing, if the switch cannot be made.")
+    (release-stack (stack)
+     "Free the OS stacks of a new or suspended non-main STACK immediately, marking it dead, and
+return T. Return NIL, having done nothing, if STACK is a main stack, is running, is already dead,
+or is on another thread's active call chain.")
+    (stack-state (stack)
+     "Return the current state of STACK as one of STACK-STATE-NEW, STACK-STATE-SUSPENDED,
+STACK-STATE-RUNNING, or STACK-STATE-DEAD.")
+    (migrate-stack (stack thread-id)
+     "Change the owning VM thread id of a new or suspended non-main STACK to the positive fixnum
+THREAD-ID and return T, or return NIL if STACK is a main stack, running, dead, or on another
+thread's active call chain.")
+    (fiber-cleanup-hold (restore)
+     "Debugger helper for cleanup-sourced fiber interrupt holds. When RESTORE is NIL, increment
+the current fiber's debugger lift depth (masking a cleanup-sourced hold while leaving
+WITHOUT-INTERRUPTS holds intact) and return T. When RESTORE is non-NIL, decrement the lift depth
+and recompute the effective hold, returning T.")
+    (compare-strings (a a-start a-end b b-start b-end fold)
+     "Compare characters A-START to A-END of the simple string A with characters B-START to B-END of
+the simple string B by their codes, or if FOLD is true, by those of their uppercase counterparts.
+Return 0 if they are the same, -(k + 1) if A is less at character k of the range, or k + 1 if it is
+greater. An end can be NIL for the end of a string.")
     (encode-string (target target-start string start end)
-                   "Copy the UTF-8 encoding of characters START to END, or to the last if END is NIL, of the simple
-STRING to the u8-vector TARGET from TARGET-START, and return the index after it; or if it does not
-fit, return minus the number of bytes it takes.")
-    (compare-strings (a a-start a-end b b-start b-end folded)
-                     "Compare characters A-START to A-END of the simple string A with characters B-START to B-END of
-the simple string B, or their uppercase counterparts if FOLDED is true; NIL as the end stands
-for the length. Return 0 if they are the same, -(k + 1) if those of A are less and the k-th from
-A-START is the first that differs, or k + 1 if they are greater.")
-    (folded-hash (string) "Return the hash for EQUALP of the simple STRING.")
-    (count-characters (object start end)
-                      "Return the number of characters whose encodings are bytes START to END of the string or
-u8-vector OBJECT.")
-    (search-string (a a-start a-end b b-start b-end folded from-end)
-                   "Return the index, from B-START, of the first place in characters B-START to B-END of the simple
-string B with characters A-START to A-END of the simple string A, or of the last if FROM-END is
-true, or NIL if there is none. Compare uppercase counterparts if FOLDED is true. Either can be a
-u8-vector, whose bytes stand for characters.")
-    (find-in-table (table name hash)
-                   "Return the symbol named by the simple string NAME, whose hash is HASH, in the symbol table
-TABLE of a package, or 0.")
-    (find-symbol (package name start end)
-                 "Return the symbol accessible in PACKAGE whose name is bytes START to END of the string or
-u8-vector NAME, or 0. SYMBOL-STATUS returns where it was.")
-    (probe-string (vector index mask slot key)
-                  "Return the word of VECTOR, the pairs of an EQUAL hash table with the index INDEX, that holds
-the simple string KEY, searching from SLOT; or -1 minus the empty slot that ends the search; or
-NIL if there is a key that is neither a string nor a symbol before that.")
-    (concatenated-string (strings)
-                         "Return a new string of the characters of the list of simple strings STRINGS, or NIL if it holds
-anything else.")
-    (integer-digits (integer base)
-                    "Return a new string of the digits of INTEGER in BASE, from 2 to 36, with a minus sign if it is
-negative; or NIL if it is longer than 3840 bits and BASE is not a power of two.")
-    (reads-as-written (string quoted)
-                      "Return true if STRING can be printed between double quotes as it is, if QUOTED is true;
-or else if it is an ASCII letter in uppercase and then only such letters, digits, and
-punctuation that the standard syntax reads as part of a symbol.")
-    (divide-rationals (a b)
-                      "Return the rational A / B if A, B and it are rationals with fixnum parts, or else NIL. B can be
-zero, and A and B any objects.")
-    (symbol-status ()
-                   "Return where the last FIND-SYMBOL of this thread found its symbol: 0 nowhere, 1 among the
-external symbols, 2 among the internal ones, or 3 in a package that the package uses.")
-    (find-named (table name start end)
-                "Return what the simple vector TABLE, pairs of a simple string and a value, holds for bytes START
-to END of the string or u8-vector NAME, or NIL. The search starts at the hash of the name, modulo
-the number of pairs, a power of two, and ends at NIL.")
-    (string-from-elements (vector count)
-                          "Return a new string of the first COUNT elements of the simple vector VECTOR, or NIL if one is
-not a character.")
-    (probe-table (table vector key)
-                 "Return the word of VECTOR, the pairs of the hash table TABLE, that holds KEY; or a negative
-fixnum if TABLE does not have KEY; or NIL if only Lisp code can tell.")
-    (digits-end (string start end base)
-                "Return the index of the first character of the simple string STRING from START on that is not a
-digit in BASE, or END; or NIL if STRING is not ASCII.")
-    (digits-integer (string start end base)
-                    "Return the integer that the characters of the simple string STRING from START to END, digits in
-BASE, denote; or NIL if STRING is not ASCII or there is another character. The time is quadratic.")
-    (integer-hash (integer)
-                  "Return a hash of INTEGER of 28 bits, which for a fixnum is its low bits.")
-    (integer-field (integer size position)
-                   "Return the SIZE bits of INTEGER from POSITION on, both nonnegative fixnums, as CL:LDB does.")
-    (float-decimal (float)
-                   "Return a cons of the string of the fewest decimal digits that read back as the magnitude of FLOAT,
-which is finite and not zero, and the position of the decimal point in it.")
-    (decimal-float (integer scale single-p)
-                   "Return the double-float, or if SINGLE-P is true the single-float, nearest to INTEGER times ten to
-the SCALE; or NIL if that is zero or infinite, or if INTEGER is negative or has over 256 bits.")
-    (ratio-float (numerator denominator single-p)
-                 "Return the double-float, or if SINGLE-P is true the single-float, nearest to the quotient of the
-integers NUMERATOR and DENOMINATOR; or NIL if that is zero or infinite, or if one is over 1536 bits.")
-    (float-rational (float)
-                    "Return the exact rational value of FLOAT, which is finite.")
-    (float-fixed (float places)
-                 "Return the string of the decimal digits of the magnitude of the finite FLOAT times ten to the
-PLACES, a nonnegative fixnum, rounded to an integer, ties to even; or NIL if that takes long integers."))
+     "Copy the UTF-8 encoding of characters START to END of the simple STRING to the u8-vector TARGET
+from TARGET-START, and return the index after it; or return minus the number of bytes it takes,
+if TARGET has no room for them. END can be NIL for the end of STRING.")
+    (search-string (a a-start a-end b b-start b-end from-end)
+     "Return the index, from B-START, of the first characters of B-START to B-END of the simple
+string B that are characters A-START to A-END of the simple string A, or of the last if FROM-END is
+true, or NIL if there are none. An end can be NIL for the end of a string.")
+    (change-case (string start end change)
+     "Change the letters START to END of STRING, a simple string, to uppercase if CHANGE is 0, to
+lowercase if it is 1, and as STRING-CAPITALIZE does if it is 2. Return STRING, or NIL without
+changing it if not all its characters are ASCII."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")
+
+(defparameter *switch-failures*
+  '((:no-memory "There is no memory for new stacks.")
+    (:in-callback "The thread is inside a foreign callback.")
+    (:dead "The stack has ended or was released.")
+    (:other-thread "The stack belongs to another thread.")
+    (:busy "The stack is already running."))
+  "Why SWITCH-STACK makes no switch, as (name doc). It then returns -1
+minus the position of the reason.")
 
 ;;;; Images
 
@@ -1400,38 +1370,10 @@ the start of the file, all little-endian. A field's index is its position.")
          (slots (rest (assoc ':slots (rest entry)))))
     (1+ (%position-or-error slot slots 'first "object slot"))))
 
-(defun type-class (name)
-  "Return the number of the type class NAME."
-  (%position-or-error name *type-classes* 'first "type class"))
-
 (defun operand-kind-bytes (kind)
   "Return the size in bytes of an operand of KIND."
   (second (assoc kind *operand-kinds*)))
 
-(defun operand-kind-signed-p (kind)
-  "Return true if operands of KIND are signed."
-  (third (assoc kind *operand-kinds*)))
-
 (defun opcode (name)
   "Return the number of the opcode NAME."
   (%position-or-error name *opcodes* 'first "opcode"))
-
-(defun opcode-operands (name)
-  "Return the list of operand kinds of the opcode NAME."
-  (second (nth (opcode name) *opcodes*)))
-
-(defun trap (name)
-  "Return the number of the trap NAME."
-  (%position-or-error name *traps* 'first "trap"))
-
-(defun primitive (name)
-  "Return the number of the primitive NAME."
-  (%position-or-error name *primitives* 'first "primitive"))
-
-(defun root (name)
-  "Return the number of the image root NAME."
-  (%position-or-error name *roots* 'first "root"))
-
-(defun image-header-index (name)
-  "Return the word index of the image header field NAME."
-  (%position-or-error name *image-header* 'first "image header field"))

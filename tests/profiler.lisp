@@ -148,6 +148,11 @@
                                      :element-type '(unsigned-byte 8))
              (write-byte 0 out))
            (assert (handler-case (progn (miser-prof:load-profile file) nil)
+                     (miser-prof:invalid-profile () t)))
+           (with-open-file (out file :direction ':output :if-exists ':supersede
+                                     :element-type '(unsigned-byte 8))
+             (write-sequence #(77 80 82 70 1 1 1 1 0 0 0 0 0 0 1 2 255 0 0 0 0 0) out))
+           (assert (handler-case (progn (miser-prof:load-profile file) nil)
                      (miser-prof:invalid-profile () t))))
       (when (probe-file file) (delete-file file))
       (when (probe-file json) (delete-file json)))))

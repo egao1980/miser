@@ -117,11 +117,11 @@ it finds the shipped extension systems automatically:
 (asdf:load-system "my-system")
 ```
 
-The extension systems are `miser-gray`, `miser-thread`, `miser-concurrency`,
-`miser-ffi`, `miser-socket`, `miser-term`, `miser-prof`, and `miser-deflate`.
-Name them in `:depends-on` in your own system definitions. Loading
-`miser-concurrency` or `miser-prof` also loads `miser-thread`.
-Without ASDF, you can still load an extension with `require`.
+The extension systems are `miser-gray`, `miser-thread`, `miser-fiber`,
+`miser-concurrency`, `miser-ffi`, `miser-socket`, `miser-term`, `miser-prof`,
+and `miser-deflate`. Name them in `:depends-on` in your own system definitions.
+Loading `miser-concurrency`, `miser-fiber`, or `miser-prof` also loads
+`miser-thread`. Without ASDF, you can still load an extension with `require`.
 
 ## The toolkit
 
@@ -133,8 +133,8 @@ The bare VM has no `modules/` directory next to it. To load a module from
 the `miser` directory, use `(load "modules/asdf.tape")` (or
 `miser-gray.tape`, `miser-thread.tape`, `miser-ffi.tape`,
 `miser-socket.tape`, `miser-term.tape`, `miser-deflate.tape`). Load
-`modules/miser-thread.tape` before `modules/miser-concurrency.tape` or
-`modules/miser-prof.tape`.
+`modules/miser-thread.tape` before `modules/miser-concurrency.tape`,
+`modules/miser-fiber.tape`, or `modules/miser-prof.tape`.
 @if macos
 
 ## Running an unsigned download

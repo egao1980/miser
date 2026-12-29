@@ -27,14 +27,37 @@ easy to understand and being candid about what you couldn't verify.
 - Solve the general problem, but keep the change focused. Check what
   else depends on the current behavior. Leave unrelated issues alone
   unless they block progress.
-- Before 1.0.0, favor simplicity over backward compatibility. Remove
-  obsolete code, scaffolding, and tests in the same change.
+- Before 1.0.0, favor simplicity over backward compatibility.
 - Measure the intended improvement and any plausible regressions before
   every PR, not every turn. Compare before and after under the same conditions.
   [Application benchmarks](tests/bench) build `HEAD`, not local edits.
 - Original designs are welcome, as are ideas from other Lisp
   implementations. Before copying or adapting their code, verify what
   the license permits and requires and discuss the reuse with the user.
+
+## Source hygiene
+
+The source code is as much the product as the executable, written for
+humans first and agents second. Before finishing a change, audit your
+diff for what can be removed or unified:
+
+- Delete superseded code in the same change: old helpers, dead branches,
+  unused `#define`s, and obsolete fallbacks, scaffolding, or tests. Check
+  callers repo-wide; if nothing outside the file uses a symbol, drop its
+  header declaration or `:export` (and make C helpers `static`).
+- Search before adding a helper. Reuse existing kernel, stream, and OS
+  helpers, and standard CL where already loaded. Put logic shared by
+  POSIX and Windows in `os_common.c` or `os_socket.h`, not duplicated in
+  both.
+- Factor repeated boilerplate, but do not trade away hot-path speed or
+  interrupt safety (in particular, never introduce a function-entry
+  safepoint or allocation between acquiring an OS resource and entering
+  `unwind-protect`, or inside a non-deferred lock transition).
+- Keep cold-world and tape bloat out of file-private code: use top-level
+  `macrolet` (or `(eval-when (:compile-toplevel :execute) ...)`) for
+  private Lisp macros, and add `(:copier nil)`, `(:predicate nil)`, and
+  `:read-only t` on internal `defstruct`s whose generated functions are
+  unused.
 
 ## Source conventions
 

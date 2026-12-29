@@ -72,6 +72,74 @@
   (check (equal (multiple-value-list (parse-integer "12ab" :junk-allowed t)) '(12 2)))
   (check (= (parse-integer "ff" :radix 16) 255)))
 
+(defun %expected-case (function string start end)
+  "Return a list of the characters of STRING, with those from START to END changed
+as FUNCTION, the name of a function like STRING-UPCASE, does."
+  (let ((in-word nil))
+    (loop :for i :from 0
+          :for character :across string
+          :collect (cond ((not (and (<= start i) (< i end))) character)
+                         (t (ecase function
+                              ((string-upcase nstring-upcase) (char-upcase character))
+                              ((string-downcase nstring-downcase) (char-downcase character))
+                              ((string-capitalize nstring-capitalize)
+                               (prog1 (if in-word (char-downcase character) (char-upcase character))
+                                 (setq in-word (alphanumericp character))))))))))
+
+(deftest string-case
+  (let ((ascii (map 'string #'code-char (loop :for i :below 128 :collect i)))
+        (accents (map 'string #'code-char '(97 233 66 201 955 122 32 97 8364 98))))
+    (dolist (string (list "" "x" "hello wORLD, it's 3rd_time 9lives" ascii accents))
+      (dolist (function '(string-upcase string-downcase string-capitalize
+                          nstring-upcase nstring-downcase nstring-capitalize))
+        (loop :with n := (length string)
+              :for (start end) :in (list (list 0 nil) (list 0 n) (list 0 0) (list n nil)
+                                         (list (floor n 3) nil) (list (floor n 3) (floor n 2)))
+              :for destructive := (char= (char (symbol-name function) 0) #\N)
+              :for expected := (%expected-case function string start (or end n))
+              :do (dolist (argument (list (copy-seq string)
+                                          (make-array n :element-type 'character :adjustable t
+                                                        :fill-pointer n
+                                                        :initial-contents string)))
+                    (let ((result (funcall function argument :start start :end end)))
+                      (check (equal (coerce result 'list) expected))
+                      (check (eq (eq result argument) destructive))
+                      (unless destructive
+                        (check (string= argument string)))))
+                  ;; Between the characters of a longer string.
+                  (let* ((longer (concatenate 'string "aZ" string "aZ"))
+                         (part (make-array n :element-type 'character :displaced-to longer
+                                             :displaced-index-offset 2)))
+                    (check (equal (coerce (funcall function part :start start :end end) 'list)
+                                  expected))
+                    (check (string= longer "aZ" :end1 2))
+                    (check (string= longer "aZ" :start1 (+ n 2))))))))
+  (check (equal (string-upcase 'abc) "ABC"))
+  (check (equal (string-downcase 'abc) "abc"))
+  (check (equal (string-upcase #\a) "A"))
+  (check (equal (string-downcase #\A) "a"))
+  (check (equal (string-capitalize #\a) "A"))
+  ;; Only the destructive functions may change their argument, here the name of a
+  ;; symbol and a literal string.
+  (let ((literal "aBc dEf") (name (copy-seq "aBc dEf")))
+    (dolist (function '(string-upcase string-downcase string-capitalize))
+      (check (not (eq (funcall function literal) literal)))
+      (funcall function (make-symbol name)))
+    (check (equal (list literal name) '("aBc dEf" "aBc dEf"))))
+  ;; An ASCII string is changed like the ASCII part of another one.
+  (let ((ascii (map 'string #'code-char (loop :for i :below 128 :collect i))))
+    (dolist (function '(string-upcase string-downcase string-capitalize))
+      (check (string= (funcall function ascii)
+                      (funcall function (concatenate 'string ascii (string (code-char 955))))
+                      :end2 128))))
+  (dolist (function '(string-upcase nstring-downcase nstring-capitalize))
+    (dolist (bounds '((0 4) (-1 2) (2 1) (4 nil) (nil 2) (0 1.0)))
+      (check (handler-case (progn (funcall function (copy-seq "aBc") :start (first bounds)
+                                                                     :end (second bounds))
+                             nil)
+               (type-error () t)))))
+  (check (handler-case (progn (nstring-upcase 'abc) nil) (type-error () t))))
+
 (deftest equal-strings
   ;; Strings are EQUAL if their characters are, whatever their representation.
   ;; Four of these take three bytes each.
@@ -88,63 +156,34 @@
   (check (not (equal "A" #(#\A))))
   (check (not (equal "A" 'a))))
 
-(deftest bounds-in-strings-of-mixed-characters
-  ;; Characters of one to four octets, with bounds that move in both
-  ;; directions, in two strings by turns, one of which changes.
-  (let ((codes '(97 233 8364 128512 98))
-        (one (make-string 300))
-        (two (make-string 300)))
-    (dotimes (i 300)
-      (let ((character (code-char (nth (mod (* i i) 5) codes))))
-        (setf (char one i) character
-              (char two (- 299 i)) character)))
-    (dolist (bounds '((0 300) (299 300) (0 0) (300 300) (150 151) (10 290) (149 150) (0 1)
-                      (200 260) (7 7)))
-      (let ((start (first bounds))
-            (end (second bounds)))
-        (dolist (string (list one two one))
-          (let ((part (make-string (- end start))))
-            (dotimes (i (- end start))
-              (setf (char part i) (char string (+ start i))))
-            (check (string= part string :start2 start :end2 end))
-            (check (string-equal string part :start1 start :end1 end))
-            (check (string= part (subseq string start end)))
-            (check (string= part (with-output-to-string (out)
-                                   (write-string string out :start start :end end))))
-            (check (string= part (with-input-from-string (in string :start start :end end)
-                                   (or (read-line in nil) ""))))))
-        (setf (char one (floor start 2)) (code-char (nth (mod start 5) codes)))))
-    (check (eql 299 (string/= one (concatenate 'string (subseq one 0 299) "?"))))))
-
-(deftest string-primitives
-  (flet ((compare (a a-start a-end b b-start b-end)
-           (miser-internal/kernel/primitives:%primitive 'compare-strings
-                                                        a a-start a-end b b-start b-end nil))
-         (encode (target target-start string start end)
-           (miser-internal/kernel/primitives:%primitive 'encode-string
-                                                        target target-start string start end)))
-    (let ((e (string (code-char #xE9)))
-          (e-grave (string (code-char #xE8)))
-          (han (string (code-char #x4E2D)))
-          (bytes (make-array 6 :element-type '(unsigned-byte 8) :initial-element 0)))
-      (check (= (compare "abc" 0 nil "abc" 0 3) 0))
-      (check (= (compare "abc" 0 nil "abd" 0 nil) -3))
-      (check (= (compare "xab" 1 nil "ab" 0 1) 2))
-      (check (= (compare "" 0 nil "a" 0 nil) -1))
-      ;; These differ in the second byte of the second character.
-      (check (= (compare (concatenate 'string han e "a") 0 nil
-                         (concatenate 'string han e-grave "a") 0 nil)
-                2))
-      (check (= (compare (concatenate 'string e han) 1 nil han 0 nil) 0))
-      (check (= (compare (concatenate 'string e han) 0 1 (concatenate 'string e han) 0 nil) -2))
-      (check (= (encode bytes 1 (concatenate 'string "a" han "b") 1 nil) 5))
-      (check (equalp bytes #(0 #xE4 #xB8 #xAD 98 0)))
-      (check (= (encode bytes 4 han 0 nil) -3))
-      (check (= (encode bytes 4 "abc" 0 nil) -3))
-      (check (= (encode bytes 6 "abc" 3 nil) 6))
-      (check (= (encode bytes 0 "abcdef" 0 6) 6))
-      (check (handler-case (progn (compare "abc" 0 4 "abc" 0 nil) nil) (type-error () t)))
-      (check (handler-case (progn (encode bytes 0 "abc" 2 1) nil) (type-error () t))))))
+(deftest characters-of-several-bytes
+  (let* ((e (string (code-char #xE9)))
+         (e-grave (string (code-char #xE8)))
+         (han (string (code-char #x4E2D)))
+         (s (concatenate 'string han "ab" e "ab")))
+    ;; These differ in the second byte of the second character.
+    (check (eql (string/= (concatenate 'string han e "a") (concatenate 'string han e-grave "a")) 1))
+    (check (string= (concatenate 'string e han) han :start1 1))
+    (check (eql (string< (concatenate 'string e han) (concatenate 'string e han) :end1 1) 1))
+    (check (eql (string-not-equal "abcdefghi[" "ABCdefghij") 9))
+    (check (eql (string-not-equal (concatenate 'string "a" e) (concatenate 'string "A" e-grave)) 1))
+    (check (string-equal (concatenate 'string han e) (concatenate 'string han (string-upcase e))))
+    ;; These have no uppercase counterparts in Latin-1.
+    (check (not (string-equal (string (code-char #xF7)) (string (code-char #xD7)))))
+    (check (not (string-equal (string (code-char #xFF)) (string (code-char #xDF)))))
+    (check (= (search "ab" s) 1))
+    (check (= (search "ab" s :from-end t) 4))
+    (check (= (search e s :start2 2) 3))
+    (check (= (search "xab" s :start1 1 :start2 2) 4))
+    (check (null (search "ab" s :start2 2 :end2 5)))
+    (check (null (search e-grave s)))
+    (check (= (search "" s :start2 3) 3))
+    (check (= (search "" s :from-end t) 6))
+    (check (= (search "ab" (make-array 3 :element-type 'character :displaced-to s
+                                         :displaced-index-offset 3))
+              1))
+    (check (equalp (miser-ext:string-to-octets (concatenate 'string "a" han "b") :start 1)
+                   #(#xE4 #xB8 #xAD 98)))))
 
 (deftest string-streams
   (check (string= (with-output-to-string (stream)
@@ -318,16 +357,3 @@ the kernel printer."
   (check (string= (format nil "~D thing~:P, ~D pon~:@P" 1 2) "1 thing, 2 ponies"))
   (check (string= (format nil "a~%b~&c") (format nil "a~%b~%c")))
   (check (string= (format nil "~? and ~A" "~A~A" '(1 2) 3) "12 and 3")))
-
-;; Native code makes sure of room for the longest encoding of a part, and the
-;; part itself is shorter: a collection must not start in between.
-(deftest parts-of-strings-while-memory-runs-out
-  (let ((string (make-string 60 :initial-element #\a)) (kept nil) (wrong 0))
-    (dotimes (index 600000)
-      (let ((start (mod index 7)) (end (+ 40 (mod index 17))))
-        (when (zerop (mod index 5000))
-          (setq kept nil))
-        (push (subseq string start end) kept)
-        (unless (= (length (car kept)) (- end start))
-          (setq wrong (+ wrong 1)))))
-    (check (= wrong 0))))

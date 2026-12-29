@@ -2,12 +2,14 @@
   (:use #:cl #:miser-internal/kernel/primitives #:miser-internal/kernel/widetags)
   (:import-from #:miser-internal/conditions/frames #:%function-name)
   (:import-from #:miser-internal/streams/base #:output-designator)
+  (:import-from #:miser-internal/kernel/packages #:implementation-package-p)
   (:import-from #:miser-internal/kernel/environment
                 #:%name-symbol #:%special-operator-lambda-list)
   (:import-from #:miser-internal/kernel/symbols
                 #:encapsulate #:encapsulation #:unencapsulate)
   (:import-from #:miser-internal/kernel/defstruct
                 #:layout-of #:layout-slots #:slot-description-name #:slot-description-index)
+  (:import-from #:miser-internal/kernel/hash-tables #:*finalizers*)
   (:import-from #:miser-internal/compiler/load #:function-debug-info #:named-function)
   (:import-from #:miser-ext
                 #:function-lambda-list #:function-callees #:who-calls #:definition-source
@@ -79,12 +81,6 @@ DESCRIBE-OBJECT, and return no values."
   (describe object)
   (values))
 
-(defun %implementation-package-p (package)
-  "True if PACKAGE is one of Miser's implementation packages, whose names start
-with MISER-INTERNAL/."
-  (let ((name (package-name package)))
-    (and name (> (length name) 15) (string= name "MISER-INTERNAL/" :end1 15))))
-
 (defun %public-properties (plist)
   "Return the properties of PLIST other than those that Miser keeps for itself,
 which are under indicators whose home is an implementation package."
@@ -94,7 +90,7 @@ which are under indicators whose home is an implementation package."
       (let ((indicator (car tail)))
         (unless (and (symbolp indicator)
                      (symbol-package indicator)
-                     (%implementation-package-p (symbol-package indicator)))
+                     (implementation-package-p (symbol-package indicator)))
           (push indicator result)
           (push (cadr tail) result))))))
 
@@ -302,7 +298,10 @@ names of the others, in the order they were traced."
 (defmacro time (form)
   "Evaluate FORM, print the real and run time it took and the memory it
 allocated to *TRACE-OUTPUT*, and return its values."
-  `(%time (lambda () ,form)))
+  (let ((thunk (gensym "TIME")))
+    `(flet ((,thunk () ,form))
+       (declare (%trusted-dynamic-extent #',thunk))
+       (%time #',thunk))))
 
 (defun %time (function)
   (let ((before (%primitive 'heap-statistics))
@@ -330,17 +329,221 @@ second value, the total bytes of memory the heap currently holds."
     (values (+ (svref statistics 2) (svref statistics 0))
             (svref statistics 5))))
 
+(defun %room-census-rows (s)
+  "Return ((name heap-count heap-bytes image-count image-bytes) ...) for types
+with reachable objects in S, ordered by dynamic heap bytes, then image bytes."
+  (let ((names '#.(coerce (cons "cons"
+                                (mapcar (lambda (sym) (string-downcase (symbol-name sym)))
+                                        miser-internal/layout:*widetags*))
+                          'simple-vector))
+        (offset #.(miser-internal/layout:constant-value 'miser-internal/layout::room-census-offset))
+        (rows '())
+        (heap-objects 0)
+        (heap-bytes 0)
+        (image-objects 0)
+        (image-bytes 0))
+    (dotimes (i (length names))
+      (let* ((base (+ offset (* 4 i)))
+             (hc (svref s base))
+             (hb (svref s (+ base 1)))
+             (ic (svref s (+ base 2)))
+             (ib (svref s (+ base 3))))
+        (when (or (plusp hc) (plusp ic))
+          (incf heap-objects hc)
+          (incf heap-bytes hb)
+          (incf image-objects ic)
+          (incf image-bytes ib)
+          (push (list (svref names i) hc hb ic ib) rows))))
+    (values (sort rows (lambda (a b)
+                         (cond ((/= (third a) (third b)) (> (third a) (third b)))
+                               ((/= (fifth a) (fifth b)) (> (fifth a) (fifth b)))
+                               (t (string< (first a) (first b))))))
+            heap-objects heap-bytes image-objects image-bytes)))
+
 (defun room (&optional (x ':default))
-  "Print how much memory is in use: the heap after the last collection and what
-has been allocated since, the memory the heap holds, and unless X is NIL, all
-that has been allocated and the time spent collecting garbage."
-  (let ((statistics (%primitive 'heap-statistics)))
-    (format t "~&~D bytes were live after the last GC, and ~D bytes have been allocated since.~%The heap holds ~D bytes.~%"
-            (svref statistics 2) (svref statistics 0) (svref statistics 5))
-    (when x
-      (format t "~D bytes have been allocated in all, and ~D GC~A took ~,3F seconds.~%"
-              (svref statistics 1) (svref statistics 3) (if (= (svref statistics 3) 1) "" "s")
-              (/ (svref statistics 4) (float internal-time-units-per-second 1d0))))
+  "Print structured memory statistics to *STANDARD-OUTPUT* without forcing a
+collection, and return no values. X may be NIL (minimal dynamic heap usage),
+:DEFAULT (heap, VM spaces, and GC summary), or T (detailed layout,
+fragmentation, runtime spaces, and a non-destructive census of reachable
+objects by type)."
+  (check-type x (member t nil :default))
+  (let ((s (%primitive 'room-statistics (and (eq x t) '*finalizers*)))
+        (stream *standard-output*)
+        (block-bytes #.(miser-internal/layout:constant-value 'miser-internal/layout::block-bytes))
+        (line-bytes #.(miser-internal/layout:constant-value 'miser-internal/layout::line-bytes))
+        (card-bytes #.(miser-internal/layout:constant-value 'miser-internal/layout::card-bytes)))
+    (flet ((bytes-row (label n)
+             (format stream "  ~22A~13:D bytes~%" label n))
+           (count-row (label n)
+             (format stream "  ~22A~13:D~%" label n))
+           (plural (n singular plural)
+             (if (= n 1) singular plural)))
+      (flet ((gc-rows ()
+               (count-row "Collections:" (svref s 6))
+               (bytes-row "Total allocated:" (svref s 5))
+               (format stream "  ~22A~13,3F s~%"
+                       "GC time:" (/ (svref s 7) (float internal-time-units-per-second 1d0))))
+             (stack-row (label base)
+               (format stream "  ~22A~13:D bytes  (~:D used, ~:D reserved)~%"
+                       label (svref s (+ base 1)) (svref s base) (svref s (+ base 2)))))
+        (cond
+          ((null x)
+           (format stream "~&Dynamic heap:~%")
+           (bytes-row "Live (last GC):" (svref s 0))
+           (bytes-row "Allocated since:" (svref s 1))
+           (bytes-row "Committed:" (svref s 4)))
+          ((eq x ':default)
+           (let ((image-span (svref s 8))
+                 (image-cold (svref s 9))
+                 (image-tables (svref s 10))
+                 (threads (svref s 11)))
+             (format stream "~&Dynamic heap:~%")
+             (bytes-row "Live (last GC):" (svref s 0))
+             (bytes-row "Allocated since:" (svref s 1))
+             (format stream "  ~22A~13:D bytes  (~:D headroom)~%"
+                     "GC threshold:" (svref s 2) (svref s 3))
+             (bytes-row "Committed:" (svref s 4))
+             (format stream "Spaces:~%")
+             (format stream "  ~22A~13:D bytes  (~:D segment, ~:D cold, ~:D tables)~%"
+                     "Image:" (+ image-span image-cold image-tables)
+                     image-span image-cold image-tables)
+             (format stream "  ~22A~13:D bytes  (~:D ~A)~%"
+                     "Stacks & TLS:" (svref s 12) threads (plural threads "thread" "threads"))
+             (when (plusp (svref s 13))
+               (format stream "  ~22A~13:D bytes  (~:D ~A)~%"
+                       "JIT cache:" (svref s 15) (svref s 14)
+                       (plural (svref s 14) "block" "blocks")))
+             (format stream "GC:~%")
+             (gc-rows)))
+          (t
+           (let* ((committed (svref s 4))
+                  (image-span (svref s 8))
+                  (image-cold-map (svref s 9))
+                  (image-tables-map (svref s 10))
+                  (jit-blocks (svref s 14))
+                  (chunk-count (svref s 16))
+                  (chunks-reserved (svref s 17))
+                  (object-blocks (svref s 18))
+                  (cons-blocks (svref s 19))
+                  (used-blocks (+ object-blocks cons-blocks))
+                  (warm-blocks (svref s 20))
+                  (free-blocks (svref s 21))
+                  (large-count (svref s 23))
+                  (large-committed (svref s 24))
+                  (single-holes (svref s 26))
+                  (single-hole-bytes (* single-holes line-bytes))
+                  (multi-holes (svref s 27))
+                  (multi-hole-bytes (svref s 28))
+                  (image-objects-bytes (svref s 29))
+                  (image-conses-bytes (svref s 30))
+                  (image-cold-bytes (svref s 31))
+                  (image-data-bytes (+ image-objects-bytes image-conses-bytes))
+                  (dirty-cards (svref s 33))
+                  (placement (case (svref s 34)
+                               ((1) "in-place")
+                               ((2) "relocated")
+                               ((3) "copied")
+                               (otherwise "none")))
+                  (relocations (svref s 35))
+                  (census-ok (plusp (svref s 52)))
+                  (live-lines (svref s 54))
+                  (live-line-bytes (* live-lines line-bytes))
+                  (live-block-bytes (svref s 55))
+                  (line-waste (max 0 (- live-line-bytes live-block-bytes)))
+                  (live-large-bytes (svref s 57))
+                  (wp-live (svref s 59))
+                  (wp-broken (svref s 60))
+                  (wp-dead (svref s 61)))
+             (multiple-value-bind (rows heap-objs heap-bytes image-objs image-bytes)
+                 (cond (census-ok (%room-census-rows s))
+                       (t (values '() 0 0 0 0)))
+               (format stream "~&Dynamic heap:~%")
+               (when census-ok
+                 (format stream "  ~22A~13:D bytes  (~:D ~A: ~:D in blocks, ~:D large)~%"
+                         "Reachable:" heap-bytes heap-objs
+                         (plural heap-objs "object" "objects")
+                         live-block-bytes live-large-bytes))
+               (bytes-row "Live (last GC):" (svref s 0))
+               (bytes-row "Allocated since:" (svref s 1))
+               (format stream "  ~22A~13:D bytes  (~:D headroom)~%"
+                       "GC threshold:" (svref s 2) (svref s 3))
+               (format stream "  ~22A~13:D bytes  (~:D reserved: ~:D ~A, ~:D large)~%"
+                       "Committed:" committed (+ chunks-reserved large-committed)
+                       chunk-count (plural chunk-count "chunk" "chunks") large-count)
+               (format stream "Heap layout & fragmentation:~%")
+               (cond (census-ok
+                      (format stream "  ~22A~13:D        (~:D object, ~:D cons; ~:D with live objects)~%"
+                              "Used blocks (32 KB):" used-blocks object-blocks cons-blocks (svref s 53)))
+                     (t
+                      (format stream "  ~22A~13:D        (~:D object, ~:D cons)~%"
+                              "Used blocks (32 KB):" used-blocks object-blocks cons-blocks)))
+               (format stream "  ~22A~13:D bytes  (~:D warm, ~:D uncommitted: ~:D bytes)~%"
+                       "Warm blocks:" (* warm-blocks block-bytes) warm-blocks free-blocks
+                       (* free-blocks block-bytes))
+               (bytes-row "Trimmed pages:" (svref s 22))
+               (bytes-row "Block headers:" (svref s 50))
+               (when census-ok
+                 (format stream "  ~22A~12,1F%        (~:D / ~:D bytes in ~:D ~A; ~:D waste)~%"
+                         "Line density:"
+                         (if (plusp live-line-bytes) (* 100d0 (/ live-block-bytes live-line-bytes)) 0d0)
+                         live-block-bytes live-line-bytes live-lines
+                         (plural live-lines "line" "lines")
+                         line-waste))
+               (bytes-row "Bump regions:" (svref s 25))
+               (format stream "  ~22A~13:D bytes  (~:D 1-line: ~:D B, ~:D multi-line: ~:D B)~%"
+                       "Unclaimed holes:" (+ single-hole-bytes multi-hole-bytes)
+                       single-holes single-hole-bytes multi-holes multi-hole-bytes)
+               (cond (census-ok
+                      (format stream "  ~22A~13:D bytes  (~:D total, ~:D reachable, ~:D slack)~%"
+                              "Large objects:" large-committed large-count (svref s 56)
+                              (max 0 (- (svref s 58) live-large-bytes))))
+                     (t
+                      (format stream "  ~22A~13:D bytes  (~:D total)~%"
+                              "Large objects:" large-committed large-count)))
+               (when census-ok
+                 (format stream "  ~22A~13:D        (~:D live, ~:D broken, ~:D pending dead)~%"
+                         "Weak pointers:" (+ wp-live wp-broken wp-dead) wp-live wp-broken wp-dead)
+                 (format stream "  ~22A~13:D        (~:D tombstones, ~:D pending dead)~%"
+                         "Weak vectors:" (svref s 62) (svref s 63) (svref s 64)))
+               (count-row "Finalizers:" (svref s 51))
+               (format stream "Image:~%")
+               (format stream "  ~22A~13:D bytes  (~:D segment, ~:D cold, ~:D tables)~%"
+                       "Mapped:" (+ image-span image-cold-map image-tables-map)
+                       image-span image-cold-map image-tables-map)
+               (format stream "  ~22A~13:D bytes  (~:D objects, ~:D conses, ~:D cold)~%"
+                       "Payload:" (+ image-data-bytes image-cold-bytes)
+                       image-objects-bytes image-conses-bytes image-cold-bytes)
+               (when (and census-ok (plusp image-data-bytes))
+                 (format stream "  ~22A~13:D bytes  (~:D objects, ~:D unreachable)~%"
+                         "Reachable:" image-bytes image-objs (max 0 (- image-data-bytes image-bytes))))
+               (format stream "  ~22A~13:D bytes  (~:D / ~:D cards)~%"
+                       "Dirty cards:" (* dirty-cards card-bytes) dirty-cards (svref s 32))
+               (format stream "  ~22A~13@A        (~:D ~A)~%"
+                       "Placement:" placement relocations
+                       (plural relocations "relocation" "relocations"))
+               (format stream "Runtime & GC:~%")
+               (count-row "Threads:" (svref s 11))
+               (stack-row "Register stack:" 36)
+               (stack-row "Binding stack:" 39)
+               (stack-row "Control stack:" 42)
+               (format stream "  ~22A~13:D bytes  (~:D specials)~%"
+                       "Thread-local storage:" (svref s 46) (svref s 45))
+               (when (plusp (svref s 13))
+                 (format stream "  ~22A~13:D bytes  (~:D ~A, ~A; ~:D compilations, ~:D evictions)~%"
+                         "JIT cache:" (svref s 15) jit-blocks
+                         (plural jit-blocks "block" "blocks")
+                         (if (plusp (svref s 47)) "enabled" "disabled")
+                         (svref s 48) (svref s 49)))
+               (gc-rows)
+               (when census-ok
+                 (format stream "Objects by type:~%")
+                 (format stream "  ~21A~13@A~15@A~14@A~15@A~%"
+                         "Type" "Heap count" "Heap bytes" "Image count" "Image bytes")
+                 (dolist (row rows)
+                   (format stream "  ~21A~13:D~15:D~14:D~15:D~%"
+                           (first row) (second row) (third row) (fourth row) (fifth row)))
+                 (format stream "  ~21A~13:D~15:D~14:D~15:D~%"
+                         "Total" heap-objs heap-bytes image-objs image-bytes))))))))
     (values)))
 
 ;;;; Functions
@@ -388,18 +591,33 @@ five slots."
     (cond ((= code +widetag-template+) function)
           ((= code +widetag-closure+) (%object-ref function ':closure ':template)))))
 
-(defun %global-calls (template)
-  "Return the distinct symbols and SETF function cells called directly by TEMPLATE."
+(defun %worker-template (template)
+  "Return the split fixed-arity worker template of a general-entry TEMPLATE, or NIL."
+  (when (and (> (%byte-length template) 0)
+             (= (%byte-ref template 0) #.(target:opcode-encoding ':entry)))
+    (let ((name (%object-ref template ':template ':name)))
+      (when name
+        (dotimes (i (%header-info template))
+          (let ((constant (%constant template i)))
+            (when (and (= (%type-code constant) +widetag-template+)
+                       (not (eq constant template)))
+              (let ((cname (%object-ref constant ':template ':name)))
+                (when (and (consp cname) (eq (car cname) ':worker)
+                           (equal (cdr cname) name))
+                  (return constant))))))))))
+
+(defun %template-calls (template calls)
+  "Accumulate into CALLS the distinct symbols and SETF function cells called
+directly by TEMPLATE."
   ;; Walk the bytecode in place. One byte per opcode suffices to skip other
   ;; instructions, even after stripping the compiler and its disassembler.
   (let ((sizes '#.(coerce (loop :for number :from 0
                                 :for name := (target:opcode-name number)
                                 :while name :collect (target:opcode-size name))
-                          '(vector (unsigned-byte 8))))
-        (calls '()))
+                          '(vector (unsigned-byte 8)))))
     (do ((pc 0)
          (end (%byte-length template)))
-        ((= pc end) (nreverse calls))
+        ((= pc end) calls)
       (let* ((opcode (%byte-ref template pc))
              (index (case opcode
                       ((#.(target:opcode-encoding ':call-global)
@@ -412,6 +630,19 @@ five slots."
           (pushnew (%constant template index) calls))
         (incf pc (%byte-ref sizes opcode))))))
 
+(defun %global-calls (template)
+  "Return the distinct symbols and SETF function cells called directly by TEMPLATE,
+including its split fixed-arity worker if it has one."
+  (let* ((calls (%template-calls template '()))
+         (worker (%worker-template template)))
+    (when worker
+      (setq calls (%template-calls worker calls)))
+    (nreverse calls)))
+
+(defun %template-has-constant-p (template cell)
+  (loop :for i :below (%header-info template)
+        :thereis (eq cell (%constant template i))))
+
 (defun function-callees (function)
   "List the global function names called directly by FUNCTION, each once
 in order of first occurrence in the bytecode. FUNCTION may be a function
@@ -421,8 +652,8 @@ function, gives NIL.
 
 Only global call instructions in this function's own code count, including
 tail calls and calls to undefined names. This excludes mere references,
-indirect calls, calls eliminated by inlining, and calls in separate local
-functions. No source or debug information is needed."
+indirect calls, calls eliminated by inlining or direct self-calls, and calls
+in separate local functions. No source or debug information is needed."
   (let ((template (%named-template function)))
     (when template
       (mapcar (lambda (cell)
@@ -444,8 +675,9 @@ DEFINITION-SOURCE for the location of a definition."
                ;; Skip templates without CELL. A literal or a function
                ;; reference can put it there without a call.
                (when (and template
-                          (loop :for i :below (%header-info template)
-                                :thereis (eq cell (%constant template i)))
+                          (or (%template-has-constant-p template cell)
+                              (let ((worker (%worker-template template)))
+                                (and worker (%template-has-constant-p worker cell))))
                           (member cell (%global-calls template)))
                  (pushnew caller callers :test 'equal)))))
       (do-all-symbols (symbol callers)
@@ -484,7 +716,7 @@ STREAM, with the constants that its operands name."
            (format stream "~&; A funcallable instance that runs:~%")
            (%disassemble (%object-ref function ':funcallable-instance ':function) stream))
           (t (format stream "~&; ~S: a frame of ~D, ~D bytes of bytecode, ~D constants~%"
-                     (%object-ref function ':template ':name)
+                     (%function-name function)
                      (%object-ref function ':template ':frame-size)
                      (%object-ref function ':template ':bytecode-length)
                      (%header-info function))
@@ -493,7 +725,11 @@ STREAM, with the constants that its operands name."
                     (dolist (instruction (disassembler:decode (%bytecode function)))
                       (%print-instruction instruction function stream)))
                    (t (dotimes (i (%header-info function))
-                        (format stream ";   ~D: ~S~%" i (%constant function i)))))))))
+                        (format stream ";   ~D: ~S~%" i (%constant function i)))))
+             (let ((worker (%worker-template function)))
+               (when worker
+                 (format stream "~&; Worker:~%")
+                 (%disassemble worker stream)))))))
 
 (defun disassemble (fn)
   "Print the code of FN, a function, a function name, or a lambda expression,

@@ -7,7 +7,6 @@
                 #:%object-ref
                 #:%allocate-vector
                 #:%primitive
-                #:%defun
                 #:%global-macro)
   (:import-from #:miser-internal/kernel/widetags
                 #:+widetag-bignum+
@@ -42,14 +41,10 @@
   (:import-from #:miser-internal/types/ctype
                 #:valid-type-specifier-p
                 #:complex-part-representations
-                #:target-upgraded-array-element-type
-                #:target-upgraded-complex-part-type
                 #:%parse-bound
                 #:%parse-dimensions-spec
                 #:%dims-subsumes-p
-                #:%equal
                 #:%proper-list-p
-                #:%length
                 #:%float-nan-p
                 #:%real<
                 #:%real<=
@@ -57,13 +52,9 @@
                 #:%real>=
                 #:%object-array-info)
   (:import-from #:miser-internal/types/subtypep
-                #:target-subtypep
                 #:type=)
   (:export
-   #:target-typep
-   #:expand-typep
-   #:target-type-of
-   #:target-coerce)
+   #:expand-typep)
   (:documentation
    "Runtime TYPEP, TYPE-OF, and COERCE. EXPAND-TYPEP, the open coding of TYPEP
 that its compiler macro does, is defined in deftype.lisp and exported here too."))
@@ -83,7 +74,7 @@ that its compiler macro does, is defined in deftype.lisp and exported here too."
                         (t (%real<= val high))))))))
 
 (defun %validate-numeric-range (args name spec)
-  (when (> (%length args) 2)
+  (when (> (length args) 2)
     (error "Too many arguments in numeric type specifier ~S." spec))
   (multiple-value-bind (low low-open)
       (%parse-bound (cond ((consp args) (car args)) (t '*)) name)
@@ -163,7 +154,7 @@ Return (values result-p handled-p)."
       t))
     (otherwise (values nil nil))))
 
-(defun target-typep (object type-specifier &optional environment)
+(defun typep (object type-specifier &optional environment)
   "True if OBJECT is of the type TYPE-SPECIFIER, whose type names are looked up
 in ENVIRONMENT."
   (when (%typep type-specifier ':symbol)
@@ -174,7 +165,7 @@ in ENVIRONMENT."
                (when (and (not (eq type-specifier 'structure-object))
                           (not (eq type-specifier 'stream)))
                  (let ((layout (cadr plist)))
-                   (return-from target-typep
+                   (return-from typep
                      (and (%typep object ':structure)
                           (let ((actual (%object-ref object ':structure-instance ':layout)))
                             (or (eq actual layout)
@@ -185,11 +176,11 @@ in ENVIRONMENT."
     (multiple-value-bind (res handled-p)
         (%atomic-typep object type-specifier)
       (when handled-p
-        (return-from target-typep res)))
+        (return-from typep res)))
     (when (null (type-expander type-specifier))
       (when (eq type-specifier 'values)
         (error "Type specifier ~S is not permitted in TYPEP." type-specifier))
-      (return-from target-typep
+      (return-from typep
         (symbol-class-typep object type-specifier type-specifier environment))))
   (let ((exp type-specifier))
     ;; A class object can neither expand nor name a forbidden type.
@@ -228,14 +219,14 @@ in ENVIRONMENT."
                ((not)
                 (unless (and (consp args) (null (cdr args)))
                   (error "Malformed NOT type specifier ~S." exp))
-                (not (target-typep object (car args) environment)))
+                (not (typep object (car args) environment)))
                ((and)
                 (dolist (sub args)
                   (check-subspec sub environment))
                 (let ((rest args))
                   (loop
                     (cond ((null rest) (return t))
-                          ((not (target-typep object (car rest) environment))
+                          ((not (typep object (car rest) environment))
                            (return nil))
                           (t (setq rest (cdr rest)))))))
                ((or)
@@ -244,11 +235,11 @@ in ENVIRONMENT."
                 (let ((rest args))
                   (loop
                     (cond ((null rest) (return nil))
-                          ((target-typep object (car rest) environment)
+                          ((typep object (car rest) environment)
                            (return t))
                           (t (setq rest (cdr rest)))))))
                ((cons)
-                (when (> (%length args) 2)
+                (when (> (length args) 2)
                   (error "Malformed CONS type specifier ~S." exp))
                 (let ((car-t (cond ((or (null args) (eq (car args) '*)) 't)
                                    (t (car args))))
@@ -257,15 +248,15 @@ in ENVIRONMENT."
                   (check-subspec car-t environment)
                   (check-subspec cdr-t environment)
                   (and (consp object)
-                       (target-typep (car object) car-t environment)
-                       (target-typep (cdr object) cdr-t environment))))
+                       (typep (car object) car-t environment)
+                       (typep (cdr object) cdr-t environment))))
                ((integer rational single-float double-float float real)
                 (multiple-value-bind (low low-open high high-open)
                     (%validate-numeric-range args head exp)
                   (and (%atomic-typep object head)
                        (%in-bounds-p object low low-open high high-open))))
                ((complex)
-                (when (> (%length args) 1)
+                (when (> (length args) 1)
                   (error "Malformed COMPLEX type specifier ~S." exp))
                 (let ((pt (cond ((null args) '*) (t (car args)))))
                   (cond ((eq pt '*) (typep object 'complex))
@@ -278,18 +269,18 @@ in ENVIRONMENT."
                                         ((eq tc +widetag-complex-double-float+) has-dfl)
                                         (t has-rat)))))))))
                ((array simple-array)
-                (when (> (%length args) 2)
+                (when (> (length args) 2)
                   (error "Malformed ~S type specifier ~S." head exp))
                 (let* ((et-spec (cond ((null args) '*) (t (car args))))
                        (dims-spec (cond ((null (cdr args)) '*) (t (cadr args))))
                        (uet (cond ((eq et-spec '*) '*)
-                                  (t (target-upgraded-array-element-type et-spec environment))))
+                                  (t (upgraded-array-element-type et-spec environment))))
                        (pattern (%parse-dimensions-spec dims-spec head)))
                   (multiple-value-bind (arr-p obj-et obj-simp obj-dims)
                       (%object-array-info object)
                     (and arr-p
                          (or (eq head 'array) obj-simp)
-                         (or (eq uet '*) (%equal obj-et uet))
+                         (or (eq uet '*) (equal obj-et uet))
                          (%dims-subsumes-p pattern obj-dims)))))
                (otherwise
                 (error "Unknown compound type specifier ~S." exp)))))
@@ -297,10 +288,10 @@ in ENVIRONMENT."
            ;; An ordinary instance's class precedence list answers the question
            ;; directly. Other representations may need the named type's test.
            (when (and *class-typep-hook* (eq (%type-code object) +widetag-standard-instance+))
-             (return-from target-typep (and (funcall *class-typep-hook* object exp) t)))
+             (return-from typep (and (funcall *class-typep-hook* object exp) t)))
            (let ((norm (normalize-class-specifier exp environment)))
              (cond ((and (symbolp norm) (not (eq norm exp)))
-                    (target-typep object norm environment))
+                    (typep object norm environment))
                    (t
                     (and (class-instance-typep object exp) t)))))
           (t
@@ -317,7 +308,7 @@ in ENVIRONMENT."
 (defparameter *positive-bignum-type* (list 'integer (1+ most-positive-fixnum))
   "Cached TYPE-OF specifier for positive bignums.")
 
-(defun target-type-of (object)
+(defun type-of (object)
   "Return a type specifier for a type of which OBJECT is an element."
   (cond ((%typep object ':fixnum)
          (cond ((or (eql object 0) (eql object 1)) 'bit)
@@ -396,8 +387,6 @@ itself if OBJECT is a simple vector and CODE is that of one."
     (cond (code
            (let ((elements (%elements object result-type)))
              (cond ((eql code +widetag-simple-vector+) elements)
-                   ((and (eql code +widetag-string+)
-                         (%primitive 'string-from-elements elements (%header-info elements))))
                    (t (let* ((count (%header-info elements))
                              (vector (cond ((eql code +widetag-string+)
                                             (%allocate-vector ':string count))
@@ -425,14 +414,14 @@ itself if OBJECT is a simple vector and CODE is that of one."
           ((and (stringp name) (= (length name) 1)) (char name 0))
           (t nil))))
 
-(defun %coerce-character (object result-type environment)
+(defun %coerce-character (object result-type)
   "Return the character of RESULT-TYPE that OBJECT designates."
   (let ((character (%designated-character object)))
     (unless (and character
                  (case result-type
                    ((character base-char) t)
                    ((standard-char) (standard-char-p character))
-                   (otherwise (target-typep character result-type environment))))
+                   (otherwise (typep character result-type))))
       (error 'type-error :datum object :expected-type result-type))
     character))
 
@@ -443,9 +432,9 @@ a common sequence, character, or float type; otherwise return (values NIL NIL)."
                `(cond ((typep object ',type) object)
                       (t (%sequence-of object ,code result-type)))))
     (values (cond ((consp result-type)
-                   (cond ((%equal result-type '(vector (unsigned-byte 8)))
+                   (cond ((equal result-type '(vector (unsigned-byte 8)))
                           (sequence-of (vector (unsigned-byte 8)) +widetag-u8-vector+))
-                         ((%equal result-type '(simple-array (unsigned-byte 8) (*)))
+                         ((equal result-type '(simple-array (unsigned-byte 8) (*)))
                           (sequence-of (simple-array (unsigned-byte 8) (*)) +widetag-u8-vector+))
                          (t (return-from %fast-coerce (values nil nil)))))
                   (t
@@ -457,59 +446,61 @@ a common sequence, character, or float type; otherwise return (values NIL NIL)."
                      ((simple-string simple-base-string) (sequence-of simple-string +widetag-string+))
                      ((bit-vector) (sequence-of bit-vector +widetag-bit-vector+))
                      ((simple-bit-vector) (sequence-of simple-bit-vector +widetag-bit-vector+))
-                     ((character base-char standard-char) (%coerce-character object result-type nil))
+                     ((character base-char standard-char) (%coerce-character object result-type))
                      ((float single-float short-float double-float long-float)
                       (coerce-float object result-type))
                      (otherwise (return-from %fast-coerce (values nil nil))))))
             t)))
 
-(defun target-coerce (object result-type &optional environment)
-  "Coerce OBJECT to RESULT-TYPE according to ANSI Common Lisp rules."
+(defun coerce (object result-type)
+  "Return OBJECT if it is of RESULT-TYPE, or else OBJECT coerced to it as the
+standard says: a sequence with OBJECT's elements, a character, a float, a
+complex, or a function."
   (multiple-value-bind (fast-res handled-p)
       (%fast-coerce object result-type)
     (when handled-p
-      (return-from target-coerce fast-res)))
-  (let ((exp (type-expand result-type environment)))
+      (return-from coerce fast-res)))
+  (let ((exp (type-expand result-type)))
     (when (null exp)
       (error 'type-error :datum object :expected-type result-type))
     (cond ((and (not (eq exp 'values))
                 (not (and (consp exp)
                           (or (eq (car exp) 'values)
                               (eq (car exp) 'function))))
-                (target-typep object result-type environment))
+                (typep object result-type))
            object)
           ;; Sequence coercions
-          ((target-subtypep result-type 'sequence environment)
+          ((subtypep result-type 'sequence)
            (let* ((elements (%elements object result-type))
                   (result (sequence-from-elements result-type elements (length elements))))
-             (unless (target-typep result result-type environment)
+             (unless (typep result result-type)
                (error 'type-error :datum result :expected-type result-type))
              result))
           ;; CHARACTER coercions
-          ((target-subtypep result-type 'character environment)
-           (%coerce-character object result-type environment))
+          ((subtypep result-type 'character)
+           (%coerce-character object result-type))
           ;; FLOAT coercions
-          ((target-subtypep result-type 'float environment)
+          ((subtypep result-type 'float)
            (let ((res (coerce-float object
-                                    (cond ((target-subtypep result-type 'single-float environment)
+                                    (cond ((subtypep result-type 'single-float)
                                            'single-float)
-                                          ((target-subtypep result-type 'double-float environment)
+                                          ((subtypep result-type 'double-float)
                                            'double-float)
                                           (t 'float)))))
-             (unless (target-typep res result-type environment)
+             (unless (typep res result-type)
                (error 'type-error :datum object :expected-type result-type))
              res))
           ;; COMPLEX coercions
-          ((target-subtypep result-type 'complex environment)
+          ((subtypep result-type 'complex)
            (let* ((upt (cond ((and (consp exp) (eq (car exp) 'complex) (consp (cdr exp)))
                               (let ((pt (cadr exp)))
                                 (cond ((eq pt '*) 't)
-                                      (t (target-upgraded-complex-part-type pt environment)))))
-                             ((target-subtypep result-type '(complex single-float) environment)
+                                      (t (upgraded-complex-part-type pt)))))
+                             ((subtypep result-type '(complex single-float))
                               'single-float)
-                             ((target-subtypep result-type '(complex double-float) environment)
+                             ((subtypep result-type '(complex double-float))
                               'double-float)
-                             ((target-subtypep result-type '(complex rational) environment)
+                             ((subtypep result-type '(complex rational))
                               'rational)
                              (t 't)))
                   (res (cond ((not (typep object 'number))
@@ -523,12 +514,12 @@ a common sequence, character, or float type; otherwise return (values NIL NIL)."
                              ((eq upt 'rational)
                               (error 'type-error :datum object :expected-type result-type))
                              (t (complex object 0)))))
-             (unless (or (typep res 'rational) (target-typep res result-type environment))
+             (unless (or (typep res 'rational) (typep res result-type))
                (error 'type-error :datum object :expected-type result-type))
              res))
           ;; FUNCTION coercions
           ((and (not (and (consp exp) (eq (car exp) 'function)))
-                (type= result-type 'function environment))
+                (type= result-type 'function))
            (cond ((functionp object) object)
                  ((symbolp object)
                   (when (or (special-operator-p object)
@@ -547,19 +538,4 @@ a common sequence, character, or float type; otherwise return (values NIL NIL)."
                   (error 'type-error :datum object :expected-type result-type))))
           (t
            (error 'type-error :datum object :expected-type result-type)))))
-
-;;;; Target CL functions
-
-(let ((install '%defun))
-  (funcall install 'typep #'target-typep)
-  (funcall install 'type-of
-    (lambda (object)
-      "Return a type specifier for a type of which OBJECT is an element."
-      (target-type-of object)))
-  (funcall install 'coerce
-    (lambda (object result-type)
-      "Return OBJECT if it is of RESULT-TYPE, or else OBJECT coerced to it as the
-standard says: a sequence with OBJECT's elements, a character, a float, a
-complex, or a function."
-      (target-coerce object result-type))))
 

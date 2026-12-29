@@ -126,11 +126,11 @@ and the templates in it."
     (has "(lambda () (multiple-value-bind (a b) (g) (f a b)))" ':mv-bind)
     (let ((code (%opcodes (%compile "(lambda ()
                                        (multiple-value-bind (x) (unwind-protect (f) (g)) x))"))))
-      (check (not (intersection code '(:mv-bind :mv-list :values-list)))
+      (check (not (intersection code '(:mv-bind :mv-list :dx-mv-list :values-list)))
              "A primary value went through a list or a multiple-value binding: ~S" code))
     (let ((code (%opcodes (%compile "(lambda ()
                                        (unwind-protect (multiple-value-prog1 (f) (g)) (h)))"))))
-      (check (= 1 (count ':mv-list code) (count ':values-list code))
+      (check (= 1 (count ':dx-mv-list code) (count ':values-list code))
              "The trailing form and the cleanup should share one save: ~S" code))
     (lacks "(lambda (x y) (multiple-value-setq (x y) (f)) (g x y))" ':mv-list)
     (lacks "(lambda () (multiple-value-call (lambda (&optional a) (f a)) (g)))" ':mv-bind)
@@ -393,8 +393,21 @@ and the templates in it."
                          (list (* a 2d0) (* b 2d0) (* c 2d0))))")))
       (check (and (= 2 (count ':mul ops)) (= 1 (count ':mul-f64 ops)))
              "Only C has a common type after both joins: ~S" ops))
+    (let ((ops (ops "(lambda (a b) (declare (optimize (safety 0)) (double-float a b)) (* a b))")))
+      (check (and (member ':mul-f64 ops) (not (member ':check-class ops)))
+             "Safety 0 should trust declared operand types without checks: ~S" ops))
+    (let ((ops (ops "(lambda (a b) (declare (optimize (safety 0))) (+ (the fixnum a) (the fixnum b)))")))
+      (check (and (intersection '(:add-fx :ld-add-fx) ops) (not (member ':check-class ops)))
+             "Safety 0 should trust THE without checks: ~S" ops))
+    (let ((warnings '())
+          (ops nil))
+      (handler-bind ((miser-ext:type-conflict-warning
+                       (lambda (w) (push w warnings) (muffle-warning w))))
+        (setq ops (ops "(lambda () (declare (optimize (safety 0)))
+                          (let ((x \"bad\")) (declare (fixnum x)) (+ x 1)))")))
+      (check (and (= 1 (length warnings)) (not (intersection '(:add-fx :ld-add-fx) ops)))
+             "Safety 0 must not trust a provably wrong declaration: ~S" ops))
     (dolist (source '("(lambda (a b) (* (+ a b) b))"
-                      "(lambda (a b) (declare (optimize (safety 0)) (double-float a b)) (* a b))"
                       "(lambda (p) (* (if p 1d0 2f0) 3d0))"
                       "(lambda (n) (let ((x 1d0))
                          (dotimes (i n) (print (* x 2d0)) (setq x i))))"
@@ -440,9 +453,19 @@ and the templates in it."
                     "(lambda (p) (let ((s (if p \"a\" \"ab\"))) (length s)))"
                     "(lambda (v) (declare (type (simple-array double-float (*)) v)) (length v))"))
       (check (member ':vector-length (ops form)) "No direct length in ~A" form))
+    (let ((ops (ops "(lambda (v) (declare (optimize (safety 0)) (simple-vector v)) (aref v 0))")))
+      (check (and (member ':svref ops) (not (member ':check-class ops)))
+             "Safety 0 should trust declared SIMPLE-VECTOR without checks: ~S" ops))
+    (let ((warnings '())
+          (ops nil))
+      (handler-bind ((miser-ext:type-conflict-warning
+                       (lambda (w) (push w warnings) (muffle-warning w))))
+        (setq ops (ops "(lambda (x) (declare (optimize (safety 0)))
+                          (when (simple-string-p x) (aref (the simple-vector x) 0)))")))
+      (check (and (= 1 (length warnings)) (not (member ':svref ops)))
+             "Safety 0 must not trust a provably wrong THE: ~S" ops))
     (dolist (form '("(lambda (v) (declare (vector v)) (length v))"
                     "(lambda (s) (declare (string s)) (char s 0))"
-                    "(lambda (v) (declare (optimize (safety 0)) (simple-vector v)) (aref v 0))"
                     "(lambda (s) (declare (simple-string s) (notinline length char char-int))
                        (list (length s) (char-int (char s 0))))"
                     "(lambda (s n) (let ((v \"a\")) (dotimes (i n) (print (length v)) (setq v s))))"))
@@ -614,6 +637,95 @@ or makes a closure."
                                                                   (lp (1- i) (cons (lambda () (setq i 0)) fs)))))
                                                      (lp n nil)))")))
          "a cell for a parameter that a closure assigns"))
+
+(deftest direct-self-calls
+  (flet ((defun-template (source)
+           (let ((ops (%compile-source "self-call" source)))
+             (fourth (find 'miser-internal/kernel/primitives:%defun ops :key 'second)))))
+    ;; Fixed-arity tail self-calls become backward jumps.
+    (let ((tpl (defun-template "(defun sc-sum (n acc) (if (zerop n) acc (sc-sum (1- n) (+ acc n))))")))
+      (check (and (null (%calls tpl "SC-SUM"))
+                  (intersection '(:jump :store-jump) (%opcodes tpl)))
+             "tail self-call did not compile to a loop: ~S" (%instructions tpl)))
+    ;; NOTINLINE, DEBUG 2, quoted FUNCALL, special bindings, and wrong arity keep calls.
+    (dolist (source '("(defun sc-ni (n) (declare (notinline sc-ni)) (if (zerop n) 0 (sc-ni (1- n))))"
+                      "(defun sc-dbg (n) (declare (optimize (debug 2))) (if (zerop n) 0 (sc-dbg (1- n))))"
+                      "(defun sc-sym (n) (if (zerop n) 0 (funcall 'sc-sym (1- n))))"
+                      "(defun sc-sp (n) (let ((*s* 1)) (declare (special *s*)) (if (zerop n) 0 (sc-sp (1- n)))))"
+                      "(defun sc-arity (n) (if (zerop n) 0 (sc-arity n 1)))"))
+      (let ((tpl (defun-template source)))
+        (check (intersection '(:call :tail-call :call-global :tail-call-global) (%opcodes tpl))
+               "~A eliminated a call it must keep: ~S" source (%instructions tpl))))
+    ;; Tail self-call with proclaimed FTYPE return type stays a loop while keeping checks.
+    (let ((name (%target-symbol "SC-FTYPE")))
+      (unwind-protect
+           (progn
+             (miser-internal/kernel/primitives:%set-global-ftype
+              name (read-target "(function (fixnum fixnum) fixnum)"))
+             (let ((tpl (defun-template
+                         "(defun sc-ftype (n acc) (if (zerop n) acc (sc-ftype (1- n) (+ acc n))))")))
+               (check (and (null (%calls tpl "SC-FTYPE"))
+                           (intersection '(:jump :store-jump) (%opcodes tpl))
+                           (member ':check-class (%opcodes tpl)))
+                      "FTYPE tail self-call did not compile to a checked loop: ~S"
+                      (%instructions tpl))))
+        (miser-internal/kernel/primitives:%set-global-ftype name nil)))
+    ;; Non-contified LABELS still compiles its tail self-call to a loop.
+    (let* ((outer (%compile "(lambda (tree)
+                               (labels ((walk (x)
+                                          (when (consp x) (walk (car x)) (walk (cdr x)))))
+                                 (walk tree)))"))
+           (walk (second (%templates outer))))
+      (check (and walk
+                  (member ':call (%opcodes walk))
+                  (not (member ':tail-call (%opcodes walk)))
+                  (intersection '(:jump :store-jump) (%opcodes walk)))
+             "non-contified LABELS did not turn its tail self-call into a loop: ~S"
+             (and walk (%instructions walk))))
+    ;; Tail-only &optional defun contifies into one template with a loop.
+    (let ((tpl (defun-template
+                "(defun sc-opt-tail (n &optional (acc 0))
+                   (if (zerop n) acc (sc-opt-tail (1- n) (+ acc n))))")))
+      (check (and (= 1 (length (%templates tpl)))
+                  (null (%calls tpl "SC-OPT-TAIL"))
+                  (intersection '(:jump :store-jump) (%opcodes tpl)))
+             "tail-only &optional self-recursion should stay one template: ~S"
+             (%instructions tpl)))
+    ;; Mixed non-tail + tail &key defun splits into XEP + fixed-arity worker with loop.
+    (let* ((xep (defun-template
+                 "(defun sc-tree (a b &key test)
+                    (if (and (consp a) (consp b))
+                        (and (sc-tree (car a) (car b) :test test)
+                             (sc-tree (cdr a) (cdr b) :test test))
+                        (eql a (or test b))))"))
+           (templates (%templates xep))
+           (worker (second templates)))
+      (check (and (= 2 (length templates))
+                  (eq ':entry (first (%opcodes xep)))
+                  (eq ':entry-exact (first (%opcodes worker)))
+                  (null (%calls worker "SC-TREE"))
+                  (member ':call (%opcodes worker))
+                  (not (member ':tail-call (%opcodes worker)))
+                  (intersection '(:jump :store-jump) (%opcodes worker)))
+             "mixed &key self-recursion did not split cleanly: ~S / ~S"
+             (%instructions xep) (and worker (%instructions worker))))
+    ;; Cold callback lambda inside &optional defun does not trigger XEP splitting.
+    (let ((tpl (defun-template
+                "(defun sc-cb (x &optional y)
+                   (if x (g (lambda () (sc-cb nil y))) y))")))
+      (check (= 2 (length (%templates tpl)))
+             "cold callback self-call should not add a worker template"))
+    ;; Default initform capturing an outer lexical variable avoids splitting a closure worker.
+    (let ((outer (%compile "(lambda (k)
+                              (defun sc-outer-def (x &optional (y k))
+                                (if (consp x)
+                                    (cons (sc-outer-def (car x) y) (sc-outer-def (cdr x) y))
+                                    y)))")))
+      (check (notany (lambda (tpl)
+                       (let ((name (assemble:template-name tpl)))
+                         (and (consp name) (eq (car name) ':worker))))
+                     (%templates outer))
+             "outer-capturing default should not create a worker closure"))))
 
 (defun %source (control &rest arguments)
   (apply 'format nil control arguments))
@@ -911,13 +1023,14 @@ it call."
              (check (and (eq ':check-class (second (member ':call-global ops)))
                          (member ':add-f64 ops))
                     "A proclaimed result must be checked before specialization: ~S" ops))
-           (dolist (form '("(lambda (x) (declare (optimize (safety 0)))
-                              (+ (%proclaimed-float x) 1d0))"
-                           "(lambda (x) (flet ((%proclaimed-float (y) y))
-                                          (+ (%proclaimed-float x) 1d0)))"))
-             (let ((ops (%opcodes (%compile form))))
-               (check (and (member ':add ops) (not (member ':check-class ops)))
-                      "Unchecked or shadowed proclamation supplied a fact: ~S" ops)))
+           (let ((ops (%opcodes (%compile "(lambda (x) (declare (optimize (safety 0)))
+                                             (+ (%proclaimed-float x) 1d0))"))))
+             (check (and (member ':add-f64 ops) (not (member ':check-class ops)))
+                    "Safety 0 should trust a proclaimed result without a check: ~S" ops))
+           (let ((ops (%opcodes (%compile "(lambda (x) (flet ((%proclaimed-float (y) y))
+                                             (+ (%proclaimed-float x) 1d0)))"))))
+             (check (and (member ':add ops) (not (member ':check-class ops)))
+                    "Shadowed proclamation supplied a fact: ~S" ops))
            (let ((warnings '()))
              (handler-bind ((ir:ftype-arity-warning
                               (lambda (w) (push (ir:ftype-arity-warning-context w) warnings)
@@ -935,6 +1048,10 @@ it call."
            "a binding and an assignment are checked")
     (check (zerop (count-op ':check-class "(lambda (x) (declare (optimize (safety 0)) (fixnum x)) x)"))
            "safety 0 trusts declarations")
+    (check (= 1 (count-op ':check-class "(lambda (x) (declare (optimize (safety 0)) (fixnum x))
+                                           (locally (declare (optimize (safety 1)))
+                                             (g (the fixnum x))))"))
+           "an unchecked safety 0 declaration must not elide a safe check")
     (dolist (source '("(lambda (x) (declare (notinline car)) (car x))"
                       "(lambda (x) (declare (notinline car)) (funcall 'car x))"))
       (check (not (intersection '(:car :ld-car) (%opcodes (%compile source))))
@@ -1150,7 +1267,7 @@ creates stands for itself as (:create template)."
          (empty (%tape-octets name '()))
          (end (1- (length empty))))
     ;; Insert one operation before :END, with nothing on the stack.
-    (dolist (op (list '(:cons) '(:symbol 0) '(:thunk) '(:call 0)
+    (dolist (op (list '(:cons) '(:symbol 0) '(:thunk) '(:call 0) '(:store)
                       '(:vector 1)
                       (list ':vector array-dimension-limit) ; must fail before allocation
                       '(:template 0 0 0 0)                 ; missing name
@@ -1200,7 +1317,7 @@ creates stands for itself as (:create template)."
 (deftest tape-templates
   (let* ((template (%compile "(lambda (x &optional (y 2))
                                 (labels ((f (n) (if n (f nil) (list x y)))
-                                         (g (n) (g n)))
+                                         (g (n) (1+ (g n))))
                                   (list (f t) #'g)))"))
          (copy (second (first (%round-trip (list (list ':thunk template))))))
          (g (find-if (lambda (constant)
@@ -1586,3 +1703,204 @@ operations of its tape."
                       (error () t))
                     "conflicting proclamation did not signal an error")))
       (remhash name miser-internal/bootstrap/xc-environment::*globals*))))
+
+(deftest dynamic-extent-compilation
+  (flet ((ops (source) (%opcodes (%compile source))))
+    ;; (a) User DYNAMIC-EXTENT: ignored for unknown callees at safety >= 1,
+    ;; trusted at safety 0 unless provably wrong.
+    (let ((safe (ops "(lambda () (let ((x (list 1 2))) (declare (dynamic-extent x)) (unknown x) nil))"))
+          (unsafe (ops "(lambda () (declare (optimize (safety 0)))
+                          (let ((x (list 1 2))) (declare (dynamic-extent x)) (unknown x) nil))")))
+      (check (and (member ':cons safe) (not (member ':dx-cons safe)))
+             "Safety 1 must not blindly trust DYNAMIC-EXTENT across unknown calls: ~S" safe)
+      (check (and (member ':dx-save unsafe) (member ':dx-cons unsafe)
+                  (member ':dx-restore unsafe) (not (member ':cons unsafe)))
+             "Safety 0 should trust DYNAMIC-EXTENT: ~S" unsafe))
+    (dolist (form '("(lambda (a b) (declare (optimize (safety 0)))
+                       (let* ((x (list a)) (y (vector b)))
+                         (declare (dynamic-extent x y)) (unknown x y) nil))"
+                    "(lambda (n) (declare (optimize (safety 0)))
+                       (let ((v (make-array n :element-type '(unsigned-byte 8) :initial-element 0)))
+                         (declare (dynamic-extent v)) (unknown v) nil))"
+                    "(lambda () (declare (optimize (safety 0)))
+                       (let ((s (make-string 16)))
+                         (declare (dynamic-extent s)) (unknown s) nil))"
+                    "(lambda () (declare (optimize (safety 0)))
+                       (let ((xs (multiple-value-list (g))))
+                         (declare (dynamic-extent xs)) (unknown xs) nil))"
+                    "(lambda (a) (declare (optimize (safety 0)))
+                       (flet ((f (b) (+ a b)))
+                         (declare (dynamic-extent #'f)) (unknown #'f) nil))"
+                    "(lambda (a) (declare (optimize (safety 0)))
+                       (labels ((e (n) (if (zerop n) a (o (1- n))))
+                                (o (n) (if (zerop n) 0 (e (1- n)))))
+                         (declare (dynamic-extent #'e #'o)) (unknown #'e) nil))"))
+      (let ((code (ops form)))
+        (check (and (member ':dx-save code) (member ':dx-restore code)
+                    (intersection '(:dx-cons :dx-allocate-vector :dx-mv-list :dx-make-closure) code))
+               "Safety 0 DYNAMIC-EXTENT did not emit DX allocation in ~A: ~S" form code)))
+    (let* ((template (%compile "(lambda (&rest args)
+                                  (declare (optimize (safety 0)) (dynamic-extent args))
+                                  (unknown args) nil)"))
+           (desc (aref (assemble:template-constants template)
+                       (third (first (%instructions template))))))
+      (check (and (integerp (aref desc 2)) (minusp (aref desc 2))
+                  (member ':dx-restore (%opcodes template)))
+             "Safety 0 DX &REST should use negative rest descriptor: ~S" desc))
+    ;; Escape disproof at safety 0: provably escaping bindings stay on the heap.
+    (dolist (form '("(lambda () (declare (optimize (safety 0)))
+                       (let ((x (list 1 2))) (declare (dynamic-extent x)) x))"
+                    "(lambda () (declare (optimize (safety 0)))
+                       (let ((x (list 1 2))) (declare (dynamic-extent x)) (cdr x)))"
+                    "(lambda () (declare (optimize (safety 0)))
+                       (let ((x (list 1 2))) (declare (dynamic-extent x)) (values 0 x)))"
+                    "(lambda () (declare (optimize (safety 0)))
+                       (let ((x (list 1 2))) (declare (dynamic-extent x)) (cons 0 x)))"
+                    "(lambda () (declare (optimize (safety 0)))
+                       (let ((x (list 1 2))) (declare (dynamic-extent x)) (lambda () x)))"
+                    "(lambda (p) (declare (optimize (safety 0)))
+                       (block out (let ((x (list 1 2))) (declare (dynamic-extent x))
+                                    (when p (return-from out x)) nil)))"
+                    "(lambda (a) (declare (optimize (safety 0)))
+                       (flet ((f (b) (+ a b))) (declare (dynamic-extent #'f)) #'f))"
+                    "(lambda () (declare (optimize (safety 0)))
+                       (let ((out nil))
+                         (let ((x (list 1 2))) (declare (dynamic-extent x)) (setq out x))
+                         out))"))
+      (check (not (intersection '(:dx-cons :dx-make-closure) (ops form)))
+             "Provably escaping safety 0 DX declaration was not rejected in ~A" form))
+    (let* ((template (%compile "(lambda (&rest args)
+                                  (declare (optimize (safety 0)) (dynamic-extent args))
+                                  args)"))
+           (desc (aref (assemble:template-constants template)
+                       (third (first (%instructions template))))))
+      (check (not (and (integerp (aref desc 2)) (minusp (aref desc 2))))
+             "Returned DX &REST must stay on the heap: ~S" desc))
+    ;; Returning (cdr x) of a single CONS is safe (returns the existing tail),
+    ;; and returning (car xs) of (list (cons 1 2)) keeps the inner cons on the heap.
+    (check (member ':dx-cons (ops "(lambda (y) (declare (optimize (safety 0)))
+                                     (let ((x (cons 1 y))) (declare (dynamic-extent x)) (cdr x)))"))
+           "CDR of a single DX cons should remain DX")
+    (let ((code (ops "(lambda () (declare (optimize (safety 0)))
+                        (let ((xs (list (cons 1 2)))) (declare (dynamic-extent xs)) (car xs)))")))
+      (check (and (= 1 (count ':dx-cons code)) (= 1 (count ':cons code)))
+             "Returning an element must keep nested constructor on the heap: ~S" code))
+    ;; (b) Automatic non-escape proofs at default safety 1.
+    (let ((code (ops "(lambda (xs) (let* ((head (list nil)) (tail head))
+                                     (setf (cdr tail) xs) (cdr head)))")))
+      (check (and (member ':dx-cons code) (not (member ':cons code))
+                  (member ':set-cdr code))
+             "Dummy-head cons with (SETF (CDR ...)) should open-code SET-CDR and auto-DX: ~S" code))
+    (let* ((template (%compile "(lambda (&rest args) (values-list args))"))
+           (desc (aref (assemble:template-constants template)
+                       (third (first (%instructions template))))))
+      (check (and (integerp (aref desc 2)) (minusp (aref desc 2)))
+             "&REST consumed by VALUES-LIST should be automatically DX: ~S" desc))
+    (let ((code (ops "(lambda (fn a b) (let ((xs (list a b))) (apply fn xs) nil))")))
+      (check (and (member ':dx-cons code) (not (member ':cons code)))
+             "Proper list spread by non-tail APPLY should be automatically DX: ~S" code))
+    (let ((code (ops "(lambda (xs k) (find k xs :test (lambda (a b) (= (+ a k) b))))")))
+      (check (and (member ':dx-make-closure code) (not (member ':make-closure code)))
+             "Downward :TEST closure should be automatically DX: ~S" code))
+    (let ((code (ops "(lambda (xs k) (map 'vector (lambda (x) (+ x k)) xs))")))
+      (check (and (member ':dx-make-closure code) (not (member ':make-closure code)))
+             "Downward MAP closure should be automatically DX: ~S" code))
+    (let ((code (ops "(lambda (n k)
+                        (declare (optimize (safety 0)))
+                        (let ((buf (make-array n :element-type '(unsigned-byte 8))))
+                          (declare (dynamic-extent buf))
+                          (labels ((fill-it (i)
+                                     (when (< i n)
+                                       (setf (aref buf i) k)
+                                       (fill-it (1+ i)))))
+                            (fill-it 0))))")))
+      (check (and (member ':dx-allocate-vector code)
+                  (not (member ':make-closure code)))
+             "LABELS inside an already-DX LET contour should be automatically DX: ~S" code))
+    (let* ((template (%compile "(lambda (&rest args)
+                                  (let ((s 0)) (dolist (x args s) (incf s x))))"))
+           (desc (aref (assemble:template-constants template)
+                       (third (first (%instructions template))))))
+      (check (and (integerp (aref desc 2)) (minusp (aref desc 2)))
+             "Non-escaping &REST should be automatically DX: ~S" desc))
+    (let ((code (ops "(lambda (ht) (let ((s 0))
+                                     (maphash (lambda (k v) (declare (ignore k)) (incf s v)) ht)
+                                     s))")))
+      (check (and (member ':dx-make-closure code) (member ':dx-make-cell code)
+                  (not (member ':make-closure code)) (not (member ':make-cell code)))
+             "Downward MAPHASH closure and its captured cell should be automatically DX: ~S" code))
+    (let ((code (ops "(lambda (v a) (sort v (lambda (x y) (< (+ x a) (+ y a)))))")))
+      (check (and (member ':dx-make-closure code) (not (member ':make-closure code)))
+             "Downward SORT predicate closure should be automatically DX: ~S" code))
+    (let ((code (ops "(lambda (n) (let ((tmp (list n))) (car tmp) (g n)))")))
+      (check (member ':tail-call-global code)
+             "Automatic DX must not break a tail call: ~S" code))
+    ;; Tail calls via RETURN-FROM inside non-tail LET, LET init, and :RETURN groups.
+    (dolist (form '("(lambda (n) (block b (when (> n 0) (let ((tmp (list n))) (car tmp) (return-from b (g n)))) nil))"
+                    "(lambda (n) (block b (let ((tmp (list n))) (let ((u (progn (car tmp) (return-from b (g n))))) u))))"
+                    "(lambda (n) (let ((tmp (list n)))
+                                   (labels ((rec (k) (if (zerop k) (progn (car tmp) (g n)) (rec (1- k)))))
+                                     (rec 1))))"))
+      (check (member ':tail-call-global (ops form))
+             "Automatic DX broke a tail call in ~A" form))
+    ;; Contified :RETURN local function inside DX &REST must emit DX-RESTORE.
+    (let ((code (ops "(lambda (&rest xs)
+                        (labels ((rec (l acc) (if l (rec (cdr l) (+ acc (car l))) acc)))
+                          (rec xs 0)))")))
+      (check (member ':dx-restore code)
+             "Contified :RETURN group inside DX &REST must restore DX: ~S" code))
+    ;; Fallible consumers and arity mismatches must not auto-DX at safety >= 1.
+    (dolist (form '("(lambda () (let ((v (vector 1 2 3))) (aref v 10)))"
+                    "(lambda () (let ((x (list 1 2))) (the fixnum x)))"
+                    "(lambda (k) (mapcar (lambda (x y) (+ x y k)) '(1 2)))"
+                    "(lambda (n) (let ((tag (list 'my-tag n))) (car tag) (throw tag 5)))"
+                    "(lambda (n) (let ((x (the (satisfies p) (list n 2)))) (car x)))"
+                    "(lambda (step) (let ((n 0)) (labels ((self (op) (if op (incf n step) #'self))) (self nil))))"))
+      (check (not (intersection '(:dx-allocate-vector :dx-cons :dx-make-closure) (ops form)))
+             "Fallible or escaping operation auto-DXed an object in ~A" form))
+    ;; Wrapped downward calls and LET init-forms must preserve tail calls and not wrap escaping jumps.
+    (dolist (form '("(lambda (n k tab)
+                       (block b
+                         (maphash (lambda (key v) (when (eq v k) (g key v)))
+                                  (if (plusp n) (return-from b (g (1- n) k tab)) tab))
+                         n))"
+                    "(lambda (n)
+                       (block b
+                         (let ((x (list n)))
+                           (car x)
+                           (multiple-value-prog1 1
+                             (when (plusp n) (return-from b (g (1- n))))))))"))
+      (check (member ':tail-call-global (ops form))
+             "Automatic DX broke a tail call in ~A" form))
+    (let ((code (ops "(lambda (n l)
+                        (labels ((rec (i) (if (zerop i) 'done (rec (1- i)))))
+                          (block b (let ((x (list n)) (y (or (car l) (return-from b (rec 2)))))
+                                     (+ (car x) y)))))")))
+      (check (not (member ':dx-cons code))
+             "LET with init-form jumping to outer :RETURN group must not wrap in DX: ~S" code))
+    ;; (c) Internal %TRUSTED-DYNAMIC-EXTENT works at high safety too.
+    (let ((code (ops "(lambda (x) (declare (optimize (safety 3)))
+                        (let ((cell (cons x nil)))
+                          (declare (miser-internal/kernel/primitives:%trusted-dynamic-extent cell))
+                          (unknown cell) nil))")))
+      (check (and (member ':dx-cons code) (not (member ':cons code)))
+             "%TRUSTED-DYNAMIC-EXTENT should work at safety 3: ~S" code))
+    ;; Direct tail self-call inside a DX LET restores DX before jumping back.
+    (let* ((src "(defun %xc-dx-self (n acc)
+                   (if (zerop n)
+                       acc
+                       (let ((tmp (list n)))
+                         (%xc-dx-self (1- n) (+ acc (car tmp))))))")
+           (tpl (fourth (find 'miser-internal/kernel/primitives:%defun
+                              (%compile-source "dx-self" src) :key 'second)))
+           (code (%opcodes tpl)))
+      (check (and (member ':dx-cons code) (member ':dx-restore code)
+                  (not (member ':cons code)) (not (member ':tail-call-global code)))
+             "Tail self-jump inside DX LET should restore DX and jump: ~S" code))
+    ;; LET* with safety 0 applies to earlier bindings too.
+    (let ((code (ops "(lambda (a b)
+                        (let* ((x a) (y b))
+                          (declare (optimize (safety 0)) (double-float x y))
+                          (* x y)))")))
+      (check (and (member ':mul-f64 code) (not (member ':check-class code)))
+             "LET* safety 0 should trust all declared bindings: ~S" code))))

@@ -23,9 +23,8 @@ void test_vm_init(struct thread *th, size_t stack_bytes)
     vm_init();
     vm.heap.stress = 0;
 #ifdef MISER_JIT
-    /* Tests count compilations and fill the cache. */
+    /* Tests count compilations. */
     vm.jit_callee_threshold = 0;
-    vm.jit_min_bytes = (size_t)768 * 1024;
 #endif
     if (thread_init(th, stack_bytes) != 0) {
         abort();
@@ -80,7 +79,6 @@ int main(int argc, char **argv)
     int count = (int)(sizeof TESTS / sizeof TESTS[0]);
 
     argv = os_arguments(&argc, argv);
-    CHECK(os_setenv("MISER_GC_YOUNG", "0") == 0);
     if (argc > 1 && strcmp(argv[1], "bench") == 0) {
         return run_benchmarks();
     }
@@ -97,6 +95,11 @@ int main(int argc, char **argv)
         CHECK(fd >= 0 && image_embedded(fd, &start));
         CHECK(image_load(fd, argv[2], start) == 0);
         CHECK(!vm.image.copied);
+#ifdef __APPLE__
+        CHECK(vm.image.preferred_base == MISER_MACOS_IMAGE_BASE);
+#else
+        CHECK(vm.image.preferred_base == MISER_IMAGE_BASE);
+#endif
 #ifndef __EMSCRIPTEN__
         CHECK(sizeof(void *) < 8 || vm.image.relocations == 0);
 #endif

@@ -357,7 +357,6 @@ NAME, a symbol, without expanding NAME, or NIL."
                ((complex) (%widetag-test var +widetag-complex-rational+
                                          +widetag-complex-single-float+
                                          +widetag-complex-double-float+))
-               ((number) `(or ,(%symbol-test var 'real) ,(%symbol-test var 'complex)))
                ((standard-object)
                 (%widetag-test var +widetag-standard-instance+ +widetag-funcallable-instance+))
                ((condition)

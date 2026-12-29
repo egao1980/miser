@@ -477,13 +477,13 @@ here, and return the exit code."
 WITH-EXIT-CATCH if there is one, which exits; else call the functions of
 *EXIT-HOOKS* and write the buffered output of the standard streams first."
   (declare (ignore timeout))
-  (cond (abort (%exit code))
+  (cond (abort (%primitive 'exit code))
         (*exit-catch* (throw '%exit code))
         (t (dolist (hook *exit-hooks*)
              (funcall hook))
            (finish-output *standard-output*)
            (finish-output *error-output*)
            (flush-standard-streams)
-           (%exit code))))
+           (%primitive 'exit code))))
 
 (reinitialize)

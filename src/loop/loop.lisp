@@ -22,7 +22,6 @@ and UNTIL may be interleaved with variable clauses and run in source order."))
 (defvar *finally*)
 (defvar *name*)
 (defvar *finish*)
-(defvar *result*)
 (defvar *it*)
 
 (defun %word (object)
@@ -503,15 +502,16 @@ the first of them alone (CLHS 6.1.6)."
              (t ,@no)))))
 
 (defun %canonical (word)
-  (cond ((member word '("DOING" "DO") :test 'equal) "DO")
-        ((member word '("COLLECTING" "COLLECT") :test 'equal) "COLLECT")
-        ((member word '("APPENDING" "APPEND") :test 'equal) "APPEND")
-        ((member word '("NCONCING" "NCONC") :test 'equal) "NCONC")
-        ((member word '("COUNTING" "COUNT") :test 'equal) "COUNT")
-        ((member word '("SUMMING" "SUM") :test 'equal) "SUM")
-        ((member word '("MAXIMIZING" "MAXIMIZE") :test 'equal) "MAXIMIZE")
-        ((member word '("MINIMIZING" "MINIMIZE") :test 'equal) "MINIMIZE")
-        (t word)))
+  (or (cdr (assoc word '(("DOING" . "DO")
+                         ("COLLECTING" . "COLLECT")
+                         ("APPENDING" . "APPEND")
+                         ("NCONCING" . "NCONC")
+                         ("COUNTING" . "COUNT")
+                         ("SUMMING" . "SUM")
+                         ("MAXIMIZING" . "MAXIMIZE")
+                         ("MINIMIZING" . "MINIMIZE"))
+                  :test 'equal))
+      word))
 
 (defun %selectable ()
   (let ((word (%canonical (%word (%take)))))
@@ -592,8 +592,7 @@ the first of them alone (CLHS 6.1.6)."
                             (return-from ,*name* nil))
                          body)))))
              (t (push (%selectable) body)))))))
-    (setq *result* (%implicit-result thereis always-or-never))
-    (nreverse body)))
+    (values (nreverse body) (%implicit-result thereis always-or-never))))
 
 (defun expand-loop (clauses)
   "Expand the body CLAUSES of a simple or extended LOOP into portable Lisp.
@@ -606,43 +605,42 @@ an accumulation clause without INTO signals PROGRAM-ERROR."
      (let ((top (gensym "LOOP")))
        `(block nil (tagbody ,top ,@clauses (go ,top)))))
     (t
-     (let* ((*tokens* clauses)
-            (*variables* '())
-            (*wrappers* '())
-            (*drivers* '())
-            (*accumulators* '())
-            (*initially* '())
-            (*finally* '())
-            (*name* nil)
-            (*finish* (gensym "FINISH"))
-            (*result* nil)
-            (*it* nil)
-            (body (%parse))
-            (first (gensym "FIRST"))
-            (next (gensym "NEXT"))
-            (run (gensym "BODY"))
-            (drivers (reverse *drivers*)))
-       (multiple-value-bind (bindings declarations) (%accumulator-bindings)
-         `(block ,*name*
-            ,(%wrap
-              *wrappers*
-              `(let ,bindings
-                 ,@(if declarations `((declare ,@declarations)) '())
-                 (macrolet ((loop-finish () '(go ,*finish*)))
-                   (tagbody
-                      ,@*initially*
-                      (go ,first)
-                      ,next
-                      ,@(mapcar (lambda (group) (%iteration group nil)) drivers)
-                      (go ,run)
-                      ,first
-                      ,@(mapcar (lambda (group) (%iteration group t)) drivers)
-                      ,run
-                      ,@body
-                      (go ,next)
-                      ,*finish*
-                      ,@*finally*)
-                   ,*result*)))))))))
+     (let ((*tokens* clauses)
+           (*variables* '())
+           (*wrappers* '())
+           (*drivers* '())
+           (*accumulators* '())
+           (*initially* '())
+           (*finally* '())
+           (*name* nil)
+           (*finish* (gensym "FINISH"))
+           (*it* nil))
+       (multiple-value-bind (body result) (%parse)
+         (let ((first (gensym "FIRST"))
+               (next (gensym "NEXT"))
+               (run (gensym "BODY"))
+               (drivers (reverse *drivers*)))
+           (multiple-value-bind (bindings declarations) (%accumulator-bindings)
+             `(block ,*name*
+                ,(%wrap
+                  *wrappers*
+                  `(let ,bindings
+                     ,@(if declarations `((declare ,@declarations)) '())
+                     (macrolet ((loop-finish () '(go ,*finish*)))
+                       (tagbody
+                          ,@*initially*
+                          (go ,first)
+                          ,next
+                          ,@(mapcar (lambda (group) (%iteration group nil)) drivers)
+                          (go ,run)
+                          ,first
+                          ,@(mapcar (lambda (group) (%iteration group t)) drivers)
+                          ,run
+                          ,@body
+                          (go ,next)
+                          ,*finish*
+                          ,@*finally*)
+                       ,result)))))))))))
 
 (defmacro loop (&body clauses)
   "Iterate according to the simple or extended LOOP syntax of CLHS chapter 6."

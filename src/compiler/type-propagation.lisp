@@ -22,7 +22,8 @@ lowered and its checks intact. Neither pass changes the instructions."))
 the earliest point at which an incoming path is no longer conditional."
   acc facts guard)
 
-(defstruct (flow (:constructor make-flow (instructions entries visited vreg-count candidates))
+(defstruct (flow (:constructor make-flow (instructions entries visited vreg-count candidates
+                                          &optional entry-label required-inputs))
                  (:copier nil) (:predicate nil))
   "One entry per label, NIL until reached. A back edge that changes an
 already visited entry requires another pass over the instructions."
@@ -31,6 +32,8 @@ already visited entry requires another pass over the instructions."
   (visited nil :read-only t)
   (vreg-count 0 :read-only t)
   (candidates nil :read-only t)
+  (entry-label nil :read-only t)
+  (required-inputs nil :read-only t)
   scratch changed rejoins)
 
 (defun %merge-facts (flow old incoming)
@@ -63,9 +66,13 @@ scratch vector for all labels, clearing only the registers touched."
 (defun %join (flow label acc facts guard)
   "Merge this edge into LABEL. A value chosen under a guard still
 depends on it at the join, even when control no longer does."
-  (when guard (setq acc (conflict:dependent acc)))
   (let* ((entries (flow-entries flow))
          (entry (svref entries label)))
+    ;; During confirmation, an external call always reaches a function-entry
+    ;; label directly with free inputs; back edges cannot make it less reachable.
+    (when (and entry (eql label (flow-entry-label flow)))
+      (return-from %join))
+    (when guard (setq acc (conflict:dependent acc)))
     (cond ((null entry)
            (setf (svref entries label) (make-entry acc facts guard)))
           (t (unless (eq acc (entry-acc entry))
@@ -95,7 +102,7 @@ byte load yields a fixnum without needing a different instruction."
       ((:vector-length :byte-ref :byte-length :char-code :header-info :type-code)
        ':fixnum)
       ((:values) (register-fact (first (insn:area-slots arg)) facts))
-      ((:allocate-vector) (vector-kind arg))
+      ((:allocate-vector :dx-allocate-vector) (vector-kind arg))
       ((:schar :code-char) ':character)
       ((:vector-call)
        (ecase (aref constants arg)
@@ -181,13 +188,20 @@ they must expand to their generic implementations."
     (values acc facts)))
 
 (defun %note (instruction acc facts)
-  "Observe the input before learning what normal completion establishes."
-  (let ((kind (third instruction)) (target (fourth instruction))
-        (conflict (unless (eq (first instruction) ':check-end)
-                    (conflict:observe instruction acc facts))))
-    (when kind
-      (cond ((eq target ':acc) (setq acc kind))
-            (target (setq facts (assign target kind facts)))))
+  "Observe the input before learning what normal completion establishes.
+A trusted unchecked note at SAFETY 0 is ignored if it conflicts with the
+inferred input type, and never weakens a more specific inferred type."
+  (let* ((kind (third instruction))
+         (target (fourth instruction))
+         (trusted (sixth instruction))
+         (conflict (unless (eq (first instruction) ':check-end)
+                     (conflict:observe instruction acc facts))))
+    (when (and kind (not (and trusted conflict)))
+      (let ((prior (cond ((eq target ':acc) acc)
+                         (target (register-fact target facts)))))
+        (unless (and trusted prior (target:subclass-p prior kind))
+          (cond ((eq target ':acc) (setq acc kind))
+                (target (setq facts (assign target kind facts)))))))
     (values acc facts conflict)))
 
 (defun %test (tail constants producer acc confirm)
@@ -263,7 +277,8 @@ through a temporary even if no branch immediately follows it."
 (defun %scan (instructions constants &optional flow)
   "Walk the instructions once. Straight-line code needs no label state."
   (let* ((candidates (and flow (flow-candidates flow)))
-         (facts (and candidates (conflict:inputs (first instructions) constants)))
+         (facts (and candidates (conflict:inputs (first instructions) constants
+                                                 (flow-required-inputs flow))))
          (reachable t) (acc nil) (guard nil) (checks '())
          (branch nil) (refinement nil) (comparison nil)
          (sites '()) (conflicts '()))
@@ -297,7 +312,7 @@ through a temporary even if no branch immediately follows it."
               ((eq op ':lda-nil) (setq acc ':null))
               ((eq op ':lda-fixnum)
                (setq acc (if candidates (conflict:literal-fact arg ':fixnum) ':fixnum)))
-              ((eq op ':area-start))
+              ((or (eq op ':area-start) (eq op ':dx-save) (eq op ':dx-restore)))
               ((eq op ':check-class)
                (when candidates
                  (multiple-value-setq (acc facts)
@@ -331,13 +346,15 @@ through a temporary even if no branch immediately follows it."
                           (setq sites (%record-site sites tail result operand acc facts)))
                         (setq acc result))))))))))
 
-(defun %infer (instructions constants label-count vreg-count &optional candidates)
+(defun %infer (instructions constants label-count vreg-count
+               &optional candidates entry-label required-inputs)
   "Keep only the conclusions of a scan with stable label entries. In
 particular the first trip around a loop cannot justify a rewrite."
   (when (and (zerop label-count) (not candidates))
     (return-from %infer (%scan instructions constants)))
   (let ((flow (make-flow instructions (make-array label-count :initial-element nil)
-                         (make-array label-count :initial-element nil) vreg-count candidates)))
+                         (make-array label-count :initial-element nil) vreg-count candidates
+                         (and candidates entry-label) required-inputs)))
     (loop
       (multiple-value-bind (conflicts sites) (%scan instructions constants flow)
         (unless (flow-changed flow) (return (values conflicts sites)))
@@ -451,10 +468,12 @@ eliminating a float temporary changes only its own count."
       (%combine-operands instructions vreg-count words floats))
     instructions))
 
-(defun specialize (instructions constants label-count vreg-count)
+(defun specialize (instructions constants label-count vreg-count
+                   &optional entry-label required-inputs)
   "Select operations in the virtual INSTRUCTIONS and remove compiler notes
 before allocation."
   (multiple-value-bind (conflicts sites) (%infer instructions constants label-count vreg-count)
     (when conflicts
-      (conflict:warn-conflicts (%infer instructions constants label-count vreg-count conflicts)))
+      (conflict:warn-conflicts (%infer instructions constants label-count vreg-count
+                                       conflicts entry-label required-inputs)))
     (%lower instructions sites vreg-count)))

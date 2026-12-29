@@ -10,6 +10,7 @@
                 #:name-resolution-error #:name-resolution-error-host
                 #:host-not-found-error #:temporary-name-error)
   (:export
+   #:would-block-error-p
    #:signal-os-socket-error
    #:signal-socket-stream-error
    #:signal-name-resolution-error)
@@ -27,36 +28,38 @@ handlers can catch either STREAM-ERROR or the specific MISER-SOCKET error."))
 ;; Allow explicit reloads of miser-socket.tape; sockets.lisp re-locks MISER-SOCKET at the end.
 (unlock-package "MISER-SOCKET")
 
-;;;; Error-kind constants (must match src/layout.lisp; tape headers enforce MISER_ABI_FINGERPRINT)
+;;;; Error-kind table (indices 0..27 must match SOCKET-ERROR-* in src/layout.lisp;
+;;;; tape headers enforce MISER_ABI_FINGERPRINT)
 
-(defconstant +err-other+ 0)
-(defconstant +err-interrupted+ 1)
-(defconstant +err-bad-fd+ 2)
-(defconstant +err-not-permitted+ 3)
-(defconstant +err-invalid-arg+ 4)
-(defconstant +err-out-of-memory+ 5)
-(defconstant +err-no-buffers+ 6)
-(defconstant +err-protocol-not-supported+ 7)
-(defconstant +err-socket-type-not-supported+ 8)
-(defconstant +err-op-not-supported+ 9)
-(defconstant +err-address-in-use+ 10)
-(defconstant +err-address-not-available+ 11)
-(defconstant +err-network-down+ 12)
-(defconstant +err-network-unreachable+ 13)
-(defconstant +err-network-reset+ 14)
-(defconstant +err-connection-aborted+ 15)
-(defconstant +err-connection-reset+ 16)
-(defconstant +err-already-shutdown+ 17)
-(defconstant +err-timeout+ 18)
-(defconstant +err-would-block+ 19)
-(defconstant +err-connection-refused+ 20)
-(defconstant +err-host-down+ 21)
-(defconstant +err-host-unreachable+ 22)
-(defconstant +err-not-connected+ 23)
-(defconstant +err-in-progress+ 24)
-(defconstant +err-host-not-found+ 25)
-(defconstant +err-try-again+ 26)
-(defconstant +err-no-recovery+ 27)
+(defparameter *error-kind-keywords*
+  #(:other                      ;  0 socket-error-other
+    :interrupted                ;  1 socket-error-interrupted
+    :bad-file-descriptor        ;  2 socket-error-bad-file-descriptor
+    :operation-not-permitted    ;  3 socket-error-operation-not-permitted
+    :invalid-argument           ;  4 socket-error-invalid-argument
+    :out-of-memory              ;  5 socket-error-out-of-memory
+    :no-buffers                 ;  6 socket-error-no-buffers
+    :protocol-not-supported     ;  7 socket-error-protocol-not-supported
+    :socket-type-not-supported  ;  8 socket-error-socket-type-not-supported
+    :operation-not-supported    ;  9 socket-error-operation-not-supported
+    :address-in-use             ; 10 socket-error-address-in-use
+    :address-not-available      ; 11 socket-error-address-not-available
+    :network-down               ; 12 socket-error-network-down
+    :network-unreachable        ; 13 socket-error-network-unreachable
+    :network-reset              ; 14 socket-error-network-reset
+    :connection-aborted         ; 15 socket-error-connection-aborted
+    :connection-reset           ; 16 socket-error-connection-reset
+    :already-shutdown           ; 17 socket-error-already-shutdown
+    :timeout                    ; 18 socket-error-timeout
+    :would-block                ; 19 socket-error-would-block
+    :connection-refused         ; 20 socket-error-connection-refused
+    :host-down                  ; 21 socket-error-host-down
+    :host-unreachable           ; 22 socket-error-host-unreachable
+    :not-connected              ; 23 socket-error-not-connected
+    :in-progress                ; 24 socket-error-in-progress
+    :host-not-found             ; 25 socket-error-host-not-found
+    :try-again                  ; 26 socket-error-try-again
+    :no-recovery))              ; 27 socket-error-no-recovery
 
 ;;;; Conditions
 
@@ -152,37 +155,21 @@ It inherits from both SOCKET-ERROR and CL:STREAM-ERROR."))
 
 ;;;; Error mapping
 
+(defun %raw-error-kind-keyword (kind)
+  (cond ((and (integerp kind) (<= 0 kind) (< kind (length *error-kind-keywords*)))
+         (svref *error-kind-keywords* kind))
+        (t ':other)))
+
 (defun %error-kind-keyword (kind)
   "Map an OS-SOCKET-ERROR-KIND integer constant to its canonical keyword."
-  (case kind
-    ((#.+err-interrupted+) ':interrupted)
-    ((#.+err-bad-fd+) ':bad-file-descriptor)
-    ((#.+err-not-permitted+) ':operation-not-permitted)
-    ((#.+err-invalid-arg+) ':invalid-argument)
-    ((#.+err-out-of-memory+) ':out-of-memory)
-    ((#.+err-no-buffers+) ':no-buffers)
-    ((#.+err-protocol-not-supported+) ':protocol-not-supported)
-    ((#.+err-socket-type-not-supported+) ':socket-type-not-supported)
-    ((#.+err-op-not-supported+) ':operation-not-supported)
-    ((#.+err-address-in-use+) ':address-in-use)
-    ((#.+err-address-not-available+) ':address-not-available)
-    ((#.+err-network-down+) ':network-down)
-    ((#.+err-network-unreachable+) ':network-unreachable)
-    ((#.+err-network-reset+) ':network-reset)
-    ((#.+err-connection-aborted+) ':connection-aborted)
-    ((#.+err-connection-reset+) ':connection-reset)
-    ((#.+err-already-shutdown+) ':already-shutdown)
+  (let ((keyword (%raw-error-kind-keyword kind)))
     ;; All Miser sockets stay blocking; EAGAIN/EWOULDBLOCK on I/O means SO_RCVTIMEO/SO_SNDTIMEO.
-    ((#.+err-timeout+ #.+err-would-block+) ':timeout)
-    ((#.+err-connection-refused+) ':connection-refused)
-    ((#.+err-host-down+) ':host-down)
-    ((#.+err-host-unreachable+) ':host-unreachable)
-    ((#.+err-not-connected+) ':not-connected)
-    ((#.+err-in-progress+) ':in-progress)
-    ((#.+err-host-not-found+) ':host-not-found)
-    ((#.+err-try-again+) ':try-again)
-    ((#.+err-no-recovery+) ':no-recovery)
-    (otherwise ':other)))
+    (cond ((eq keyword ':would-block) ':timeout)
+          (t keyword))))
+
+(defun would-block-error-p (code)
+  "True if negative OS error CODE represents EAGAIN/EWOULDBLOCK."
+  (eq (%raw-error-kind-keyword (%primitive 'os-socket-error-kind code)) ':would-block))
 
 (defun %socket-error-type (keyword stream-p)
   "Return the condition type for canonical error KEYWORD, choosing a

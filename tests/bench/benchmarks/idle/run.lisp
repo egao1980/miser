@@ -1,6 +1,7 @@
 (progn
+  ;; Miser's heap has no generations; :FULL T also traces the mapped world.
   (dotimes (i 2)
-    #+miser (miser-ext:gc :full t)
+    #+miser (miser-ext:gc)
     #+sbcl (sb-ext:gc :full t)
     #+ccl (ccl:gc)
     #+clisp (ext:gc)

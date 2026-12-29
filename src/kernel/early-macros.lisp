@@ -3,7 +3,6 @@
   (:import-from #:miser-ext #:defglobal #:*source-tracking-policy*)
   (:export
    #:parse-body
-   #:destructure
    #:section-parameters
    #:macro-expander
    #:debug-lambda-list
@@ -15,8 +14,7 @@
    #:*definition-sources-enabled*
    #:source-tracking-enabled-p
    #:source-tracking-for-debug-p
-   #:source-location-arguments
-   #:source-location-form)
+   #:source-location-arguments)
   (:documentation
    "The first macros of COMMON-LISP: DEFMACRO, DEFUN, DEFPACKAGE, IN-PACKAGE, and
 the macros that the kernel needs.

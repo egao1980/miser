@@ -34,18 +34,22 @@ is a cons of nonnegative size and position; empty fields never allocate masks.")
 
 (defun logand (&rest integers)
   "Return the bitwise intersection, or -1 with no arguments."
+  (declare (prim:%trusted-dynamic-extent integers))
   (%fold ':and integers -1))
 
 (defun logior (&rest integers)
   "Return the bitwise union, or zero with no arguments."
+  (declare (prim:%trusted-dynamic-extent integers))
   (%fold ':ior integers 0))
 
 (defun logxor (&rest integers)
   "Return the bitwise exclusive or, or zero with no arguments."
+  (declare (prim:%trusted-dynamic-extent integers))
   (%fold ':xor integers 0))
 
 (defun logeqv (&rest integers)
   "Return the bitwise equivalence, or -1 with no arguments."
+  (declare (prim:%trusted-dynamic-extent integers))
   (%fold ':eqv integers -1))
 
 (defun lognand (a b)
@@ -87,9 +91,7 @@ is a cons of nonnegative size and position; empty fields never allocate masks.")
 (defun logbitp (index integer)
   "Test bit INDEX, including sign-extension bits."
   (%nonnegative index)
-  (not (eql 0 (cond ((and (prim:%typep index ':fixnum) (not (prim:%typep integer ':fixnum)))
-                     (prim:%primitive 'integer-field integer 1 index))
-                    (t (logand (ash integer (- index)) 1))))))
+  (not (eql (logand (ash integer (- index)) 1) 0)))
 
 (defun boole (operation a b)
   "Apply one of the sixteen BOOLE bitwise operations to integers A and B."
@@ -128,12 +130,10 @@ is a cons of nonnegative size and position; empty fields never allocate masks.")
   "Extract an unsigned byte from INTEGER."
   (rep:check-integer integer)
   (multiple-value-bind (size position) (%byte bytespec)
-    (cond ((and (prim:%typep size ':fixnum) (prim:%typep position ':fixnum))
-           (prim:%primitive 'integer-field integer size position))
-          (t (let ((shifted (ash integer (- position))))
-               (cond ((eql size 0) 0)
-                     ((and (not (minusp shifted)) (>= size (integer-length shifted))) shifted)
-                     (t (logand shifted (1- (ash 1 size))))))))))
+    (let ((shifted (ash integer (- position))))
+      (cond ((eql size 0) 0)
+            ((and (not (minusp shifted)) (>= size (integer-length shifted))) shifted)
+            (t (logand shifted (1- (ash 1 size))))))))
 
 (defun ldb-test (bytespec integer)
   "Test a byte without constructing an unbounded mask for a negative integer."

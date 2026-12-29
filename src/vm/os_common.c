@@ -22,6 +22,13 @@ _Noreturn void os_exit(int code)
     exit(code);
 }
 
+int64_t os_unix_time(void)
+{
+    int64_t us = os_unix_time_microseconds();
+
+    return us >= 0 || us % 1000000 == 0 ? us / 1000000 : us / 1000000 - 1;
+}
+
 int os_add_string(char ***list, size_t *n, size_t *capacity, char *s)
 {
     if (!s) {

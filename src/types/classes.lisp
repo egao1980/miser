@@ -30,7 +30,6 @@
    #:normalize-class-specifier
    #:pure-struct-layout
    #:non-structure-layout-p
-   #:structure-type-p
    #:class-subtype-p
    #:classes-disjoint-p
    #:class-instance-typep
@@ -151,13 +150,6 @@ six hook variables (or REGISTER-CLASS-HOOKS):
 
 (defun %builtin-class-entry (name)
   (%symbol-get name '%builtin-class-parents))
-
-(defun %memq (item list)
-  (let ((cursor list))
-    (loop
-      (cond ((null cursor) (return nil))
-            ((eq (car cursor) item) (return t))
-            (t (setq cursor (cdr cursor)))))))
 
 (defun %find-layout (name)
   (%symbol-get name 'defstruct::layout))
@@ -289,9 +281,6 @@ otherwise return NIL."
                      (eq key '%builtin-class-parents))
                  (return nil))))))))
 
-(defun %non-structure-layout-p (layout)
-  (non-structure-layout-p layout))
-
 (defun structure-type-p (spec)
   "True if SPEC names STRUCTURE-OBJECT or a known structure type."
   (let ((norm (normalize-class-specifier spec)))
@@ -302,7 +291,7 @@ otherwise return NIL."
            (%builtin-subclass-p norm 'structure-object))
           ((and (symbolp norm)
                 (let ((layout (%find-layout norm)))
-                  (cond (layout (not (%non-structure-layout-p layout)))
+                  (cond (layout (not (non-structure-layout-p layout)))
                         (t (not (null (%host-struct-desc norm)))))))
            t)
           (t nil))))
@@ -317,13 +306,13 @@ otherwise return NIL."
           ((and (symbolp n1) (symbolp n2) (%builtin-subclass-p n1 n2)) t)
           (t
            (let ((cc1 (and (symbolp n1) (%find-condition-class n1))))
-             (cond ((and cc1 (symbolp n2) (%memq n2 (condition-class-precedence cc1)))
+             (cond ((and cc1 (symbolp n2) (member n2 (condition-class-precedence cc1) :test #'eq))
                     t)
                    (t
                     (let ((l1 (and (symbolp n1) (not (eq n1 'restart)) (%find-layout n1)))
                           (l2 (and (symbolp n2) (not (eq n2 'restart)) (%find-layout n2))))
                       (cond ((and l1 (eq n2 'structure-object))
-                             (not (%non-structure-layout-p l1)))
+                             (not (non-structure-layout-p l1)))
                             ((and l1 l2) (%layout-sublayout-p l1 l2))
                             ((and (symbolp n1) (null (%find-layout n1)) (%host-struct-desc n1))
                              ;; A structure that a DEFSTRUCT being compiled describes, with no
@@ -393,7 +382,7 @@ otherwise return NIL."
         (typep-fn *class-typep-hook*))
     (cond (cond-class
            (and (symbolp name)
-                (not (null (%memq name (condition-class-precedence cond-class))))))
+                (not (null (member name (condition-class-precedence cond-class) :test #'eq)))))
           ((and (symbolp name)
                 (or (eq name 'condition)
                     (%find-condition-class name)
@@ -401,7 +390,7 @@ otherwise return NIL."
            nil)
           ((eq name 'structure-object)
            (let ((obj-layout (%layout-of object)))
-             (and obj-layout (not (%non-structure-layout-p obj-layout)))))
+             (and obj-layout (not (non-structure-layout-p obj-layout)))))
           ((eq name 'function)
            (functionp object))
           ((eq name 'standard-object)
@@ -449,7 +438,7 @@ otherwise return NIL."
              (cond (cc
                     (let ((obj-cc (%condition-instance-class object)))
                       (and obj-cc
-                           (not (null (%memq sym (condition-class-precedence obj-cc)))))))
+                           (not (null (member sym (condition-class-precedence obj-cc) :test #'eq))))))
                    ((not (eq sym 'stream))
                     ;; FIND-CLASS already returns a class or NIL.
                     (let ((resolved (%find-clos-class sym environment))

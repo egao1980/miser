@@ -82,64 +82,172 @@ static const char *const widetag_names[] = {
 #undef X
 };
 
-/* A number of bytes, or of KB, MB or GB with a K, M or G after it. */
-static size_t minimum_setting(const char *text)
+static void dx_arena_init_locked(void)
 {
-    static const char suffixes[] = "kKmMgG";
-    const char *p = text;
-    uint64_t bytes = 0;
+    size_t page = os_page_size();
+    size_t limit = os_address_space_limit();
+    size_t n = DX_ARENA_MAX_SLOTS;
+    void *p = 0;
 
-    if (!text || !*text) {
-        return 0;
-    }
-    for (; *p >= '0' && *p <= '9' && bytes < UINT64_C(1) << 30; p++) {
-        bytes = 10 * bytes + (uint64_t)(*p - '0');
-    }
-    if (p != text && *p && strchr(suffixes, *p)) {
-        bytes <<= 10 * ((strchr(suffixes, *p) - suffixes) / 2 + 1);
-        p++;
-    }
-    if (p == text || *p) {
-        fprintf(stderr, "miser: ignoring MISER_GC_MINIMUM=%s: not a size such as 64M\n", text);
-        return 0;
-    }
-    return bytes > SIZE_MAX ? SIZE_MAX : (size_t)bytes;
-}
+    vm.dx_arena.initialized = 1;
+    vm.dx_arena.free_head = -1;
+    vm.dx_arena.retired_head = -1;
+    if (limit) {
+        size_t cap = (limit / 16) >> DX_SLOT_SHIFT;
 
-/* A multiple of the live bytes, in percent. */
-static unsigned factor_setting(const char *text)
-{
-    const char *p = text;
-    unsigned percent = 0, unit = 100;
-
-    if (!text || !*text) {
-        return 0;
-    }
-    for (; *p >= '0' && *p <= '9' && percent <= GC_MAX_PERCENT; p++) {
-        percent = 10 * percent + 100 * (unsigned)(*p - '0');
-    }
-    if (p != text && *p == '.') {
-        for (p++; *p >= '0' && *p <= '9'; p++) {
-            unit /= 10;
-            percent += unit * (unsigned)(*p - '0');
+        while (n > cap) {
+            n /= 2;
+        }
+        if (n < 1) {
+            return;
         }
     }
-    if (*p || percent < GC_MIN_PERCENT || percent > GC_MAX_PERCENT) {
-        fprintf(stderr, "miser: ignoring MISER_GC_FACTOR=%s: not a number from 0.25 to 10\n", text);
-        return 0;
+    for (; n >= 1; n /= 2) {
+        size_t bytes = n << DX_SLOT_SHIFT;
+
+        if (bytes > PTRDIFF_MAX) {
+            continue;
+        }
+        p = os_reserve(bytes, page);
+        if (p) {
+            break;
+        }
     }
-    return percent;
+    if (!p) {
+        return;
+    }
+    vm.dx_arena.slots = calloc(n, sizeof *vm.dx_arena.slots);
+    if (!vm.dx_arena.slots) {
+        os_release(p, n << DX_SLOT_SHIFT);
+        return;
+    }
+    vm.dx_arena.base = (uintptr_t)p;
+    vm.dx_arena.bytes = n << DX_SLOT_SHIFT;
+    vm.dx_arena.nslots = n;
+    vm.dx_arena.used = 0;
+}
+
+static void dx_arena_free(void)
+{
+    if (vm.dx_arena.base) {
+        os_release((void *)vm.dx_arena.base, vm.dx_arena.bytes);
+    }
+    free(vm.dx_arena.slots);
+    memset(&vm.dx_arena, 0, sizeof vm.dx_arena);
+}
+
+void dx_stack_alloc_locked(struct stack *s, size_t step, struct thread *th, struct fiber *f)
+{
+    size_t page = os_page_size();
+    int idx;
+    value *base;
+
+    memset(s, 0, sizeof *s);
+    if (!vm.dx_arena.initialized) {
+        dx_arena_init_locked();
+    }
+    if (!vm.dx_arena.base) {
+        return;
+    }
+    if (vm.dx_arena.free_head >= 0) {
+        idx = vm.dx_arena.free_head;
+        vm.dx_arena.free_head = vm.dx_arena.slots[idx].next_free;
+    } else if (vm.dx_arena.used < vm.dx_arena.nslots) {
+        idx = (int)vm.dx_arena.used++;
+    } else {
+        return;
+    }
+    base = (value *)(vm.dx_arena.base + ((size_t)idx << DX_SLOT_SHIFT));
+    if (add_cards(base, DX_SLOT_BYTES) != 0) {
+        vm.dx_arena.slots[idx].next_free = vm.dx_arena.free_head;
+        vm.dx_arena.free_head = idx;
+        return;
+    }
+    vm.dx_arena.slots[idx].thread = th;
+    vm.dx_arena.slots[idx].fiber = f;
+    vm.dx_arena.slots[idx].next_free = -1;
+    s->base = s->committed = base;
+    s->end = s->limit = base + DX_SLOT_BYTES / WORD_BYTES;
+    s->reserve = 0;
+    s->step = step < page ? page : step;
+    s->fast = s->committed;
+}
+
+void dx_stack_detach_locked(const struct stack *s)
+{
+    if (s->base && in_dx_arena(s->base)) {
+        struct dx_slot *slot = dx_slot_of(s->base);
+
+        slot->thread = 0;
+        slot->fiber = 0;
+    }
+}
+
+void dx_stack_free_locked(struct stack *s)
+{
+    if (s->base && in_dx_arena(s->base)) {
+        size_t idx = ((uintptr_t)s->base - vm.dx_arena.base) >> DX_SLOT_SHIFT;
+        struct dx_slot *slot = &vm.dx_arena.slots[idx];
+
+        slot->thread = 0;
+        slot->fiber = 0;
+        if (s->committed > s->base) {
+            os_decommit(s->base, (size_t)(s->committed - s->base) * WORD_BYTES);
+        }
+        slot->next_free = vm.dx_arena.retired_head;
+        vm.dx_arena.retired_head = (int)idx;
+    }
+    memset(s, 0, sizeof *s);
+}
+
+void dx_stack_free(struct stack *s)
+{
+    value *base = s->base;
+    size_t committed = s->committed > s->base ? (size_t)(s->committed - s->base) * WORD_BYTES : 0;
+
+    if (!base) {
+        return;
+    }
+    world_lock();
+    dx_stack_detach_locked(s);
+    world_unlock();
+    if (committed) {
+        os_decommit(base, committed);
+    }
+    world_lock();
+    if (in_dx_arena(base)) {
+        size_t idx = ((uintptr_t)base - vm.dx_arena.base) >> DX_SLOT_SHIFT;
+
+        vm.dx_arena.slots[idx].next_free = vm.dx_arena.retired_head;
+        vm.dx_arena.retired_head = (int)idx;
+    }
+    world_unlock();
+    memset(s, 0, sizeof *s);
+}
+
+void dx_arena_recycle(void)
+{
+    int head = vm.dx_arena.retired_head;
+
+    if (!vm.dx_arena.base || head < 0) {
+        return;
+    }
+    while (head >= 0) {
+        int next = vm.dx_arena.slots[head].next_free;
+
+        vm.dx_arena.slots[head].next_free = vm.dx_arena.free_head;
+        vm.dx_arena.free_head = head;
+        head = next;
+    }
+    vm.dx_arena.retired_head = -1;
 }
 
 void vm_init(void)
 {
     char *stress = os_getenv("MISER_GC_STRESS");
     char *threshold = os_getenv("MISER_GC_THRESHOLD");
-    char *minimum = os_getenv("MISER_GC_MINIMUM");
-    char *factor = os_getenv("MISER_GC_FACTOR");
     char *verify = os_getenv("MISER_GC_VERIFY");
     char *verbose = os_getenv("MISER_GC_VERBOSE");
-    char *young = os_getenv("MISER_GC_YOUNG");
 
 #ifdef MISER_PROFILE_DISPATCH
     if (!profiling) {
@@ -151,17 +259,15 @@ void vm_init(void)
 #endif
     os_init();
     memset(&vm, 0, sizeof vm);
+    vm.dx_arena.free_head = -1;
+    vm.dx_arena.retired_head = -1;
 #ifdef MISER_JIT
     {
         char *jit = os_getenv("MISER_JIT");
 
         vm.jit_enabled = !jit || strcmp(jit, "0") != 0;
-        free(jit);
-        jit = os_getenv("MISER_JIT_LOG");
-        vm.jit_log = jit && strcmp(jit, "0") != 0;
-        free(jit);
         vm.jit_callee_threshold = JIT_CALLEE_THRESHOLD;
-        vm.jit_min_bytes = JIT_MIN_BYTES;
+        free(jit);
     }
 #endif
     vm.argv = os_arguments(&vm.argc, 0);
@@ -169,19 +275,14 @@ void vm_init(void)
     heap_init();
     vm.heap.stress = stress != 0;
     vm.heap.verify = verify != 0;
-    vm.heap.young_divisor = young ? (unsigned)strtoul(young, 0, 10) : 2;
     vm.heap.verbose = verbose != 0;
     if (threshold && strtoul(threshold, 0, 10) > 0) {
         vm.heap.threshold = vm.heap.fixed_threshold = (size_t)strtoul(threshold, 0, 10);
     }
-    gc_set_policy(minimum_setting(minimum), factor_setting(factor));
-    free(minimum);
-    free(factor);
     free(stress);
     free(threshold);
     free(verify);
     free(verbose);
-    free(young);
     if (threads_init() != 0) {
         vm_fatal("cannot make the locks for threads");
     }
@@ -189,12 +290,17 @@ void vm_init(void)
 
 void vm_free(void)
 {
+    fibers_free();
     image_unload();
     heap_free();
     threads_free();
     ffi_free();
+    dx_arena_free();
     memset(&vm, 0, sizeof vm);
 }
+
+/* Exit status after a trap that has no handler. */
+#define VM_TRAP_EXIT 70
 
 _Noreturn void vm_fatal(const char *message)
 {
@@ -211,31 +317,42 @@ _Noreturn void vm_fatal(const char *message)
 
 #define STACK_STEP ((size_t)64 * 1024)
 #define SMALL_STACK ((size_t)16 * 1024 * 1024)
-#define SMALL_RESERVE ((size_t)16 * 1024)
 
 static void stack_update(struct stack *s)
 {
     s->fast = s->committed < s->limit ? s->committed : s->limit;
 }
 
-static int stack_init(struct stack *s, size_t bytes, size_t reserve)
+int stack_init_step(struct stack *s, size_t bytes, size_t reserve, size_t step)
 {
     size_t page = os_page_size();
-    size_t total = (bytes + reserve + page - 1) / page * page;
-    value *p = total < bytes || total > PTRDIFF_MAX ? 0 : os_reserve(total, page);
+    size_t total;
+    value *p;
 
+    if (bytes > PTRDIFF_MAX - reserve || reserve > PTRDIFF_MAX - page ||
+        bytes + reserve > PTRDIFF_MAX - (page - 1)) {
+        return -1;
+    }
+    total = (bytes + reserve + page - 1) / page * page;
+    p = total < bytes || total > PTRDIFF_MAX ? 0 : os_reserve(total, page);
     if (!p) {
         return -1;
     }
     s->base = s->committed = p;
     s->end = p + total / WORD_BYTES;
     s->reserve = reserve / WORD_BYTES;
+    s->step = step < page ? page : step;
     s->limit = s->end - s->reserve;
     stack_update(s);
     return 0;
 }
 
-static void stack_free(struct stack *s)
+static int stack_init(struct stack *s, size_t bytes, size_t reserve)
+{
+    return stack_init_step(s, bytes, reserve, STACK_STEP);
+}
+
+void stack_free(struct stack *s)
 {
     if (s->base) {
         os_release(s->base, (size_t)(s->end - s->base) * WORD_BYTES);
@@ -243,6 +360,10 @@ static void stack_free(struct stack *s)
     memset(s, 0, sizeof *s);
 }
 
+/* Make the count words of s from from usable, committing them. Return
+ * STACK_OVERFLOW if they pass the limit, which opens the reserve
+ * zone, STACK_EXHAUSTED if they cannot be reached at all, or
+ * STACK_NO_MEMORY if the system has no memory for them. */
 int stack_reach(struct stack *s, value *from, size_t count)
 {
     size_t need = (size_t)(from - s->base) + count;
@@ -256,7 +377,8 @@ int stack_reach(struct stack *s, value *from, size_t count)
         status = STACK_OVERFLOW;
     }
     if (need > (size_t)(s->committed - s->base)) {
-        size_t bytes = (need * WORD_BYTES + STACK_STEP - 1) / STACK_STEP * STACK_STEP;
+        size_t step = s->step;
+        size_t bytes = (need * WORD_BYTES + step - 1) / step * step;
         value *to = bytes / WORD_BYTES < (size_t)(s->end - s->base)
                         ? s->base + bytes / WORD_BYTES : s->end;
 
@@ -267,6 +389,32 @@ int stack_reach(struct stack *s, value *from, size_t count)
     }
     stack_update(s);
     return status;
+}
+
+value *stack_high_water(const struct stack *regs, value *fp, value *sp)
+{
+    value *base = regs->base, *high = sp;
+
+    if (high == base) {
+        return base;
+    }
+    while (fp >= base + MISER_FRAME_HEADER_WORDS && fp <= sp) {
+        value caller = fp[MISER_FRAME_CALLER_FUNCTION];
+        value *end;
+
+        if (caller == vm.nil) {
+            caller = fp[MISER_FRAME_RETURN_PC];
+            if (!is_function(caller)) {
+                break;
+            }
+        }
+        fp = base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
+        end = fp + template_frame_size(template_of(caller));
+        if (end > high) {
+            high = end;
+        }
+    }
+    return high;
 }
 
 /* The trap for a stack that could not be reached. */
@@ -281,7 +429,13 @@ static int stack_trap(struct thread *th, int status)
 
 void stack_trim(struct stack *s, value *top)
 {
-    size_t keep = ((size_t)(top - s->base) * WORD_BYTES + 2 * STACK_STEP - 1) / STACK_STEP * STACK_STEP;
+    size_t step = s->step;
+    size_t keep;
+
+    if (!s->base || !step) {
+        return;
+    }
+    keep = ((size_t)(top - s->base) * WORD_BYTES + 2 * step - 1) / step * step;
 
     if (keep / WORD_BYTES < (size_t)(s->committed - s->base)) {
         value *from = s->base + keep / WORD_BYTES;
@@ -299,6 +453,29 @@ static void stack_rearm(struct stack *s, value *top)
         s->limit = s->end - s->reserve;
         stack_update(s);
     }
+}
+
+/* A return can expose slots above a smaller callee's sp. Nothing live
+ * across a call is above its header, and a collection may have freed the
+ * objects in these unscanned slots. */
+static inline void raise_sp(struct thread *th, value *top, value nil)
+{
+    while (th->sp < top) {
+        *th->sp++ = nil;
+    }
+    th->sp = top;
+}
+
+static inline void prune_read_deadlines(struct thread *th, int64_t max_fp)
+{
+    unsigned kept = 0, i;
+
+    for (i = 0; i < th->nread_deadlines; i++) {
+        if (th->read_deadlines[i].fp_offset <= max_fp) {
+            th->read_deadlines[kept++] = th->read_deadlines[i];
+        }
+    }
+    th->nread_deadlines = kept;
 }
 
 /* Threads. */
@@ -323,12 +500,10 @@ static int tls_commit(struct thread *th, size_t words)
     return 0;
 }
 
-/* Give symbol a thread-local index, with room for it in every thread;
- * return it, or 0 if none is left or memory runs out. The world stops,
- * since other threads read the symbol's header. */
 /* Give symbol a thread-local index if it has none. Return the index (> 0),
  * 0 if special variables are exhausted or memory ran out, or -1 if symbol
- * is a global variable (MISER_FLAG_GLOBAL) and cannot be dynamically bound. */
+ * is a global variable (MISER_FLAG_GLOBAL) and cannot be dynamically bound.
+ * The world stops, since other threads read the symbol's header. */
 static int tls_assign(struct thread *th, value symbol)
 {
     size_t page = os_page_size() / WORD_BYTES;
@@ -388,6 +563,7 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
         thread_release(th);
         return -1;
     }
+    th->stack_bytes = stack_bytes;
     th->sp = th->regs.base;
     th->bsp = th->binds.base;
     th->csp = th->ctl.base;
@@ -398,6 +574,8 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
     world_lock();
     failed = tls_commit(th, vm.tls_words) != 0;
     if (!failed) {
+        dx_stack_alloc_locked(&th->dx, STACK_STEP, th, 0);
+        th->dxp = th->dx.base;
         th->id = ++vm.last_thread_id;
         th->state = state;
         vm.running += state == THREAD_RUNNING;
@@ -421,16 +599,21 @@ int thread_init(struct thread *th, size_t stack_bytes)
 void thread_free(struct thread *th)
 {
     struct thread **link = &vm.threads;
+    struct context orphan;
 
     world_lock();
+    fiber_thread_detach(th, &orphan);
+    dx_stack_detach_locked(&th->dx);
     while (*link && *link != th) {
         link = &(*link)->next;
     }
     if (*link) {
         *link = th->next;
+        count_taken(th);
         vm.running -= th->state == THREAD_RUNNING;
     }
     world_unlock();
+    context_free(&orphan);
     thread_release(th);
 }
 
@@ -443,6 +626,7 @@ void thread_release(struct thread *th)
     stack_free(&th->regs);
     stack_free(&th->binds);
     stack_free(&th->ctl);
+    dx_stack_free(&th->dx);
     free(th->mv_buf);
     th->mv_buf = 0;
 }
@@ -455,7 +639,7 @@ static void bind_special(struct thread *th, value symbol, unsigned slot, value v
     th->tls[slot] = v;
 }
 
-static void unbind_to(struct thread *th, value *to)
+void unbind_to(struct thread *th, value *to)
 {
     while (th->bsp > to) {
         th->bsp -= 2;
@@ -472,9 +656,13 @@ void thread_reset(struct thread *th)
 #endif
     th->sp = th->regs.base;
     th->csp = th->ctl.base;
+    dx_restore(th, th->dx.base);
     th->nhandles = 0;
     th->mv_count = 0;
     th->cleanup_depth = 0;
+    th->interrupt_hold = 0;
+    th->raw_hold = 0;
+    th->hold_lifted = 0;
     th->acc = vm.nil;
     atomic_store_explicit(&th->fn, vm.nil, memory_order_relaxed);
     atomic_store(&th->pending, 0);
@@ -486,7 +674,7 @@ void thread_reset(struct thread *th)
 
 /* Diagnostics. */
 
-void print_value(int fd, value v)
+static void print_value(value v)
 {
     char text[80];
     size_t length;
@@ -505,13 +693,13 @@ void print_value(int fd, value v)
     } else if (is_type(v, MISER_WIDETAG_SYMBOL) &&
                is_type(obj(v)[MISER_SYMBOL_NAME], MISER_WIDETAG_STRING)) {
         bytes = string_bytes(obj(v)[MISER_SYMBOL_NAME], &length);
-        os_write(fd, bytes, length);
+        os_write(2, bytes, length);
         return;
     } else if (is_type(v, MISER_WIDETAG_STRING)) {
         bytes = string_bytes(v, &length);
-        os_write(fd, "\"", 1);
-        os_write(fd, bytes, length);
-        os_write(fd, "\"", 1);
+        os_write(2, "\"", 1);
+        os_write(2, bytes, length);
+        os_write(2, "\"", 1);
         return;
     } else if (is_cons(v)) {
         snprintf(text, sizeof text, "#<cons %p>", (void *)obj(v));
@@ -520,7 +708,7 @@ void print_value(int fd, value v)
     } else {
         snprintf(text, sizeof text, "#<0x%llx>", (unsigned long long)v);
     }
-    os_write(fd, text, strlen(text));
+    os_write(2, text, strlen(text));
 }
 
 /* Print a trap that has no handler. */
@@ -532,7 +720,7 @@ static void report_trap(int trap, const value *args)
     os_write(2, trap_names[trap], strlen(trap_names[trap]));
     for (i = 0; i < trap_arg_counts[trap]; i++) {
         os_write(2, " ", 1);
-        print_value(2, args[i]);
+        print_value(args[i]);
     }
     os_write(2, "\n", 1);
 }
@@ -635,7 +823,7 @@ static int typep_class(value v, unsigned class)
     case MISER_CLASS_SINGLE_FLOAT:
         return is_single_float(v);
     case MISER_CLASS_DOUBLE_FLOAT:
-        return is_flonum(v) || is_type(v, MISER_WIDETAG_DOUBLE_FLOAT);
+        return is_double_float(v);
     case MISER_CLASS_INTEGER:
         return is_fixnum(v) || is_type(v, MISER_WIDETAG_BIGNUM);
     case MISER_CLASS_ARRAY:
@@ -703,13 +891,19 @@ static inline value global_function(value cell, value *name)
     return word_load(&obj(cell)[MISER_SYMBOL_FUNCTION]);
 }
 
+value defined_callable(value f)
+{
+    value name = vm.nil;
+    value callee = callable(f, &name);
+
+    return callee && template_of(callee) != undefined_template() ? callee : 0;
+}
+
 #ifdef MISER_JIT
 /* Leave traps, including the name of an undefined function, to run(). */
 value jit_callee(value f)
 {
-    value name, callee = callable(f, &name);
-
-    return callee && template_of(callee) != undefined_template() ? callee : 0;
+    return defined_callable(f);
 }
 
 value jit_eql(value a, value b)
@@ -813,8 +1007,8 @@ int word_handler(struct thread *th, unsigned op)
         return 0;
     }
     if (logical) {
-        ops = specialization(handler, 4);
-        index = op == MISER_OP_LOGAND ? 0 : op == MISER_OP_LOGIOR ? 1 : op == MISER_OP_LOGXOR ? 2 : 3;
+        ops = specialization(handler, 3);
+        index = op == MISER_OP_LOGAND ? 0 : op == MISER_OP_LOGIOR ? 1 : 2;
         return ops && word_load(&ops[index]) == make_fixnum(op);
     }
     path = arithmetic_path(handler, available, &operation, &kinds);
@@ -945,6 +1139,38 @@ static int values_to_list(struct thread *th, value *slot)
     return 0;
 }
 
+/* Make a list of the current values on the DX stack if it fits, else on
+ * the heap. Return 0, or -1 if the heap is exhausted. */
+static int values_to_dx_list(struct thread *th, value *slot)
+{
+    unsigned count = th->mv_count;
+    size_t words;
+    unsigned i;
+
+    if (!count) {
+        *slot = vm.nil;
+        return 0;
+    }
+    words = 1 + (size_t)count * 2;
+    if (words <= DX_MAX_OBJECT_WORDS &&
+        ((size_t)(th->dx.fast - th->dxp) >= words ||
+         stack_reach(&th->dx, th->dxp, words) == STACK_OK)) {
+        value *p = th->dxp;
+        value list = vm.nil;
+
+        th->dxp = p + words;
+        p[0] = (value)count << MISER_HEADER_INFO_SHIFT;
+        p++;
+        for (i = count; i > 0; i--) {
+            list = init_cons(p + (size_t)(i - 1) * 2,
+                             i == 1 ? th->acc : th->mv_buf[i - 2], list);
+        }
+        *slot = list;
+        return 0;
+    }
+    return values_to_list(th, slot);
+}
+
 /* Make the elements of a proper list the current values, and return
  * the first, or NIL. */
 static value list_to_values(struct thread *th, value list)
@@ -1071,6 +1297,7 @@ static int push_entry(struct thread *th, int kind, value *fp, value fn, size_t l
     e[ENTRY_BINDINGS] = make_fixnum((th->bsp - th->binds.base) / 2);
     e[ENTRY_DEPTH] = make_fixnum((int64_t)th->cleanup_depth);
     e[ENTRY_DATUM] = datum;
+    e[ENTRY_DX] = make_fixnum(th->dxp - th->dx.base);
     th->csp = e + ENTRY_WORDS;
     return status;
 }
@@ -1113,6 +1340,8 @@ static void end_exit_point(struct thread *th, value point)
     } while (0)
 
 #ifdef MISER_JIT
+#define JIT_REUSE_BYTES 128
+
 /* Count short loops across invocations, even when they call other loops.
  * A zero count with no code means compilation was declined. */
 static inline int hot_site(struct thread *th, const unsigned char *pc)
@@ -1213,25 +1442,13 @@ static inline int hot_callee(struct thread *th, const unsigned char *pc, int wor
         fp = base + fixnum_value((e)[ENTRY_FP]);                          \
         jit_leave_frames(th, fp);                                         \
         unbind_to(th, th->binds.base + 2 * fixnum_value((e)[ENTRY_BINDINGS])); \
+        dx_restore(th, th->dx.base + fixnum_value((e)[ENTRY_DX]));        \
         th->cleanup_depth = (size_t)fixnum_value((e)[ENTRY_DEPTH]);       \
         raise_sp(th, fp + template_frame_size(tp), nil);                  \
     } while (0)
 
 /* Use local doubles for comparisons. Taking the addresses of run's x and
  * y can make the C compiler spill the operands of ADD, SUB and MUL. */
-/* Set th->acc to the order of a and b, for all such results the address of a
- * variable of run() would cost it a register. */
-static int compare_rationals(struct thread *th, value a, value b)
-{
-    int order;
-
-    if (!rational_order(a, b, &order)) {
-        return 0;
-    }
-    th->acc = make_fixnum(order);
-    return 1;
-}
-
 #define COMPARE(OP, number)                                               \
     a = fp[pc[0]];                                                        \
     b = acc;                                                              \
@@ -1246,11 +1463,7 @@ static int compare_rationals(struct thread *th, value a, value b)
         double lhs, rhs;                                                  \
                                                                           \
         if (!comparison_double(a, &lhs) || !comparison_double(b, &rhs)) { \
-            if (!compare_rationals(th, a, b)) {                           \
-                TRAP2(number, a, b);                                      \
-            }                                                             \
-            lhs = (double)fixnum_value(th->acc);                          \
-            rhs = 0;                                                      \
+            TRAP2(number, a, b);                                          \
         }                                                                 \
         acc = lhs OP rhs ? t : nil;                                       \
     }                                                                     \
@@ -1582,6 +1795,7 @@ uintptr_t jit_exit(struct thread *th, value point)
     jit_leave_frames(th, th->fp);
     jit_return_to(th, th->fp);
     unbind_to(th, th->binds.base + 2 * fixnum_value(entry[ENTRY_BINDINGS]));
+    dx_restore(th, th->dx.base + fixnum_value(entry[ENTRY_DX]));
     th->cleanup_depth = (size_t)fixnum_value(entry[ENTRY_DEPTH]);
     raise_sp(th, th->fp + template_frame_size(template_of(entry[ENTRY_FN])), vm.nil);
     stack_rearm(&th->regs, th->sp);
@@ -1602,9 +1816,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     /* An arithmetic handler needs to know where the live stack ends. */
     th->sp = th->fp + template_frame_size(tp);
     switch (*pc) {
-    case MISER_OP_BIND_X:
-        name = th->fp[pc[1]];
-        goto bind;
     case MISER_OP_BIND_W:
         name = k[U16(1)];
         goto bind;
@@ -1623,23 +1834,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         }
         unbind_to(th, th->bsp - 2 * pc[1]);
         break;
-    case MISER_OP_STA_SPECIAL:
-        store(special_cell(th, k[pc[1]]), acc);
-        break;
-    case MISER_OP_STA_SPECIAL_W:
-        store(special_cell(th, k[U16(1)]), acc);
-        break;
-    case MISER_OP_LDA_SPECIAL_W:
-        name = k[U16(1)];
-        goto lda_special;
-    case MISER_OP_LDA_SPECIAL:
-        name = k[pc[1]];
-    lda_special:
-        v = word_load(special_cell(th, name));
-        if (v == MISER_UNBOUND_MARKER) {
-            return 0;
-        }
-        break;
     case MISER_OP_LDA_FUNCTION_W:
         name = k[U16(1)];
         goto lda_function;
@@ -1654,7 +1848,8 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     case MISER_OP_CATCH:
     case MISER_OP_PROTECT:
     case MISER_OP_PROTECT_W:
-    case MISER_OP_EXIT_POINT: {
+    case MISER_OP_EXIT_POINT:
+    case MISER_OP_DX_EXIT_POINT: {
         int wide = *pc == MISER_OP_PROTECT_W;
         size_t r = wide ? U16(1) : pc[1];
         const unsigned char *next = pc + (wide ? 7 : 6);
@@ -1668,14 +1863,23 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         if (*pc == MISER_OP_CATCH) {
             kind = KIND_CATCH;
             object = th->fp[r];
-        } else if (*pc == MISER_OP_EXIT_POINT) {
+        } else if (*pc == MISER_OP_EXIT_POINT || *pc == MISER_OP_DX_EXIT_POINT) {
             value *point;
 
-            if (!alloc_room(th, &th->small, MISER_EXIT_POINT_FIXED_WORDS * WORD_BYTES)) {
-                return 0;
+            if (*pc == MISER_OP_DX_EXIT_POINT) {
+                if ((size_t)(th->dx.fast - th->dxp) < MISER_EXIT_POINT_FIXED_WORDS) {
+                    return 0;
+                }
+                point = th->dxp;
+                th->dxp = point + MISER_EXIT_POINT_FIXED_WORDS;
+                point[0] = make_header(MISER_WIDETAG_EXIT_POINT, 1u << MISER_FLAG_DX, 0);
+            } else {
+                if ((th->small.limit - th->small.ptr) / WORD_BYTES < MISER_EXIT_POINT_FIXED_WORDS) {
+                    return 0;
+                }
+                point = alloc_raw(th, MISER_EXIT_POINT_FIXED_WORDS,
+                                  make_header(MISER_WIDETAG_EXIT_POINT, 0, 0));
             }
-            point = alloc_raw(th, MISER_EXIT_POINT_FIXED_WORDS,
-                              make_header(MISER_WIDETAG_EXIT_POINT, 0, 0));
             point[MISER_EXIT_POINT_ENTRY] =
                 make_fixnum((th->csp - th->ctl.base) / ENTRY_WORDS);
             point[MISER_EXIT_POINT_STATE] = vm.t;
@@ -1708,18 +1912,33 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         end_exit_point(th, th->fp[pc[1]]);
         break;
     case MISER_OP_ALLOCATE:
-    case MISER_OP_ALLOCATE_VECTOR: {
+    case MISER_OP_ALLOCATE_VECTOR:
+    case MISER_OP_DX_ALLOCATE:
+    case MISER_OP_DX_ALLOCATE_VECTOR: {
+        int dx = *pc == MISER_OP_DX_ALLOCATE || *pc == MISER_OP_DX_ALLOCATE_VECTOR;
         uint64_t info;
         size_t words;
 
-        /* Only alloc_raw's bump path is safe with native returns. */
+        /* Only the bump path is safe with native returns. */
         if (!is_fixnum(acc) || word_less(acc, 0)) {
             return 0;
         }
         info = (uint64_t)fixnum_value(acc);
         words = layout_words(pc[1], info);
-        if (!words || words >= MISER_LARGE_OBJECT_BYTES / WORD_BYTES ||
-            !object_room(th, words * WORD_BYTES)) {
+        if (!words) {
+            return 0;
+        }
+        if (dx && dx_eligible_widetag(pc[1]) && words <= DX_MAX_OBJECT_WORDS) {
+            if (words <= (size_t)(th->dx.fast - th->dxp)) {
+                v = dx_alloc_object(th, pc[1], info);
+                break;
+            }
+            if (words <= (size_t)(th->dx.end - th->dxp)) {
+                return 0;
+            }
+        }
+        if (words >= MISER_LARGE_OBJECT_BYTES / WORD_BYTES ||
+            words > (th->small.limit - th->small.ptr) / WORD_BYTES) {
             return 0;
         }
         v = alloc_object(th, pc[1], info);
@@ -1743,16 +1962,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         }
         break;
     }
-    case MISER_OP_STRUCT_SET:
-        if (!store_structure_slot(th->fp[pc[1]], k[pc[2]], pc[3], acc)) {
-            return 0;
-        }
-        break;
-    case MISER_OP_STRUCT_SET_W:
-        if (!store_structure_slot(th->fp[U16(1)], k[U16(3)], pc[5], acc)) {
-            return 0;
-        }
-        break;
     case MISER_OP_VALUES:
         v = registers_to_values(th, th->fp + pc[1], pc[2]);
         break;
@@ -1767,11 +1976,24 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
         break;
     case MISER_OP_MV_LIST:
         /* With room for the whole list, make_cons cannot collect. */
-        if (!alloc_room(th, &th->conses, (size_t)th->mv_count * 2 * WORD_BYTES)) {
+        if (th->conses.limit - th->conses.ptr < (size_t)th->mv_count * 2 * WORD_BYTES) {
             return 0;
         }
         th->acc = acc;
         values_to_list(th, &v);
+        break;
+    case MISER_OP_DX_MV_LIST: {
+        size_t words = th->mv_count ? 1 + (size_t)th->mv_count * 2 : 0;
+
+        if (words > DX_MAX_OBJECT_WORDS || words > (size_t)(th->dx.fast - th->dxp)) {
+            return 0;
+        }
+        th->acc = acc;
+        values_to_dx_list(th, &v);
+        break;
+    }
+    case MISER_OP_DX_RESTORE:
+        dx_restore(th, th->dx.base + fixnum_value(th->fp[pc[1]]));
         break;
     case MISER_OP_VALUES_LIST:
         if (beyond_values(acc) != vm.nil) {
@@ -1782,11 +2004,6 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
     case MISER_OP_ADD_WORD: case MISER_OP_SUB_WORD: case MISER_OP_MUL_WORD:
     case MISER_OP_LOGAND_WORD: case MISER_OP_LOGIOR_WORD: case MISER_OP_LOGXOR_WORD:
         return word_binary(th, word_operation(*pc), pc[2], th->fp[pc[1]], acc, &th->acc);
-    case MISER_OP_QUOTIENT:
-    case MISER_OP_REMAINDER:
-        object = th->fp[pc[1]];
-        return is_fixnum(object) && is_fixnum(acc) &&
-               fixnum_arithmetic(*pc, object, acc, &th->acc);
     case MISER_OP_BYTE_REF:
     case MISER_OP_BYTE_LENGTH: {
         size_t length;
@@ -1824,13 +2041,17 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
  * improper, circular, or makes CALL-ARGUMENTS-LIMIT arguments or more,
  * return the trap, with its arguments in th->trap_args. */
 static int spread_length(struct thread *th, value function, value list, size_t fixed,
-                         size_t *length)
+                         size_t *length, int *dx_list)
 {
     size_t limit = MISER_CALL_ARGUMENTS_LIMIT - 1 - fixed;
     size_t n = 0;
+    int has_dx = 0;
     value f;
 
     for (f = list; is_cons(f) && n <= limit; f = cdr(f)) {
+        if (!has_dx && in_dx_arena(object_address(f))) {
+            has_dx = 1;
+        }
         n++;
     }
     if (f != vm.nil && !is_cons(f)) {
@@ -1844,21 +2065,31 @@ static int spread_length(struct thread *th, value function, value list, size_t f
         return MISER_TRAP_TOO_MANY_ARGUMENTS;
     }
     *length = n;
+    *dx_list = has_dx;
     return -1;
 }
 
 /* A rest register number in the descriptor permits sharing when the
- * fixed arguments already supply every required and optional parameter. */
-static int can_forward_rest(value *tp, size_t fixed)
+ * fixed arguments already supply every required and optional parameter.
+ * Never forward a list containing DX conses to a heap &rest callee. */
+static int can_forward_rest(value *tp, size_t fixed, int dx_list)
 {
     const unsigned char *code = template_code(tp);
     value rest;
+    int64_t threshold;
 
     if (code[0] != MISER_OP_ENTRY) {
         return 0;
     }
     rest = obj(template_constants(tp)[code[1]])[3];
-    return is_fixnum(rest) && (uint64_t)fixnum_value(rest) <= fixed;
+    if (!is_fixnum(rest)) {
+        return 0;
+    }
+    threshold = fixnum_value(rest);
+    if (threshold < 0) {
+        return threshold <= -2 && (uint64_t)(-threshold - 2) <= fixed;
+    }
+    return !dx_list && (uint64_t)threshold <= fixed;
 }
 
 size_t collect_keywords(const value *args, size_t count, const value *keys, size_t nkeys,
@@ -1890,6 +2121,18 @@ size_t collect_keywords(const value *args, size_t count, const value *keys, size
     return allow || allow_argument ? count : unknown;
 }
 
+value vm_trap_handler(unsigned trapno)
+{
+    value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
+
+    if (is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) && trapno < header_info(obj(vector)[0])) {
+        return word_load(&obj(vector)[1 + trapno]);
+    }
+    return vm.nil;
+}
+
+#define VM_SWITCH (-4)
+
 /* Pass fn rather than reloading it next to th->acc. Otherwise GCC can
  * keep the pair in a vector and repack it on every trip to dispatch. */
 static int run(struct thread *th, value fn)
@@ -1904,7 +2147,7 @@ static int run(struct thread *th, value fn)
     value *tp = template_of(fn);
     const value *k = template_constants(tp);
     const unsigned char *code = template_code(tp);
-    const unsigned char *pc = code;
+    const unsigned char *pc = th->pc;
     unsigned nargs = th->nargs;
     unsigned rest_tail = 0;
     /* What an instruction passes to the shared paths after the switch. */
@@ -2051,14 +2294,29 @@ static int run(struct thread *th, value fn)
                 TRAP1(MISER_TRAP_UNDEFINED_FUNCTION, name);
             }
             continue;
-        case MISER_OP_MAKE_CELL: {
-            value *p;
+        case MISER_OP_MAKE_CELL:
+        case MISER_OP_DX_MAKE_CELL: {
+            int dx = pc[-1] == MISER_OP_DX_MAKE_CELL;
+            value *p = 0;
 
-            SAVE();
-            p = alloc_raw(th, 2, make_header(MISER_WIDETAG_VALUE_CELL, 0, 0));
-            if (!p) {
-                count = 2 * WORD_BYTES;
-                goto exhausted;
+            if (dx && (size_t)(th->dx.fast - th->dxp) >= MISER_VALUE_CELL_FIXED_WORDS) {
+                p = th->dxp;
+                th->dxp = p + MISER_VALUE_CELL_FIXED_WORDS;
+                p[0] = make_header(MISER_WIDETAG_VALUE_CELL, 1u << MISER_FLAG_DX, 0);
+            } else {
+                SAVE();
+                if (dx) {
+                    p = dx_alloc_raw(th, MISER_VALUE_CELL_FIXED_WORDS,
+                                     make_header(MISER_WIDETAG_VALUE_CELL, 0, 0));
+                }
+                if (!p) {
+                    p = alloc_raw(th, MISER_VALUE_CELL_FIXED_WORDS,
+                                  make_header(MISER_WIDETAG_VALUE_CELL, 0, 0));
+                    if (!p) {
+                        count = MISER_VALUE_CELL_FIXED_WORDS * WORD_BYTES;
+                        goto exhausted;
+                    }
+                }
             }
             p[MISER_VALUE_CELL_VALUE] = acc;
             acc = tag_pointer(p, MISER_OBJECT_LOWTAG);
@@ -2257,6 +2515,10 @@ static int run(struct thread *th, value fn)
         return_values:
             f = fp[MISER_FRAME_CALLER_FUNCTION];
             if (f == nil) {
+                /* A callback returns to C from a base frame above this one. */
+                if (th->fiber && !th->fiber->main && fp == base + MISER_FRAME_HEADER_WORDS) {
+                    vm_fatal("the function of a fiber returned");
+                }
                 th->sp = fp - MISER_FRAME_HEADER_WORDS;
                 SAVE();
                 return VM_RETURNED;
@@ -2270,15 +2532,7 @@ static int run(struct thread *th, value fn)
             pc = code + fixnum_value(fp[MISER_FRAME_RETURN_PC]);
             fp = base + fixnum_value(fp[MISER_FRAME_CALLER_FP]);
             if (th->nread_deadlines != 0) {
-                int64_t new_fp = (int64_t)(fp - base);
-                unsigned kept = 0, i;
-
-                for (i = 0; i < th->nread_deadlines; i++) {
-                    if (th->read_deadlines[i].fp_offset <= new_fp) {
-                        th->read_deadlines[kept++] = th->read_deadlines[i];
-                    }
-                }
-                th->nread_deadlines = kept;
+                prune_read_deadlines(th, (int64_t)(fp - base));
             }
             raise_sp(th, fp + template_frame_size(tp), nil);
             RETURN_TO_NATIVE();
@@ -2335,21 +2589,35 @@ static int run(struct thread *th, value fn)
             pc += 1;
             goto parse_arguments;
         case MISER_OP_MAKE_CLOSURE:
-        case MISER_OP_MAKE_CLOSURE_W: {
-            int wide = pc[-1] == MISER_OP_MAKE_CLOSURE_W;
+        case MISER_OP_MAKE_CLOSURE_W:
+        case MISER_OP_DX_MAKE_CLOSURE:
+        case MISER_OP_DX_MAKE_CLOSURE_W: {
+            int wide = pc[-1] == MISER_OP_MAKE_CLOSURE_W || pc[-1] == MISER_OP_DX_MAKE_CLOSURE_W;
+            int dx = pc[-1] == MISER_OP_DX_MAKE_CLOSURE || pc[-1] == MISER_OP_DX_MAKE_CLOSURE_W;
             value proto = k[wide ? U16(0) : pc[0]];
-            value *p;
-            size_t i;
+            value *p = 0;
+            size_t words, i;
 
             first = wide ? U16(2) : pc[1];
             count = wide ? U16(4) : pc[2];
             pc += wide ? 6 : 3;
-            SAVE();
-            p = alloc_raw(th, MISER_CLOSURE_FIXED_WORDS + count,
-                          make_header(MISER_WIDETAG_CLOSURE, 0, count));
-            if (!p) {
-                count = (MISER_CLOSURE_FIXED_WORDS + count) * WORD_BYTES;
-                goto exhausted;
+            words = MISER_CLOSURE_FIXED_WORDS + count;
+            if (dx && words <= DX_MAX_OBJECT_WORDS && (size_t)(th->dx.fast - th->dxp) >= words) {
+                p = th->dxp;
+                th->dxp = p + words;
+                p[0] = make_header(MISER_WIDETAG_CLOSURE, 1u << MISER_FLAG_DX, count);
+            } else {
+                SAVE();
+                if (dx) {
+                    p = dx_alloc_raw(th, words, make_header(MISER_WIDETAG_CLOSURE, 0, count));
+                }
+                if (!p) {
+                    p = alloc_raw(th, words, make_header(MISER_WIDETAG_CLOSURE, 0, count));
+                    if (!p) {
+                        count = words * WORD_BYTES;
+                        goto exhausted;
+                    }
+                }
             }
             p[MISER_CLOSURE_TEMPLATE] = proto;
             for (i = 0; i < count; i++) {
@@ -2381,9 +2649,12 @@ static int run(struct thread *th, value fn)
             continue;
         }
         case MISER_OP_MV_LIST:
+        case MISER_OP_DX_MV_LIST: {
+            int dx = pc[-1] == MISER_OP_DX_MV_LIST;
+
             SAVE();
             handle_push(th, nil);
-            if (values_to_list(th, &th->handles[th->nhandles - 1]) != 0) {
+            if ((dx ? values_to_dx_list : values_to_list)(th, &th->handles[th->nhandles - 1]) != 0) {
                 handle_pop(th, 1);
                 count = 2 * WORD_BYTES;
                 goto exhausted;
@@ -2392,6 +2663,7 @@ static int run(struct thread *th, value fn)
             handle_pop(th, 1);
             RESUME_NATIVE();
             continue;
+        }
         case MISER_OP_VALUES_LIST:
             f = beyond_values(acc);
             if (is_cons(f)) {
@@ -2488,7 +2760,7 @@ static int run(struct thread *th, value fn)
         case MISER_OP_CLEANUP_END:
             f = fp[pc[0]];
             pc += 1;
-            if (th->cleanup_depth > 0 && --th->cleanup_depth == 0 &&
+            if (th->cleanup_depth > 0 && --th->cleanup_depth == 0 && !th->interrupt_hold &&
                 (atomic_load(&th->pending) & (PENDING_INTERRUPT | PENDING_FINALIZERS))) {
                 /* Take what waited for the cleanups to end, and then run
                  * this instruction again, at depth 0. */
@@ -2505,18 +2777,32 @@ static int run(struct thread *th, value fn)
                 goto unwind;
             }
             continue;
-        case MISER_OP_EXIT_POINT: {
+        case MISER_OP_EXIT_POINT:
+        case MISER_OP_DX_EXIT_POINT: {
+            int dx = pc[-1] == MISER_OP_DX_EXIT_POINT;
             size_t r = pc[0];
             size_t landing = (size_t)(pc + 5 + S32(1) - code);
-            value *p;
+            value *p = 0;
 
             pc += 5;
-            SAVE();
-            p = alloc_raw(th, MISER_EXIT_POINT_FIXED_WORDS,
-                          make_header(MISER_WIDETAG_EXIT_POINT, 0, 0));
-            if (!p) {
-                count = MISER_EXIT_POINT_FIXED_WORDS * WORD_BYTES;
-                goto exhausted;
+            if (dx && (size_t)(th->dx.fast - th->dxp) >= MISER_EXIT_POINT_FIXED_WORDS) {
+                p = th->dxp;
+                th->dxp = p + MISER_EXIT_POINT_FIXED_WORDS;
+                p[0] = make_header(MISER_WIDETAG_EXIT_POINT, 1u << MISER_FLAG_DX, 0);
+            } else {
+                SAVE();
+                if (dx) {
+                    p = dx_alloc_raw(th, MISER_EXIT_POINT_FIXED_WORDS,
+                                     make_header(MISER_WIDETAG_EXIT_POINT, 0, 0));
+                }
+                if (!p) {
+                    p = alloc_raw(th, MISER_EXIT_POINT_FIXED_WORDS,
+                                  make_header(MISER_WIDETAG_EXIT_POINT, 0, 0));
+                    if (!p) {
+                        count = MISER_EXIT_POINT_FIXED_WORDS * WORD_BYTES;
+                        goto exhausted;
+                    }
+                }
             }
             p[MISER_EXIT_POINT_ENTRY] = make_fixnum((th->csp - ctl_base) / ENTRY_WORDS);
             p[MISER_EXIT_POINT_STATE] = t;
@@ -2584,6 +2870,33 @@ static int run(struct thread *th, value fn)
                 }
             }
             acc = init_cons(cell, f, acc);
+            RESUME_NATIVE();
+            continue;
+        }
+        case MISER_OP_DX_SAVE:
+            fp[pc[0]] = make_fixnum(th->dxp - th->dx.base);
+            pc += 1;
+            continue;
+        case MISER_OP_DX_RESTORE:
+            dx_restore(th, th->dx.base + fixnum_value(fp[pc[0]]));
+            pc += 1;
+            continue;
+        case MISER_OP_DX_CONS: {
+            value *cell = th->dxp;
+
+            f = fp[pc[0]];
+            pc += 1;
+            if ((size_t)(th->dx.fast - cell) >= 3) {
+                th->dxp = cell + 3;
+                acc = init_dx_cons(cell, f, acc);
+            } else {
+                SAVE();
+                acc = dx_make_cons(th, f, acc);
+                if (!acc) {
+                    count = 2 * WORD_BYTES;
+                    goto exhausted;
+                }
+            }
             RESUME_NATIVE();
             continue;
         }
@@ -2741,12 +3054,6 @@ static int run(struct thread *th, value fn)
                     goto known_result;
                 }
             }
-            if (is_type(acc, MISER_WIDETAG_RATIO)
-                    ? rational_arithmetic(th, MISER_OP_SUB, make_fixnum(0), acc, &th->acc)
-                    : integer_arithmetic(th, MISER_OP_SUB, make_fixnum(0), acc, &th->acc)) {
-                acc = th->acc;
-                continue;
-            }
             if (unary) {
                 TRAP1(MISER_TRAP_GENERIC_NEGATE, acc);
             }
@@ -2849,18 +3156,12 @@ static int run(struct thread *th, value fn)
             CHECK_INDEX(f, acc, MISER_WIDETAG_STRING, MISER_CLASS_SIMPLE_STRING);
             acc = make_character(string_char(th, f, (size_t)(acc >> MISER_FIXNUM_TAG_BITS)));
             continue;
-        case MISER_OP_VECTOR_LENGTH: {
-            unsigned w = is_headered(acc) ? widetag_of(acc) : 0;
-
-            /* The specialized vectors' widetags run from BIT-VECTOR to
-             * DOUBLE-FLOAT-VECTOR. */
-            if (w != MISER_WIDETAG_SIMPLE_VECTOR && w != MISER_WIDETAG_STRING &&
-                (w < MISER_WIDETAG_BIT_VECTOR || w > MISER_WIDETAG_DOUBLE_FLOAT_VECTOR)) {
+        case MISER_OP_VECTOR_LENGTH:
+            if (!is_data_vector(acc)) {
                 TYPE_ERROR(acc, MISER_CLASS_SIMPLE_VECTOR);
             }
             acc = make_fixnum((int64_t)header_info(obj(acc)[0]));
             continue;
-        }
         case MISER_OP_LD_TYPE:
             acc = fp[*pc++];
             /* fall through */
@@ -2922,13 +3223,17 @@ static int run(struct thread *th, value fn)
             continue;
         case MISER_OP_ALLOCATE:
         case MISER_OP_ALLOCATE_VECTOR:
+        case MISER_OP_DX_ALLOCATE:
+        case MISER_OP_DX_ALLOCATE_VECTOR: {
+            int dx = pc[-1] == MISER_OP_DX_ALLOCATE || pc[-1] == MISER_OP_DX_ALLOCATE_VECTOR;
+
             op = pc[0];
             pc += 1;
             if (!is_fixnum(acc) || word_less(acc, 0)) {
                 TYPE_ERROR(acc, MISER_CLASS_FIXNUM);
             }
             SAVE();
-            b = alloc_object(th, op, (uint64_t)fixnum_value(acc));
+            b = (dx ? dx_alloc_object : alloc_object)(th, op, (uint64_t)fixnum_value(acc));
             if (!b) {
                 /* The bytes it would take, even if no header can say so. */
                 uint64_t bytes = layout_bytes(op, (uint64_t)fixnum_value(acc));
@@ -2938,6 +3243,7 @@ static int run(struct thread *th, value fn)
             acc = b;
             RESUME_NATIVE();
             continue;
+        }
         case MISER_OP_CALL_PRIM:
         case MISER_OP_CALL_PRIM_W: {
             int wide = pc[-1] == MISER_OP_CALL_PRIM_W;
@@ -2952,10 +3258,13 @@ static int run(struct thread *th, value fn)
             }
             SAVE();
             status = prim_call(th, prim, fp + first, &b);
-            if (status == PRIM_EXIT) {
-                return th->exit_code;
-            }
             if (status != PRIM_OK) {
+                if (status == PRIM_EXIT) {
+                    return th->exit_code;
+                }
+                if (status == PRIM_SWITCH) {
+                    return VM_SWITCH;
+                }
                 trapno = status;
                 goto trap;
             }
@@ -2988,13 +3297,6 @@ static int run(struct thread *th, value fn)
         integer_binary:
             if (((a | b) & 3) == 0 && fixnum_arithmetic(op, a, b, &arithmetic_result)) {
                 acc = arithmetic_result;
-                continue;
-            }
-            if (op != MISER_OP_QUOTIENT && op != MISER_OP_REMAINDER && word_handler(th, op) &&
-                integer_arithmetic(th, op, a, b, &th->acc)) {
-                acc = th->acc;
-                th->mv_count = 1;
-                RESUME_NATIVE();
                 continue;
             }
             th->trap_args[0] = make_fixnum(op);
@@ -3159,6 +3461,8 @@ static int run(struct thread *th, value fn)
         size_t req = (size_t)fixnum_value(desc[1]);
         size_t opt = (size_t)fixnum_value(desc[2]);
         size_t rest = desc[3] != nil;
+        int dx_rest = is_fixnum(desc[3]) && fixnum_value(desc[3]) < 0;
+        value dx_mark = dx_rest ? make_fixnum(th->dxp - th->dx.base) : nil;
         size_t nkeys = desc[4] != nil ? (header_length(desc[0]) - 5 - opt) / 2 : 0;
         const value *defaults = desc + 6;
         size_t size = template_frame_size(tp);
@@ -3205,21 +3509,39 @@ static int run(struct thread *th, value fn)
                 trapno = MISER_TRAP_UNKNOWN_KEYWORD_ARGUMENT;
             }
         }
-        if (rest && extra) {
+        if (rest && extra && trapno < 0) {
             /* APPLY left its validated tail in the last argument register.
              * Keep it rooted in scratch while consing the fixed arguments. */
+            size_t run = prefix > req + opt ? prefix - (req + opt) : 0;
+
             if (prefix < nargs) {
                 scratch[0] = fp[prefix];
             }
-            SAVE();
-            for (i = prefix; i > req + opt; i--) {
-                b = make_cons(th, fp[i - 1], scratch[0]);
-                if (!b) {
-                    th->trap_args[0] = make_fixnum(2 * WORD_BYTES);
-                    trapno = MISER_TRAP_HEAP_EXHAUSTED;
-                    break;
+            if (dx_rest && run && 1 + run * 2 <= DX_MAX_OBJECT_WORDS &&
+                ((size_t)(th->dx.fast - th->dxp) >= 1 + run * 2 ||
+                 stack_reach(&th->dx, th->dxp, 1 + run * 2) == STACK_OK)) {
+                value *p = th->dxp;
+                value list = scratch[0];
+
+                th->dxp = p + 1 + run * 2;
+                p[0] = (value)run << MISER_HEADER_INFO_SHIFT;
+                p++;
+                for (i = run; i > 0; i--) {
+                    list = init_cons(p + (i - 1) * 2, fp[req + opt + i - 1], list);
                 }
-                scratch[0] = b;
+                scratch[0] = list;
+            } else {
+                SAVE();
+                for (i = prefix; i > req + opt; i--) {
+                    b = dx_rest ? dx_make_cons(th, fp[i - 1], scratch[0])
+                                : make_cons(th, fp[i - 1], scratch[0]);
+                    if (!b) {
+                        th->trap_args[0] = make_fixnum(2 * WORD_BYTES);
+                        trapno = MISER_TRAP_HEAP_EXHAUSTED;
+                        break;
+                    }
+                    scratch[0] = b;
+                }
             }
         }
         /* DEBUG-ENTRY never forwards APPLY's tail. Keep a separate copy
@@ -3248,6 +3570,9 @@ static int run(struct thread *th, value fn)
         }
         for (i = req + opt + rest + nkeys; i < nargs && i < size; i++) {
             fp[i] = nil;
+        }
+        if (dx_rest) {
+            fp[req + opt + rest + nkeys] = dx_mark;
         }
         if (code[0] == MISER_OP_DEBUG_ENTRY && trapno < 0) {
             fp[req + opt + rest + nkeys] = acc;
@@ -3285,12 +3610,13 @@ static int run(struct thread *th, value fn)
             value *at = fp + first + fixed;
             value list = count ? *at : nil;
             size_t length;
+            int dx_list;
 
-            trapno = spread_length(th, callee, list, fixed, &length);
+            trapno = spread_length(th, callee, list, fixed, &length, &dx_list);
             if (trapno >= 0) {
                 goto trap;
             }
-            if (length && can_forward_rest(ctp, fixed)) {
+            if (length && can_forward_rest(ctp, fixed, dx_list)) {
                 rest_tail = 1;
             } else {
                 status = stack_reach(&th->regs, at, length);
@@ -3320,15 +3646,7 @@ static int run(struct thread *th, value fn)
     frame:
         if (tail) {
             if (th->nread_deadlines != 0) {
-                int64_t cur_fp = (int64_t)(fp - base);
-                unsigned kept = 0, i;
-
-                for (i = 0; i < th->nread_deadlines; i++) {
-                    if (th->read_deadlines[i].fp_offset < cur_fp) {
-                        th->read_deadlines[kept++] = th->read_deadlines[i];
-                    }
-                }
-                th->nread_deadlines = kept;
+                prune_read_deadlines(th, (int64_t)(fp - base) - 1);
             }
             memmove(fp, fp + first, count * sizeof *fp);
             th->sp = fp + count;
@@ -3368,16 +3686,8 @@ static int run(struct thread *th, value fn)
          * values, running the cleanups of unwind-protects on the way.
          * The target's own entry stays; the landing code removes it. */
         entry = ctl_base + target * ENTRY_WORDS;
-        {
-            int64_t target_fp = fixnum_value(entry[ENTRY_FP]);
-            unsigned kept = 0, i;
-
-            for (i = 0; i < th->nread_deadlines; i++) {
-                if (th->read_deadlines[i].fp_offset <= target_fp) {
-                    th->read_deadlines[kept++] = th->read_deadlines[i];
-                }
-            }
-            th->nread_deadlines = kept;
+        if (th->nread_deadlines != 0) {
+            prune_read_deadlines(th, fixnum_value(entry[ENTRY_FP]));
         }
         while ((size_t)(th->csp - entry) > ENTRY_WORDS) {
             th->csp -= ENTRY_WORDS;
@@ -3495,7 +3805,7 @@ static int run(struct thread *th, value fn)
             /* Another thread is stopping the world. */
             safepoint_stop(th);
         }
-        if (th->cleanup_depth > 0 ||
+        if (interrupts_deferred(th) ||
             !(atomic_load(&th->pending) & (PENDING_INTERRUPT | PENDING_FINALIZERS))) {
             continue;
         }
@@ -3549,24 +3859,20 @@ static int run(struct thread *th, value fn)
          * trapping instruction. If the handler's frame would enter the
          * reserve zone, raise CONTROL-STACK-EXHAUSTED instead. Its
          * handler takes no arguments. */
-        value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
-        value handler = nil;
+        value handler = vm_trap_handler((unsigned)trapno);
         value *frame = th->sp;
         size_t i, n = trap_arg_counts[trapno];
 
         /* The native and portable paths use the same checked chain of
          * live definitions. Never skip an entry poll or a debugger frame. */
         if (trapno >= MISER_TRAP_GENERIC_ADD && trapno <= MISER_TRAP_GENERIC_MUL) {
-            if (number_dispatch(th, (unsigned)trapno, th->trap_args[0], th->trap_args[1],
-                                &th->acc)) {
-                acc = th->acc;
+            value v = float_dispatch(th, (unsigned)trapno, th->trap_args[0], th->trap_args[1]);
+
+            if (v) {
+                acc = v;
                 th->mv_count = 1;
                 continue;
             }
-        }
-        if (is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) &&
-            (size_t)trapno < header_info(obj(vector)[0])) {
-            handler = word_load(&obj(vector)[1 + trapno]);
         }
         if (handler == nil || !(callee = callable(handler, &name)) ||
             (ctp = template_of(callee)) == undefined) {
@@ -3615,21 +3921,11 @@ void vm_set_current_thread(struct thread *th)
     current = th;
 }
 
-value vm_trap_handler(unsigned trapno)
-{
-    value vector = word_load(&vm.roots[MISER_ROOT_TRAP_VECTOR]);
-
-    if (is_type(vector, MISER_WIDETAG_SIMPLE_VECTOR) && trapno < header_info(obj(vector)[0])) {
-        return word_load(&obj(vector)[1 + trapno]);
-    }
-    return vm.nil;
-}
-
 int vm_callback(struct thread *th, value f, unsigned nargs,
                 int (*argument)(struct thread *th, unsigned i, value *x, void *data), void *data,
                 value *result)
 {
-    value *saved = th->sp, *fp = th->fp;
+    value *saved = th->sp, *fp = th->fp, *dxp = th->dxp;
     const unsigned char *pc = th->pc;
     unsigned n = th->nargs, i;
     size_t floor = th->exit_floor;
@@ -3665,9 +3961,11 @@ int vm_callback(struct thread *th, value f, unsigned nargs,
         *result = th->acc;
     }
     th->exit_floor = floor;
+    dx_restore(th, dxp);
     atomic_store_explicit(&th->fn, saved[0], memory_order_relaxed);
     th->acc = saved[1];
     th->sp = saved;
+    jit_leave_frames(th, saved);
     th->fp = fp;
     th->pc = pc;
     th->nargs = n;
@@ -3694,14 +3992,26 @@ int vm_call(struct thread *th, value f, unsigned nargs, const value *args)
         return VM_TRAP_EXIT;
     }
     frame[0] = vm.nil;
-    frame[1] = make_fixnum(0);
-    frame[2] = make_fixnum(0);
+    if (th->callbacks && th->fp) {
+        frame[1] = atomic_load_explicit(&th->fn, memory_order_relaxed);
+        frame[2] = make_fixnum(th->fp - th->regs.base);
+    } else {
+        frame[1] = make_fixnum(0);
+        frame[2] = make_fixnum(0);
+    }
     if (nargs) {
         memcpy(frame + MISER_FRAME_HEADER_WORDS, args, nargs * sizeof *args);
     }
     th->fp = frame + MISER_FRAME_HEADER_WORDS;
     th->sp = th->fp + nargs;
+    th->pc = template_code(template_of(callee));
     th->nargs = nargs;
     atomic_store_explicit(&th->fn, callee, memory_order_relaxed);
-    return run(th, callee);
+    for (;;) {
+        status = run(th, callee);
+        if (status != VM_SWITCH) {
+            return status;
+        }
+        callee = atomic_load_explicit(&th->fn, memory_order_relaxed);
+    }
 }

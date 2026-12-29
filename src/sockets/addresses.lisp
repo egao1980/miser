@@ -8,8 +8,7 @@
                 #:invalid-address-error #:host-not-found-error)
   (:export
    #:check-family
-   #:coerce-address
-   #:resolve-address-list
+   #:u8-vector-p
    #:resolve-single-address
    #:family-wildcard)
   (:documentation
@@ -34,14 +33,14 @@ forward and reverse resolution for MISER-SOCKET."))
     (error 'type-error :datum family :expected-type '(member nil :ipv4 :ipv6)))
   family)
 
-(defun %u8-vector-p (object)
+(defun u8-vector-p (object)
   (typep object '(simple-array (unsigned-byte 8) (*))))
 
 (defun coerce-address (address)
   "Return a 4- or 16-byte (simple-array (unsigned-byte 8) (*)) for ADDRESS,
 which may be an octet vector or an IP literal string. Signal
 INVALID-ADDRESS-ERROR if ADDRESS is not a valid address."
-  (cond ((%u8-vector-p address)
+  (cond ((u8-vector-p address)
          (let ((len (length address)))
            (unless (or (= len 4) (= len 16))
              (error 'invalid-address-error
@@ -330,10 +329,6 @@ NAME-RESOLUTION-ERROR (such as HOST-NOT-FOUND-ERROR) if resolution fails."
                   filtered))))
         (t (error 'invalid-address-error
                   :detail (format nil "~S is not a host or address." host)))))
-
-(defun resolve-address-list (host &key family)
-  "Resolve HOST into a list of candidate addresses filtered by FAMILY."
-  (resolve-host host :family family))
 
 (defun resolve-single-address (host &key family)
   "Resolve HOST to a single address vector, or the wildcard for FAMILY if HOST is NIL."

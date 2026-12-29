@@ -1,8 +1,10 @@
 (defpackage #:miser-internal/term/term
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/widetags #:+widetag-u8-vector+)
-  (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock)
+  (:import-from #:miser-internal/kernel/locks #:make-lock #:with-lock #:with-deferred-interrupts)
+  (:import-from #:miser-internal/streams/base #:checked-end)
   (:import-from #:miser-internal/streams/fd #:file-stream-p #:file-stream-fd)
+  (:import-from #:miser-internal/streams/streams #:resolve-stream)
   (:import-from #:miser-internal/kernel/system
                 #:*system-init-functions* #:*system-save-functions*)
   (:import-from #:miser-sys #:*exit-hooks*)
@@ -34,19 +36,10 @@ display widths for MISER-TERM."))
 (defvar *raw-mode-depth* 0
   "Number of active raw-mode scopes entered via ENABLE-RAW-MODE or WITH-RAW-MODE.")
 
-(defun %unwrap-stream (stream)
-  "Resolve synonym and two-way streams to their underlying input stream."
-  (loop
-    (cond ((typep stream 'synonym-stream)
-           (setq stream (symbol-value (synonym-stream-symbol stream))))
-          ((typep stream 'two-way-stream)
-           (setq stream (two-way-stream-input-stream stream)))
-          (t (return stream)))))
-
 (defun terminal-p (&optional (stream *standard-input*))
   "True if STREAM (default *STANDARD-INPUT*) is backed by an interactive
 terminal or console."
-  (let* ((resolved (%unwrap-stream stream))
+  (let* ((resolved (resolve-stream stream))
          (fd (and (file-stream-p resolved) (file-stream-fd resolved))))
     (and fd (%primitive 'os-terminal-p fd) t)))
 
@@ -54,39 +47,30 @@ terminal or console."
   "Save the current terminal mode and enable raw virtual-terminal mode on
 standard input and output, incrementing the active raw-mode nesting depth.
 On POSIX, also install a SIGWINCH resize watcher. Return T."
-  (let ((depth (%primitive 'cleanup-depth)))
-    (unwind-protect
-         (progn
-           (%primitive 'set-cleanup-depth (+ depth 1))
-           (with-lock (*raw-mode-lock*)
-             (when (zerop *raw-mode-depth*)
-               (let ((code (%primitive 'os-term-enable-raw)))
-                 (when (< code 0)
-                   (error "Can't enable raw terminal mode: ~A"
-                          (%primitive 'os-error-message code)))))
-             (setq *raw-mode-depth* (+ *raw-mode-depth* 1))
-             t))
-      ;; CLEANUP-END decrements cleanup-depth by 1 after this cleanup form.
-      (%primitive 'set-cleanup-depth (+ depth 1)))))
+  (with-deferred-interrupts
+    (with-lock (*raw-mode-lock*)
+      (when (zerop *raw-mode-depth*)
+        (let ((code (%primitive 'os-term-enable-raw)))
+          (when (< code 0)
+            (error "Can't enable raw terminal mode: ~A"
+                   (%primitive 'os-error-message code)))))
+      (setq *raw-mode-depth* (+ *raw-mode-depth* 1))
+      t)))
 
 (defun disable-raw-mode ()
   "Decrement the active raw-mode nesting depth and, when it reaches zero,
 restore the terminal mode saved by ENABLE-RAW-MODE and clean up any resize
 watcher. Return T. Safe to call when raw mode is not active."
-  (let ((depth (%primitive 'cleanup-depth)))
-    (unwind-protect
-         (progn
-           (%primitive 'set-cleanup-depth (+ depth 1))
-           (with-lock (*raw-mode-lock*)
-             (when (> *raw-mode-depth* 0)
-               (setq *raw-mode-depth* (- *raw-mode-depth* 1))
-               (when (zerop *raw-mode-depth*)
-                 (let ((code (%primitive 'os-term-disable-raw)))
-                   (when (< code 0)
-                     (error "Can't disable raw terminal mode: ~A"
-                            (%primitive 'os-error-message code))))))
-             t))
-      (%primitive 'set-cleanup-depth (+ depth 1)))))
+  (with-deferred-interrupts
+    (with-lock (*raw-mode-lock*)
+      (when (> *raw-mode-depth* 0)
+        (setq *raw-mode-depth* (- *raw-mode-depth* 1))
+        (when (zerop *raw-mode-depth*)
+          (let ((code (%primitive 'os-term-disable-raw)))
+            (when (< code 0)
+              (error "Can't disable raw terminal mode: ~A"
+                     (%primitive 'os-error-message code))))))
+      t)))
 
 (defun %call-with-raw-mode (thunk)
   ;; Defer interrupts across ENABLE-RAW-MODE and recording ownership so an
@@ -94,13 +78,9 @@ watcher. Return T. Safe to call when raw mode is not active."
   (let ((entered nil))
     (unwind-protect
          (progn
-           (let ((depth (%primitive 'cleanup-depth)))
-             (unwind-protect
-                  (progn
-                    (%primitive 'set-cleanup-depth (+ depth 1))
-                    (enable-raw-mode)
-                    (setq entered t))
-               (%primitive 'set-cleanup-depth (+ depth 1))))
+           (with-deferred-interrupts
+             (enable-raw-mode)
+             (setq entered t))
            (funcall thunk))
       (when entered
         (ignore-errors (disable-raw-mode))))))
@@ -131,12 +111,7 @@ Return (VALUES COUNT EVENT) where EVENT is one of:
   :INTERRUPTED -- the wait was interrupted (COUNT is 0)."
   (unless (= (%type-code buffer) +widetag-u8-vector+)
     (error 'type-error :datum buffer :expected-type '(simple-array (unsigned-byte 8) (*))))
-  (let* ((length (%header-info buffer))
-         (end (or end length)))
-    (unless (and (integerp start) (<= 0 start length))
-      (error 'type-error :datum start :expected-type `(integer 0 ,length)))
-    (unless (and (integerp end) (<= start end length))
-      (error 'type-error :datum end :expected-type `(integer ,start ,length)))
+  (let ((end (checked-end (%header-info buffer) start end)))
     (let ((timeout-us
             (cond ((null timeout) nil)
                   ((and (realp timeout) (>= timeout 0))
@@ -159,17 +134,11 @@ Return (VALUES COUNT EVENT) where EVENT is one of:
       (setq *raw-mode-depth* 0)
       (ignore-errors (%primitive 'os-term-disable-raw)))))
 
-(defun %cleanup-on-exit ()
-  (%force-disable-raw-mode))
-
-(defun %reset-for-world-save ()
-  (%force-disable-raw-mode))
-
 (defun %init-after-world-load ()
   (setq *raw-mode-depth* 0))
 
-(pushnew '%cleanup-on-exit *exit-hooks*)
-(pushnew '%reset-for-world-save *system-save-functions*)
+(pushnew '%force-disable-raw-mode *exit-hooks*)
+(pushnew '%force-disable-raw-mode *system-save-functions*)
 (pushnew '%init-after-world-load *system-init-functions*)
 
 ;;;; Unicode display widths
@@ -396,16 +365,11 @@ otherwise."
   "Return the total terminal cell width of characters START to END of STRING."
   (unless (stringp string)
     (error 'type-error :datum string :expected-type 'string))
-  (let* ((length (length string))
-         (end (or end length)))
-    (unless (and (integerp start) (<= 0 start length))
-      (error 'type-error :datum start :expected-type `(integer 0 ,length)))
-    (unless (and (integerp end) (<= start end length))
-      (error 'type-error :datum end :expected-type `(integer ,start ,length)))
-    (let ((total 0))
-      (do ((i start (1+ i)))
-          ((>= i end) total)
-        (setq total (+ total (char-display-width (char string i))))))))
+  (let ((end (checked-end (length string) start end))
+        (total 0))
+    (do ((i start (1+ i)))
+        ((>= i end) total)
+      (setq total (+ total (char-display-width (char string i)))))))
 
 (lock-package "MISER-TERM")
 (provide "miser-term")

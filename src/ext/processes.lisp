@@ -1,7 +1,7 @@
 (defpackage #:miser-internal/ext/processes
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
-  (:import-from #:miser-internal/streams/streams #:make-fd-stream #:file-stream-fd)
+  (:import-from #:miser-internal/streams/streams #:make-fd-stream #:file-stream-fd #:resolve-stream)
   (:import-from #:miser-internal/pathnames/files #:*supersede-in-place*)
   (:import-from #:miser-ext #:finalize #:cancel-finalization #:simple-file-error
                 #:stream-encoding-error #:stream-decoding-error)
@@ -114,13 +114,8 @@ forget those that another process started, as in a saved world."
 (defun %file-stream (stream input)
   "Return the file stream with a descriptor that STREAM reads from, if INPUT,
 or writes to, or NIL if there is none."
-  (loop
-    (cond ((typep stream 'synonym-stream)
-           (setq stream (symbol-value (synonym-stream-symbol stream))))
-          ((typep stream 'two-way-stream)
-           (setq stream (cond (input (two-way-stream-input-stream stream))
-                              (t (two-way-stream-output-stream stream)))))
-          (t (return (and (typep stream 'file-stream) (file-stream-fd stream) stream))))))
+  (let ((resolved (resolve-stream stream (cond (input ':input) (t ':output)))))
+    (and (typep resolved 'file-stream) (file-stream-fd resolved) resolved)))
 
 (defun %stream (spec index if-exists if-does-not-exist)
   "Return the OS-SPAWN argument for the stream SPEC of RUN-PROGRAM for stream

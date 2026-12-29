@@ -1,6 +1,6 @@
 (defpackage #:miser-internal/ext/worlds
   (:use #:cl)
-  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%exit)
+  (:import-from #:miser-internal/kernel/primitives #:%primitive)
   (:import-from #:miser-internal/pathnames/pathnames #:native-namestring)
   (:import-from #:miser-internal/streams/composite #:synonym-stream-p)
   (:import-from #:miser-internal/streams/streams #:flush-standard-streams)
@@ -81,6 +81,30 @@ not be written."
   (dolist (hook hooks)
     (funcall hook)))
 
+(defun %call-init-hooks (run-hooks)
+  "Run *SYSTEM-INIT-FUNCTIONS* and, when RUN-HOOKS is true, *INIT-HOOKS*,
+returning the user init hooks that ran."
+  (%call-hooks *system-init-functions*)
+  (when run-hooks
+    (let ((hooks *init-hooks*))
+      (%call-hooks hooks)
+      hooks)))
+
+(defun %other-threads ()
+  "Return the list of other running threads, if threading is loaded, else NIL."
+  (and *other-threads-hook* (funcall *other-threads-hook*)))
+
+(defun %check-no-other-threads (condition-type verb name &optional before-error)
+  "Signal CONDITION-TYPE if other threads are running, calling BEFORE-ERROR
+first if given."
+  (let ((others (%other-threads)))
+    (when others
+      (when before-error
+        (funcall before-error))
+      (error condition-type
+             :format-control "The world ~A cannot be ~A while other threads run: ~S"
+             :format-arguments (list name verb others)))))
+
 (defun %write-hooks (label hooks)
   "Write LABEL and the names of HOOKS, or none, to the standard output."
   (write-string label)
@@ -96,32 +120,21 @@ whose native namestring is RUNTIME if there is one, else a world file, as
 SAVE-THE-WORLD does, stripped as PLAN says."
   (let* ((start (get-internal-real-time))
          (name (native-namestring pathname))
-         (others (and *other-threads-hook* (funcall *other-threads-hook*)))
          (save-hooks (and run-hooks *save-hooks*))
          (init-hooks '()))
     (when (and (stripping-destroys-p plan) (not exit))
       (error "The world ~A cannot be stripped without EXIT true, since stripping ~
               leaves the program unable to go on."
              name))
-    (when others
-      (error 'world-save-error
-             :format-control "The world ~A cannot be saved while other threads run: ~S"
-             :format-arguments (list name others)))
+    (%check-no-other-threads 'world-save-error "saved" name)
     (check-plan plan)
     (%call-hooks save-hooks)
     (%call-hooks *system-save-functions*)
     ;; Run pending user finalizers before stripping, then verify no hook or
     ;; finalizer spawned another thread before deferring further finalizers.
     (gc :full t)
-    (let ((others (and *other-threads-hook* (funcall *other-threads-hook*))))
-      (when others
-        (%call-hooks *system-init-functions*)
-        (when run-hooks
-          (setq init-hooks *init-hooks*)
-          (%call-hooks init-hooks))
-        (error 'world-save-error
-               :format-control "The world ~A cannot be saved while other threads run: ~S"
-               :format-arguments (list name others))))
+    (%check-no-other-threads 'world-save-error "saved" name
+                             (lambda () (%call-init-hooks run-hooks)))
     (let ((problem
             (call-deferring-finalizers
              (lambda ()
@@ -135,10 +148,7 @@ SAVE-THE-WORLD does, stripped as PLAN says."
                        (t (funcall writer name toplevel control-stack-size))))))))
       (when (or problem (not exit))
         (run-pending-finalizers)
-        (%call-hooks *system-init-functions*)
-        (when run-hooks
-          (setq init-hooks *init-hooks*)
-          (%call-hooks init-hooks)))
+        (setq init-hooks (%call-init-hooks run-hooks)))
       (when problem
         (error 'world-save-error :format-control "The world ~A cannot be saved: ~A"
                                  :format-arguments (list name problem))))
@@ -154,7 +164,7 @@ SAVE-THE-WORLD does, stripped as PLAN says."
         (terpri))
       (cond (exit (finish-output *standard-output*)
                   (flush-standard-streams)
-                  (%exit 0))
+                  (%primitive 'exit 0))
             (t truename)))))
 
 (defun save-the-world (file-path &rest options
@@ -280,15 +290,11 @@ a world, is damaged, or was built for another VM. Otherwise call
                      ((and open-file (null (fd-pathname open-file))) "<file stream>")
                      (open-file (native-namestring (fd-pathname open-file)))
                      (t (native-namestring (merge-pathnames resolved)))))
-         (arguments (coerce arguments 'simple-vector))
-         (others (and *other-threads-hook* (funcall *other-threads-hook*))))
+         (arguments (coerce arguments 'simple-vector)))
     (%check-stack-size control-stack-size)
     (unless (every 'stringp arguments)
       (error 'type-error :datum arguments :expected-type '(vector string)))
-    (when others
-      (error 'world-run-error
-             :format-control "The world ~A cannot be run while other threads run: ~S"
-             :format-arguments (list name others)))
+    (%check-no-other-threads 'world-run-error "run" name)
     (when (synonym-stream-p resolved)
       (error 'world-run-error
              :format-control "The world ~A cannot be resolved."
@@ -340,6 +346,5 @@ a world, is damaged, or was built for another VM. Otherwise call
           (finish-output err)))
       (flush-standard-streams)
       ;; Release the threads that the hooks ran and that have ended.
-      (when *other-threads-hook*
-        (funcall *other-threads-hook*))
+      (%other-threads)
       (try t))))

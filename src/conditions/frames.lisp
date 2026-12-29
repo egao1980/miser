@@ -19,13 +19,19 @@ as the debugger asks for it, so even a deep stack needs few frame objects."))
 
 (in-package #:miser-internal/conditions/frames)
 
-(defstruct (activation (:constructor make-activation (function name arguments step)))
+(defstruct (activation (:constructor make-activation (function name arguments step))
+                       (:copier nil))
   "A private catch around a function compiled with DEBUG >= 2."
-  function name arguments step (break-on-return-p nil))
+  (function nil :read-only t)
+  (name nil :read-only t)
+  (arguments nil :read-only t)
+  step
+  (break-on-return-p nil))
 
-(defstruct (site (:constructor %debug-site (bindings)))
+(defstruct (site (:constructor %debug-site (bindings))
+                 (:copier nil))
   "An expression's (%debug-site position operator names types) descriptor and cells."
-  bindings)
+  (bindings nil :read-only t))
 
 (defstruct (frame (:constructor %make-frame (function pc tags index)) (:copier nil)
                   (:print-object %print-frame-object))
@@ -46,8 +52,10 @@ as the debugger asks for it, so even a deep stack needs few frame objects."))
   (let ((template (cond ((= (%type-code function) +widetag-closure+)
                          (%object-ref function ':closure ':template))
                         (t function))))
-    (cond ((= (%type-code template) +widetag-template+) (%object-ref template ':template ':name))
-          (t nil))))
+    (when (= (%type-code template) +widetag-template+)
+      (let ((name (%object-ref template ':template ':name)))
+        (cond ((and (consp name) (eq (car name) ':worker)) (cdr name))
+              (t name))))))
 
 (defun frame-name (frame)
   "Return the name of FRAME's function, or NIL for an anonymous function."

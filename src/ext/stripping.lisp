@@ -6,7 +6,9 @@
                 #:%debug-activation #:%debug-site #:%debug-event)
   (:import-from #:miser-internal/kernel/setf #:vm-root #:remove-setf-expander)
   (:import-from #:miser-internal/kernel/defstruct #:find-layout)
+  (:import-from #:miser-internal/kernel/objects #:weak-vector-from-list)
   (:import-from #:miser-internal/kernel/packages
+                #:implementation-package-p
                 #:weaken-package-tables #:weak-package-holders #:restore-package-tables)
   (:import-from #:miser-internal/kernel/early-macros #:*debug-quality-hook* #:parse-body)
   (:import-from #:miser-internal/kernel/environment
@@ -36,7 +38,7 @@
                 #:generics-needing-compiler
                 #:clear-metaobject-documentation #:call-with-materialized-metaobject-documentation)
   (:import-from #:miser-ext #:without-package-locks #:package-locked-p #:gc
-                #:make-weak-vector #:weak-vector-ref
+                #:weak-vector-ref
                 #:*source-tracking-translations* #:*source-lookup-translations*)
   (:import-from #:miser-exe #:define-executable-feature #:world-save-error)
   (:export
@@ -487,28 +489,16 @@ each package keeps."
     (dolist (entry (%package-counts))
       (format stream "  ~A ~D~%" (car entry) (cdr entry)))))
 
-(defun %implementation-package-p (package)
-  (let ((name (package-name package)))
-    (and (> (length name) 15) (string= name "MISER-INTERNAL/" :end1 15))))
-
 (defun %delete (package)
   "Delete PACKAGE, which the packages that use it stop using first."
   (dolist (user (package-used-by-list package))
     (unuse-package package user))
   (delete-package package))
 
-(defun %weak-vector (objects)
-  "Return a weak vector of the elements of the list OBJECTS."
-  (let ((vector (make-weak-vector (length objects)))
-        (index 0))
-    (dolist (object objects vector)
-      (setf (weak-vector-ref vector index) object)
-      (setq index (+ index 1)))))
-
 ;; In the absence of CLOS only the condition registry needs weakening.
 #+miser-no-clos
 (defun weaken-class-links ()
-  (prog1 (%weak-vector *condition-class-names*)
+  (prog1 (weak-vector-from-list *condition-class-names*)
     (setq *condition-class-names* '())))
 
 #+miser-no-clos
@@ -589,7 +579,7 @@ table with all its entries, or NIL and NIL if there is no table."
           (t (let ((entries (dispatch-table-entries table)))
                (setf (dispatch-table-entries table)
                      (remove-if (lambda (entry) (%class-type-p (first entry))) entries))
-               (values (cons (%weak-vector (cons table entries))
+               (values (cons (weak-vector-from-list (cons table entries))
                              (mapcan (lambda (entry)
                                        (and (%class-type-p (first entry))
                                             (list (make-ephemeron (first entry) entry))))
@@ -635,10 +625,10 @@ that had definitions and that the program still refers to."
          (count (length (list-all-packages)))
          (removed 0))
     (dolist (package (list-all-packages))
-      (when (and (%implementation-package-p package) (not (member package packages)))
+      (when (and (implementation-package-p package) (not (member package packages)))
         (%delete package)))
     (multiple-value-bind (dropped defined) (%drop-packages (getf options ':drop-packages))
-      (let ((referred (%weak-vector (mapcar 'car defined))))
+      (let ((referred (weak-vector-from-list (mapcar 'car defined))))
         (forget-type-caches)
         (call-deferring-finalizers
          (lambda ()

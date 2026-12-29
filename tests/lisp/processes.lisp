@@ -195,7 +195,30 @@ output, without carriage returns or a final newline."
         (check (sys:process-close process)))
       (with-open-file (in log)
         (check (equal (string-trim '(#\Return #\Space) (read-line in)) "fresh")))
-      (check (delete-file log)))))
+      (check (delete-file log)))
+    ;; Echo-stream outputs stay on the pipe-copying path so encoding conversion
+    ;; runs rather than bypassing the stream to the underlying file descriptor.
+    (let ((src (%file "echo-src.bin"))
+          (dst (%file "echo-dst.bin")))
+      (unwind-protect
+           (progn
+             (with-open-file (out src :direction ':output :if-exists ':supersede
+                                      :element-type '(unsigned-byte 8))
+               (write-sequence #(#xC3 #xA9) out))
+             (with-open-file (out dst :direction ':output :if-exists ':supersede
+                                      :external-format ':latin-1)
+               (let ((echo (make-echo-stream (make-string-input-stream "") out)))
+                 (check (eql (sys:process-exit-code
+                              (sys:run-program
+                               (format nil "~:[cat~;type~] \"~A\"" (%windows-p)
+                                       (sys:native-namestring src))
+                               :output echo :external-format ':utf-8))
+                             0))))
+             (with-open-file (in dst :element-type '(unsigned-byte 8))
+               (check (eql (read-byte in nil ':eof) #xE9))
+               (check (eq (read-byte in nil ':eof) ':eof))))
+        (when (probe-file src) (delete-file src))
+        (when (probe-file dst) (delete-file dst))))))
 
 (deftest process-groups
   (check (member ':miser-process-groups *features*))

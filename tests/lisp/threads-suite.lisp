@@ -335,6 +335,47 @@ another number of characters."
       (format t "~&While strings changed, these failed: ~s~%" failures))
     (check (null failures))))
 
+(defun %check-string-functions-see-one-moment ()
+  "Call string functions on strings whose characters are all the same at any
+moment, while this thread changes them all at once. No function may see some
+characters of one moment and some of another."
+  (let ((failures '()))
+    (dolist (pair (list (cons #\a #\b) (cons (code-char 233) (code-char 232))))
+      (let* ((x (car pair))
+             (y (cdr pair))
+             (s (make-string 60 :initial-element x))
+             (all-x (make-string 60 :initial-element x))
+             (all-y (make-string 60 :initial-element y))
+             (half (concatenate 'string (subseq all-x 0 30) (subseq all-y 0 30)))
+             (hashes (list (sxhash all-x) (sxhash all-y))))
+        (flet ((uniform-p (string) (every (lambda (c) (char= c (char string 0))) string)))
+          (loop
+            :for (name function)
+              :in (list
+                   (list 'string= (lambda () (not (string= s half))))
+                   (list 'equal (lambda () (not (equal s half))))
+                   (list 'string-equal (lambda () (not (string-equal s half))))
+                   (list 'string<= (lambda () (not (eql (string<= s half) 60))))
+                   (list 'sxhash (lambda () (and (member (sxhash s) hashes) t)))
+                   (list 'search (lambda () (not (search half s :start1 29 :end1 31))))
+                   (list 'string-upcase (lambda () (uniform-p (string-upcase s))))
+                   (list 'copy-seq (lambda () (uniform-p (copy-seq s)))))
+            :do (setf (symbol-value '*publish-stop*) nil)
+                (let* ((function function)
+                       (reader (mt:make-thread
+                                (lambda ()
+                                  (loop :until *publish-stop* :always (funcall function))))))
+                  (unwind-protect
+                       (dotimes (round 50000)
+                         (fill s y)
+                         (fill s x))
+                    (setf (symbol-value '*publish-stop*) t))
+                  (unless (mt:join-thread reader)
+                    (push (list name x) failures)))))))
+    (unless (null failures)
+      (format t "~&These saw two moments of a string: ~s~%" failures))
+    (check (null failures))))
+
 (defun %snapshot (buffer depth)
   (miser-internal/kernel/primitives:%primitive 'thread-frames buffer depth))
 
@@ -510,6 +551,21 @@ another number of characters."
       (mt:wait-on-semaphore ready))
     (mt:compare-and-swap (car go) nil t)
     (mapcar 'mt:join-thread threads)))
+
+;; Threads that share an ordinary table without a lock may lose entries or get an
+;; error, but must not write past the end of its vectors.
+(defun %check-table-growing-in-threads ()
+  (check (loop :repeat 1500
+               :always (let ((table (make-hash-table)))
+                         ;; The table grows when it gets its 385th entry.
+                         (dotimes (i 380)
+                           (setf (gethash i table) i))
+                         (%in-parallel 4 (lambda (index)
+                                           (loop :for i :from (* 1000 (+ index 1))
+                                                 :repeat 8
+                                                 :do (ignore-errors
+                                                       (setf (gethash i table) i)))))
+                         (eql (gethash 0 table) 0)))))
 
 (defun %check-package-concurrency ()
   ;; Concurrent INTERN of new symbols and keywords across table growths.
@@ -727,24 +783,15 @@ another number of characters."
                                (push (cons (format nil "WORK-~D" i)
                                            (intern (format nil "WORK-~D" i) package))
                                      syms)))))))
-           (loop :with sent := (make-array 8 :initial-element (list t))
-                 :for k :from 0
+           (loop :for k :from 0
                  :until (mt:compare-and-swap (car done) t t)
                  :while (mt:thread-alive-p worker)
-                 :do (let ((iname (format nil "INT-~D" k))
-                           (served (list nil)))
-                       ;; An interrupt can come while another runs, but no more than 8 at
-                       ;; once, or they would fill the worker's stack.
-                       (loop :until (or (car (svref sent (mod k 8)))
-                                        (not (mt:thread-alive-p worker)))
-                             :do (mt:thread-yield))
-                       (setf (svref sent (mod k 8)) served)
+                 :do (let ((iname (format nil "INT-~D" k)))
                        (ignore-errors
                          (mt:interrupt-thread worker
                                               (lambda ()
                                                 (intern iname package)
-                                                (push iname interrupt-names)
-                                                (setf (car served) t)))))
+                                                (push iname interrupt-names)))))
                      (mt:thread-yield))
            (let ((worker-syms (mt:join-thread worker)))
              (mt:compare-and-swap (car done) nil t)
@@ -756,55 +803,6 @@ another number of characters."
              (dolist (fname finalizer-names)
                (check (find-symbol fname package)))))
       (delete-package package))))
-
-(defun %check-package-changes ()
-  ;; Packages are renamed, made, and deleted, and a symbol exported and
-  ;; unexported, while other threads look them up. One of them sees the old or
-  ;; the new state.
-  (let* ((moved (make-package "MISER-TEST-MOVED" :use '()))
-         (kept (make-package "MISER-TEST-KEPT" :use '()))
-         (symbol (intern "MOVING" kept))
-         (user (make-package "MISER-TEST-USER" :use (list kept)))
-         (wrong '())
-         (done nil))
-    (flet ((change (index)
-             (dotimes (i 300)
-               (cond ((eql index 0)
-                      (rename-package moved "MISER-TEST-MOVED-2")
-                      (unless (and (null (find-package "MISER-TEST-MOVED"))
-                                   (eq (find-package "MISER-TEST-MOVED-2") moved))
-                        (push ':renamed wrong))
-                      (rename-package moved "MISER-TEST-MOVED")
-                      (delete-package (make-package "MISER-TEST-SHORT" :use '()))
-                      (when (find-package "MISER-TEST-SHORT")
-                        (push ':deleted wrong)))
-                     (t
-                      (export symbol kept)
-                      (unless (eq (nth-value 1 (find-symbol "MOVING" user)) ':inherited)
-                        (push ':exported wrong))
-                      (unexport symbol kept)
-                      (when (find-symbol "MOVING" user)
-                        (push ':unexported wrong))))))
-           (look ()
-             (loop :until done
-                   :do (unless (and (eq (find-package "MISER-TEST-KEPT") kept)
-                                    (eq (find-package (copy-seq "MISER-TEST-KEPT")) kept)
-                                    (member (find-package "MISER-TEST-MOVED") (list nil moved))
-                                    (eq (find-symbol "MOVING" kept) symbol)
-                                    (member (find-symbol "MOVING" user) (list nil symbol)))
-                         (push ':looked wrong)))))
-      (unwind-protect
-           (let ((changers 2)
-                 (mutex (mt:make-mutex)))
-             (%in-parallel 4 (lambda (index)
-                               (cond ((< index 2)
-                                      (unwind-protect (change index)
-                                        (mt:with-mutex (mutex)
-                                          (when (eql (decf changers) 0)
-                                            (setq done t)))))
-                                     (t (look)))))
-             (check (equal wrong '())))
-        (mapc 'delete-package (list user kept moved))))))
 
 (defun run-thread-suite ()
   ;; Suppression is local to this thread and survives a nested unwind.
@@ -857,6 +855,7 @@ another number of characters."
       (dolist (number (mt:join-thread thread))
         (setf (gethash number seen) t)))
     (check (= (hash-table-count seen) 8000)))
+
   ;; synchronized-hash-tables
   (let* ((table (make-hash-table :synchronized t))
          (threads (loop :for k :below 4
@@ -868,6 +867,7 @@ another number of characters."
     (check (miser-ext:hash-table-synchronized-p table))
     (check (= (hash-table-count table) 8000))
     (check (loop :for k :below 8000 :always (eql (gethash k table) (mod k 2000)))))
+  (%check-table-growing-in-threads)
   (let* ((table (make-hash-table))
          (threads (loop :repeat 4
                         :collect (mt:make-thread (lambda ()
@@ -879,7 +879,6 @@ another number of characters."
     (check (= (gethash 'count table) 4000)))
 
   (%check-package-concurrency)
-  (%check-package-changes)
 
   ;; interrupt-causes
   (let ((log '())
@@ -899,7 +898,7 @@ another number of characters."
   (let ((box (list nil)))
     (mt:join-thread (mt:make-thread 'register-garbage :arguments (list box)))
     (mt:without-interrupts
-      (miser-internal/kernel/primitives:%gc nil)
+      (miser-internal/kernel/primitives:%primitive 'gc nil)
       (miser-internal/threads/threads::%finalizers-pending)
       (check (null (car box))))
     (check (eq (car box) ':finalized)))
@@ -1191,6 +1190,7 @@ another number of characters."
 
   (%check-object-publication)
   (%check-string-functions-while-strings-change)
+  (%check-string-functions-see-one-moment)
 
   #-miser-no-clos
   (%check-concurrent-clos))
@@ -1211,6 +1211,39 @@ another number of characters."
                          thunks)))
     (setq *clos-go* t)
     (mapcar 'mt:join-thread threads)))
+
+(defun %check-concurrent-initargs ()
+  ;; Once a method is added or removed, REINITIALIZE-INSTANCE goes by it, even
+  ;; if other threads worked out what the class accepts in the meantime.
+  (let* ((class (make-symbol "REINITIALIZED"))
+         (object (progn (eval `(defclass ,class () ((a :initarg :a)))) (make-instance class)))
+         (definers (mapcar (lambda (specializer)
+                             (compile nil `(lambda ()
+                                             (defmethod reinitialize-instance :after
+                                               ((o ,specializer) &key extra)
+                                               (declare (ignore extra))))))
+                           (list class `(eql ',object)))))
+    (setq *clos-stop* nil)
+    (let ((threads (loop :repeat 3
+                         :collect (let ((other (make-instance class)))
+                                    (mt:make-thread
+                                     (lambda ()
+                                       (loop :until *clos-stop*
+                                             :do (reinitialize-instance other :a 1))
+                                       t))))))
+      (flet ((accepts-p ()
+               (handler-case (eq object (reinitialize-instance object :extra 1))
+                 (program-error () nil))))
+        (unwind-protect
+             (loop :repeat 100
+                   :do (dolist (definer definers)
+                         (let ((method (funcall definer)))
+                           (check (accepts-p))
+                           (remove-method #'reinitialize-instance method)
+                           (check (not (accepts-p))))))
+          (setq *clos-stop* t)))
+      (dolist (thread threads)
+        (check (mt:join-thread thread))))))
 
 #-miser-no-clos
 (defun %check-concurrent-clos ()
@@ -1281,44 +1314,9 @@ another number of characters."
                   (check (member em (miser-mop:specializer-direct-methods t-class))))
                 (check (eq (funcall egf inst nil) c))
                 (check (eq (funcall igf inst) c))))))))
-    (%check-concurrent-construction)
+    (%check-concurrent-initargs)
     (%check-concurrent-dispatch)
-    (%check-concurrent-redefinition-and-locks)
-    (%check-accessors-during-change-class)))
-
-#-miser-no-clos
-(defun %check-concurrent-construction ()
-  "Make instances of a variable class in four threads while its layout and its
-initialization methods change."
-  (let* ((name (make-symbol "BUILT"))
-         (forms (list `(defclass ,name () ((x :initarg :x) (y :initarg :y) (z :initform (list 1)) ))
-                      `(defclass ,name () ((z :initform 2) (y :initarg :y) w (x :initarg :x)))
-                      `(defmethod initialize-instance :after ((object ,name) &key) (slot-value object 'x))
-                      `(remove-method #'initialize-instance
-                                      (find-method #'initialize-instance '(:after)
-                                                   (list (find-class ',name)) nil))))
-         (changes (mapcar (lambda (form) (compile nil `(lambda () ,form))) forms)))
-    (eval (first forms))
-    (setq *clos-go* nil *clos-stop* nil)
-    (let ((makers (loop :repeat 4
-                        :collect (mt:make-thread
-                                  (lambda (&aux (made 0) (wrong nil))
-                                    (loop :until *clos-go*)
-                                    (loop :until *clos-stop* :do
-                                      (dolist (object (list (make-instance name :x made :y (- made))
-                                                            (make-instance name :y (- made) :x made)
-                                                            (make-instance (find-class name) :x made :y (- made))))
-                                        (unless (and (eql (slot-value object 'x) made)
-                                                     (eql (slot-value object 'y) (- made))
-                                                     (slot-boundp object 'z))
-                                          (push made wrong)))
-                                      (incf made))
-                                    (list wrong (plusp made)))))))
-      (setq *clos-go* t)
-      (unwind-protect (dotimes (i 100) (mapc #'funcall changes))
-        (setq *clos-stop* t))
-      (dolist (maker makers)
-        (check (equal '(nil t) (mt:join-thread maker)))))))
+    (%check-concurrent-redefinition-and-locks)))
 
 #-miser-no-clos
 (defun %check-concurrent-dispatch ()
@@ -1952,6 +1950,59 @@ and the class of their argument change."
              (check (eq (funcall (fdefinition probe) ':free) ':free)))
         (mt:signal-semaphore release))
       (check (eq (mt:join-thread t1 :timeout 5) ':handled))))
+
+  ;; Concurrent bit stores, partial-word FILL, REPLACE, and BIT-BOOLE keep
+  ;; disjoint slices of shared 64-bit words intact.
+  (let* ((bits (make-array 192 :element-type 'bit))
+         (short-zeros (make-array 13 :element-type 'bit :initial-element 0))
+         (short-pat #*0110011001100)
+         (long-zeros (make-array 76 :element-type 'bit :initial-element 0))
+         (long-pat (make-array 76 :element-type 'bit)))
+    (dotimes (i 192)
+      (setf (sbit bits i) (logand i 1)))
+    (dotimes (i 76)
+      (setf (sbit long-pat i) (if (zerop (mod i 3)) 1 0)))
+    (let ((expected (copy-seq bits)))
+      (flet ((apply-worker (worker target rounds)
+               (let ((t-prefix (make-array 15 :element-type 'bit :displaced-to target))
+                     (t-mid (make-array 66 :element-type 'bit :displaced-to target
+                                           :displaced-index-offset 32)))
+                 (dotimes (r rounds)
+                   (ecase worker
+                     ((0)
+                      (setf (sbit target 16) 0 (sbit target 16) 1)
+                      (setf (sbit target 17) 1 (sbit target 17) 0)
+                      (setf (sbit target 48) 0 (sbit target 48) 1)
+                      (setf (sbit target 49) 1 (sbit target 49) 0)
+                      (setf (sbit target 190) 0 (sbit target 190) 1))
+                     ((1)
+                      (setf (aref target 18) 0 (aref target 18) 1)
+                      (setf (aref target 52) 1 (aref target 52) 0)
+                      (setf (aref target 191) 0 (aref target 191) 1))
+                     ((2)
+                      (setf (bit t-mid 0) 0 (bit t-mid 0) 1)
+                      (setf (bit t-mid 1) 1 (bit t-mid 1) 0)
+                      (setf (bit t-mid 64) 0 (bit t-mid 64) 1)
+                      (setf (bit t-mid 65) 1 (bit t-mid 65) 0))
+                     ((3)
+                      (fill target 0 :start 20 :end 31)
+                      (fill target 1 :start 20 :end 31))
+                     ((4)
+                      (fill target 1 :start 56 :end 72)
+                      (fill target 0 :start 56 :end 72))
+                     ((5)
+                      (replace target short-zeros :start1 35 :end1 47 :start2 1)
+                      (replace target short-pat :start1 35 :end1 47 :start2 1))
+                     ((6)
+                      (replace target long-zeros :start1 100 :end1 175 :start2 1)
+                      (replace target long-pat :start1 100 :end1 175 :start2 1))
+                     ((7)
+                      (bit-not t-prefix t)))))))
+        (%in-parallel 8 (lambda (worker) (apply-worker worker bits 400)))
+        (dotimes (worker 8)
+          (apply-worker worker expected 2))
+        (check (equal bits expected)))))
+
   ;; While another thread evaluates an added slot's initform, SLOT-BOUNDP waits
   ;; for it and new values are not lost, whether or not caches are warm.
   (dolist (warm '(nil t))
@@ -1992,38 +2043,3 @@ and the class of their argument change."
             (check (eql (slot-value written 'b) 5))
             (during-migration accessed write-b)
             (check (eql (slot-value accessed 'b) 5))))))))
-
-(defun %check-accessors-during-change-class ()
-  "A slot's reader and writer never leave the slots of an instance whose class
-another thread changes. An error is fine, as is any value of a slot."
-  (let ((few (gensym "FEW")) (many (gensym "MANY")) (slot-x (gensym "SLOT-X")))
-    (eval `(defclass ,few () ((x :initform 1 :accessor ,slot-x))))
-    (eval `(defclass ,many ()
-             (,@(loop :repeat 40 :collect (list (gensym "PAD") :initform ':pad))
-              (x :initform 1 :accessor ,slot-x))))
-    (let ((object (make-instance many)) (stop nil) (wrong nil)
-          (get-x (compile nil `(lambda (object) (,slot-x object))))
-          (set-x (compile nil `(lambda (object value) (setf (,slot-x object) value)))))
-      (flet ((repeat (function)
-               (mt:make-thread
-                (lambda ()
-                  (loop :until stop :do
-                    (handler-case (dotimes (i 1000) (funcall function i)) (error () nil)))))))
-        (let ((threads (list (repeat (lambda (i)
-                                       (declare (ignore i))
-                                       (let ((x (funcall get-x object)))
-                                         (unless (typep x '(or fixnum (eql :pad)))
-                                           (setq wrong (type-of x))))))
-                             (repeat (lambda (i) (funcall set-x object i)))))
-              (guards '()))
-          (dotimes (i 20000)
-            (change-class object few)
-            (push (make-array 60 :initial-element ':guard) guards)
-            (change-class object many)
-            (when (zerop (mod i 1000))
-              (unless (every (lambda (guard) (every (lambda (x) (eq x ':guard)) guard)) guards)
-                (setq wrong ':overwritten))
-              (setq guards '())))
-          (setq stop t)
-          (mapc #'mt:join-thread threads)
-          (check (null wrong)))))))

@@ -74,9 +74,17 @@ The exit status is 0 if every test passes and 1 otherwise."))
 (defun miser-internal/numbers/representation:coerce-float (x type)
   (coerce x type))
 
+(defpackage #:miser-internal/kernel/lists
+  (:use)
+  (:export #:simplest-test))
+
+(defun miser-internal/kernel/lists:simplest-test (item test)
+  (declare (ignore item))
+  (or test 'eql))
+
 (defpackage #:miser-internal/kernel/strings
   (:use)
-  (:export #:make-builder #:builder-add-string #:builder-string))
+  (:export #:make-builder #:builder-add-string #:builder-string #:search-strings))
 
 ;; The sequence library copies whole strings. Use the host's character units
 ;; for both the lengths and the ranges, rather than encoding them as UTF-8.
@@ -92,6 +100,11 @@ The exit status is 0 if every test passes and 1 otherwise."))
 
 (defun miser-internal/kernel/strings:builder-string (builder)
   (get-output-stream-string builder))
+
+(defun miser-internal/kernel/strings:search-strings (string-1 start-1 end-1 string-2 start-2 end-2
+                                                     from-end)
+  (search string-1 string-2 :start1 start-1 :end1 end-1 :start2 start-2 :end2 end-2
+                            :from-end from-end))
 
 
 ;;;; The emulated primitives
@@ -139,7 +152,6 @@ strings, such as symbol names, are strings too."
                    (and (header-p object) (= (length (header-dimensions object)) 1))))
     ((:simple-vector) (simple-vector-p object))
     ((:simple-string) (and (stringp object) (typep object '(simple-array * (*)))))
-    ((:fixnum) (typep object 'fixnum))
     (otherwise (error "No emulation of the type class ~S." class))))
 
 (defun %slot (slot)
@@ -221,48 +233,10 @@ finds them, signaling errors as AREF1 traps."
   (dotimes (i count result)
     (setf (sbit result i) (ldb (byte 1 (+ (* 2 (sbit a i)) (sbit b i))) table))))
 
-(defun %substring (string start end)
-  (%check-range string start (or end (length string)))
-  (subseq string start end))
-
-(defun %mapped-string (string map start end)
-  (let ((part (%substring string start end)))
-    (concatenate 'string (subseq string 0 start)
-                 (ecase map
-                   ((1) (string-upcase part))
-                   ((2) (string-downcase part))
-                   ((3) (reverse part)))
-                 (and end (subseq string end)))))
-
-(defun %concatenated-string (strings)
-  (and (every #'stringp strings)
-       (apply #'concatenate 'string strings)))
-
-(defun %string-from-elements (vector count)
-  (and (every #'characterp (subseq vector 0 count))
-       (coerce (subseq vector 0 count) 'string)))
-
-(defun %compare-strings (a a-start a-end b b-start b-end folded)
-  (let* ((a (%substring a a-start a-end)) (b (%substring b b-start b-end))
-         (k (mismatch a b :test (if folded #'char-equal #'char=))))
-    (cond ((null k) 0)
-          ((if folded (string-lessp a b) (string< a b)) (- (1+ k)))
-          (t (1+ k)))))
-
-(defun %search-string (a a-start a-end b b-start b-end folded from-end)
-  (search (%substring a a-start a-end) (%substring b b-start b-end)
-          :test (if folded #'char-equal #'char=) :from-end from-end))
-
 (defun prim:%primitive (name &rest arguments)
   (apply (cond ((string= name "FILL-VECTOR") '%fill-vector)
                ((string= name "REPLACE-VECTOR") '%replace-vector)
                ((string= name "BIT-BOOLE") '%bit-boole)
-               ((string= name "SUBSTRING") '%substring)
-               ((string= name "MAPPED-STRING") '%mapped-string)
-               ((string= name "CONCATENATED-STRING") '%concatenated-string)
-               ((string= name "STRING-FROM-ELEMENTS") '%string-from-elements)
-               ((string= name "COMPARE-STRINGS") '%compare-strings)
-               ((string= name "SEARCH-STRING") '%search-string)
                (t (error "No emulation of the primitive ~S." name)))
          arguments))
 
