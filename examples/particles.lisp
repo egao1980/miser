@@ -91,9 +91,9 @@
 
 (require "miser-thread")
 
-(defun run-slices (updates n passes warmup label &optional winds starts)
-  ;; With a schedule, pass the wind choice and start directly to the
-  ;; prepared update. Otherwise the worker receives the tick number.
+(defun run-slices (updates n passes warmup label &optional schedule)
+  ;; Each worker has its own cursor into the read-only sequence of
+  ;; wind/start pairs. Unscheduled workers receive the tick number.
   ;; No slice starts the next pass until all have finished this one.
   ;; A failing worker (including a failed launch) releases its peers.
   (let* ((count (length updates))
@@ -107,13 +107,14 @@
     (labels ((run (update gate)
                (let ((start nil) (finished nil))
                  (unwind-protect
-                      (let ((peers (remove gate gates)))
+                      (let ((peers (remove gate gates)) (step schedule))
                         (dotimes (r rounds)
                           (when (= r warmup) (setf start (get-internal-real-time)))
-                          (if starts
-                              (funcall update (svref winds r) (svref starts r))
+                          (if step
+                              (funcall update (car step) (cadr step))
                               (funcall update r))
                           (setf (car gate) (1+ r))
+                          (when step (setf step (cddr step)))
                           (dolist (peer peers)
                             ;; A counter is never NIL. A failed CAS reads it
                             ;; with the ordering needed before the next tick.
@@ -316,22 +317,36 @@
       (funcall tick t i)
       (assert (equalp x (funcall snapshot))))))
 
+(defun motion-schedule (span hop warmup rounds)
+  ;; Wind alternates every WARMUP ticks. Each starting index repeats
+  ;; after SPAN / GCD(HOP, SPAN) ticks. Store one joint cycle at most.
+  (let* ((period (lcm (* 2 warmup) (/ span (gcd hop span))))
+         (steps (loop for i below (min rounds period)
+                      collect (oddp (floor i warmup))
+                      collect (mod (* i (- hop)) span))))
+    (when (< period rounds) (setf (cdr (last steps)) steps))
+    steps))
+
+(let ((step (motion-schedule 12 8 5 73)))
+  ;; The starts repeat every three ticks and the wind every ten.
+  ;; Check two full cycles and a partial one.
+  (dotimes (i 73)
+    (assert (eq (car step) (oddp (floor i 5))))
+    (assert (= (cadr step) (mod (* i -8) 12)))
+    (setf step (cddr step))))
+
 (defun packed-slices (x vx wind expected passes warmup hop label)
   ;; A worker owns its positions and its two packed velocity fields.
   ;; Partition and verify outside the per-pass timing.
   (let* ((n (length x)) (span (ceiling n 4)) (updates nil) (snapshots nil)
          (start (get-internal-real-time))
-         ;; Share the same pass schedule only when every slice has the same length.
-         (winds (when (zerop (mod n span)) (make-array (+ passes warmup))))
-         (starts (when winds (make-array (+ passes warmup)))))
-    (dotimes (i (length winds))
-      (setf (svref winds i) (oddp (floor i warmup))
-            (svref starts i) (mod (* i (- hop)) span)))
+         (schedule (when (zerop (mod n span))
+                     (motion-schedule span hop warmup (+ passes warmup)))))
     (loop for lo from 0 below n by span for hi = (min n (+ lo span))
           do (multiple-value-bind (tick snapshot)
                  (prepare-motion (subseq x lo hi) (subseq vx lo hi) (subseq wind lo hi) 0.5
                                  :units 4093.0 :wind-bias 0.375 :codes (if (zerop hop) 40 32))
-               (if starts
+               (if schedule
                    (push tick updates)
                    (let ((width (- hi lo)))
                      (push (lambda (r)
@@ -340,7 +355,7 @@
                (push snapshot snapshots)))
     (format t "Four-worker setup  ~,3F ms~%"
             (/ (* 1000d0 (- (get-internal-real-time) start)) internal-time-units-per-second))
-    (run-slices (nreverse updates) n passes warmup label winds starts)
+    (run-slices (nreverse updates) n passes warmup label schedule)
     (loop for snapshot in (nreverse snapshots) for lo from 0 by span
           for result = (funcall snapshot)
           do (assert (not (mismatch expected result :start1 lo :end1 (+ lo (length result))))))))

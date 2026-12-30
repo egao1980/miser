@@ -423,37 +423,50 @@ were within 0.01% of each other, so forward keeps the smaller layout.
 Both layouts use the same private primitives. The byte vector length
 identifies the layout for a given particle count.
 
-The table gives median ns per particle across 20 rounds with rotated
-launch order. Each launch used the median of four runs per order,
-131,072 particles, 32 warm-ups and 8,192 timed passes. C used the same
-schedule and a barrier on every tick. Wins compare Miser with C at
-the same density in each round.
+The example shares a read-only list of wind and start pairs. Each
+worker advances its own cursor after publishing the completed tick.
+Wind repeats every 64 ticks and the wrapped start repeats every 16.
+The joint cycle therefore takes 64 pairs, or 2 KiB in Miser. The
+previous two vectors used 128.5 KiB of payload for 8,192 passes and
+32 warm-ups. A schedule shorter than one cycle stores only the steps
+it needs. Unequal slices still compute their own starts.
 
-| Order | C, 40 codes | C, 32 codes | Miser | Miser wins |
-| --- | ---: | ---: | ---: | ---: |
-| Forward | 0.02458 | 0.02536 | 0.02435 | 12/20 |
-| Wrapped | 0.02339 | 0.02237 | 0.02240 | 11/20 |
+These are median ns per particle on the M4 for 131,072 particles.
+Each round rotated the launch order and compared the median of four
+runs per order. Timings include the barrier on every tick and exclude
+preparation, launch, joins and snapshots. Preparation in Miser took
+a median 2.13 ms for 8,192 passes. C used the same cycle, packed
+densities and barrier protocol. The forward C build also prefetched
+the next tick's first 12 blocks during the wait.
 
-The difference against the faster C layout was under 1% either way.
-With 32,768 timed passes Miser won 10 of 12 forward rounds and 6 of
-12 wrapped. With two independent velocity fields on a 1/6143 grid
-and irregular switching it won 6 of 12 forward and 9 of 12 wrapped.
-Neither order showed a consistent lead across workloads. Timings
-exclude thread creation, joining, snapshots and preparation. Miser
-took a median 2.30 ms to split, validate and pack the columns and
-build the schedule for the 8,192-pass run.
+| Timed passes | Order | Packed C | Miser | Miser wins |
+| ---: | --- | ---: | ---: | ---: |
+| 8,192 | Forward | 0.02512 | 0.02453 | 15/18 |
+| 8,192 | Wrapped | 0.02277 | 0.02272 | 12/18 |
+| 32,768 | Forward | 0.02452 | 0.02400 | 11/12 |
+| 32,768 | Wrapped | 0.02237 | 0.02217 | 10/12 |
 
-Run the longer `varying-passes` example above. For C on macOS, build
-both densities and compare the `F` and `W` lines respectively.
+An independent 20-round run gave 13 forward and 17 wrapped wins
+against the same C strategies. Against C computing starts on the fly,
+Miser won 15 of those 20 in each order. The advantage depends on the
+workload. With independently generated fields on a 1/6143 grid and
+irregular switching, Miser won 15 of 22 forward and 10 of 22 wrapped
+comparisons with scheduled C. That workload has no short joint cycle.
+
+Run the longer `varying-passes` example above. From the repository
+root, compare the `F` lines of the first build and the `W` lines of
+the second. The optional prefetch flag requires a compiler supporting
+`__builtin_prefetch`. The VM uses no compiler-specific hints.
 
 ```sh
-for codes in 40 32
-do
-    cc -std=c11 -O3 -mcpu=native -ffp-contract=off -pthread \
-        -DPARTICLE_THREADS -DPACKED_CODES=$codes tests/bench/particles-packed.c \
-        -o build/four$codes -lm
-    build/four$codes
-done
+cc -std=c11 -O3 -mcpu=native -ffp-contract=off -pthread \
+    -DPARTICLE_THREADS -DPACKED_CODES=40 -DPARTICLE_PREFETCH \
+    tests/bench/particles-packed.c -o build/four40 -lm
+build/four40
+cc -std=c11 -O3 -mcpu=native -ffp-contract=off -pthread \
+    -DPARTICLE_THREADS -DPACKED_CODES=32 \
+    tests/bench/particles-packed.c -o build/four32 -lm
+build/four32
 ```
 
 ### Optional Metal probe on macOS

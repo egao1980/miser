@@ -101,7 +101,7 @@ static double now(void)
 #include <pthread.h>
 #include <stdatomic.h>
 
-enum { workers = 4, span = n / workers };
+enum { workers = 4, span = n / workers, period = 2 * warmup };
 struct progress { _Alignas(128) atomic_int done; };
 struct step {
     uint16_t start, gust;
@@ -126,14 +126,29 @@ static void *worker(void *arg)
         if (r == warmup) {
             start = now();
         }
-        const struct column *v = s->schedule[r].gust ? s->wind : s->calm;
-        size_t cut = s->schedule[r].start;
+        const struct column *v = s->schedule[r % period].gust ? s->wind : s->calm;
+        size_t cut = s->schedule[r % period].start;
 
         update(s->x, v, lo + cut, lo + span);
         if (cut) {
             update(s->x, v, lo, lo + cut);
         }
         atomic_store_explicit(&s->gates[s->id].done, r + 1, memory_order_release);
+#ifdef PARTICLE_PREFETCH
+        /* Try overlapping next-tick reads with the wait. The next update
+         * still starts only after every worker has published this tick. */
+        if (r + 1 < passes + warmup) {
+            const struct step *step = &s->schedule[(r + 1) % period];
+            const struct column *next = step->gust ? s->wind : s->calm;
+            size_t first = lo + step->start;
+
+            for (size_t b = 0; b < 12 && step->start + b * width < span; b++) {
+                __builtin_prefetch(&next->blocks[first / width + b], 0, 3);
+                __builtin_prefetch(s->x + first + b * width, 1, 3);
+                __builtin_prefetch(s->x + first + b * width + 32, 1, 3);
+            }
+        }
+#endif
         for (int j = 0; j < workers; j++) {
             if (j != s->id) {
                 while (atomic_load_explicit(&s->gates[j].done, memory_order_acquire) <= r) {
@@ -150,13 +165,11 @@ static double parallel(float *x, const struct column *calm, const struct column 
     pthread_t threads[workers];
     struct progress gates[workers] = {0};
     struct job jobs[workers];
-    struct step *schedule = malloc((passes + warmup) * sizeof *schedule);
+    struct step schedule[period];
     double elapsed = 0;
 
-    if (!schedule) {
-        exit(1);
-    }
-    for (int r = 0; r < passes + warmup; r++) {
+    _Static_assert(period * (span - 14336) % span == 0, "wrap cycle must divide wind cycle");
+    for (int r = 0; r < period; r++) {
         schedule[r].gust = r / warmup % 2;
         schedule[r].start = wrap ? (size_t)r * (span - 14336) % span : 0;
     }
@@ -175,7 +188,6 @@ static double parallel(float *x, const struct column *calm, const struct column 
             elapsed = jobs[i].elapsed;
         }
     }
-    free(schedule);
     return elapsed;
 }
 #endif
