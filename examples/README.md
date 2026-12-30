@@ -260,20 +260,32 @@ time the slowest thread, including the barriers. Both check every
 final position against the forward result. A failure can leave other
 ranges partly updated. Use one thread for a global trap order.
 
-Median ns per particle on the M4 over 24 paired runs, alternating
-launch order, with 32 warm-ups and 8,192 measured passes per run.
-Use the longer run above with `-DPARTICLE_THREADS -pthread` for C.
+Each worker publishes its completed tick in a separate counter. A
+worker waits until it has seen at least that tick from every peer.
+Only the owner writes a counter. A negative tick releases waiters on
+failure. The counters are spaced apart to reduce cache line sharing.
 
-| Traversal | Miser | C, Clang -O3 |
-| --- | ---: | ---: |
-| One thread, wrapped | 0.08010 | 0.07899 |
-| Two threads, forward | 0.05059 | 0.04298 |
-| Four threads, forward | 0.03415 | 0.02660 |
-| Four threads, wrapped | 0.03224 | 0.02214 |
+The table shows median ns per particle on the M4. Each of 24 rounds
+rotated the launch order of all four programs. The earlier versions
+at `78b83fc` shared one arrival counter. Use the longer run above with
+`-DPARTICLE_THREADS -pthread` for C, 32 warm-ups and 8,192 timed passes.
 
-Local wrapping beat forward order in 21 of 24 four-thread Miser runs.
-The speedup over one-thread Miser was 2.48×. Wrapped C won 20 of 24
-one-thread pairs and all four-thread pairs.
+| Traversal | Earlier Miser | Miser | Earlier C | C, Clang -O3 |
+| --- | ---: | ---: | ---: | ---: |
+| One thread, wrapped | 0.08010 | 0.08015 | 0.07895 | 0.07912 |
+| Two threads, forward | 0.05045 | 0.04488 | 0.04309 | 0.04320 |
+| Four threads, forward | 0.03403 | 0.02846 | 0.02645 | 0.02619 |
+| Four threads, wrapped | 0.03175 | 0.02559 | 0.02231 | 0.02204 |
+
+Four-thread wrapped Miser improved in all 24 rounds and took 19.4%
+less time at the median. Wrapped C won 23 of 24 pairs at both one
+and four threads. All 96 varying-velocity checksums matched.
+
+With empty updates, the four-way barrier took 713 ns before and 99 ns
+after in Miser, and 104 ns before and 70 ns after in C. These are
+medians across eight launches, each taking the median of 16 runs of
+65,536 barriers after 256 warm-ups. The Lisp measurement includes
+calling an empty function. The C measurement omits the update call.
 
 ### Optional Metal probe on macOS
 

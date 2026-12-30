@@ -201,10 +201,16 @@ static void step_comparison(void)
 #include <pthread.h>
 #include <stdatomic.h>
 
+/* Give each worker a separate cache line on the test machine. */
+struct progress {
+    _Alignas(128) atomic_int tick;
+};
+
 struct slice {
     float *x;
     const float **sources;
-    atomic_int *gate;
+    struct progress *gates;
+    int id;
     size_t lo, n;
     int passes, warmup, workers;
     size_t hop;
@@ -227,8 +233,12 @@ static void *run_slice(void *data)
         } else {
             soa(s->x + s->lo, s->sources[i] + s->lo, s->n);
         }
-        atomic_fetch_add(s->gate, 1);
-        while (atomic_load(s->gate) < s->workers * (i + 1)) {
+        atomic_store_explicit(&s->gates[s->id].tick, i + 1, memory_order_release);
+        for (int j = 0; j < s->workers; j++) {
+            if (j != s->id) {
+                while (atomic_load_explicit(&s->gates[j].tick, memory_order_acquire) <= i) {
+                }
+            }
         }
     }
     s->elapsed = now() - start;
@@ -240,13 +250,14 @@ static void parallel(float *x, const float **sources, size_t n, int passes, int 
 {
     pthread_t threads[3];
     struct slice slices[4];
-    atomic_int gate = 0;
+    struct progress gates[4] = {0};
     double elapsed = 0;
 
     for (int i = 0; i < workers; i++) {
         size_t lo = n * i / workers, hi = n * (i + 1) / workers;
 
-        slices[i] = (struct slice){ x, sources, &gate, lo, hi - lo, passes, warmup, workers, hop, 0 };
+        slices[i] = (struct slice){ x, sources, gates, i, lo, hi - lo, passes,
+                                    warmup, workers, hop, 0 };
         if (i && pthread_create(&threads[i - 1], NULL, run_slice, &slices[i])) {
             exit(1);
         }

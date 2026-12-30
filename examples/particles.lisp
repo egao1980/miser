@@ -95,35 +95,39 @@
   ;; A failing worker (including a failed launch) releases its peers.
   (let* ((count (length updates))
          (rounds (+ passes warmup))
-         (gate (list 0))
+         ;; Only the owner writes its counter. Space the counters apart
+         ;; to reduce cache line contention on the test machine.
+         (gates (loop repeat count collect (make-list 8 :initial-element 0)))
          (workers nil)
          (ticks nil)
          (failure nil))
-    (labels ((cancel ()
-               (miser-thread:atomic-decf (car gate) (1+ (* count rounds))))
-             (run (update)
+    (labels ((run (update gate)
                (let ((start nil) (finished nil))
                  (unwind-protect
                       (progn
                         (dotimes (r rounds)
                           (when (= r warmup) (setf start (get-internal-real-time)))
                           (funcall update r)
-                          (miser-thread:atomic-incf (car gate))
-                          (loop for arrived = (miser-thread:compare-and-swap (car gate) nil nil)
-                                until (>= arrived (* count (1+ r)))
-                                when (minusp arrived) do (return-from run nil)))
+                          (setf (car gate) (1+ r))
+                          (dolist (peer gates)
+                            ;; A counter is never NIL. A failed CAS reads it
+                            ;; with the ordering needed before the next tick.
+                            (unless (eq peer gate)
+                              (loop for x = (miser-thread:compare-and-swap (car peer) nil nil)
+                                    until (> x r)
+                                    when (minusp x) do (return-from run nil)))))
                         (setf finished t)
                         (- (get-internal-real-time) start))
-                   (unless finished (cancel))))))
+                   (unless finished (setf (car gate) -1))))))
       (unwind-protect
            (progn
-             (dolist (update (rest updates))
-               (let ((fn update))
-                 (push (miser-thread:make-thread
-                        (lambda () (handler-case (run fn) (error (e) e))))
-                       workers)))
-             (setf ticks (run (first updates))))
-        (unless ticks (cancel))
+             (loop for update in (rest updates) for gate in (rest gates)
+                   do (let ((fn update) (g gate))
+                        (push (miser-thread:make-thread
+                               (lambda () (handler-case (run fn g) (error (e) e))))
+                              workers)))
+             (setf ticks (run (first updates) (first gates))))
+        (unless ticks (setf (car (first gates)) -1))
         (dolist (worker workers)
           (let ((peer (miser-thread:join-thread worker :default nil)))
             (when (typep peer 'error) (setf failure peer))
