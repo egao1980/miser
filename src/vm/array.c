@@ -9,6 +9,7 @@
  * string's bytes move to a buffer with room to spare.
  */
 
+#include <math.h>
 #include <stdlib.h>
 
 #include "miser.h"
@@ -186,6 +187,185 @@ static int64_t scaled_add(struct thread *th, unsigned char *dst, const unsigned 
                                     count - base, scale, steps);
 }
 
+/* Private motion columns. Interleave short codes with ordinary deltas:
+ * decoding every lane costs more than the saved memory traffic. The
+ * header holds the split grid spacing and offset, followed by blocks
+ * of 40 signed codes and 24 separately rounded single floats. */
+enum { MOTION_BLOCK = 64, CODES = 40, MOTION_HEADER = 16, MOTION_BYTES = 176 };
+
+static float unpack_delta(int16_t code, const float *grid)
+{
+    float delta = fmaf(code, grid[0], code * grid[1]);
+
+    return delta + grid[2];
+}
+
+/* Fall back to the original column on any mismatch, including signed
+ * zero. Never rely on the caller's estimate of the quantization grid. */
+static int pack_motion(unsigned char *out, const unsigned char *src, size_t start,
+                       size_t end, float scale, float units, float bias)
+{
+    if (!(units >= 1.0f && isfinite(units) && isfinite(bias) && isfinite(scale))) {
+        return 0;
+    }
+    double step = 1.0 / units, scaled = (double)scale / units;
+    float velocity[] = {(float)step, (float)(step - (float)step), bias};
+    float grid[] = {(float)scaled, (float)(scaled - (float)scaled), scale * bias};
+
+    memcpy(out, grid, sizeof grid);
+    out += MOTION_HEADER + start / MOTION_BLOCK * MOTION_BYTES;
+    for (size_t i = start; i < end; i += MOTION_BLOCK) {
+        for (size_t j = 0; j < MOTION_BLOCK; j++) {
+            float v, delta;
+
+            memcpy(&v, src + (i + j) * sizeof v, sizeof v);
+            delta = v * scale;
+            if (!isfinite(v) || !(fabsf(delta) <= 0x1p102f)) {
+                return 0;
+            }
+            if (j < CODES) {
+                double q = round(((double)v - bias) * units);
+
+                if (!(q >= INT16_MIN && q <= INT16_MAX)) {
+                    return 0;
+                }
+                int16_t code = (int16_t)q;
+
+                if (single_bits(unpack_delta(code, velocity)) != single_bits(v) ||
+                    single_bits(unpack_delta(code, grid)) != single_bits(delta)) {
+                    return 0;
+                }
+                memcpy(out + j * sizeof code, &code, sizeof code);
+            } else {
+                memcpy(out + CODES * sizeof(int16_t) + (j - CODES) * sizeof delta,
+                       &delta, sizeof delta);
+            }
+        }
+        out += MOTION_BYTES;
+    }
+    return 1;
+}
+
+static void add_motion_blocks(unsigned char *dst, const unsigned char *src, size_t blocks,
+                              float hi, float lo, float bias)
+{
+    for (size_t k = 0; k < blocks; k++) {
+        float x[MOTION_BLOCK], dense[MOTION_BLOCK - CODES];
+        int16_t code[CODES];
+
+        memcpy(x, dst, sizeof x);
+        memcpy(code, src, sizeof code);
+        memcpy(dense, src + sizeof code, sizeof dense);
+        for (size_t j = 0; j < CODES; j++) {
+            float d = fmaf(code[j], hi, code[j] * lo);
+
+            x[j] += d + bias;
+        }
+        for (size_t j = 0; j < MOTION_BLOCK - CODES; j++) {
+            x[CODES + j] += dense[j];
+        }
+        memcpy(dst, x, sizeof x);
+        dst += sizeof x;
+        src += MOTION_BYTES;
+    }
+}
+
+/* A pass can cross the end of the column once. Poll after at most 64
+ * full blocks and return a count to Lisp before servicing pending work. */
+static size_t add_motion(struct thread *th, unsigned char *dst, const unsigned char *src,
+                         size_t n, size_t start, size_t count)
+{
+    size_t done = 0;
+    float grid[3];
+
+    memcpy(grid, src, sizeof grid);
+    src += MOTION_HEADER;
+    while (done < count) {
+        size_t i = start + done;
+
+        if (i >= n) {
+            i -= n;
+        }
+        size_t left = count - done < n - i ? count - done : n - i;
+        const unsigned char *p = src + i / MOTION_BLOCK * MOTION_BYTES;
+        size_t lane = i % MOTION_BLOCK;
+
+        if (!lane && left >= MOTION_BLOCK) {
+            size_t blocks = (left > 4096 ? 4096 : left) / MOTION_BLOCK;
+
+            add_motion_blocks(dst + i * sizeof(float), p, blocks, grid[0], grid[1], grid[2]);
+            done += blocks * MOTION_BLOCK;
+        } else {
+            do {
+                float x, delta;
+
+                if (lane < CODES) {
+                    int16_t code;
+
+                    memcpy(&code, p + lane * sizeof code, sizeof code);
+                    delta = unpack_delta(code, grid);
+                } else {
+                    memcpy(&delta, p + CODES * sizeof(int16_t) + (lane - CODES) * sizeof delta,
+                           sizeof delta);
+                }
+                memcpy(&x, dst + i * sizeof x, sizeof x);
+                x += delta;
+                memcpy(dst + i * sizeof x, &x, sizeof x);
+                i++;
+                done++;
+            } while (++lane < MOTION_BLOCK && --left);
+        }
+        if (atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+            break;
+        }
+    }
+    return done;
+}
+
+static int motion_kernel(struct thread *th, unsigned prim, value *args, value *result)
+{
+    int pack = prim == MISER_PRIM_F32_PACK;
+    size_t start, count, n;
+
+    if (!is_type(args[0], MISER_WIDETAG_SINGLE_FLOAT_VECTOR)) {
+        return prim_type_error(th, args[0], MISER_CLASS_VECTOR);
+    }
+    if (!is_type(args[1], MISER_WIDETAG_U8_VECTOR)) {
+        return prim_type_error(th, args[1], MISER_CLASS_VECTOR);
+    }
+    n = header_info(obj(args[0])[0]);
+    if (n % MOTION_BLOCK || header_info(obj(args[1])[0]) !=
+        MOTION_HEADER + n / MOTION_BLOCK * MOTION_BYTES) {
+        return prim_index_error(th, args[1], args[2], n);
+    }
+    if (!is_fixnum(args[2]) || (!pack && !is_fixnum(args[3]))) {
+        return prim_type_error(th, is_fixnum(args[2]) ? args[3] : args[2], MISER_CLASS_FIXNUM);
+    }
+    start = (size_t)fixnum_value(args[2]);
+    count = pack ? n : (size_t)fixnum_value(args[3]);
+    if (count > n || start > n || (pack && start % MOTION_BLOCK)) {
+        return prim_index_error(th, args[0], count > n ? args[3] : args[2], n + 1);
+    }
+    unsigned char *data = (unsigned char *)(obj(args[0]) + 1);
+    unsigned char *bytes = (unsigned char *)(obj(args[1]) + 1);
+
+    if (pack) {
+        for (size_t i = 3; i < 6; i++) {
+            if (!is_single_float(args[i])) {
+                return prim_type_error(th, args[i], MISER_CLASS_SINGLE_FLOAT);
+            }
+        }
+        size_t end = n - start > 4096 ? start + 4096 : n;
+        int ok = pack_motion(bytes, data, start, end, single_float_value(args[3]),
+                             single_float_value(args[4]), single_float_value(args[5]));
+
+        *result = ok ? make_fixnum(end) : vm.nil;
+    } else {
+        *result = make_fixnum(add_motion(th, data, bytes, n, start, count));
+    }
+    return PRIM_OK;
+}
+
 int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
 {
     uint64_t count, stride, start, length;
@@ -194,6 +374,9 @@ int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
     float scalar;
     size_t steps = 1;
 
+    if (prim == MISER_PRIM_F32_PACK || prim == MISER_PRIM_F32_ADD_PACKED) {
+        return motion_kernel(th, prim, args, result);
+    }
     for (k = 2; k <= 3; k++) {
         if (!is_fixnum(args[k]) || fixnum_value(args[k]) < 0) {
             return prim_type_error(th, args[k], MISER_CLASS_U32);

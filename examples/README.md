@@ -296,6 +296,73 @@ rounds per traversal, removing the poll won seven times in each order.
 The median paired difference was under 0.14% in either order. The VM
 keeps the poll.
 
+### Reducing velocity traffic
+
+For a fixed time step, the demo also tries to store the displacements
+more compactly. `prepare-motion` takes an optional `:units` hint for
+the number of velocity samples per unit, and `:wind-bias` for the
+offset in the second field. These hints describe the source grid.
+They never authorize rounding a velocity onto that grid.
+
+Every 64 particles occupy 176 bytes of displacement data. The first
+40 use signed 16-bit codes. The other 24 keep ordinary single-float
+displacements. This saves 31.25% of the source bytes, excluding the
+16-byte column header. Coding every lane was slower on the M4 because
+it left more conversion work on the critical path. The position column
+still contains one writable single float per particle.
+
+Preparation checks both the reconstructed velocity and the separately
+rounded displacement bit for bit, including the sign of zero. The
+decoder splits the grid spacing into a high part and a residual. It
+uses `fmaf` to reconstruct a sample. The final position update is a
+separate addition. If a code fails or the length isn't a multiple of
+64, the whole column uses the original dense path. Both paths require
+the finite range described above. A caller can change the selected
+field and starting index on every tick.
+
+On one M4 core, 24 rounds used the same 131,072 particles, 32 warm-ups,
+8,192 timed passes and FWWFWFFW order as above. Each row gives median
+ns per particle. C and Miser used the same mixed layout in the last two
+rows. The independent C reference directly generates the codes from
+the input formula and checks its reconstruction.
+
+| Implementation | Forward | Wrapped |
+| --- | ---: | ---: |
+| SBCL 2.6.11, direct NEON | 0.08193 | 0.08149 |
+| Aligned C, dense | 0.08163 | 0.07901 |
+| Packed C, Clang -O3 -mcpu=native | 0.07558 | 0.07466 |
+| Packed Miser | 0.07505 | 0.07446 |
+
+Miser beat both dense references in every round. Against packed C
+it won 22 forward and 17 wrapped rounds. That margin is less than
+1% and varies between launches. All 96 runs produced 100687018.721654.
+Setup took 1.59 ms in Miser. At these medians it takes about 1,850
+forward or 2,670 wrapped passes to recover that cost against dense C
+if the dense input is already available. Timings exclude setup and
+snapshots for all implementations.
+
+An additional 16 rounds used two independent integer sequences on a
+1/6143 grid and switched between them irregularly. Packed Miser won
+12 forward and 14 wrapped rounds against packed C, and all 16 in
+each order against direct NEON SBCL. A second SBCL variant decoded
+40 signed codes with vector division and loaded 24 dense deltas.
+It took 0.10335 and 0.10353 ns respectively. Direct NEON on the dense
+columns was the faster SBCL implementation.
+
+With the original fields and 32,768 timed passes, Miser won 12 of
+12 forward rounds and 11 of 12 wrapped rounds against packed C.
+The medians were 0.07522 versus 0.07571 forward and 0.07445 versus
+0.07461 wrapped. All 24 checksums were 402770622.291325. These small
+differences describe this machine and compiler.
+
+Run the example command above and read the `Packed` lines. For the
+standalone C comparison, run the following from the repository root.
+
+```sh
+cc -std=c11 -O3 -mcpu=native -ffp-contract=off tests/bench/particles-packed.c -o build/particles-packed -lm
+build/particles-packed
+```
+
 ### Keeping a particle range on each worker
 
 For a simulation with independent ranges, each worker can start near

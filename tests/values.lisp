@@ -2,6 +2,7 @@
 
 (defpackage #:miser-internal/tests/values
   (:use #:cl)
+  (:local-nicknames (#:prim #:miser-internal/kernel/primitives))
   (:import-from #:miser-ext #:defvalue #:make-value-array #:value-field #:value-slice #:value-axpy!))
 (in-package #:miser-internal/tests/values)
 
@@ -321,4 +322,28 @@
   (native-vectors layout)
   (check-updates layout)
   (check-slices layout))
+(let ((x (make-array 64 :element-type 'single-float :initial-element 1.0))
+      (v (make-array 64 :element-type 'single-float :initial-element 2.0))
+      (packed (make-array 192 :element-type '(unsigned-byte 8))))
+  (flet ((pack () (prim:%primitive 'f32-pack v packed 0 0.5 1.0 0.0))
+         (advance (start count)
+           (prim:%primitive 'f32-add-packed x packed start count)))
+    ;; Refuse a lossy grid, a lost sign bit or a nonfinite dense lane.
+    (dolist (bad '(1.5 -0.0 32768.0))
+      (setf (aref v 0) bad)
+      (assert (null (pack))))
+    (setf (aref v 0) 2.0
+          (aref v 63) miser-ext:single-float-positive-infinity)
+    (assert (null (pack)))
+    (setf (aref v 63) 2.0)
+    (assert (= (pack) 64))
+    (fails (advance -1 64))
+    (fails (advance 65 1))
+    (fails (advance 1 65))
+    (fails (prim:%primitive 'f32-add-packed x (subseq packed 0 191) 0 64))
+    (assert (every (lambda (p) (= p 1.0)) x))
+    (assert (= (advance 62 4) 4))
+    (dotimes (i 64)
+      (assert (= (aref x i) (if (<= 2 i 61) 1.0 2.0))))))
+
 (write-line "Packed value tests passed.")

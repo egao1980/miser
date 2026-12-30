@@ -1155,7 +1155,11 @@
 #define MISER_PRIM_F32_AXPY_STEPS 189
 /* Like F32-AXPY for private columns whose products and sums have been proven finite. Keep the bounds checks and pending-work polls. */
 #define MISER_PRIM_F32_AXPY_FINITE 190
-#define MISER_PRIM_COUNT 191
+/* Try packing up to 4096 displacements at a block boundary into a private byte vector. Return the next index, or NIL if any sample fails to round-trip. */
+#define MISER_PRIM_F32_PACK 191
+/* Add COUNT packed displacements to private positions, wrapping at the end. Return the count completed, polling at least every 4096 elements. */
+#define MISER_PRIM_F32_ADD_PACKED 192
+#define MISER_PRIM_COUNT 193
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1349,7 +1353,9 @@
     X(F32_AXPY, "f32-axpy", 7) \
     X(F32_SUM, "f32-sum", 5) \
     X(F32_AXPY_STEPS, "f32-axpy-steps", 8) \
-    X(F32_AXPY_FINITE, "f32-axpy-finite", 7)
+    X(F32_AXPY_FINITE, "f32-axpy-finite", 7) \
+    X(F32_PACK, "f32-pack", 6) \
+    X(F32_ADD_PACKED, "f32-add-packed", 4)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */
