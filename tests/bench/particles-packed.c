@@ -17,6 +17,21 @@
 enum { n = 131072, width = 64, codes = PACKED_CODES, warmup = 32, passes = PACKED_PASSES };
 _Static_assert(codes == 32 || codes == 40, "choose 32 or 40 codes per block");
 
+#ifdef PARTICLE_IRREGULAR
+enum { units = 6143, period = 65536 };
+#else
+enum { units = 4093, period = 2 * warmup };
+#endif
+
+static int windy(unsigned r)
+{
+#ifdef PARTICLE_IRREGULAR
+    return (r * 40503u & 32768u) != 0;
+#else
+    return r / warmup % 2;
+#endif
+}
+
 struct block {
     int16_t code[codes];
     float dense[width - codes];
@@ -29,14 +44,20 @@ struct column {
 
 static void prepare(struct column *v, int wind)
 {
-    double step = 0.5 / 4093;
+    double step = 0.5 / units;
 
     v->hi = (float)step;
     v->lo = (float)(step - v->hi);
     v->bias = wind ? 0.1875f : 0.0f;
     for (size_t i = 0; i < n; i++) {
+#ifdef PARTICLE_IRREGULAR
+        uint32_t sample = wind ? (uint32_t)i * 1664525u + 1013904223u
+                               : (uint32_t)i * 1103515245u + 12345u;
+        int q = (int)(sample >> 16) - 32768;
+#else
         int q = (int)((48271ULL * i) % 65521) - 32760;
-        float delta = (q / 4093.0f + 2 * v->bias) * 0.5f;
+#endif
+        float delta = (q / (float)units + 2 * v->bias) * 0.5f;
         struct block *block = &v->blocks[i / width];
         size_t lane = i % width;
 
@@ -101,20 +122,38 @@ static double now(void)
 #include <pthread.h>
 #include <stdatomic.h>
 
-enum { workers = 4, span = n / workers, period = 2 * warmup };
+enum { workers = 4, span = n / workers };
 struct progress { _Alignas(128) atomic_int done; };
 struct step {
     uint16_t start, gust;
 };
 
 struct job {
-    int id;
+    int id, wrap;
     const struct step *schedule;
     float *x;
     const struct column *calm, *wind;
     struct progress *gates;
     double elapsed;
 };
+
+static struct step command(unsigned r, int wrap)
+{
+    struct step step;
+
+    step.gust = windy(r);
+    step.start = wrap ? (size_t)r * (span - 14336) % span : 0;
+    return step;
+}
+
+static struct step step_at(const struct job *s, unsigned r)
+{
+#ifdef PARTICLE_DIRECT
+    return command(r, s->wrap);
+#else
+    return s->schedule[r % period];
+#endif
+}
 
 static void *worker(void *arg)
 {
@@ -126,8 +165,9 @@ static void *worker(void *arg)
         if (r == warmup) {
             start = now();
         }
-        const struct column *v = s->schedule[r % period].gust ? s->wind : s->calm;
-        size_t cut = s->schedule[r % period].start;
+        struct step current = step_at(s, r);
+        const struct column *v = current.gust ? s->wind : s->calm;
+        size_t cut = current.start;
 
         update(s->x, v, lo + cut, lo + span);
         if (cut) {
@@ -138,11 +178,11 @@ static void *worker(void *arg)
         /* Try overlapping next-tick reads with the wait. The next update
          * still starts only after every worker has published this tick. */
         if (r + 1 < passes + warmup) {
-            const struct step *step = &s->schedule[(r + 1) % period];
-            const struct column *next = step->gust ? s->wind : s->calm;
-            size_t first = lo + step->start;
+            struct step step = step_at(s, r + 1);
+            const struct column *next = step.gust ? s->wind : s->calm;
+            size_t first = lo + step.start;
 
-            for (size_t b = 0; b < 12 && step->start + b * width < span; b++) {
+            for (size_t b = 0; b < 12 && step.start + b * width < span; b++) {
                 __builtin_prefetch(&next->blocks[first / width + b], 0, 3);
                 __builtin_prefetch(s->x + first + b * width, 1, 3);
                 __builtin_prefetch(s->x + first + b * width + 32, 1, 3);
@@ -165,16 +205,21 @@ static double parallel(float *x, const struct column *calm, const struct column 
     pthread_t threads[workers];
     struct progress gates[workers] = {0};
     struct job jobs[workers];
-    struct step schedule[period];
     double elapsed = 0;
 
     _Static_assert(period * (span - 14336) % span == 0, "wrap cycle must divide wind cycle");
-    for (int r = 0; r < period; r++) {
-        schedule[r].gust = r / warmup % 2;
-        schedule[r].start = wrap ? (size_t)r * (span - 14336) % span : 0;
+#ifdef PARTICLE_DIRECT
+    const struct step *schedule = NULL;
+#else
+    enum { count = passes + warmup < period ? passes + warmup : period };
+    struct step schedule[count];
+
+    for (int r = 0; r < count; r++) {
+        schedule[r] = command(r, wrap);
     }
+#endif
     for (int i = 0; i < workers; i++) {
-        jobs[i] = (struct job){i, schedule, x, calm, wind, gates, 0};
+        jobs[i] = (struct job){i, wrap, schedule, x, calm, wind, gates, 0};
         if (i && pthread_create(&threads[i], NULL, worker, &jobs[i])) {
             exit(1);
         }
@@ -219,7 +264,7 @@ int main(void)
             if (r == warmup) {
                 start = now();
             }
-            tick(x, r / warmup % 2 ? wind : calm, wrap ? (size_t)r * (n - 14336) % n : 0);
+            tick(x, windy(r) ? wind : calm, wrap ? (size_t)r * (n - 14336) % n : 0);
         }
         elapsed = now() - start;
 #endif
@@ -229,7 +274,7 @@ int main(void)
                 reference[i] = ((37 * i) % 65521 - 32760) / 127.0f;
             }
             for (int r = 0; r < passes + warmup; r++) {
-                tick(reference, r / warmup % 2 ? wind : calm, 0);
+                tick(reference, windy(r) ? wind : calm, 0);
             }
         }
         if (memcmp(reference, x, n * sizeof *x)) {

@@ -139,7 +139,7 @@
             (setf ticks (and ticks peer (null failure) (max ticks peer))))))
       (when failure (error failure))
       (unless ticks (error "Worker aborted."))
-      (format t "~A  ~,5F ns/record~%" label
+      (format t "~A  ~,7F ns/record~%" label
               (/ (* 1d9 ticks) internal-time-units-per-second n passes)))))
 
 (defun parallel-passes (a sources passes warmup)
@@ -317,12 +317,16 @@
       (funcall tick t i)
       (assert (equalp x (funcall snapshot))))))
 
-(defun motion-schedule (span hop warmup rounds)
-  ;; Wind alternates every WARMUP ticks. Each starting index repeats
+(defun wind-at (i warmup irregular)
+  (if irregular (logbitp 15 (* i 40503)) (oddp (floor i warmup))))
+
+(defun motion-schedule (span hop warmup rounds &optional irregular)
+  ;; Bit 15 of an odd multiple of the tick repeats after 65536 ticks.
+  ;; In the regular case the wind alternates every WARMUP ticks. Starts repeat
   ;; after SPAN / GCD(HOP, SPAN) ticks. Store one joint cycle at most.
-  (let* ((period (lcm (* 2 warmup) (/ span (gcd hop span))))
+  (let* ((period (lcm (if irregular 65536 (* 2 warmup)) (/ span (gcd hop span))))
          (steps (loop for i below (min rounds period)
-                      collect (oddp (floor i warmup))
+                      collect (wind-at i warmup irregular)
                       collect (mod (* i (- hop)) span))))
     (when (< period rounds) (setf (cdr (last steps)) steps))
     steps))
@@ -335,22 +339,23 @@
     (assert (= (cadr step) (mod (* i -8) 12)))
     (setf step (cddr step))))
 
-(defun packed-slices (x vx wind expected passes warmup hop label)
+(defun packed-slices (x vx wind expected passes warmup hop label &key irregular)
   ;; A worker owns its positions and its two packed velocity fields.
   ;; Partition and verify outside the per-pass timing.
   (let* ((n (length x)) (span (ceiling n 4)) (updates nil) (snapshots nil)
          (start (get-internal-real-time))
          (schedule (when (zerop (mod n span))
-                     (motion-schedule span hop warmup (+ passes warmup)))))
+                     (motion-schedule span hop warmup (+ passes warmup) irregular))))
     (loop for lo from 0 below n by span for hi = (min n (+ lo span))
           do (multiple-value-bind (tick snapshot)
                  (prepare-motion (subseq x lo hi) (subseq vx lo hi) (subseq wind lo hi) 0.5
-                                 :units 4093.0 :wind-bias 0.375 :codes (if (zerop hop) 40 32))
+                                 :units (if irregular 6143.0 4093.0) :wind-bias 0.375
+                                 :codes (if (zerop hop) 40 32))
                (if schedule
                    (push tick updates)
                    (let ((width (- hi lo)))
                      (push (lambda (r)
-                             (funcall tick (oddp (floor r warmup)) (mod (* r (- hop)) width)))
+                             (funcall tick (wind-at r warmup irregular) (mod (* r (- hop)) width)))
                            updates)))
                (push snapshot snapshots)))
     (format t "Four-worker setup  ~,3F ms~%"
@@ -359,6 +364,27 @@
     (loop for snapshot in (nreverse snapshots) for lo from 0 by span
           for result = (funcall snapshot)
           do (assert (not (mismatch expected result :start1 lo :end1 (+ lo (length result))))))))
+
+(defun irregular-passes (n passes warmup &optional (orders '(nil t t nil t nil nil t)))
+  ;; Two independent fields. The source changes on about 76% of ticks.
+  (let* ((a (make-value-array 'particle n :layout ':soa))
+         (x (miser-ext:value-slice a '(pos x)))
+         (vx (miser-ext:value-slice a '(vel x)))
+         (wind (miser-ext:value-slice a '(vel y))))
+    (dotimes (i n)
+      (setf (aref vx i) (/ (- (ldb (byte 16 16) (+ (* 1103515245 i) 12345)) 32768) 6143.0)
+            (aref wind i) (+ (/ (- (ldb (byte 16 16) (+ (* 1664525 i) 1013904223)) 32768)
+                                6143.0)
+                             0.375)
+            (aref x i) (/ (- (mod (* 37 i) 65521) 32760) 127.0)))
+    (let ((reference (copy-seq x)))
+      (dotimes (r (+ passes warmup))
+        (miser-ext:single-float-axpy! reference 0.5 (if (wind-at r warmup t) wind vx)))
+      (dolist (wrap orders)
+        (packed-slices x vx wind reference passes warmup (if wrap 14336 0)
+                       (if wrap "Irregular wrapped" "Irregular forward") :irregular t))
+      (format t "Irregular checksum ~,6F~%"
+              (loop for p across reference sum (float p 1d0) of-type double-float)))))
 
 (defun varying-passes (n passes warmup)
   ;; X and Y store samples of horizontal velocity under two wind conditions.
@@ -427,3 +453,5 @@
       (sliding-window a sources initial passes warmup))))
 
 (varying-passes 131072 1024 32)
+
+(irregular-passes 131072 1024 32 '(nil t))

@@ -469,6 +469,56 @@ cc -std=c11 -O3 -mcpu=native -ffp-contract=off -pthread \
 build/four32
 ```
 
+### Irregular velocity changes
+
+`Irregular forward` and `Irregular wrapped` use two independent sequences
+of signed samples on a 1/6143 grid. Bit 15 of the tick number times
+40,503 selects the field. It changes 6,258 times during 8,192 timed
+passes after 32 warm-ups. The schedule repeats every 65,536 ticks for
+these slices. The 8,224 pairs use 257 KiB in Miser. The default demo
+runs a shorter check of both orders.
+
+Each worker still updates every position in its slice once per tick
+and waits for all peers. Every run checks the full position vector
+against a serial forward reference. The checksum includes warm-ups.
+
+On the M4, the ARM64 JIT used a release store to publish each worker's
+counter. The previous JIT emitted a full fence followed by a store.
+The table combines two runs of 16 and 18 rounds at 8,192 passes and
+12 rounds at 32,768 passes. Each round rotated launch order. As above,
+each program's time is the median of four timings per order. The
+percentages are the median reductions in time per paired round.
+
+| Order | Wins over previous JIT | Time saved | Wins over scheduled C | Time saved |
+| --- | ---: | ---: | ---: | ---: |
+| Forward | 35/46 | 0.69% | 38/46 | 1.99% |
+| Wrapped | 32/46 | 0.88% | 22/46 | −0.05% |
+
+Wrapped times were effectively tied with scheduled C. In the 18-round
+run, C also computed the wind and start directly. Miser beat that
+version 14 times forward and five times wrapped. These small differences
+depend on the machine, compiler and launch.
+
+Run the comparison from the repository root. Compare the forward
+timings with 40 codes and wrapped with 32. Add `-DPARTICLE_DIRECT`
+to the C build to compute each command in the worker.
+
+```sh
+build/miser -l examples/particles.lisp -e '(in-package #:miser-internal/examples/particles)' \
+    -e '(irregular-passes 131072 8192 32)'
+for codes in 40 32
+do
+    cc -std=c11 -O3 -mcpu=native -ffp-contract=off -pthread \
+        -DPARTICLE_THREADS -DPARTICLE_IRREGULAR -DPACKED_CODES=$codes \
+        tests/bench/particles-packed.c -o build/irregular$codes -lm
+    build/irregular$codes
+done
+```
+
+The checksum for 8,192 timed passes is 105111981.797789. For 32,768
+passes change the Lisp argument and add `-DPACKED_PASSES=32768` to
+the C build. The expected checksum is 419320430.145413.
+
 ### Optional Metal probe on macOS
 
 ```sh
