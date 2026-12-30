@@ -198,6 +198,54 @@ direct NEON, 0.08273 for d5ca8c6 and 0.08280 for grouped checks.
 Grouped checks beat both references in four rounds. All 128 runs
 agreed on the varying-velocity checksum.
 
+### Starting near the previous finish
+
+`Varying wrapped` starts each pass 14,336 elements before the previous
+start, wrapping once at the end of the column. The last 112 KiB of
+positions and velocities are then the first data read on the next
+pass. A wind change replaces the velocity column every 32 passes.
+The offset is an M4 experiment chosen by the caller. The VM has no
+cache-size setting or knowledge of previous passes.
+
+```lisp
+(miser-ext:single-float-axpy! x 0.5 vx :start (mod (* pass -14336) (length x)))
+```
+
+Each pass completes before the next one starts. All three programs
+compare every final position with the forward result. If an update
+signals, the modified elements follow the chosen traversal order.
+Omit `:start` when the lowest indices must be updated first.
+
+On the same M4, the three programs ran ten times in each of their six
+launch orders. The table gives median ns per particle, one thread,
+131,072 particles, 32 warm-ups and 1,024 measured passes. All 180
+checksums matched.
+
+| Implementation | Forward | Wrapped |
+| --- | ---: | ---: |
+| Aligned C, Clang -O3 | 0.08243 | 0.07960 |
+| SBCL 2.6.11, direct NEON | 0.08251 | 0.08199 |
+| Miser, resolved columns | 0.08330 | 0.08129 |
+
+Wrapped Miser beat forward Miser in all 60 rounds and both forward
+references in 46. With all three using the same order, wrapped Miser
+beat wrapped SBCL in 42 rounds and wrapped C in two.
+
+Longer runs gave the same ranking. Over 24 rounds of 8,192 passes,
+wrapped Miser took 0.08010 ns per particle. It beat both forward
+references in 22 rounds, wrapped SBCL (0.08073) in 23 and wrapped C
+(0.07908) in two. All 72 checksums were 100687018.721654.
+
+To reproduce the longer run, set `passes` to 8192 in `varying_passes`
+in the C reference and in `benchmark` in the SBCL script. Rebuild C
+and run the references as above. For Miser, read the last set of
+varying-velocity results from this command.
+
+```sh
+build/miser -l examples/particles.lisp -e '
+  (miser-internal/examples/particles::varying-passes 131072 8192 32)'
+```
+
 ### Optional Metal probe on macOS
 
 ```sh

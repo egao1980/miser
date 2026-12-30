@@ -43,9 +43,18 @@ static float scan_records(const struct particle *a, size_t n)
     return sum;
 }
 
+static void update_wrapped(float *restrict x, const float *restrict vx, size_t n, size_t start)
+{
+    update(x + start, vx + start, n - start);
+    if (start) {
+        update(x, vx, start);
+    }
+}
+
 /* Keep pass boundaries visible to the optimizer. */
 static void (*volatile aos)(struct particle *, size_t) = update_records;
 static void (*volatile soa)(float *, const float *, size_t) = update;
+static void (*volatile wrapped)(float *, const float *, size_t, size_t) = update_wrapped;
 static float (*volatile aos_sum)(const struct particle *, size_t) = scan_records;
 static float (*volatile soa_sum)(const float *, size_t) = scan;
 
@@ -289,6 +298,8 @@ static void sliding_window(float *x, const float **sources, float *expected,
 static void varying_passes(void)
 {
     enum { n = 131072, passes = 1024, steps = 32 };
+    enum { SINGLE, BATCH, WRAPPED, PARALLEL };
+    static const char *const names[] = { "single", "batch", "wrapped" };
     float *x = calloc(n, sizeof *x), *vx = malloc(n * sizeof *vx);
     float *wind = malloc(n * sizeof *wind), *expected = malloc(n * sizeof *expected);
     const float *sources[passes + steps];
@@ -318,11 +329,11 @@ static void varying_passes(void)
     for (int r = 0; r < passes + steps; r++) {
         sources[r] = r / steps % 2 ? wind : vx;
     }
-    for (int mode = 0; mode < 3; mode++) {
+    for (int mode = SINGLE; mode <= PARALLEL; mode++) {
         for (size_t i = 0; i < n; i++) {
             x[i] = ((int)((37 * i) % 65521) - 32760) / 127.0f;
         }
-        if (mode == 2) {
+        if (mode == PARALLEL) {
 #ifdef PARTICLE_THREADS
             parallel(x, sources, n, passes, steps);
 #else
@@ -331,17 +342,22 @@ static void varying_passes(void)
         } else {
             double start = 0;
 
-            for (int r = 0; r < passes + steps; r += mode ? steps : 1) {
+            for (int r = 0; r < passes + steps; r += mode == BATCH ? steps : 1) {
                 if (r == steps) {
                     start = now();
                 }
-                (mode ? tiled : soa)(x, sources[r], n);
+                if (mode == WRAPPED) {
+                    /* Same starting index as (mod (* r -14336) n) in Lisp. */
+                    wrapped(x, sources[r], n, (size_t)r * (n - 14336) % n);
+                } else {
+                    (mode == BATCH ? tiled : soa)(x, sources[r], n);
+                }
             }
-            printf("Varying %s %.5f ns/record\n", mode ? "batch" : "single",
+            printf("Varying %s %.5f ns/record\n", names[mode],
                    (now() - start) * 1e9 / (n * passes));
         }
         for (size_t i = 0; i < n; i++) {
-            if (!mode) {
+            if (mode == SINGLE) {
                 expected[i] = x[i];
                 checksum += x[i];
             } else if (x[i] != expected[i]) {

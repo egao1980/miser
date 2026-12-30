@@ -209,15 +209,21 @@
                         (incf start))))))
   dst)
 
-(defun single-float-axpy! (dst scale src)
-  "Add SCALE times SRC to DST in index order and return DST."
+(defun single-float-axpy! (dst scale src &key (start 0))
+  "Add SCALE times SRC to DST once per element and return DST.
+Visit START through the end, then the elements before START in order."
   (check-type dst (simple-array single-float (*)))
   (check-type scale single-float)
   (check-type src (simple-array single-float (*)))
   (let ((n (length dst)))
     (unless (= n (length src))
       (error "Both vectors must have the same length."))
-    (axpy-column dst scale src 0 n)))
+    (unless (and (integerp start) (<= 0 start n))
+      (error "Invalid start ~S for vector length ~D." start n))
+    (axpy-column dst scale src start n)
+    (unless (zerop start)
+      (axpy-column dst scale src 0 start))
+    dst))
 
 (defun value-axpy! (array destination scale source &key (steps 1) (start 0) end)
   "Add SCALE times SOURCE to DESTINATION, performing STEPS updates per record in [START, END)."

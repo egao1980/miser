@@ -413,6 +413,18 @@ arguments may refer to the same vector. It uses the same single-pass
 kernel and arithmetic traps as `value-axpy!`. AoS fields need the offset
 and stride, so use `value-axpy!` for those.
 
+The optional `:start` changes the order of a full pass. For example,
+`(miser-ext:single-float-axpy! x 0.5 vx :start 3)` on five elements
+visits indices 3, 4, 0, 1 and 2. Both zero (the default) and the
+vector length give the usual forward order. The index must be an
+integer between these bounds, inclusive. If arithmetic signals, only
+earlier elements in that order have changed.
+
+When successive passes use the same columns, starting near the end of
+the previous pass can reuse data still in cache. Use this only when the
+order is acceptable. To update just part of a field, use the range
+arguments of `value-axpy!`.
+
 For a fixed time step and velocity, use
 `(miser-ext:value-axpy! a '(pos x) 0.5 '(vel x) :steps 32)`.
 The default is one step. Zero leaves the array unchanged. Each record

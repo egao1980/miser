@@ -172,6 +172,17 @@
                    (miser-ext:single-float-axpy! x 0.5 (aref columns r))
                    (incf r))))
       (assert (equalp x expected))
+      ;; Revisit the last 112 KiB of the two active columns first.
+      ;; Every pass still updates every particle exactly once.
+      (setf r 0)
+      (replace x initial)
+      (measure "Varying wrapped" (* n warmup) (truncate passes warmup)
+               (lambda ()
+                 (dotimes (i warmup)
+                   (miser-ext:single-float-axpy! x 0.5 (aref columns r)
+                                                 :start (mod (* r -14336) n))
+                   (incf r))))
+      (assert (equalp x expected))
       (setf r 0)
       (replace x initial)
       (measure "Varying batch" (* n warmup) (truncate passes warmup)

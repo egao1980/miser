@@ -134,3 +134,21 @@ SBCL SCALAR 0.35669 ns/record
 SBCL SIMD 0.18414 ns/record
 SBCL SIMD-DIRECT 0.08098 ns/record
 Varying checksum 12579322.245244
+
+Forward and wrapped passes, varying velocities (first of 60 rounds)
+
+C
+Varying single 0.08239 ns/record
+Varying wrapped 0.07966 ns/record
+Varying checksum 12579322.245244
+
+Miser (JIT enabled)
+Varying single  0.08506 ns/record  56 bytes
+Varying columns  0.08379 ns/record  56 bytes
+Varying wrapped  0.08193 ns/record  56 bytes
+Varying checksum 12579322.245244
+
+SBCL 2.6.11
+SBCL SIMD-DIRECT 0.08245 ns/record
+SBCL SIMD-WRAPPED 0.08203 ns/record
+Varying checksum 12579322.245244

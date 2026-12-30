@@ -256,6 +256,34 @@
 
 (check-single-float-axpy)
 
+(defun check-axpy-start ()
+  (dolist (n '(0 1 33 8201))
+    (let ((x (make-array n :element-type 'single-float)))
+      (dolist (start (list 0 (floor n 2) n))
+        (fill x 1.0)
+        (assert (eq x (miser-ext:single-float-axpy! x 1.0 x :start start)))
+        (assert (every (lambda (p) (= p 2.0)) x)))
+      (dolist (start (list -1 (1+ n) 1.0))
+        (fails (miser-ext:single-float-axpy! x 1.0 x :start start)))
+      (assert (every (lambda (p) (= p 2.0)) x))))
+  ;; A trap must leave exactly the preceding elements in traversal order
+  ;; updated, even across the wrap and a pending-work poll.
+  (let* ((n 8211) (start 4103)
+         (x (make-array n :element-type 'single-float))
+         (v (make-array n :element-type 'single-float)))
+    (dolist (bad (list start (+ start 4097) (1- n) 0 4097 (1- start)))
+      (fill x 1.0)
+      (fill v 2.0)
+      (setf (aref v bad) most-positive-single-float)
+      (assert (handler-case
+                  (progn (miser-ext:single-float-axpy! x 2.0 v :start start) nil)
+                (floating-point-overflow () t)))
+      (dotimes (i n)
+        (let ((updated (< (mod (- i start) n) (mod (- bad start) n))))
+          (assert (= (aref x i) (if updated 5.0 1.0))))))))
+
+(check-axpy-start)
+
 (check-rounding)
 
 (dolist (layout '(:aos :soa))
