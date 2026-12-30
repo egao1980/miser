@@ -90,33 +90,78 @@
 
 (require "miser-thread")
 
-(defun parallel-passes (a sources passes warmup)
-  ;; One shared count. Neither slice can start the next pass before
-  ;; both finish this one. A failing worker releases its peer.
-  (let* ((n (length a))
-         (half (floor n 2))
-         (gate (list 0)))
-    (labels ((run (lo hi)
+(defun run-slices (updates n passes warmup label)
+  ;; No slice starts the next pass until all have finished this one.
+  ;; A failing worker (including a failed launch) releases its peers.
+  (let* ((count (length updates))
+         (rounds (+ passes warmup))
+         (gate (list 0))
+         (workers nil)
+         (ticks nil)
+         (failure nil))
+    (labels ((cancel ()
+               (miser-thread:atomic-decf (car gate) (1+ (* count rounds))))
+             (run (update)
                (let ((start nil) (finished nil))
                  (unwind-protect
                       (progn
-                        (dotimes (r (+ passes warmup))
+                        (dotimes (r rounds)
                           (when (= r warmup) (setf start (get-internal-real-time)))
-                          (value-axpy! a '(pos x) 0.5 (aref sources r) :start lo :end hi)
+                          (funcall update r)
                           (miser-thread:atomic-incf (car gate))
-                          (loop for count = (miser-thread:compare-and-swap (car gate) nil nil)
-                                until (>= count (* 2 (1+ r)))
-                                when (minusp count) do (error "Peer failed.")))
+                          (loop for arrived = (miser-thread:compare-and-swap (car gate) nil nil)
+                                until (>= arrived (* count (1+ r)))
+                                when (minusp arrived) do (return-from run nil)))
                         (setf finished t)
                         (- (get-internal-real-time) start))
-                   (unless finished (miser-thread:atomic-decf (car gate) (1+ (* 2 (length sources)))))))))
-      (let ((worker (miser-thread:make-thread (lambda () (run half n))))
-            (ticks nil))
-        (unwind-protect (setf ticks (run 0 half))
-          (let ((peer (miser-thread:join-thread worker)))
-            (when ticks
-              (format t "Parallel  ~,5F ns/record~%"
-                      (/ (* 1d9 (max ticks peer)) internal-time-units-per-second n passes)))))))))
+                   (unless finished (cancel))))))
+      (unwind-protect
+           (progn
+             (dolist (update (rest updates))
+               (let ((fn update))
+                 (push (miser-thread:make-thread
+                        (lambda () (handler-case (run fn) (error (e) e))))
+                       workers)))
+             (setf ticks (run (first updates))))
+        (unless ticks (cancel))
+        (dolist (worker workers)
+          (let ((peer (miser-thread:join-thread worker :default nil)))
+            (when (typep peer 'error) (setf failure peer))
+            (setf ticks (and ticks peer (null failure) (max ticks peer))))))
+      (when failure (error failure))
+      (unless ticks (error "Worker aborted."))
+      (format t "~A  ~,5F ns/record~%" label
+              (/ (* 1d9 ticks) internal-time-units-per-second n passes)))))
+
+(defun parallel-passes (a sources passes warmup)
+  (let* ((n (length a)) (half (floor n 2)))
+    (flet ((slice (lo hi)
+             (lambda (r)
+               (value-axpy! a '(pos x) 0.5 (aref sources r) :start lo :end hi))))
+      (run-slices (list (slice 0 half) (slice half n)) n passes warmup "Parallel"))))
+
+(defun local-passes (initial vx wind expected passes warmup)
+  ;; Each worker owns its columns across ticks. Split and verify outside
+  ;; the timed loop. Both orders use the same three vectors per worker.
+  (let* ((n (length initial))
+         (width (ceiling n 4))
+         (slices (loop for lo from 0 below n by width
+                       for hi = (min n (+ lo width))
+                       collect (list (subseq initial lo hi) (subseq vx lo hi) (subseq wind lo hi)))))
+    (flet ((update (dst calm gust hop)
+             (let ((sources (make-array (+ passes warmup))))
+               (dotimes (r (length sources))
+                 (setf (aref sources r) (if (evenp (floor r warmup)) calm gust)))
+               (lambda (r)
+                 (miser-ext:single-float-axpy! dst 0.5 (aref sources r)
+                                               :start (mod (* r (- hop)) (length dst)))))))
+      (dolist (hop '(0 14336))
+        (let ((updates (loop for (x v w) in slices for lo from 0 by width
+                             do (replace x initial :start2 lo)
+                             collect (update x v w hop))))
+          (run-slices updates n passes warmup (if (zerop hop) "Local forward" "Local wrapped")))
+        (loop for (x) in slices for lo from 0 by width
+              do (assert (not (mismatch x expected :start2 lo :end2 (+ lo (length x))))))))))
 
 (defun sliding-window (a sources initial passes steps)
   ;; Move the active range by one particle each pass, exercising all
@@ -193,6 +238,7 @@
       (replace x initial)
       (parallel-passes a sources passes warmup)
       (assert (equalp x expected))
+      (local-passes initial vx wind expected passes warmup)
       (format t "Varying checksum ~,6F~%" (loop for p across x sum (float p 1d0) of-type double-float))
       (sliding-window a sources initial passes warmup))))
 

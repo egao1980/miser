@@ -206,7 +206,8 @@ struct slice {
     const float **sources;
     atomic_int *gate;
     size_t lo, n;
-    int passes, warmup;
+    int passes, warmup, workers;
+    size_t hop;
     double elapsed;
 };
 
@@ -219,31 +220,47 @@ static void *run_slice(void *data)
         if (i == s->warmup) {
             start = now();
         }
-        soa(s->x + s->lo, s->sources[i] + s->lo, s->n);
+        if (s->hop) {
+            size_t cut = (size_t)i * (s->n - s->hop % s->n) % s->n;
+
+            wrapped(s->x + s->lo, s->sources[i] + s->lo, s->n, cut);
+        } else {
+            soa(s->x + s->lo, s->sources[i] + s->lo, s->n);
+        }
         atomic_fetch_add(s->gate, 1);
-        while (atomic_load(s->gate) < 2 * (i + 1)) {
+        while (atomic_load(s->gate) < s->workers * (i + 1)) {
         }
     }
     s->elapsed = now() - start;
     return NULL;
 }
 
-static void parallel(float *x, const float **sources, size_t n, int passes, int warmup)
+static void parallel(float *x, const float **sources, size_t n, int passes, int warmup,
+                     int workers, size_t hop, const char *label)
 {
-    pthread_t worker;
+    pthread_t threads[3];
+    struct slice slices[4];
     atomic_int gate = 0;
-    struct slice a = { x, sources, &gate, 0, n / 2, passes, warmup, 0 };
-    struct slice b = { x, sources, &gate, n / 2, n - n / 2, passes, warmup, 0 };
+    double elapsed = 0;
 
-    if (pthread_create(&worker, NULL, run_slice, &b)) {
-        exit(1);
+    for (int i = 0; i < workers; i++) {
+        size_t lo = n * i / workers, hi = n * (i + 1) / workers;
+
+        slices[i] = (struct slice){ x, sources, &gate, lo, hi - lo, passes, warmup, workers, hop, 0 };
+        if (i && pthread_create(&threads[i - 1], NULL, run_slice, &slices[i])) {
+            exit(1);
+        }
     }
-    run_slice(&a);
-    if (pthread_join(worker, NULL)) {
-        exit(1);
+    run_slice(&slices[0]);
+    for (int i = 0; i < workers; i++) {
+        if (i && pthread_join(threads[i - 1], NULL)) {
+            exit(1);
+        }
+        if (slices[i].elapsed > elapsed) {
+            elapsed = slices[i].elapsed;
+        }
     }
-    double elapsed = a.elapsed > b.elapsed ? a.elapsed : b.elapsed;
-    printf("Parallel %.5f ns/record\n", elapsed * 1e9 / (n * passes));
+    printf("%s %.5f ns/record\n", label, elapsed * 1e9 / (n * passes));
 }
 #endif
 
@@ -298,7 +315,7 @@ static void sliding_window(float *x, const float **sources, float *expected,
 static void varying_passes(void)
 {
     enum { n = 131072, passes = 1024, steps = 32 };
-    enum { SINGLE, BATCH, WRAPPED, PARALLEL };
+    enum { SINGLE, BATCH, WRAPPED, PARALLEL, LOCAL, LOCAL_WRAPPED };
     static const char *const names[] = { "single", "batch", "wrapped" };
     float *x = calloc(n, sizeof *x), *vx = malloc(n * sizeof *vx);
     float *wind = malloc(n * sizeof *wind), *expected = malloc(n * sizeof *expected);
@@ -315,7 +332,7 @@ static void varying_passes(void)
         sources[r] = vx;
     }
 #ifdef PARTICLE_THREADS
-    parallel(x, sources, n, passes, steps);
+    parallel(x, sources, n, passes, steps, 2, 0, "Parallel");
     for (size_t i = 0; i < n; i++) {
         if (x[i] != passes + steps) {
             exit(1);
@@ -329,13 +346,16 @@ static void varying_passes(void)
     for (int r = 0; r < passes + steps; r++) {
         sources[r] = r / steps % 2 ? wind : vx;
     }
-    for (int mode = SINGLE; mode <= PARALLEL; mode++) {
+    for (int mode = SINGLE; mode <= LOCAL_WRAPPED; mode++) {
         for (size_t i = 0; i < n; i++) {
             x[i] = ((int)((37 * i) % 65521) - 32760) / 127.0f;
         }
-        if (mode == PARALLEL) {
+        if (mode >= PARALLEL) {
 #ifdef PARTICLE_THREADS
-            parallel(x, sources, n, passes, steps);
+            static const char *const labels[] = { "Parallel", "Local forward", "Local wrapped" };
+
+            parallel(x, sources, n, passes, steps, mode == PARALLEL ? 2 : 4,
+                     mode == LOCAL_WRAPPED ? 14336 : 0, labels[mode - PARALLEL]);
 #else
             break;
 #endif

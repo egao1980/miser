@@ -93,7 +93,7 @@ checksums for all three inputs.
   window, Miser aligned its stores after a short scalar prefix and took
   13% less time than plain C. Adding the same alignment step to C brought
   C down to **0.08146** ns, ahead of Miser.
-- The threaded examples split the column in half with a barrier after
+- The two-thread examples split the column in half with a barrier after
   every pass. Thread creation and joining are outside the timed region.
   Miser uses `:start` and `:end` with one existing thread and one worker.
   The VM never starts threads on behalf of an update.
@@ -245,6 +245,35 @@ varying-velocity results from this command.
 build/miser -l examples/particles.lisp -e '
   (miser-internal/examples/particles::varying-passes 131072 8192 32)'
 ```
+
+### Keeping a particle range on each worker
+
+For a simulation with independent ranges, each worker can start near
+its own previous finish. `Local wrapped` divides 131,072 particles among
+four threads. Each thread moves its start back by 14,336 within its own
+32,768 particles. All four meet at a barrier after every pass, including
+warm-ups. No worker advances the simulation by more than one tick.
+
+The Lisp example splits the three columns once, outside the timer.
+The C reference takes disjoint ranges of the original columns. Both
+time the slowest thread, including the barriers. Both check every
+final position against the forward result. A failure can leave other
+ranges partly updated. Use one thread for a global trap order.
+
+Median ns per particle on the M4 over 24 paired runs, alternating
+launch order, with 32 warm-ups and 8,192 measured passes per run.
+Use the longer run above with `-DPARTICLE_THREADS -pthread` for C.
+
+| Traversal | Miser | C, Clang -O3 |
+| --- | ---: | ---: |
+| One thread, wrapped | 0.08010 | 0.07899 |
+| Two threads, forward | 0.05059 | 0.04298 |
+| Four threads, forward | 0.03415 | 0.02660 |
+| Four threads, wrapped | 0.03224 | 0.02214 |
+
+Local wrapping beat forward order in 21 of 24 four-thread Miser runs.
+The speedup over one-thread Miser was 2.48×. Wrapped C won 20 of 24
+one-thread pairs and all four-thread pairs.
 
 ### Optional Metal probe on macOS
 
