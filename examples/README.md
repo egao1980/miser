@@ -519,6 +519,22 @@ The checksum for 8,192 timed passes is 105111981.797789. For 32,768
 passes change the Lisp argument and add `-DPACKED_PASSES=32768` to
 the C build. The expected checksum is 419320430.145413.
 
+Run `sbcl --script tests/bench/particles-sbcl.lisp --irregular` with a
+threaded SBCL for the four-worker dense comparison at 8,192 passes.
+It uses direct NEON on ARM64 and a typed scalar loop elsewhere.
+Each worker synchronizes after every tick. F and W give nanoseconds
+per record for forward and wrapped traversal. Each run checks every
+position against a serial result before reporting the time. C gives
+the checksum.
+
+In 12 paired rounds on an M4, packed Miser took a median 0.02528 ns
+forward and 0.02371 ns wrapped per record. Dense SBCL 2.6.11 with
+direct NEON took 0.03024 and 0.02890 respectively. Miser won 11 of
+12 forward rounds and all 12 wrapped. These preliminary measurements
+used the prototype driver before the command-line option was added.
+They include synchronization and exclude setup. The representations
+differ, so the comparison measures the whole update strategy.
+
 ### Optional Metal probe on macOS
 
 ```sh

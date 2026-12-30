@@ -161,3 +161,16 @@ Irregular forward  0.0252500 ns/record
 Four-worker setup  2.124 ms
 Irregular wrapped  0.0232756 ns/record
 Irregular checksum 13419983.809301
+
+Dense SBCL 2.6.11, irregular velocity changes (8,192 timed passes)
+
+Four workers, direct NEON
+F 0.0340082
+W 0.0283169
+W 0.0526225
+F 0.0483124
+W 0.0393577
+F 0.0507608
+F 0.0329139
+W 0.0295462
+C 105111981.797789

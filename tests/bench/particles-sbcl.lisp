@@ -60,6 +60,8 @@
   (unless (zerop start) (simd-range x vx 0 start)))
 
 (defun now ()
+  #+win32 (round (* (get-internal-real-time) 1000000000) internal-time-units-per-second)
+  #-win32
   (multiple-value-bind (seconds ns) (sb-unix:clock-gettime sb-unix:clock-monotonic)
     (+ (* seconds 1000000000) ns)))
 
@@ -91,4 +93,89 @@
       (if expected (assert (equalp x expected)) (setf expected (copy-seq x))))
     (format t "Varying checksum ~,6F~%" (loop for p across x sum (float p 1d0) of-type double-float))))
 
-(benchmark)
+(defconstant +span+ 32768)
+
+(defconstant +warmup+ 32)
+
+(defconstant +passes+ 8192)
+
+#-arm64
+(defun scalar-range (x vx start end)
+  (declare (type column x vx) (type fixnum start end) (optimize (speed 3)))
+  (loop for i of-type fixnum from start below end
+        do (incf (aref x i) (* 0.5 (aref vx i)))))
+
+(defun worker (id x sources offsets gates)
+  (declare (type fixnum id) (type column x) (type simple-vector sources)
+           (type (simple-array fixnum (*)) offsets gates)
+           (optimize (speed 3) (debug 0) (safety 0)))
+  (let* ((lo (* id +span+)) (hi (+ lo +span+)) (t0 0))
+    (declare (type fixnum lo hi t0))
+    (dotimes (r (+ +warmup+ +passes+))
+      (when (= r +warmup+) (setf t0 (now)))
+      (let ((src (svref sources r)) (at (+ lo (aref offsets r))))
+        (#+arm64 simd-range #-arm64 scalar-range x src at hi)
+        (unless (= at lo)
+          (#+arm64 simd-range #-arm64 scalar-range x src lo at)))
+      ;; One writer per cache-line-spaced counter. Publish all position
+      ;; stores before allowing a peer to start the next tick.
+      (sb-thread:barrier (:write))
+      (setf (aref gates (* id 16)) (1+ r))
+      (dotimes (j 4)
+        (unless (= j id)
+          (loop for done = (sb-thread:barrier (:read) (aref gates (* 16 j)))
+                until (> done r)
+                when (minusp done) do (return-from worker nil)))))
+    (- (now) t0)))
+
+(defun parallel (x sources wrap)
+  (let ((gates (make-array 64 :element-type 'fixnum :initial-element 0))
+        (offsets (make-array (+ +warmup+ +passes+) :element-type 'fixnum))
+        (peers nil)
+        (elapsed nil))
+    (dotimes (r (length offsets))
+      (setf (aref offsets r) (if wrap (mod (* -14336 r) +span+) 0)))
+    (flet ((run (id)
+             (let ((ticks nil))
+               (unwind-protect
+                    (setf ticks (worker id x sources offsets gates))
+                 (unless ticks (setf (aref gates (* id 16)) -1))))))
+      (unwind-protect
+           (progn
+             (loop for i from 1 to 3
+                   do (let ((id i))
+                        (push (sb-thread:make-thread (lambda () (run id))) peers)))
+             (setf elapsed (run 0)))
+        (unless elapsed (setf (aref gates 0) -1))
+        (dolist (peer peers)
+          (let ((ticks (sb-thread:join-thread peer :default nil)))
+            (setf elapsed (and elapsed ticks (max elapsed ticks)))))))
+    (or elapsed (error "Particle worker aborted."))))
+
+(defun compare-four ()
+  (let* ((n (* 4 +span+))
+         (x (make-array n :element-type 'single-float))
+         (vx (make-array n :element-type 'single-float))
+         (wind (make-array n :element-type 'single-float))
+         (sources (make-array (+ +passes+ +warmup+))))
+    (assert (and (zerop (mod +span+ 16)) (zerop (mod 14336 16))))
+    (dotimes (i n)
+      (setf (aref vx i) (/ (- (ldb (byte 16 16) (+ (* 1103515245 i) 12345)) 32768) 6143.0)
+            (aref wind i) (+ (/ (- (ldb (byte 16 16) (+ (* 1664525 i) 1013904223)) 32768)
+                                6143.0)
+                             0.375)
+            (aref x i) (/ (- (mod (* 37 i) 65521) 32760) 127.0)))
+    (let ((reference (copy-seq x)))
+      (dotimes (r (length sources))
+        (setf (svref sources r) (if (logbitp 15 (* r 40503)) wind vx))
+        (scalar reference (svref sources r)))
+      (format t "Four workers, ~A~%" #+arm64 "direct NEON" #-arm64 "scalar")
+      (dolist (wrap '(nil t t nil t nil nil t))
+        (let* ((out (copy-seq x)) (elapsed (parallel out sources wrap)))
+          (assert (equalp reference out))
+          (format t "~A ~,7F~%" (if wrap "W" "F") (/ elapsed 1d0 +passes+ n))))
+      (format t "C ~,6F~%" (loop for f across reference sum (float f 1d0) of-type double-float)))))
+
+(if (member "--irregular" (cdr sb-ext:*posix-argv*) :test #'string=)
+    (compare-four)
+    (benchmark))
