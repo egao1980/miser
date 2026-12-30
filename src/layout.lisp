@@ -1325,7 +1325,10 @@ with common positive STRIDE in 32-bit lanes. Return the count completed before
 a block needing Lisp floating-point handling.")
     (f32-sum (data start stride count initial)
              "Accumulate COUNT single floats in order. Return NIL for nonfinite sums
-so Lisp can retry the block with the current floating-point trap mask."))
+so Lisp can retry the block with the current floating-point trap mask.")
+    (f32-axpy-steps (dst di stride count scale src si steps)
+                    "Like F32-AXPY, performing STEPS separately rounded updates per record.
+Commit only complete records. COUNT times STEPS must not exceed 4096."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

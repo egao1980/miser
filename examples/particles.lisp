@@ -18,7 +18,7 @@
       (setf result (funcall kernel)))
     (let* ((ticks (- (get-internal-real-time) start))
            (allocated (- (miser-ext:get-bytes-consed) bytes)))
-      (format t "~A  ~,3F ns/record  ~D bytes~%" label
+      (format t "~A  ~,5F ns/record  ~D bytes~%" label
               (/ (* 1d9 ticks) internal-time-units-per-second rounds n) allocated))
     result))
 
@@ -68,3 +68,22 @@
 
 (benchmark 4096 128)
 (benchmark 131072 32)
+
+(defun step-comparison (n passes steps)
+  ;; Both runs start with zero positions and one warm-up batch.
+  (let* ((a (make-value-array 'particle n :layout ':soa))
+         (rounds (truncate passes steps))
+         (expected (+ passes steps)))
+    (fill (miser-ext:value-slice a '(vel x)) 2.0)
+    (measure "SoA single" (* n steps) rounds
+             (lambda ()
+               (dotimes (i steps)
+                 (value-axpy! a '(pos x) 0.5 '(vel x)))))
+    (assert (every (lambda (x) (= x expected)) (miser-ext:value-slice a '(pos x))))
+    (fill (miser-ext:value-slice a '(pos x)) 0.0)
+    (measure "SoA batch" (* n steps) rounds
+             (lambda () (value-axpy! a '(pos x) 0.5 '(vel x) :steps steps)))
+    (assert (every (lambda (x) (= x expected)) (miser-ext:value-slice a '(pos x))))
+    (format t "~D passes in groups of ~D, checksum ~D~%" passes steps (* n expected))))
+
+(step-comparison 131072 1024 32)

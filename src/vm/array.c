@@ -18,54 +18,113 @@ _Static_assert(MISER_WIDETAG_S8_VECTOR == MISER_WIDETAG_U8_VECTOR + 1 &&
                MISER_WIDETAG_S64_VECTOR == MISER_WIDETAG_U8_VECTOR + 7,
                "integer vectors: u8, s8, u16, s16, u32, s32, u64, s64");
 
-/* Stage one block so an exceptional operation can resume in Lisp without
- * repeating any store. Separate the product from the addition, as in Lisp.
- * Use memcpy for both float columns and raw words of interleaved records. */
-static inline unsigned scaled_sum(const unsigned char *dst, const unsigned char *src,
-                                  float scale, float *sum)
+/* A nonfinite product stays nonfinite through addition. Stage the result
+ * until checked so Lisp can resume at the first uncommitted record. */
+static size_t scaled_add_scalar(unsigned char *dst, const unsigned char *src, size_t step,
+                                size_t count, float scale, size_t steps)
 {
-    float x, y, product;
+    size_t i, j;
 
-    memcpy(&x, src, sizeof x);
-    memcpy(&y, dst, sizeof y);
-    product = scale * x;
-    *sum = y + product;
-    return (unsigned)((single_bits(product) & 0x7fffffff) >= 0x7f800000) |
-           (unsigned)((single_bits(*sum) & 0x7fffffff) >= 0x7f800000);
-}
+    for (i = 0; i < count; i++) {
+        float x, y, product;
 
-static size_t scaled_add(unsigned char *dst, const unsigned char *src,
-                         size_t step, size_t count, float scale)
-{
-    float sums[64];
-    size_t base, i, n;
-
-    if (step != sizeof(float)) {
-        for (i = 0; i < count; i++) {
-            float sum;
-
-            if (scaled_sum(dst + i * step, src + i * step, scale, &sum)) {
-                return i;
+        memcpy(&x, src + i * step, sizeof x);
+        memcpy(&y, dst + i * step, sizeof y);
+        product = scale * x;
+        y += product;
+        for (j = 1; j < steps; j++) {
+            if (dst == src) {
+                product = scale * y;
             }
-            memcpy(dst + i * step, &sum, sizeof sum);
+            y += product;
         }
-        return count;
-    }
-    for (base = 0; base < count; base += n) {
-        unsigned exceptional = 0;
-
-        n = count - base < 64 ? count - base : 64;
-        for (i = 0; i < n; i++) {
-            size_t offset = (base + i) * sizeof(float);
-
-            exceptional |= scaled_sum(dst + offset, src + offset, scale, &sums[i]);
+        if ((single_bits(y) & 0x7fffffff) >= 0x7f800000) {
+            return i;
         }
-        if (exceptional) {
-            return base;
-        }
-        memcpy(dst + base * sizeof(float), sums, n * sizeof(float));
+        memcpy(dst + i * step, &y, sizeof y);
     }
     return count;
+}
+
+enum { F32_LANES = 16 };
+
+/* Repeated addition on a uniform grid. Within one sign and exponent the
+ * spacing is constant. After one addition even a halfway case has rounded
+ * to an even significand, so the next increment repeats exactly. Check
+ * the endpoint before using that increment. At the lower boundary the
+ * spacing can halve, so leave exact powers of two to the ordinary loop.
+ * With at most 256 steps of less than 2^23 units, unsigned wraparound
+ * cannot land back in the same exponent by accident. */
+static int constant_spacing(uint32_t *out, const float *x, const float *delta, size_t steps)
+{
+    unsigned invalid = 0;
+
+    for (size_t i = 0; i < F32_LANES; i++) {
+        float first = x[i] + delta[i];
+        float second = first + delta[i];
+        uint32_t a = single_bits(x[i]), b = single_bits(first), c = single_bits(second);
+        uint32_t end = b + (uint32_t)(steps - 1) * (c - b);
+        unsigned changed = ((a ^ b) | (b ^ c) | (b ^ end)) >> 23;
+        unsigned boundary = !(end & 0x7fffff);
+        unsigned nonfinite = (a & 0x7fffffff) >= 0x7f800000;
+
+        invalid |= changed | boundary | nonfinite;
+        out[i] = end;
+    }
+    return !invalid;
+}
+
+/* Fixed trip counts let the compiler keep a block in registers. The
+ * one-word vector header can leave the first payload eight bytes short
+ * of alignment. Peel those lanes without changing the heap layout. */
+static size_t scaled_add(unsigned char *dst, const unsigned char *src, size_t step,
+                         size_t count, float scale, size_t steps)
+{
+    size_t base = 0, i, j;
+
+    if (step != sizeof(float) || (steps > 1 && dst == src)) {
+        return scaled_add_scalar(dst, src, step, count, scale, steps);
+    }
+    if (steps == 1 && count >= F32_LANES && ((uintptr_t)dst & 15) == 8) {
+        base = scaled_add_scalar(dst, src, step, 2, scale, 1);
+        if (base != 2) {
+            return base;
+        }
+    }
+    for (; count - base >= F32_LANES; base += F32_LANES) {
+        float sums[F32_LANES], delta[F32_LANES];
+        unsigned largest = 0;
+
+        memcpy(delta, src + base * sizeof(float), sizeof delta);
+        memcpy(sums, dst + base * sizeof(float), sizeof sums);
+        for (i = 0; i < F32_LANES; i++) {
+            delta[i] *= scale;
+        }
+        if (steps >= 32 && steps <= 256) {
+            uint32_t end[F32_LANES];
+
+            if (constant_spacing(end, sums, delta, steps)) {
+                memcpy(dst + base * sizeof(float), end, sizeof end);
+                continue;
+            }
+        }
+        for (j = 0; j < steps; j++) {
+            for (i = 0; i < F32_LANES; i++) {
+                sums[i] += delta[i];
+            }
+        }
+        for (i = 0; i < F32_LANES; i++) {
+            unsigned magnitude = single_bits(sums[i]) & 0x7fffffff;
+
+            largest = magnitude > largest ? magnitude : largest;
+        }
+        if (largest >= 0x7f800000) {
+            return base;
+        }
+        memcpy(dst + base * sizeof(float), sums, sizeof sums);
+    }
+    return base + scaled_add_scalar(dst + base * step, src + base * step, step,
+                                    count - base, scale, steps);
 }
 
 int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
@@ -74,7 +133,7 @@ int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
     unsigned char *data[2];
     unsigned k, vectors = prim == MISER_PRIM_F32_SUM ? 1 : 2;
     float scalar;
-    size_t done;
+    size_t done, steps = 1;
 
     for (k = 2; k <= 3; k++) {
         if (!is_fixnum(args[k]) || fixnum_value(args[k]) < 0) {
@@ -89,6 +148,16 @@ int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
     count = (uint64_t)fixnum_value(args[3]);
     if (!stride || count > 4096) {
         return prim_index_error(th, args[0], stride ? args[3] : args[2], 4097);
+    }
+    if (prim == MISER_PRIM_F32_AXPY_STEPS) {
+        if (!is_fixnum(args[7]) || fixnum_value(args[7]) <= 0 ||
+            fixnum_value(args[7]) > 4096) {
+            return prim_type_error(th, args[7], MISER_CLASS_U32);
+        }
+        steps = (size_t)fixnum_value(args[7]);
+        if (steps * count > 4096) {
+            return prim_index_error(th, args[0], args[3], 4096 / steps + 1);
+        }
     }
     for (k = 0; k < vectors; k++) {
         value v = args[k * 5], index = args[k * 5 + 1];
@@ -117,7 +186,7 @@ int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
         }
         *result = (single_bits(scalar) & 0x7fffffff) >= 0x7f800000 ? vm.nil : make_single_float(scalar);
     } else {
-        done = scaled_add(data[0], data[1], stride * sizeof(float), count, scalar);
+        done = scaled_add(data[0], data[1], stride * sizeof(float), count, scalar, steps);
         *result = make_fixnum((int64_t)done);
     }
     return PRIM_OK;

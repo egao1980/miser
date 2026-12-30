@@ -1172,7 +1172,9 @@
 #define MISER_PRIM_F32_AXPY 191
 /* Accumulate COUNT single floats in order. Return NIL for nonfinite sums so Lisp can retry the block with the current floating-point trap mask. */
 #define MISER_PRIM_F32_SUM 192
-#define MISER_PRIM_COUNT 193
+/* Like F32-AXPY, performing STEPS separately rounded updates per record. Commit only complete records. COUNT times STEPS must not exceed 4096. */
+#define MISER_PRIM_F32_AXPY_STEPS 193
+#define MISER_PRIM_COUNT 194
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1368,7 +1370,8 @@
     X(SCAN_BYTES, "scan-bytes", 5) \
     X(COMPARE_BYTES, "compare-bytes", 6) \
     X(F32_AXPY, "f32-axpy", 7) \
-    X(F32_SUM, "f32-sum", 5)
+    X(F32_SUM, "f32-sum", 5) \
+    X(F32_AXPY_STEPS, "f32-axpy-steps", 8)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

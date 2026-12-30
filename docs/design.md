@@ -211,13 +211,20 @@ vectors. For a whole record, a trap calls the type's generated reader or
 writer. A read constructs an independent, read-only structure. Copying
 between identical layouts moves the backing lanes directly.
 
-The VM receives a vector, offset and stride for each field operation
-on a batch. Contiguous updates stage a small block of results so the C
-compiler can vectorize them. A nonfinite result leaves that block
-unwritten. Lisp resumes at its first element to preserve floating-point
-traps without replaying stores. Summation preserves the order of additions.
-The Lisp caller limits batches to 4096 records to bound the work between
-safepoints.
+The VM receives a vector, offset and stride for each field operation.
+Contiguous updates stage 16 results so the C compiler can vectorize them.
+A nonfinite result leaves that block unwritten. Lisp resumes at its first
+element to preserve floating-point traps without replaying stores.
+Summation preserves the order of additions. Each native call handles at
+most 4096 field updates between safepoints, counting repeated steps.
+
+For repeated updates with distinct columns the VM computes each scaled
+increment once. For 32 to 256 steps it also checks whether every lane
+stays within one sign and exponent. There the spacing between floats is
+constant. After the first rounded addition the next change in units of
+that spacing repeats, even for ties. The VM checks the predicted endpoint
+and falls back to individual additions for a boundary or a failed check.
+Aliased updates recompute the increment after every step.
 
 ## The mapped heap
 

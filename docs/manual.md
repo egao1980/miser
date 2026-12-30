@@ -399,6 +399,14 @@ one such field in index order from 0.0. Both use VM kernels. Exceptional
 arithmetic resumes in Lisp with the thread's float traps. Earlier updates
 remain visible if a later operation signals.
 
+For a fixed time step and velocity, use
+`(miser-ext:value-axpy! a '(pos x) 0.5 '(vel x) :steps 32)`.
+The default is one step. Zero leaves the array unchanged. Each record
+finishes all its steps before the next record, with single-float rounding
+at each step. If the paths coincide, each step uses the previous result
+as its source. If a step signals and unwinds, that record is unchanged.
+Use separate calls when other work must observe each pass.
+
 ### Type names and specifiers
 
 `miser-ext:type-name-p` recognizes symbols that name built-in types, classes,

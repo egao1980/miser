@@ -862,6 +862,9 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_ADDRESS:
     case MISER_PRIM_RELOCATION_COUNTER:
     case MISER_PRIM_REPLACE_VECTOR:
+    case MISER_PRIM_F32_AXPY:
+    case MISER_PRIM_F32_AXPY_STEPS:
+    case MISER_PRIM_F32_SUM:
     case MISER_PRIM_FNV1A_BYTES:
     case MISER_PRIM_SCAN_BYTES:
     case MISER_PRIM_REPLACE_BYTES:

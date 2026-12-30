@@ -114,9 +114,84 @@ static void benchmark(size_t n, size_t rounds)
     free(a);
 }
 
+/* Keep each tile in registers for 32 updates. Each addition still rounds
+ * separately. The reference uses the same warm-up and pass count as Lisp. */
+static void batch(float *restrict x, const float *restrict vx, size_t n)
+{
+    enum { lanes = 32 };
+    size_t i = 0;
+
+    for (; n - i >= lanes; i += lanes) {
+        float pos[lanes], delta[lanes];
+
+        for (size_t j = 0; j < lanes; j++) {
+            pos[j] = x[i + j];
+            delta[j] = 0.5f * vx[i + j];
+        }
+        for (size_t r = 0; r < 32; r++) {
+            for (size_t j = 0; j < lanes; j++) {
+                pos[j] += delta[j];
+            }
+        }
+        for (size_t j = 0; j < lanes; j++) {
+            x[i + j] = pos[j];
+        }
+    }
+    for (; i < n; i++) {
+        for (size_t r = 0; r < 32; r++) {
+            x[i] += 0.5f * vx[i];
+        }
+    }
+}
+
+static void (*volatile tiled)(float *, const float *, size_t) = batch;
+
+static void step_comparison(void)
+{
+    enum { n = 131072, passes = 1024, steps = 32 };
+    float *x = malloc(n * sizeof *x), *vx = malloc(n * sizeof *vx);
+
+    if (!x || !vx) {
+        exit(1);
+    }
+    for (size_t i = 0; i < n; i++) {
+        vx[i] = 2;
+    }
+    for (int grouped = 0; grouped < 2; grouped++) {
+        double start = 0;
+
+        for (size_t i = 0; i < n; i++) {
+            x[i] = 0;
+        }
+        for (int r = -steps; r < passes; r += steps) {
+            if (!r) {
+                start = now();
+            }
+            if (grouped) {
+                tiled(x, vx, n);
+            } else {
+                for (int j = 0; j < steps; j++) {
+                    soa(x, vx, n);
+                }
+            }
+        }
+        printf("SoA %s %.5f ns/record\n", grouped ? "batch" : "single",
+               (now() - start) * 1e9 / (n * passes));
+        for (size_t i = 0; i < n; i++) {
+            if (x[i] != passes + steps) {
+                exit(1);
+            }
+        }
+    }
+    printf("%d passes in groups of %d, checksum %d\n", passes, steps, n * (passes + steps));
+    free(vx);
+    free(x);
+}
+
 int main(void)
 {
     benchmark(4096, 128);
     benchmark(131072, 32);
+    step_comparison();
     return 0;
 }

@@ -1667,6 +1667,7 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
     case MISER_PRIM_FILL_VECTOR:
         return fill_vector(th, args, result);
     case MISER_PRIM_F32_AXPY:
+    case MISER_PRIM_F32_AXPY_STEPS:
     case MISER_PRIM_F32_SUM:
         return f32_kernel(th, prim, args, result);
     case MISER_PRIM_REPLACE_VECTOR:
