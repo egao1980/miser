@@ -21,7 +21,13 @@ void heap_init(void)
 {
     memset(&vm.heap, 0, sizeof vm.heap);
     vm.heap.threshold = GC_MIN_THRESHOLD;
+    vm.heap.growth = GC_MIN_GROWTH;
     vm.heap.parked_stack_threshold = GC_MIN_THRESHOLD;
+}
+
+void large_release(struct large *l)
+{
+    os_release((char *)l - l->cards, l->bytes);
 }
 
 void heap_free(void)
@@ -39,7 +45,7 @@ void heap_free(void)
     while (l) {
         struct large *next = l->next;
 
-        os_release(l, l->bytes);
+        large_release(l);
         l = next;
     }
     gc_free();
@@ -206,7 +212,7 @@ static void collect_if_due(struct thread *th)
 {
     if (vm.heap.stress || vm.heap.allocated >= vm.heap.threshold) {
         stop_world(th);
-        gc_collect(th);
+        gc_collect_due(th);
         start_world();
     }
 }
@@ -236,6 +242,13 @@ static int next_hole(struct region *r, int kind, size_t min_bytes)
                         r->block = 0;
                         return -1;
                     }
+                    /* No list holds the block that a region takes holes
+                     * from, so the link is free for this one. */
+                    if (!b->recent) {
+                        b->recent = 1;
+                        b->next = vm.heap.recent;
+                        vm.heap.recent = b;
+                    }
                     r->ptr = (uintptr_t)b + from * LINE_BYTES;
                     r->limit = (uintptr_t)b + to * LINE_BYTES;
                     r->line = to;
@@ -264,27 +277,43 @@ static int next_hole(struct region *r, int kind, size_t min_bytes)
     }
 }
 
+/* The bytes that a large object's cards take before its prefix. */
+static size_t large_cards(size_t bytes)
+{
+    return (bytes / MISER_CARD_BYTES + WORD_BYTES) / WORD_BYTES * WORD_BYTES;
+}
+
+/* Whether a reservation for a large object of this size could exist. */
+static int large_fits(size_t bytes)
+{
+    return bytes <= (size_t)PTRDIFF_MAX - sizeof(struct large) - large_cards(bytes) - os_page_size();
+}
+
 static value *alloc_large(size_t bytes)
 {
     size_t page = os_page_size();
+    size_t cards = large_cards(bytes);
     size_t total;
+    char *base;
     struct large *l;
 
-    if (bytes > (size_t)PTRDIFF_MAX - sizeof(struct large) - page) {
+    if (!large_fits(bytes)) {
         return 0;
     }
-    total = (sizeof(struct large) + bytes + page - 1) / page * page;
-    l = os_reserve(total, page);
-    if (!l) {
+    total = (cards + sizeof(struct large) + bytes + page - 1) / page * page;
+    base = os_reserve(total, page);
+    if (!base) {
         return 0;
     }
-    if (os_commit(l, total) != 0) {
-        os_release(l, total);
+    if (os_commit(base, total) != 0) {
+        os_release(base, total);
         return 0;
     }
+    /* New pages are zero: the cards are clean. */
+    l = (struct large *)(base + cards);
     l->next = vm.heap.large;
     l->bytes = total;
-    l->mark = 0;
+    l->cards = cards;
     vm.heap.large = l;
     vm.heap.allocated += total;
     return (value *)(l + 1);
@@ -303,7 +332,7 @@ static value *take(struct thread *th, size_t bytes, int cons)
         if (!cons && bytes >= MISER_LARGE_OBJECT_BYTES) {
             value *p = alloc_large(bytes);
 
-            if (p || bytes > (size_t)PTRDIFF_MAX - sizeof(struct large) - os_page_size()) {
+            if (p || !large_fits(bytes)) {
                 return p;
             }
         } else {
@@ -332,16 +361,9 @@ static value *take(struct thread *th, size_t bytes, int cons)
     }
 }
 
-int region_room(struct region *r, size_t bytes)
-{
-    return r->limit - r->ptr >= bytes || (!vm.heap.stress && next_hole_in_block(r, bytes) > 0);
-}
-
 int alloc_room(struct thread *th, size_t bytes)
 {
-    return th->small.limit - th->small.ptr >= bytes ||
-           (bytes < MISER_LARGE_OBJECT_BYTES &&
-            region_room(bytes <= LINE_BYTES ? &th->small : &th->medium, bytes));
+    return bytes < MISER_LARGE_OBJECT_BYTES && region_room(&th->small, bytes);
 }
 
 value *alloc_slow(struct thread *th, size_t bytes)

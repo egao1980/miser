@@ -14,6 +14,7 @@
                 #:check-package-lock)
   (:export
    #:*deftype-epoch*
+   #:bump-type-epoch
    #:%symbol-get
    #:%deftype
    #:type-expander
@@ -55,11 +56,22 @@ before the rest of the type system is loaded."))
   #+miser-xc-host
   (and (symbolp symbol) (get symbol indicator)))
 
+(defun bump-type-epoch ()
+  "Advance *DEFTYPE-EPOCH*, atomically on target Miser."
+  #+miser
+  (loop
+    (let* ((old (%object-ref '*deftype-epoch* ':symbol ':value))
+           (new (+ old 1)))
+      (when (eql (%primitive 'cas-symbol-value '*deftype-epoch* old new) old)
+        (return new))))
+  #-miser
+  (incf *deftype-epoch*))
+
 (defun %deftype (name expander)
   "Register EXPANDER as the DEFTYPE expander function for the symbol NAME."
   (check-package-lock "Defining the type" name)
-  (setq *deftype-epoch* (1+ *deftype-epoch*))
   (setf (get name '%type-expander) expander)
+  (bump-type-epoch)
   name)
 
 (defun type-expander (name)

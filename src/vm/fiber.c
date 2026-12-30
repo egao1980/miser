@@ -631,6 +631,7 @@ static int switch_stack(struct thread *th, value target, value v, value mode_arg
                 slot->fiber = from;
             }
             from->fn = atomic_load_explicit(&th->fn, memory_order_relaxed);
+            from->dirty = 1;
             if (!from->main) {
                 fiber_update_charge(from, fiber_charge_bytes(from));
             }

@@ -176,7 +176,7 @@ static int strings_result(struct thread *th, char **strings, size_t n, value *re
             handle_pop(th, 1);
             return prim_heap_error(th, 3 * strlen(s) + 32);
         }
-        obj(v)[1 + i] = string;
+        store(obj(v), 1 + i, string);
     }
     handle_pop(th, 1);
     *result = v;
@@ -428,7 +428,7 @@ static int lookup(struct thread *th, const char *host, value *result)
 
             if (bytes) {
                 memcpy(obj(bytes) + 1, list[i].bytes, list[i].length);
-                obj(v)[1 + i] = bytes;
+                store(obj(v), 1 + i, bytes);
             } else {
                 status = prim_heap_error(th, 4 * WORD_BYTES);
             }

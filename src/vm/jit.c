@@ -1219,7 +1219,7 @@ static void emit_return(struct builder *b, unsigned op, const unsigned *p)
 }
 
 struct shared_labels {
-    struct sljit_label *call_global, *call, *return_one, *return_values;
+    struct sljit_label *call_global, *call, *return_one, *return_values, *remember, *remember_cons;
 };
 
 #define SITE(name) SLJIT_MEM1(B), offsetof(struct call_site, name)
@@ -1418,7 +1418,7 @@ static void emit_extra_arguments(struct sljit_compiler *c, struct sljit_label **
     }
 }
 
-static void emit_slot_store(struct sljit_compiler *c, int addr);
+static void emit_release_fence(struct sljit_compiler *c);
 
 #define METHODS(name) SLJIT_MEM1(B), offsetof(struct method_site, name)
 
@@ -1645,11 +1645,19 @@ static void emit_access_slot(struct sljit_compiler *c, struct shared_labels *sha
 
     /* The new value is the first argument, and the object the second. */
     sljit_set_label(writer, sljit_emit_label(c));
-    sljit_emit_op1(c, SLJIT_MOV_U32, A, 0, METHODS(argument[0]));
-    sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, FP, 0);
-    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, WORD(A, -1));
-    sljit_emit_op2(c, SLJIT_ADD, X, 0, X, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
-    emit_slot_store(c, X);
+    sljit_emit_op1(c, SLJIT_MOV_U32, TMP, 0, METHODS(argument[0]));
+    sljit_emit_op2(c, SLJIT_ADD, TMP, 0, TMP, 0, FP, 0);
+    sljit_emit_op1(c, SLJIT_MOV, ACC, 0, WORD(TMP, -1));
+    emit_release_fence(c);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(X), WORD_BYTES - MISER_OBJECT_LOWTAG, ACC, 0);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM, 1);
+    sljit_set_label(sljit_emit_jump(c, SLJIT_ZERO), done);
+    /* Save the site across the barrier. DONE reloads the constant registers. */
+    sljit_emit_op1(c, SLJIT_MOV_P, T_REG, 0, B, 0);
+    sljit_emit_op2(c, SLJIT_SUB, B, 0, A, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+    sljit_emit_op2(c, SLJIT_ADD, A, 0, X, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
+    sljit_set_label(sljit_emit_jump(c, SLJIT_FAST_CALL), shared->remember);
+    sljit_emit_op1(c, SLJIT_MOV_P, B, 0, T_REG, 0);
     jump_to(c, done);
 }
 
@@ -1882,6 +1890,97 @@ static void emit_shared_return(struct sljit_compiler *c, struct shared_labels *s
     sljit_emit_op1(c, SLJIT_MOV_P, FIELD(sp), FP, 0);
     sljit_emit_op1(c, SLJIT_MOV_U32, FIELD(jit_head), HEAD, 0);
     sljit_emit_return(c, SLJIT_MOV_P, SLJIT_IMM, to_signed((uintptr_t)return_values));
+}
+
+/* The write barrier, as remember and remember_cons have it, for a fast
+ * call after a store into the word at A of the headered object at B, or
+ * of a cons. It uses every scratch register. */
+static void emit_shared_barrier(struct sljit_compiler *c, struct shared_labels *shared)
+{
+    struct sljit_jump *image = NULL, *special, *large, *outside, *young;
+    struct sljit_label *block, *dx, *in_image = NULL;
+    sljit_sw image_base = to_signed((uintptr_t)vm.image.base), span = (sljit_sw)vm.image.span;
+    sljit_sw dx_base = to_signed(vm.dx_arena.base), dx_bytes = (sljit_sw)vm.dx_arena.bytes;
+
+    shared->remember = sljit_emit_label(c);
+    sljit_emit_op_dst(c, SLJIT_FAST_ENTER, X, 0);
+    if (span) {
+        sljit_emit_op2(c, SLJIT_SUB, TMP, 0, A, 0, SLJIT_IMM, image_base);
+        image = sljit_emit_cmp(c, SLJIT_LESS, TMP, 0, SLJIT_IMM, span);
+    }
+    sljit_emit_op1(c, SLJIT_MOV, HEADER, 0, SLJIT_MEM1(B), 0);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, HEADER, 0, SLJIT_IMM,
+                    HEADER_FLAG(MISER_FLAG_LARGE) | HEADER_FLAG(MISER_FLAG_DX));
+    special = sljit_emit_jump(c, SLJIT_NOT_ZERO);
+
+    /* What starts at B is in a block, and old if its line is marked. */
+    block = sljit_emit_label(c);
+    sljit_emit_op2(c, SLJIT_AND, TMP, 0, B, 0, SLJIT_IMM, BLOCK_BYTES - 1);
+    sljit_emit_op2(c, SLJIT_AND, B, 0, B, 0, SLJIT_IMM, ~(sljit_sw)(BLOCK_BYTES - 1));
+    sljit_emit_op2(c, SLJIT_LSHR, HEADER, 0, TMP, 0, SLJIT_IMM, LINE_SHIFT);
+    sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, HEADER, 0, B, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, HEADER, 0, SLJIT_MEM1(HEADER), offsetof(struct block, lines));
+    young = sljit_emit_cmp(c, SLJIT_EQUAL, HEADER, 0, SLJIT_IMM, 0);
+    sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, TMP, 0, SLJIT_IMM, CARD_SHIFT);
+    sljit_emit_op2(c, SLJIT_ADD, B, 0, B, 0, TMP, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(B), offsetof(struct block, cards),
+                   SLJIT_IMM, CARD_DIRTY);
+    sljit_set_label(young, sljit_emit_label(c));
+    sljit_emit_op_src(c, SLJIT_FAST_RETURN, X, 0);
+
+    sljit_set_label(special, sljit_emit_label(c));
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, HEADER, 0, SLJIT_IMM, HEADER_FLAG(MISER_FLAG_DX));
+    large = sljit_emit_jump(c, SLJIT_ZERO);
+
+    /* What starts at B is on a DX stack, if anywhere. */
+    dx = sljit_emit_label(c);
+    sljit_emit_op2(c, SLJIT_SUB, TMP, 0, B, 0, SLJIT_IMM, dx_base);
+    outside = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, TMP, 0, SLJIT_IMM, dx_bytes);
+    sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, TMP, 0, SLJIT_IMM, DX_SLOT_SHIFT);
+    sljit_emit_op2(c, SLJIT_MUL, TMP, 0, TMP, 0, SLJIT_IMM, sizeof(struct dx_slot));
+    sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, SLJIT_IMM, to_signed((uintptr_t)vm.dx_arena.slots));
+    sljit_emit_op2(c, SLJIT_ADD, TMP, 0, TMP, 0, HEADER, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(TMP), offsetof(struct dx_slot, written),
+                   SLJIT_IMM, 1);
+    sljit_set_label(outside, sljit_emit_label(c));
+    sljit_emit_op_src(c, SLJIT_FAST_RETURN, X, 0);
+
+    /* A large object, old if marked: its cards go down from its prefix. */
+    sljit_set_label(large, sljit_emit_label(c));
+    sljit_emit_op1(c, SLJIT_MOV_U8, TMP, 0, SLJIT_MEM1(B),
+                   (sljit_sw)offsetof(struct large, mark) - (sljit_sw)sizeof(struct large));
+    young = sljit_emit_cmp(c, SLJIT_EQUAL, TMP, 0, SLJIT_IMM, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(B),
+                   (sljit_sw)offsetof(struct large, dirty) - (sljit_sw)sizeof(struct large),
+                   SLJIT_IMM, 1);
+    sljit_emit_op2(c, SLJIT_SUB, TMP, 0, A, 0, B, 0);
+    sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, TMP, 0, SLJIT_IMM, CARD_SHIFT);
+    sljit_emit_op2(c, SLJIT_SUB, B, 0, B, 0, TMP, 0);
+    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM1(B), -(sljit_sw)sizeof(struct large) - 1,
+                   SLJIT_IMM, CARD_DIRTY);
+    sljit_set_label(young, sljit_emit_label(c));
+    sljit_emit_op_src(c, SLJIT_FAST_RETURN, X, 0);
+
+    if (span) {
+        /* The word is at offset TMP of the image. */
+        in_image = sljit_emit_label(c);
+        sljit_set_label(image, in_image);
+        sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, TMP, 0, SLJIT_IMM, CARD_SHIFT);
+        sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0, SLJIT_IMM, to_signed((uintptr_t)vm.image.cards));
+        sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM2(HEADER, TMP), 0, SLJIT_IMM, CARD_DIRTY);
+        sljit_emit_op_src(c, SLJIT_FAST_RETURN, X, 0);
+    }
+
+    shared->remember_cons = sljit_emit_label(c);
+    sljit_emit_op_dst(c, SLJIT_FAST_ENTER, X, 0);
+    if (span) {
+        sljit_emit_op2(c, SLJIT_SUB, TMP, 0, A, 0, SLJIT_IMM, image_base);
+        sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, TMP, 0, SLJIT_IMM, span), in_image);
+    }
+    sljit_emit_op1(c, SLJIT_MOV, B, 0, A, 0);
+    sljit_emit_op2(c, SLJIT_SUB, TMP, 0, A, 0, SLJIT_IMM, dx_base);
+    sljit_set_label(sljit_emit_cmp(c, SLJIT_LESS, TMP, 0, SLJIT_IMM, dx_bytes), dx);
+    jump_to(c, block);
 }
 
 static void check_fixnum(struct builder *b, int reg)
@@ -3099,30 +3198,21 @@ static void vector_read(struct builder *b, unsigned reg, int simple_only)
     }
 }
 
-/* ADDR holds the exact word address just written. */
-static void emit_card_mark(struct sljit_compiler *c, int addr)
+/* Store ACC in the word at A, which belongs to a cons, or else to the
+ * headered object at B, and call the shared write barrier, which uses
+ * every scratch register. A fixnum or a flonum refers to nothing, and
+ * needs no barrier: they alone have the low bit clear. */
+static void emit_slot_store(struct sljit_compiler *c, int cons)
 {
-    struct sljit_jump *outside;
+    struct sljit_jump *number;
 
-    if (!vm.image.span) {
-        return;
-    }
-    sljit_emit_op2(c, SLJIT_SUB, TMP, 0, addr, 0,
-                   SLJIT_IMM, to_signed((uintptr_t)vm.image.base));
-    outside = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, TMP, 0,
-                             SLJIT_IMM, (sljit_sw)vm.image.span);
-    sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, TMP, 0, SLJIT_IMM, CARD_SHIFT);
-    sljit_emit_op1(c, SLJIT_MOV_P, HEADER, 0,
-                   SLJIT_IMM, to_signed((uintptr_t)vm.image.cards));
-    sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM2(HEADER, TMP), 0, SLJIT_IMM, 1);
-    sljit_set_label(outside, sljit_emit_label(c));
-}
-
-static void emit_slot_store(struct sljit_compiler *c, int addr)
-{
     emit_release_fence(c);
-    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(addr), 0, ACC, 0);
-    emit_card_mark(c, addr);
+    sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, ACC, 0);
+    sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM, 1);
+    number = sljit_emit_jump(c, SLJIT_ZERO);
+    sljit_set_target(sljit_emit_jump(c, SLJIT_FAST_CALL),
+                     cons ? vm.jit_shared.remember_cons : vm.jit_shared.remember);
+    sljit_set_label(number, sljit_emit_label(c));
 }
 
 /* Store ACC as element B of the vector in A if the vector has the
@@ -3148,9 +3238,10 @@ static unsigned vector_write(struct builder *b, unsigned tag, struct sljit_jump 
     miss[n++] = sljit_emit_cmp(c, SLJIT_GREATER_EQUAL, B, 0, HEADER, 0);
     sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, WORD_BYTES - MISER_OBJECT_LOWTAG);
     if (tag == MISER_WIDETAG_SIMPLE_VECTOR) {
-        sljit_emit_op2(c, SLJIT_SHL, B, 0, B, 0, SLJIT_IMM, 3);
-        sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, B, 0);
-        emit_slot_store(c, A);
+        sljit_emit_op2(c, SLJIT_SHL, TMP, 0, B, 0, SLJIT_IMM, 3);
+        sljit_emit_op2(c, SLJIT_SUB, B, 0, A, 0, SLJIT_IMM, WORD_BYTES);
+        sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, TMP, 0);
+        emit_slot_store(c, 0);
     } else if (tag >= MISER_WIDETAG_SINGLE_FLOAT_VECTOR) {
         int single = tag == MISER_WIDETAG_SINGLE_FLOAT_VECTOR;
 
@@ -3201,6 +3292,7 @@ static int emit_special_access(struct builder *b, value sym, int is_store)
 {
     struct sljit_compiler *c = b->c;
     struct sljit_jump *global = NULL, *done;
+    const value *value_slot;
     sljit_s32 mem;
     sljit_sw off;
     unsigned idx;
@@ -3208,6 +3300,7 @@ static int emit_special_access(struct builder *b, value sym, int is_store)
     if (!is_type(sym, MISER_WIDETAG_SYMBOL)) {
         return 0;
     }
+    value_slot = &obj(sym)[MISER_SYMBOL_VALUE];
     idx = tls_index(sym);
     if (idx) {
         sljit_emit_op1(c, SLJIT_MOV_P, A, 0, FIELD(tls));
@@ -3227,8 +3320,7 @@ static int emit_special_access(struct builder *b, value sym, int is_store)
         if (global) {
             sljit_set_label(global, sljit_emit_label(c));
         }
-        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(),
-                       (sljit_sw)(uintptr_t)&obj(sym)[MISER_SYMBOL_VALUE]);
+        sljit_emit_op1(c, SLJIT_MOV, A, 0, SLJIT_MEM0(), (sljit_sw)(uintptr_t)value_slot);
         sljit_set_label(done, sljit_emit_label(c));
         guard(b, sljit_emit_cmp(c, SLJIT_EQUAL, A, 0, SLJIT_IMM, MISER_UNBOUND_MARKER));
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, A, 0);
@@ -3244,9 +3336,14 @@ static int emit_special_access(struct builder *b, value sym, int is_store)
         if (global) {
             sljit_set_label(global, slow);
         }
-        sljit_emit_op1(c, SLJIT_MOV_P, A, 0,
-                       SLJIT_IMM, to_signed((uintptr_t)&obj(sym)[MISER_SYMBOL_VALUE]));
-        emit_slot_store(c, A);
+        /* A symbol is in the image or in a block, and stays there while
+         * this code does, so its card is known now. */
+        emit_release_fence(c);
+        sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM0(), (sljit_sw)(uintptr_t)value_slot, ACC, 0);
+        sljit_emit_op1(c, SLJIT_MOV_U8, SLJIT_MEM0(),
+                       (sljit_sw)(uintptr_t)(in_image(value_slot) ? image_card(value_slot)
+                                                                  : block_card(obj(sym))),
+                       SLJIT_IMM, CARD_DIRTY);
         sljit_set_label(done, sljit_emit_label(c));
     }
     return 1;
@@ -3599,9 +3696,9 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
     case MISER_OP_CELL_SET:
         sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[0]));
         check_object(b, A, MISER_WIDETAG_VALUE_CELL);
-        sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM,
-                       MISER_VALUE_CELL_VALUE * WORD_BYTES - MISER_OBJECT_LOWTAG);
-        emit_slot_store(c, A);
+        sljit_emit_op2(c, SLJIT_SUB, B, 0, A, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
+        sljit_emit_op2(c, SLJIT_ADD, A, 0, B, 0, SLJIT_IMM, MISER_VALUE_CELL_VALUE * WORD_BYTES);
+        emit_slot_store(c, 0);
         break;
     case MISER_OP_CONS:
     case MISER_OP_DX_CONS:
@@ -3646,7 +3743,7 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         check_tag(b, A, MISER_LOWTAG_MASK, MISER_CONS_LOWTAG);
         sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM,
                        (op == MISER_OP_SET_CDR ? WORD_BYTES : 0) - MISER_CONS_LOWTAG);
-        emit_slot_store(c, A);
+        emit_slot_store(c, 1);
         break;
     case MISER_OP_STRUCT_TYPEP:
     case MISER_OP_STRUCT_REF:
@@ -3700,8 +3797,9 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         if (op == MISER_OP_STRUCT_REF) {
             sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(ACC), word);
         } else if (op == MISER_OP_STRUCT_SET) {
+            sljit_emit_op2(c, SLJIT_SUB, B, 0, A, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
             sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, word);
-            emit_slot_store(c, A);
+            emit_slot_store(c, 0);
         }
         break;
     }
@@ -3720,8 +3818,9 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         if (op == MISER_OP_INSTANCE_REF) {
             sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(A), word);
         } else {
+            sljit_emit_op2(c, SLJIT_SUB, B, 0, A, 0, SLJIT_IMM, MISER_OBJECT_LOWTAG);
             sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, word);
-            emit_slot_store(c, A);
+            emit_slot_store(c, 0);
         }
         break;
     }
@@ -3734,8 +3833,9 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
                 sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM1(A), (sljit_sw)p[1] * WORD_BYTES);
                 emit_acquire_fence(c);
             } else {
+                sljit_emit_op1(c, SLJIT_MOV, B, 0, A, 0);
                 sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, SLJIT_IMM, (sljit_sw)p[1] * WORD_BYTES);
-                emit_slot_store(c, A);
+                emit_slot_store(c, 0);
             }
             break;
         }
@@ -3758,9 +3858,10 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
                 sljit_emit_op1(c, SLJIT_MOV, ACC, 0, SLJIT_MEM2(A, ACC), 1);
                 emit_acquire_fence(c);
             } else {
-                sljit_emit_op2(c, SLJIT_SHL, B, 0, B, 0, SLJIT_IMM, 1);
-                sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, B, 0);
-                emit_slot_store(c, A);
+                sljit_emit_op2(c, SLJIT_SHL, TMP, 0, B, 0, SLJIT_IMM, 1);
+                sljit_emit_op1(c, SLJIT_MOV, B, 0, A, 0);
+                sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, TMP, 0);
+                emit_slot_store(c, 0);
             }
             break;
         }
@@ -4083,9 +4184,10 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         break;
     case MISER_OP_SET_SVREF:
         word_address(b, p[0], p[1], MISER_WIDETAG_SIMPLE_VECTOR, 0);
-        sljit_emit_op2(c, SLJIT_SHL, B, 0, B, 0, SLJIT_IMM, 3);
-        sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, B, 0);
-        emit_slot_store(c, A);
+        sljit_emit_op2(c, SLJIT_SHL, TMP, 0, B, 0, SLJIT_IMM, 3);
+        sljit_emit_op2(c, SLJIT_SUB, B, 0, A, 0, SLJIT_IMM, WORD_BYTES);
+        sljit_emit_op2(c, SLJIT_ADD, A, 0, A, 0, TMP, 0);
+        emit_slot_store(c, 0);
         break;
     case MISER_OP_SET_AREF1: {
         struct sljit_jump *miss[VECTOR_WRITE_MISSES], *done;
@@ -4868,6 +4970,7 @@ static int compile_shared(void)
     /* There is no C entry, only the way out of the one in a block. */
     sljit_set_context(c, 0, SLJIT_ARGS2(P, P, W_R), SCRATCHES | SLJIT_ENTER_FLOAT(2), SAVEDS, 0);
     emit_shared_return(c, &labels);
+    emit_shared_barrier(c, &labels);
     emit_shared_call(c, &labels);
     code = sljit_generate_code(c, 0, NULL);
     if (code) {
@@ -4875,6 +4978,8 @@ static int compile_shared(void)
         vm.jit_shared.call = sljit_get_label_addr(labels.call);
         vm.jit_shared.return_one = sljit_get_label_addr(labels.return_one);
         vm.jit_shared.return_values = sljit_get_label_addr(labels.return_values);
+        vm.jit_shared.remember = sljit_get_label_addr(labels.remember);
+        vm.jit_shared.remember_cons = sljit_get_label_addr(labels.remember_cons);
         vm.jit_code_bytes += executable_bytes(sljit_get_generated_code_size(c));
     } else {
         report_error(c);

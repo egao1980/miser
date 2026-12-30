@@ -528,6 +528,17 @@ and division by zero traps enabled. Rounding is to nearest, ties to even.
 operations are safe across threads. `defpackage` updates a package in
 stages, so define shared packages before using them from other threads.
 
+**CLOS.** Calling generic functions, `make-instance`, `find-class`, and
+type predicates, and adding classes, generic functions, methods, and
+conditions, are safe across threads. Metaobject updates hold a
+recursive lock and modify state in place without rollback on error, so
+MOP methods, shared-slot `:initform`s, and condition handlers entered
+during an update must not wait on another thread that also updates
+CLOS. Redefining live classes, generic functions, methods, conditions,
+or `deftype` expanders while other threads use them is not
+synchronized, nor is mutating or migrating a shared instance; define
+shared protocols before starting threads or lock around updates.
+
 **Hash tables.** `make-hash-table` accepts three additional options:
 
 - `:hash-function` supplies a hash function for a custom test.
@@ -869,16 +880,25 @@ Additionally, world files are identical in JIT and no-JIT builds.
 
 ### Garbage collection
 
-Miser uses a precise, nonmoving mark-region collector. All Lisp threads
-pause during collection.
+Miser uses a precise, nonmoving, generational mark-region collector. All
+Lisp threads pause during collection.
 
 - **Frequency.** Allocation triggers collection. Miser adjusts the
   allocation threshold based on the size of the live heap and the time
   spent collecting.
-- **Pause time.** The heap has no generations. A large list built at
-  startup is traced on every collection while it remains reachable.
-  If you build the list before saving the world and leave it unchanged,
-  ordinary collections skip that traversal.
+- **Generations.** An object that survives a collection is old. A minor
+  collection traces and frees only the objects allocated since the last
+  collection, so a large list built at startup is not traced again
+  until a major collection, which traces the whole heap. A major
+  collection runs once the heap has grown by half since the last one, or
+  by two megabytes if that is more, or doubled while collecting takes
+  much of the running time. One also runs when memory is short and for
+  `(miser-ext:gc)`.
+- **Old garbage.** An old object that dies stays until the next major
+  collection. Only then does a weak reference to it break and its
+  finalizer run.
+- **Saved worlds.** Objects saved in the world are traced only by
+  `(miser-ext:gc :full t)`.
 
 `time` reports allocation and GC time for a form. `room` reports memory
 use without forcing a collection: `(room nil)` prints dynamic heap

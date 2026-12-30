@@ -1,6 +1,7 @@
 (defpackage #:miser-internal/clos/storage
   (:use #:cl #:miser-internal/kernel/widetags)
   (:import-from #:miser-ext #:defglobal)
+  (:import-from #:miser-internal/types/deftype #:bump-type-epoch)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives) (#:st #:miser-internal/kernel/defstruct)
                     (#:mop #:miser-mop))
   (:export #:instance-kind #:instance-slots #:raw-instance #:raw-wrapper #:raw-slots #:wrapper-of
@@ -183,6 +184,7 @@ dispatch changes. MAKE-INSTANCE and TYPEP both cache class bindings.")
 
 (defun next-constructor-epoch ()
   "Atomically advance and return *CONSTRUCTOR-EPOCH*."
+  (bump-type-epoch)
   (increment-epoch '*constructor-epoch*))
 
 (defun constructor-bindings-p ()

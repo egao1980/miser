@@ -2,20 +2,19 @@
   (:use #:cl #:miser-internal/clos/storage)
   (:import-from #:miser-ext #:defglobal #:make-weak-pointer #:weak-pointer-value #:with-locked-hash-table)
   (:import-from #:miser-internal/kernel/hash-tables #:published)
-  (:import-from #:miser-internal/kernel/locks
-                #:make-lock #:with-lock #:lock-owner #:try-grab-lock #:release-lock
-                #:wait-lock-released #:call-with-lock)
+  (:import-from #:miser-internal/kernel/locks #:make-lock #:lock-owner #:with-lock
+                #:try-grab-lock #:release-lock #:wait-lock-released)
   (:import-from #:miser-internal/kernel/primitives
-                #:%primitive #:%object-ref #:%header-info #:%trusted-dynamic-extent)
+                #:%primitive #:%object-ref #:%header-info)
   (:import-from #:miser-internal/kernel/symbols #:*cold-string-decoder*)
   (:import-from #:miser-internal/conditions/types #:conditionp #:condition-class-of
                 #:condition-class-clos-class #:condition-class-name)
   (:local-nicknames (#:mop #:miser-mop))
   (:export
-   #:*clos-lock* #:call-with-clos-lock #:with-clos-lock
+   #:*clos-lock* #:clos-lock-held-p #:with-clos-lock
    #:wrapper #:make-wrapper #:wrapper-p #:wrapper-class #:wrapper-slots #:wrapper-size
-   #:wrapper-successor #:wrapper-hash #:wrapper-initargs
-   #:*unbound* #:*booting* #:*finalizing-slots* #:*ensuring-absent-name*
+   #:wrapper-successor #:wrapper-hash #:wrapper-initargs #:wrapper-ready #:class-ready-p
+   #:*unbound* #:*booting* #:*initializing-classes* #:*pending-ready-classes*
    #:*classes* #:lookup-class #:set-lookup-class #:map-classes #:reset-classes
    #:*compile-time-classes* #:*fixed-layouts* #:*structure-lookup*
    #:*standard-class* #:*slot-epoch* #:next-slot-epoch #:*initarg-epoch* #:next-initarg-epoch
@@ -23,8 +22,8 @@
    #:record-generic #:forget-generics #:map-generics #:flush-dispatch-caches
    #:publish-constructor-plan #:flush-constructor-caches
    #:class-for #:subclassp #:instance-of-p #:ensure-class-finalized #:allocate-raw
-   #:current-wrapper #:await-instance-migration #:notify-dependents
-   #:direct-methods #:c-name #:c-supers #:c-subs #:c-direct-slots #:c-wrapper #:c-cpl
+   #:current-wrapper #:notify-dependents
+   #:direct-methods #:c-name #:c-supers #:c-subs #:c-direct-slots #:c-wrapper #:c-cpl #:%c-cpl
    #:c-direct-defaults #:c-defaults #:c-prototype #:c-fast-slots #:c-accessors
    #:s-name #:s-initargs #:s-initform #:s-initfunction #:s-allocation #:s-type #:s-location
    #:s-readers #:s-writers #:s-documentation
@@ -42,37 +41,13 @@
 (defglobal *clos-lock* (make-lock)
   "Recursive lock serializing CLOS metaobject and dispatch-table updates.")
 
-(defvar *deferred-notifications* nil
-  "Boxed list of (object . args) notifications queued while *CLOS-LOCK* is held.")
-
-(defun %deliver-dependent-notification (object args)
-  (mop:map-dependents object
-    (lambda (dependent) (apply #'mop:update-dependent object dependent args))))
-
-(defun call-with-clos-lock (thunk)
-  "Call THUNK while holding *CLOS-LOCK*, then deliver queued dependent notifications."
-  (cond ((eql (lock-owner *clos-lock*) (%primitive 'current-thread))
-         (funcall thunk))
-        (t
-         (let ((box (cons nil nil))
-               (normal nil))
-           (multiple-value-prog1
-               (unwind-protect
-                    (let ((*deferred-notifications* box))
-                      (multiple-value-prog1 (call-with-lock *clos-lock* thunk)
-                        (setq normal t)))
-                 (unless normal
-                   (dolist (item (nreverse (car box)))
-                     (%deliver-dependent-notification (car item) (cdr item)))))
-             (dolist (item (nreverse (car box)))
-               (%deliver-dependent-notification (car item) (cdr item))))))))
+(defun clos-lock-held-p ()
+  "True when the current thread holds *CLOS-LOCK*."
+  (eql (lock-owner *clos-lock*) (%primitive 'current-thread)))
 
 (defmacro with-clos-lock (&body body)
   "Evaluate BODY while holding *CLOS-LOCK*."
-  (let ((fn (gensym "CLOS-LOCK")))
-    `(flet ((,fn () ,@body))
-       (declare (%trusted-dynamic-extent #',fn))
-       (call-with-clos-lock #',fn))))
+  `(with-lock (*clos-lock*) ,@body))
 
 (defglobal *wrapper-hash* 0 "The hash of the wrapper made last.")
 
@@ -83,6 +58,9 @@
       (when (eql (%primitive 'cas-symbol-value '*wrapper-hash* old new) old)
         (return new)))))
 
+(defglobal *unbound* (list 'unbound) "Private identity for an unbound instance slot.")
+(defglobal *booting* t "True until the metaobject protocol can dispatch on itself.")
+
 (defstruct (wrapper (:constructor make-wrapper (class slots size)) (:copier nil))
   "An immutable instance layout, except for the link to its replacement and the
 initialization arguments that MAKE-INSTANCE and REINITIALIZE-INSTANCE remember
@@ -92,14 +70,12 @@ of the class had."
   class slots size successor
   (hash (%next-wrapper-hash))
   (initargs nil)
-  (retired nil))
-
-(defglobal *unbound* (list 'unbound) "Private identity for an unbound instance slot.")
-(defglobal *booting* t "True until the metaobject protocol can dispatch on itself.")
-(defvar *finalizing-slots* nil
-  "Association list of (class . effective-slots) while COMPUTE-DEFAULT-INITARGS runs.")
-(defvar *ensuring-absent-name* nil
-  "Name that ENSURE-CLASS or ENSURE-GENERIC-FUNCTION found unbound before calling its MOP hook.")
+  (retired nil)
+  (ready *booting*))
+(defvar *initializing-classes* nil
+  "Classes currently being initialized or finalized on this thread.")
+(defvar *pending-ready-classes* nil
+  "When inside MOP:FINALIZE-INHERITANCE, a 1-element list accumulating classes finalized.")
 
 (defun %make-class-table (capacity)
   (let ((table (make-array (1+ capacity) :initial-element nil)))
@@ -213,6 +189,7 @@ initialization arguments that a wrapper remembers may have become wrong.")
 (defglobal *dispatch-epoch* 0
   "A number incremented atomically whenever dispatch caches are invalidated.")
 (defvar *updating* nil)
+
 (defvar *migrating-instances* nil
   "Active per-instance migration locks as (instance . lock) entries.")
 
@@ -303,16 +280,18 @@ initialization arguments that a wrapper remembers may have become wrong.")
 
 (defun record-generic (gf)
   "Register GF weakly so that class changes can release even dormant dispatch caches."
-  (when (<= (decf *until-prune*) 0)
-    (setf *generics* (delete-if-not #'weak-pointer-value *generics*) *until-prune* 64))
-  (push (make-weak-pointer gf) *generics*))
+  (with-clos-lock
+    (when (<= (decf *until-prune*) 0)
+      (setf *generics* (delete-if-not #'weak-pointer-value *generics*) *until-prune* 64))
+    (push (make-weak-pointer gf) *generics*)))
 
 (defun forget-generics (predicate)
   "Unregister the generic functions that PREDICATE is true of, and those that died."
-  (setf *generics* (delete-if (lambda (ref)
-                                (let ((gf (weak-pointer-value ref)))
-                                  (or (null gf) (funcall predicate gf))))
-                              *generics*)))
+  (with-clos-lock
+    (setf *generics* (delete-if (lambda (ref)
+                                  (let ((gf (weak-pointer-value ref)))
+                                    (or (null gf) (funcall predicate gf))))
+                                *generics*))))
 
 (defvar *constructor-cache-lock* (make-lock))
 (defvar *constructor-caches* nil
@@ -335,15 +314,17 @@ initialization arguments that a wrapper remembers may have become wrong.")
 (defun flush-constructor-caches ()
   "Clear and retire cached constructor plans."
   (let ((lock (%object-ref '*constructor-cache-lock* ':symbol ':value)))
-    (when lock
-      (with-lock (lock)
-        (let ((table (%object-ref '*constructor-caches* ':symbol ':value)))
-          (when table
-            (setf *constructor-caches* nil)
-            (maphash (lambda (cache present)
-                       (declare (ignore present))
-                       (setf (car cache) nil))
-                     table)))))))
+    (cond (lock
+           (with-lock (lock)
+             (next-constructor-epoch)
+             (let ((table (%object-ref '*constructor-caches* ':symbol ':value)))
+               (when table
+                 (setf *constructor-caches* nil)
+                 (maphash (lambda (cache present)
+                            (declare (ignore present))
+                            (setf (car cache) nil))
+                          table)))))
+          (t (next-constructor-epoch)))))
 
 (setf *constructor-cache-flusher* #'flush-constructor-caches)
 
@@ -376,7 +357,6 @@ compiled defines at compile time."
   (unless (symbolp symbol) (error 'type-error :datum symbol :expected-type 'symbol))
   (with-clos-lock
     (prog1 (set-lookup-class symbol value)
-      (next-constructor-epoch)
       (flush-constructor-caches))))
 
 (defun class-for (designator)
@@ -385,21 +365,42 @@ compiled defines at compile time."
         ((instance-of-p designator 'class) designator)
         (t (error 'type-error :datum designator :expected-type '(or symbol class)))))
 
+(declaim (inline %c-cpl class-ready-p))
+(defun %c-cpl (class)
+  (let ((cpl (c-cpl class)))
+    (and (not (eq cpl *unbound*)) cpl)))
+
+(defun class-ready-p (class)
+  (let ((w (published (c-wrapper class))))
+    (and (wrapper-p w) (wrapper-ready w) (%c-cpl class) t)))
+
+(defun %has-forward-ancestor-p (class)
+  (let ((seen nil))
+    (labels ((visit (c)
+               (cond ((member c seen) nil)
+                     ((instance-of-p c 'mop:forward-referenced-class) t)
+                     (t (let ((supers (c-supers c)))
+                          (push c seen)
+                          (and (listp supers) (some #'visit supers)))))))
+      (visit class))))
+
 (defun subclassp (class super)
   "Return the tail of CLASS's precedence list starting at SUPER, or NIL."
-  (do ((tail (c-cpl class) (cdr tail)))
-      ((null tail) nil)
-    (when (eq super (car tail))
-      (return tail))))
+  (cond ((class-ready-p class) (member super (%c-cpl class) :test #'eq))
+        (t (with-clos-lock
+             (when (and (not *booting*)
+                        (null (%c-cpl class))
+                        (not (eq (c-cpl class) *unbound*))
+                        (not (member class *initializing-classes*))
+                        (not (%has-forward-ancestor-p class)))
+               (mop:finalize-inheritance class))
+             (member super (%c-cpl class) :test #'eq)))))
 
 (defun notify-dependents (object args)
-  "Notify dependents of a change to OBJECT, once the protocol is live. When
-*CLOS-LOCK* is held, defer delivery until the outermost lock scope exits."
+  "Notify dependents of a change to OBJECT, once the protocol is live."
   (unless *booting*
-    (cond ((and *deferred-notifications*
-                (eql (lock-owner *clos-lock*) (%primitive 'current-thread)))
-           (push (cons object args) (car *deferred-notifications*)))
-          (t (%deliver-dependent-notification object args)))))
+    (mop:map-dependents object
+      (lambda (dependent) (apply #'mop:update-dependent object dependent args)))))
 
 (defun class-of (object)
   "Return the class of OBJECT without invoking generic dispatch."
@@ -416,7 +417,9 @@ compiled defines at compile time."
           ((conditionp object)
            (let ((description (condition-class-of object)))
              (or (condition-class-clos-class description)
-                 (find-class (condition-class-name description)))))
+                 (with-clos-lock
+                   (or (condition-class-clos-class description)
+                       (find-class (condition-class-name description)))))))
           (*structure-lookup* (funcall *structure-lookup* nil object))
           (t (find-class name)))))
 
@@ -431,39 +434,21 @@ compiled defines at compile time."
          (or (eq meta *standard-class*)
              (subclassp meta (find-class 'class))))))
 
-(defun %has-unresolved-super-p (class)
-  (let ((pending (list class))
-        (seen nil))
-    (loop
-      (unless pending (return nil))
-      (let ((next (pop pending)))
-        (unless (member next seen)
-          (when (instance-of-p next 'mop:forward-referenced-class)
-            (return t))
-          (push next seen)
-          (setq pending (append (c-supers next) pending)))))))
-
 (defun ensure-class-finalized (class)
   "Finalize CLASS under *CLOS-LOCK* if it is not yet finalized."
-  (unless (and (c-cpl class) (c-wrapper class))
-    (cond ((%has-unresolved-super-p class)
-           (mop:finalize-inheritance class))
-          (t
-           (with-clos-lock
-             (unless (c-cpl class)
-               (mop:finalize-inheritance class))))))
+  (unless (class-ready-p class)
+    (with-clos-lock
+      (unless (%c-cpl class)
+        (mop:finalize-inheritance class))))
   class)
 
 (defun mop:ensure-finalized (class &optional (errorp t))
   "Finalize CLASS if necessary and return it. With ERRORP false, pass nonclasses through."
   (cond ((mop:classp class)
-         (unless (and (mop:class-finalized-p class) (c-wrapper class))
-           (cond ((%has-unresolved-super-p class)
-                  (mop:finalize-inheritance class))
-                 (t
-                  (with-clos-lock
-                    (unless (mop:class-finalized-p class)
-                      (mop:finalize-inheritance class)))))))
+         (unless (and (class-ready-p class) (mop:class-finalized-p class))
+           (with-clos-lock
+             (unless (mop:class-finalized-p class)
+               (mop:finalize-inheritance class)))))
         (errorp (error 'type-error :datum class :expected-type 'class)))
   class)
 
@@ -534,7 +519,8 @@ methods, slots, or classes are still found when clearing or materializing docs."
 (defun allocate-raw (class)
   "Allocate uninitialized storage for an instance of the finalized CLASS."
   (ensure-class-finalized class)
-  (let ((wrapper (c-wrapper class)) (meta (class-of class)))
+  (let ((wrapper (c-wrapper class))
+        (meta (class-of class)))
     (unless wrapper (error "Class ~S is not finalized." (c-name class)))
     (raw-instance wrapper (allocate-slots (wrapper-size wrapper) *unbound*)
                   (and (not (eq meta *standard-class*))
@@ -548,6 +534,10 @@ threads wait for the migration in CURRENT-WRAPPER and settled instances pay noth
     (setf (wrapper-successor interim) new)
     interim))
 
+(defconstant +migration-wait-units+
+  (max 1 (truncate internal-time-units-per-second 10))
+  "Maximum time (100 ms) to wait for another thread's instance migration.")
+
 (defun current-wrapper (object)
   "Return the valid dispatch wrapper of OBJECT, updating obsolete instances first."
   (let ((wrapper (wrapper-of object)))
@@ -560,21 +550,6 @@ threads wait for the migration in CURRENT-WRAPPER and settled instances pay noth
                ;; An interim wrapper, which alone shares its successor's slots,
                ;; must not get into the caches.
                (if (and new (eq (wrapper-slots current) (wrapper-slots new))) new current))))))
-
-(defconstant +migration-wait-units+
-  (max 1 (truncate internal-time-units-per-second 10))
-  "Maximum time (100 ms) to wait for another thread's instance migration.")
-
-(defun await-instance-migration (object)
-  "If another thread is initializing added slots of OBJECT during instance
-migration, and the current thread neither holds *CLOS-LOCK* nor is itself
-migrating an instance, wait briefly for that migration to finish and return
-true if it completed."
-  (when (and (null *updating*)
-             (not (eql (lock-owner *clos-lock*) (%primitive 'current-thread))))
-    (let ((lock (and (published *migrating-instances*)
-                     (with-clos-lock (cdr (assoc object *migrating-instances*))))))
-      (and lock (wait-lock-released lock +migration-wait-units+)))))
 
 (defun %update-obsolete (object)
   (let ((self (%primitive 'current-thread)))

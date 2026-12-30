@@ -44,4 +44,5 @@
 
 (defun install ()
   "Connect existing and future DEFINE-CONDITION definitions to the live class graph."
+  (setf ct:*condition-lock-hook* (lambda (thunk) (with-clos-lock (funcall thunk))))
   (ct:install-condition-classes #'%install-class))

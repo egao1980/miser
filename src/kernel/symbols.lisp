@@ -82,7 +82,21 @@ src/kernel/packages.lisp defines, access."))
 
 (defun remprop (symbol indicator)
   "Remove the property INDICATOR of SYMBOL, and return true if it was there."
-  (remf (symbol-plist symbol) indicator))
+  (check-type symbol symbol)
+  (loop
+    (let ((head (%object-ref symbol ':symbol ':plist))
+          (prefix nil))
+      (do ((tail head (cdr (cdr tail))))
+          ((atom tail)
+           (unless (null tail)
+             (error 'type-error :datum tail :expected-type 'list))
+           (return-from remprop nil))
+        (when (eq (car tail) indicator)
+          (let ((next (nreconc prefix (cdr (cdr tail)))))
+            (when (eq (%primitive 'compare-and-swap symbol 5 head next) head)
+              (return-from remprop t))
+            (return)))
+        (setq prefix (cons (car (cdr tail)) (cons (car tail) prefix)))))))
 
 (defun keywordp (object)
   "True if OBJECT is a keyword."
