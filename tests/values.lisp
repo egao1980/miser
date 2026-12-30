@@ -256,6 +256,34 @@
 
 (check-single-float-axpy)
 
+(let* ((n 8213)
+       (x (make-array n :element-type 'single-float :initial-element 1.0))
+       (v (make-array n :element-type 'single-float :initial-element 2.0)))
+  ;; The product overflows first. Adding the opposite infinity then
+  ;; signals invalid operation if that trap is still enabled.
+  (setf (aref v 67) most-positive-single-float
+        (aref x 67) miser-ext:single-float-negative-infinity)
+  (miser-ext:with-float-traps-masked (:invalid)
+    (assert (handler-case (progn (miser-ext:single-float-axpy! x 2.0 v) nil)
+              (floating-point-overflow () t))))
+  (assert (= 5.0 (aref x 66)))
+  (assert (= 1.0 (aref x 68)))
+  (miser-ext:with-float-traps-masked (:overflow)
+    (assert (handler-case (progn (miser-ext:single-float-axpy! x 2.0 v) nil)
+              (floating-point-invalid-operation () t))))
+  (assert (= 9.0 (aref x 66)))
+  (assert (= 1.0 (aref x 68)))
+  (miser-ext:with-float-traps-masked (:overflow :invalid)
+    (setf (aref v 8192) most-positive-single-float)
+    (miser-ext:single-float-axpy! x 2.0 v :start 4101)
+    (assert (miser-ext:float-infinity-p (aref x 8192)))
+    (assert (miser-ext:float-nan-p (aref x 67)))
+    (assert (= 5.0 (aref x 68) (aref x 8193)))
+    (fill x -1.0)
+    (fill v 1.0000001)
+    (miser-ext:single-float-axpy! x 0.9999999 v)
+    (assert (every #'zerop x))))
+
 (defun check-axpy-start ()
   (dolist (n '(0 1 33 8201))
     (let ((x (make-array n :element-type 'single-float)))

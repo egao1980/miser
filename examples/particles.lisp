@@ -1,6 +1,7 @@
 ;;;; build/miser examples/particles.lisp
 (defpackage #:miser-internal/examples/particles
   (:use #:cl)
+  (:local-nicknames (#:prim #:miser-internal/kernel/primitives))
   (:import-from #:miser-ext #:defvalue #:make-value-array #:value-field #:value-axpy!))
 (in-package #:miser-internal/examples/particles)
 
@@ -184,6 +185,72 @@
     (format t "Sliding checksum ~,6F~%"
             (loop for p across x sum (float p 1d0) of-type double-float))))
 
+(defun prepare-motion (positions calm wind scale)
+  ;; Work on private columns. Changing the original vectors or a snapshot
+  ;; cannot invalidate the range checks. One thread owns the simulation.
+  (check-type scale single-float)
+  (unless (<= most-negative-single-float scale most-positive-single-float)
+    (error "Scale must be finite."))
+  (let ((n (length positions)) (limit (scale-float 1.0 102)))
+    (flet ((column (source velocity-p)
+             (check-type source (simple-array single-float (*)))
+             (unless (= n (length source)) (error "Unequal column lengths."))
+             (let ((data (copy-seq source)))
+               (dotimes (i n data)
+                 (let ((v (aref data i)))
+                   (unless (and (<= most-negative-single-float v most-positive-single-float)
+                                (or (not velocity-p) (<= (- limit) (* scale v) limit)))
+                     (error "Unsafe motion at index ~D." i)))))))
+      (let ((x (column positions nil)) (v (column calm t)) (w (column wind t)))
+        ;; With round-to-nearest, the overflow threshold is 2^103
+        ;; above the largest finite single. Adding at most 2^102 in
+        ;; magnitude keeps every position finite on every tick.
+        (flet ((advance (src i end)
+                 (loop while (< i end)
+                       do (let ((done (prim:%primitive 'f32-axpy-finite
+                                                       x i 1 (- end i) scale src i)))
+                            (when (zerop done) (error "Expected finite arithmetic."))
+                            (incf i (abs done))))))
+          (values (lambda (windp start)
+                    (unless (and (integerp start) (<= 0 start n))
+                      (error "Invalid start ~S." start))
+                    (let ((src (if windp w v)))
+                      (advance src start n)
+                      (unless (zerop start) (advance src 0 start)))
+                    nil)
+                  (lambda () (copy-seq x))))))))
+
+(let* ((n 67)
+       (x (make-array n :element-type 'single-float :initial-element most-positive-single-float))
+       (v (make-array n :element-type 'single-float :initial-element (scale-float 1.0 102))))
+  ;; Mutating the inputs and the returned snapshot must leave the proof valid.
+  (multiple-value-bind (tick snapshot) (prepare-motion x v v 1.0)
+    (fill x 0.0)
+    (fill v most-positive-single-float)
+    (fill (funcall snapshot) 0.0)
+    (funcall tick t 33)
+    (funcall tick nil 0)
+    (assert (every (lambda (p) (= p most-positive-single-float)) (funcall snapshot))))
+  (assert (handler-case (progn (prepare-motion x x v 1.0) nil) (error () t)))
+  (setf (aref v 0) miser-ext:single-float-positive-infinity)
+  (assert (handler-case (progn (prepare-motion v x x 1.0) nil) (error () t))))
+
+(defun prepared-passes (initial vx wind expected passes warmup)
+  (let ((n (length initial)))
+    (dolist (wrap '(nil t))
+      (let ((start (get-internal-real-time)) (r 0))
+        (multiple-value-bind (tick snapshot) (prepare-motion initial vx wind 0.5)
+          (format t "Private setup  ~,3F ms~%"
+                  (/ (* 1000d0 (- (get-internal-real-time) start)) internal-time-units-per-second))
+          (measure (if wrap "Private wrapped" "Private forward") (* n warmup)
+                   (truncate passes warmup)
+                   (lambda ()
+                     (let ((windp (oddp (floor r warmup))))
+                       (dotimes (i warmup)
+                         (funcall tick windp (if wrap (mod (* r -14336) n) 0))
+                         (incf r)))))
+          (assert (equalp (funcall snapshot) expected)))))))
+
 (defun varying-passes (n passes warmup)
   ;; X and Y store samples of horizontal velocity under two wind conditions.
   (let* ((a (make-value-array 'particle n :layout ':soa))
@@ -242,6 +309,7 @@
       (replace x initial)
       (parallel-passes a sources passes warmup)
       (assert (equalp x expected))
+      (prepared-passes initial vx wind expected passes warmup)
       (local-passes initial vx wind expected passes warmup)
       (format t "Varying checksum ~,6F~%" (loop for p across x sum (float p 1d0) of-type double-float))
       (sliding-window a sources initial passes warmup))))

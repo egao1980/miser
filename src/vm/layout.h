@@ -1153,7 +1153,9 @@
 #define MISER_PRIM_F32_SUM 188
 /* Like F32-AXPY, performing STEPS separately rounded updates per record. Commit only complete records. COUNT times STEPS must not exceed 4096. */
 #define MISER_PRIM_F32_AXPY_STEPS 189
-#define MISER_PRIM_COUNT 190
+/* Like F32-AXPY for private columns whose products and sums have been proven finite. Keep the bounds checks and pending-work polls. */
+#define MISER_PRIM_F32_AXPY_FINITE 190
+#define MISER_PRIM_COUNT 191
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1346,7 +1348,8 @@
     X(SCAN_BYTES, "scan-bytes", 5) \
     X(F32_AXPY, "f32-axpy", 7) \
     X(F32_SUM, "f32-sum", 5) \
-    X(F32_AXPY_STEPS, "f32-axpy-steps", 8)
+    X(F32_AXPY_STEPS, "f32-axpy-steps", 8) \
+    X(F32_AXPY_FINITE, "f32-axpy-finite", 7)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

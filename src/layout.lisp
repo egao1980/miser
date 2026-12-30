@@ -1302,7 +1302,10 @@ so Lisp can retry the block with the current floating-point trap mask.")
 
     (f32-axpy-steps (dst di stride count scale src si steps)
                     "Like F32-AXPY, performing STEPS separately rounded updates per record.
-Commit only complete records. COUNT times STEPS must not exceed 4096."))
+Commit only complete records. COUNT times STEPS must not exceed 4096.")
+    (f32-axpy-finite (dst di stride count scale src si)
+                     "Like F32-AXPY for private columns whose products and sums have
+been proven finite. Keep the bounds checks and pending-work polls."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

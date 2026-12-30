@@ -76,7 +76,7 @@ static int constant_spacing(uint32_t *out, const float *x, const float *delta, s
 
 /* The compiler sees fixed tile sizes for full blocks and short tails. */
 static inline int add_block(unsigned char *dst, const unsigned char *src, size_t lanes,
-                            float scale, size_t steps)
+                            float scale, size_t steps, int check)
 {
     float sums[2 * F32_LANES], delta[2 * F32_LANES];
     unsigned largest = 0;
@@ -103,7 +103,7 @@ static inline int add_block(unsigned char *dst, const unsigned char *src, size_t
     /* For a full single-pass block, test four results at a time.
      * A nonfinite lane makes its group sum nonfinite. Finite lanes
      * can also overflow the sum, so recheck them before signalling. */
-    size_t width = lanes == 2 * F32_LANES ? lanes / 4 : lanes;
+    size_t width = !check ? 0 : lanes == 2 * F32_LANES ? lanes / 4 : lanes;
 
     for (size_t i = 0; i < width; i++) {
         float probe = sums[i];
@@ -135,7 +135,7 @@ static inline int add_block(unsigned char *dst, const unsigned char *src, size_t
 }
 
 static int64_t scaled_add(struct thread *th, unsigned char *dst, const unsigned char *src,
-                          size_t step, size_t count, float scale, size_t steps)
+                          size_t step, size_t count, float scale, size_t steps, int check)
 {
     size_t base = 0;
 
@@ -155,7 +155,8 @@ static int64_t scaled_add(struct thread *th, unsigned char *dst, const unsigned 
         }
         for (;;) {
             for (; limit - base >= 2 * F32_LANES; base += 2 * F32_LANES) {
-                if (!add_block(dst + base * step, src + base * step, 2 * F32_LANES, scale, 1)) {
+                if (!add_block(dst + base * step, src + base * step, 2 * F32_LANES,
+                               scale, 1, check)) {
                     return (int64_t)base;
                 }
             }
@@ -170,13 +171,13 @@ static int64_t scaled_add(struct thread *th, unsigned char *dst, const unsigned 
             limit = count - base < 4096 ? count : base + 4096;
         }
         for (; count - base >= 4; base += 4) {
-            if (!add_block(dst + base * step, src + base * step, 4, scale, 1)) {
+            if (!add_block(dst + base * step, src + base * step, 4, scale, 1, 1)) {
                 return base;
             }
         }
     } else {
         for (; count - base >= F32_LANES; base += F32_LANES) {
-            if (!add_block(dst + base * step, src + base * step, F32_LANES, scale, steps)) {
+            if (!add_block(dst + base * step, src + base * step, F32_LANES, scale, steps, 1)) {
                 return base;
             }
         }
@@ -204,7 +205,9 @@ int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
     scalar = single_float_value(args[4]);
     stride = (uint64_t)fixnum_value(args[2]);
     count = (uint64_t)fixnum_value(args[3]);
-    if (!stride || (count > 4096 && (prim != MISER_PRIM_F32_AXPY || stride != 1))) {
+    int finite = prim == MISER_PRIM_F32_AXPY_FINITE;
+
+    if (!stride || (count > 4096 && (stride != 1 || (!finite && prim != MISER_PRIM_F32_AXPY)))) {
         return prim_index_error(th, args[0], stride ? args[3] : args[2], 4097);
     }
     if (prim == MISER_PRIM_F32_AXPY_STEPS) {
@@ -245,7 +248,7 @@ int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
         *result = (single_bits(scalar) & 0x7fffffff) >= 0x7f800000 ? vm.nil : make_single_float(scalar);
     } else {
         *result = make_fixnum(scaled_add(th, data[0], data[1], stride * sizeof(float),
-                                        (size_t)count, scalar, steps));
+                                        (size_t)count, scalar, steps, !finite));
     }
     return PRIM_OK;
 }

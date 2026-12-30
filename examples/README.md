@@ -246,6 +246,56 @@ build/miser -l examples/particles.lisp -e '
   (miser-internal/examples/particles::varying-passes 131072 8192 32)'
 ```
 
+### Checking private columns once
+
+`prepare-motion` in the particle example copies the positions and two
+velocity columns. It returns a function that advances one tick and a
+function that copies out the current positions. A tick selects one of
+the two winds and updates every element once. No writable alias to the
+private data escapes. Use one owner thread. Prepare new columns to
+change the scale or either velocity field.
+
+Preparation checks that every input is finite and that each rounded
+displacement has magnitude at most 2^102. Under round-to-nearest,
+overflow starts 2^103 above the largest finite binary32 value. Thus even
+the largest position stays finite after one update. The same argument
+applies again on the next tick. The internal `F32-AXPY-FINITE` primitive
+uses this guarantee to skip result checks on full blocks. It retains
+bounds checks and polls for pending work every 4,096 updates at most.
+Ordinary vectors keep their existing trap and NaN handling. Adding the
+primitive changes the ABI fingerprint, so rebuild the world with the VM.
+
+The table shows median ns per particle on one M4 core. Velocities vary
+by particle and switch every 32 ticks. Each launch measured four runs
+of each traversal in the order FWWFWFFW after 32 warm-up passes per
+run. Each entry is the median of the per-launch medians. Launch order
+rotated across the four programs. All final checksums agreed.
+
+| Particles | Traversal | Aligned C | SBCL NEON | Miser ordinary | Miser private |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 131,072 | Forward | 0.08166 | 0.08198 | 0.08190 | 0.08179 |
+| 131,072 | Wrapped | 0.07898 | 0.08158 | 0.08017 | 0.07932 |
+| 12,288 | Forward | 0.04740 | 0.07690 | 0.05573 | 0.04982 |
+| 12,288 | Wrapped | 0.04595 | 0.07778 | 0.05772 | 0.05198 |
+
+The larger case used 24 rounds of 8,192 timed passes with a 14,336
+element shift. The smaller case used 16 rounds of 32,768 passes with
+a 4,096 element shift. The active pair of columns then fits in 96 KiB.
+Private updates beat ordinary Miser in every small run. On the larger
+case they beat SBCL in 11 forward and 24 wrapped rounds, and C in six
+forward and two wrapped rounds.
+
+Copying and checking the three columns cost another 8.70 ms and 0.85 ms
+respectively. Snapshots also cost a full column copy. Both costs are
+outside the table. On the larger workload, setup alone cost more than
+the time saved in 8,192 passes. Use the ordinary API for short runs.
+
+To isolate polling, a native harness ran the same kernel with and
+without the 4,096-element poll on identical addresses. Over 16 paired
+rounds per traversal, removing the poll won seven times in each order.
+The median paired difference was under 0.14% in either order. The VM
+keeps the poll.
+
 ### Keeping a particle range on each worker
 
 For a simulation with independent ranges, each worker can start near
