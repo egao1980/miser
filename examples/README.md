@@ -9,10 +9,11 @@ access. Run from the root of the repository.
 make release test-values
 build/miser examples/particles.lisp
 MISER_JIT=0 build/miser examples/particles.lisp
-cc -std=c11 -O3 -ffp-contract=off tests/bench/particles.c -o build/particles-c
+cc -std=c11 -O3 -ffp-contract=off -DPARTICLE_THREADS -pthread tests/bench/particles.c -o build/particles-c
 build/particles-c
 ```
 
+Omit `-DPARTICLE_THREADS -pthread` for a serial C build.
 The update is `x += 0.5 * vx`. Each program runs one warm-up pass and
 then 128 passes over 4,096 particles or 32 passes over 131,072. The
 particle payload is 128 KiB or 4 MiB. The SoA update touches just two
@@ -30,52 +31,77 @@ counts and scalar field access. Short runs are sensitive to clock speed.
 
 | 131,072 particles | Update | Ordered mass sum |
 | --- | ---: | ---: |
-| Miser AoS, VM kernels | 0.510 | 0.572 |
-| Miser SoA, VM kernels | 0.087 | 0.569 |
-| Miser AoS, JIT off | 0.529 | 0.559 |
-| Miser SoA, JIT off | 0.102 | 0.565 |
-| Miser specialized vectors, Lisp loop | 7.662 | 5.113 |
-| Miser DEFSTRUCT, Lisp loop | 6.181 | 4.440 |
-| C AoS | 0.402 | 0.488 |
-| C SoA | 0.074 | 0.490 |
+| Miser AoS, VM kernels | 0.511 | 0.580 |
+| Miser SoA, VM kernels | 0.085 | 0.559 |
+| Miser AoS, JIT off | 0.535 | 0.591 |
+| Miser SoA, JIT off | 0.095 | 0.562 |
+| Miser specialized vectors, Lisp loop | 7.700 | 5.197 |
+| Miser DEFSTRUCT, Lisp loop | 6.226 | 4.463 |
+| C AoS | 0.408 | 0.491 |
+| C SoA | 0.077 | 0.493 |
 
-The VM update processed four single floats per ARM vector instruction
-on this build. Both VM operations check for exceptional arithmetic.
-The C comparison uses finite inputs without Lisp trap handling.
-The timing harness reported 56 bytes per timed region for both sizes.
-Whole-record AREF materializes a snapshot and can allocate. The VM
-kernel timings do not apply to a LOOP that reads those snapshots.
-The release executable grew from 4,252,178 to 4,285,362 bytes versus
-the fork's cl-stack commit b4d2ae8 on this machine.
+`value-axpy!` explicitly selects a VM operation. Clang vectorized the
+portable C loop into four-wide ARM multiplies and adds. An isolated
+16-float loop took 0.0807 ns per update with auto-vectorization, 0.0809
+with explicit NEON and 0.242 with both loop and SLP vectorization disabled.
+The VM checks for nonfinite results before each store block. The C
+reference assumes finite inputs. These kernel timings apply to field
+updates. A Lisp LOOP reading whole records with AREF creates snapshots.
 
-### Repeated SoA updates
+### Longer SoA runs
 
-The longer test runs 1,024 passes over 131,072 particles after 32 warm-up
-passes. It checks every final position. Both columns below report ns per
-particle per logical step. The second groups 32 steps per call. The C
-version keeps a tile of 32 particles local for all 32 additions.
+The longer tests measure 1,024 passes after 32 warm-up passes. Each
+program runs nine times, rotating the order of C, Miser and Miser with
+the JIT off. Entries are median ns per particle per logical step.
+All tests use 131,072 particles. The moving window updates 131,069.
 
-| Implementation | Single pass | 32 steps |
-| --- | ---: | ---: |
-| Miser | 0.08693 | 0.01322 |
-| Miser, JIT off | 0.10201 | 0.02121 |
-| C, -O3 | 0.08068 | 0.01621 |
+| Update | Miser | JIT off | C -O3 |
+| --- | ---: | ---: | ---: |
+| Constant velocity, single pass | 0.08574 | 0.09488 | 0.08151 |
+| Varying velocity, single pass | 0.08588 | 0.09574 | 0.08169 |
+| Varying velocity, moving window | 0.08610 | 0.09655 | 0.10034 |
+| Constant velocity, two threads | 0.05347 | 0.05996 | 0.04289 |
+| Varying velocity, two threads | 0.05154 | 0.06026 | 0.04356 |
+| Constant velocity, 32 steps | 0.01315 | 0.02035 | 0.01665 |
+| Varying velocity, 32 steps | 0.03236 | 0.04002 | 0.01708 |
 
-Single passes took 7.7% longer than C in the longer test. With
-`:steps 32`, Miser delivered 1.23× the throughput of tiled C and 6.1×
-that of single-pass C. This workload starts at zero with a constant
-velocity of 2. It often lets Miser predict the exact rounded result
-from two additions on a grid of equally spaced floats. C performs all
-32 additions. When a block crosses an exponent boundary Miser falls
-back to individual additions. Expect different results for changing
-velocities, mixed exponents within a trajectory or intervening work.
+The varying case models a wind change every 32 passes. Positions span
+about ±258 and horizontal velocities span about ±8, with 0.375 added
+under the second wind condition. The two velocity samples occupy the
+x and y velocity columns. Single, batched and threaded runs check every
+final position against the single-pass result. The moving window cycles
+through starting indices 0, 1, 2 and 3. All 27 CPU runs agreed on the
+checksums for all three inputs.
 
-The earlier SoA kernel (a014a80) took 0.161 ns per particle in the short
-test. Isolating the kernel showed that block size and alignment mattered.
-Fixed 16-float blocks, peeling two leading floats for misaligned payloads
-and checking the final sum for nonfinite values brought the short test to
-0.087 ns. The heap layout is unchanged. Rebuild worlds and compiled tapes
-for the new VM primitive.
+- Full-column single passes took about 5% longer than C. For the moving
+  window, Miser aligned its stores after a short scalar prefix and took
+  14% less time than plain C. Adding the same alignment step to C brought
+  C down to **0.08156** ns, ahead of Miser.
+- The threaded examples split the column in half with a barrier after
+  every pass. Thread creation and joining are outside the timed region.
+  Miser uses `:start` and `:end` with one existing thread and one worker.
+  The VM never starts threads on behalf of an update.
+- The C batch holds 32 particles locally for 32 additions. Miser can
+  predict the exact final result from two additions when the spacing
+  between floats stays constant. The uniform input favors this check.
+  Varying trajectories frequently cross exponent boundaries, forcing
+  the VM to perform individual additions.
+
+### Optional Metal probe on macOS
+
+```sh
+cc -O3 -ffp-contract=off -fobjc-arc -framework Foundation -framework Metal tests/bench/particles-metal.m -o build/particles-metal
+build/particles-metal
+```
+
+This standalone probe uses preallocated shared buffers outside Miser.
+It dispatches a separate kernel for every varying-velocity pass and
+compares each final position with a CPU reference. One M4 run measured
+263 µs per pass waiting after every dispatch, 17.1 µs waiting every 32,
+and 7.3 µs waiting once after 1,024 dispatches. Wall time includes command
+encoding, submission and completion. It excludes buffer initialization,
+shader compilation and any transfer from Lisp. The last result measures
+queued throughput. A synchronous Miser CPU pass took about 11.3 µs.
 
 ## Layout references
 
