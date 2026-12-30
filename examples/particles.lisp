@@ -91,7 +91,9 @@
 
 (require "miser-thread")
 
-(defun run-slices (updates n passes warmup label)
+(defun run-slices (updates n passes warmup label &optional winds starts)
+  ;; With a schedule, pass the wind choice and start directly to the
+  ;; prepared update. Otherwise the worker receives the tick number.
   ;; No slice starts the next pass until all have finished this one.
   ;; A failing worker (including a failed launch) releases its peers.
   (let* ((count (length updates))
@@ -105,18 +107,19 @@
     (labels ((run (update gate)
                (let ((start nil) (finished nil))
                  (unwind-protect
-                      (progn
+                      (let ((peers (remove gate gates)))
                         (dotimes (r rounds)
                           (when (= r warmup) (setf start (get-internal-real-time)))
-                          (funcall update r)
+                          (if starts
+                              (funcall update (svref winds r) (svref starts r))
+                              (funcall update r))
                           (setf (car gate) (1+ r))
-                          (dolist (peer gates)
+                          (dolist (peer peers)
                             ;; A counter is never NIL. A failed CAS reads it
                             ;; with the ordering needed before the next tick.
-                            (unless (eq peer gate)
-                              (loop for x = (miser-thread:compare-and-swap (car peer) nil nil)
-                                    until (> x r)
-                                    when (minusp x) do (return-from run nil)))))
+                            (loop for x = (miser-thread:compare-and-swap (car peer) nil nil)
+                                  until (> x r)
+                                  when (minusp x) do (return-from run nil))))
                         (setf finished t)
                         (- (get-internal-real-time) start))
                    (unless finished (setf (car gate) -1))))))
@@ -185,15 +188,17 @@
     (format t "Sliding checksum ~,6F~%"
             (loop for p across x sum (float p 1d0) of-type double-float))))
 
-(defun try-pack (source scale units bias)
+(defun try-pack (source scale units bias &optional (codes 40))
   (let ((n (length source)))
+    (check-type codes (member 32 40))
     (when (and units (plusp n) (zerop (mod n 64)))
-      (let ((bytes (make-array (+ 16 (* 176 (truncate n 64))) :element-type '(unsigned-byte 8))))
+      (let* ((size (+ 16 (* (- 256 (* 2 codes)) (truncate n 64))))
+             (bytes (make-array size :element-type '(unsigned-byte 8))))
         (loop for i = 0 then (prim:%primitive 'f32-pack source bytes i scale units bias)
               while i
               when (= i n) return bytes)))))
 
-(defun prepare-motion (positions calm wind scale &key units (wind-bias 0.0))
+(defun prepare-motion (positions calm wind scale &key units (wind-bias 0.0) (codes 40))
   ;; Work on private columns. Changing the original vectors or a snapshot
   ;; cannot invalidate the range checks. One thread owns the simulation.
   (check-type scale single-float)
@@ -206,7 +211,7 @@
              (check-type source (simple-array single-float (*)))
              (unless (= n (length source)) (error "Unequal column lengths."))
              (when bias
-               (let ((packed (try-pack source scale units bias)))
+               (let ((packed (try-pack source scale units bias codes)))
                  (when packed (return-from column packed))))
              (let ((data (copy-seq source)))
                (dotimes (i n data)
@@ -214,7 +219,9 @@
                    (unless (and (<= most-negative-single-float v most-positive-single-float)
                                 (or (not bias) (<= (- limit) (* scale v) limit)))
                      (error "Unsafe motion at index ~D." i)))))))
-      (let ((x (column positions nil)) (v (column calm 0.0)) (w (column wind wind-bias)))
+      (let* ((x (column positions nil)) (v (column calm 0.0)) (w (column wind wind-bias))
+             (packed-v (typep v '(simple-array (unsigned-byte 8) (*))))
+             (packed-w (typep w '(simple-array (unsigned-byte 8) (*)))))
         ;; With round-to-nearest, the overflow threshold is 2^103
         ;; above the largest finite single. Adding at most 2^102 in
         ;; magnitude keeps every position finite on every tick.
@@ -228,7 +235,7 @@
                     (unless (and (integerp start) (<= 0 start n))
                       (error "Invalid start ~S." start))
                     (let ((src (if windp w v)))
-                      (cond ((typep src '(simple-array (unsigned-byte 8) (*)))
+                      (cond ((if windp packed-w packed-v)
                              (loop with left = n
                                    for done = (prim:%primitive 'f32-add-packed x src start left)
                                    until (= left done)
@@ -296,6 +303,48 @@
                          (incf r)))))
           (assert (equalp (funcall snapshot) expected)))))))
 
+(let* ((n 8256)
+       (v (make-array n :element-type 'single-float :initial-element 1.0))
+       (x (copy-seq v)))
+  ;; Lane 32 is stored directly in a 32-code block and coded in a 40-code block.
+  (setf (aref v 32) 1.125)
+  (assert (null (try-pack v 0.5 1.0 0.0 40)))
+  (assert (try-pack v 0.5 1.0 0.0 32))
+  (multiple-value-bind (tick snapshot) (prepare-motion x v v 0.5 :units 1.0 :codes 32)
+    (dolist (i '(0 1 31 32 33 63 64 65 4095 4096 4097 8255 8256))
+      (miser-ext:single-float-axpy! x 0.5 v :start i)
+      (funcall tick t i)
+      (assert (equalp x (funcall snapshot))))))
+
+(defun packed-slices (x vx wind expected passes warmup hop label)
+  ;; A worker owns its positions and its two packed velocity fields.
+  ;; Partition and verify outside the per-pass timing.
+  (let* ((n (length x)) (span (ceiling n 4)) (updates nil) (snapshots nil)
+         (start (get-internal-real-time))
+         ;; Share the same pass schedule only when every slice has the same length.
+         (winds (when (zerop (mod n span)) (make-array (+ passes warmup))))
+         (starts (when winds (make-array (+ passes warmup)))))
+    (dotimes (i (length winds))
+      (setf (svref winds i) (oddp (floor i warmup))
+            (svref starts i) (mod (* i (- hop)) span)))
+    (loop for lo from 0 below n by span for hi = (min n (+ lo span))
+          do (multiple-value-bind (tick snapshot)
+                 (prepare-motion (subseq x lo hi) (subseq vx lo hi) (subseq wind lo hi) 0.5
+                                 :units 4093.0 :wind-bias 0.375 :codes (if (zerop hop) 40 32))
+               (if starts
+                   (push tick updates)
+                   (let ((width (- hi lo)))
+                     (push (lambda (r)
+                             (funcall tick (oddp (floor r warmup)) (mod (* r (- hop)) width)))
+                           updates)))
+               (push snapshot snapshots)))
+    (format t "Four-worker setup  ~,3F ms~%"
+            (/ (* 1000d0 (- (get-internal-real-time) start)) internal-time-units-per-second))
+    (run-slices (nreverse updates) n passes warmup label winds starts)
+    (loop for snapshot in (nreverse snapshots) for lo from 0 by span
+          for result = (funcall snapshot)
+          do (assert (not (mismatch expected result :start1 lo :end1 (+ lo (length result))))))))
+
 (defun varying-passes (n passes warmup)
   ;; X and Y store samples of horizontal velocity under two wind conditions.
   (let* ((a (make-value-array 'particle n :layout ':soa))
@@ -357,6 +406,8 @@
       (prepared-passes initial vx wind expected passes warmup)
       (prepared-passes initial vx wind expected passes warmup 4093.0)
       (local-passes initial vx wind expected passes warmup)
+      (packed-slices initial vx wind expected passes warmup 0 "Four packed forward")
+      (packed-slices initial vx wind expected passes warmup 14336 "Four packed wrapped")
       (format t "Varying checksum ~,6F~%" (loop for p across x sum (float p 1d0) of-type double-float))
       (sliding-window a sources initial passes warmup))))
 

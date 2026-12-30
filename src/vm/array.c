@@ -190,8 +190,13 @@ static int64_t scaled_add(struct thread *th, unsigned char *dst, const unsigned 
 /* Private motion columns. Interleave short codes with ordinary deltas:
  * decoding every lane costs more than the saved memory traffic. The
  * header holds the split grid spacing and offset, followed by blocks
- * of 40 signed codes and 24 separately rounded single floats. */
-enum { MOTION_BLOCK = 64, CODES = 40, MOTION_HEADER = 16, MOTION_BYTES = 176 };
+ * of 32 or 40 signed codes and the remaining deltas in single floats. */
+enum { MOTION_BLOCK = 64, MOTION_HEADER = 16, MIN_CODES = 32, MAX_CODES = 40 };
+
+static size_t motion_bytes(size_t codes)
+{
+    return codes * sizeof(int16_t) + (MOTION_BLOCK - codes) * sizeof(float);
+}
 
 static float unpack_delta(int16_t code, const float *grid)
 {
@@ -203,7 +208,7 @@ static float unpack_delta(int16_t code, const float *grid)
 /* Fall back to the original column on any mismatch, including signed
  * zero. Never rely on the caller's estimate of the quantization grid. */
 static int pack_motion(unsigned char *out, const unsigned char *src, size_t start,
-                       size_t end, float scale, float units, float bias)
+                       size_t end, float scale, float units, float bias, size_t codes)
 {
     if (!(units >= 1.0f && isfinite(units) && isfinite(bias) && isfinite(scale))) {
         return 0;
@@ -213,7 +218,7 @@ static int pack_motion(unsigned char *out, const unsigned char *src, size_t star
     float grid[] = {(float)scaled, (float)(scaled - (float)scaled), scale * bias};
 
     memcpy(out, grid, sizeof grid);
-    out += MOTION_HEADER + start / MOTION_BLOCK * MOTION_BYTES;
+    out += MOTION_HEADER + start / MOTION_BLOCK * motion_bytes(codes);
     for (size_t i = start; i < end; i += MOTION_BLOCK) {
         for (size_t j = 0; j < MOTION_BLOCK; j++) {
             float v, delta;
@@ -223,7 +228,7 @@ static int pack_motion(unsigned char *out, const unsigned char *src, size_t star
             if (!isfinite(v) || !(fabsf(delta) <= 0x1p102f)) {
                 return 0;
             }
-            if (j < CODES) {
+            if (j < codes) {
                 double q = round(((double)v - bias) * units);
 
                 if (!(q >= INT16_MIN && q <= INT16_MAX)) {
@@ -237,43 +242,66 @@ static int pack_motion(unsigned char *out, const unsigned char *src, size_t star
                 }
                 memcpy(out + j * sizeof code, &code, sizeof code);
             } else {
-                memcpy(out + CODES * sizeof(int16_t) + (j - CODES) * sizeof delta,
+                memcpy(out + codes * sizeof(int16_t) + (j - codes) * sizeof delta,
                        &delta, sizeof delta);
             }
         }
-        out += MOTION_BYTES;
+        out += motion_bytes(codes);
     }
     return 1;
 }
 
+/* Use fixed-size copies in both loops. A run-time copy length can make
+ * the compiler spill the positions and call memcpy on every block. */
+static inline void add_codes(float *x, const int16_t *code, const float *grid, size_t codes)
+{
+    for (size_t j = 0; j < codes; j++) {
+        x[j] += unpack_delta(code[j], grid);
+    }
+}
+
+static inline void add_dense(float *x, const float *dense, size_t codes)
+{
+    for (size_t j = 0; j < MOTION_BLOCK - codes; j++) {
+        x[codes + j] += dense[j];
+    }
+}
+
 static void add_motion_blocks(unsigned char *dst, const unsigned char *src, size_t blocks,
-                              float hi, float lo, float bias)
+                              const float *grid, size_t codes)
 {
     for (size_t k = 0; k < blocks; k++) {
-        float x[MOTION_BLOCK], dense[MOTION_BLOCK - CODES];
-        int16_t code[CODES];
+        float x[MOTION_BLOCK];
 
         memcpy(x, dst, sizeof x);
-        memcpy(code, src, sizeof code);
-        memcpy(dense, src + sizeof code, sizeof dense);
-        for (size_t j = 0; j < CODES; j++) {
-            float d = fmaf(code[j], hi, code[j] * lo);
+        if (codes == MIN_CODES) {
+            int16_t code[MIN_CODES];
+            float dense[MOTION_BLOCK - MIN_CODES];
 
-            x[j] += d + bias;
-        }
-        for (size_t j = 0; j < MOTION_BLOCK - CODES; j++) {
-            x[CODES + j] += dense[j];
+            memcpy(code, src, sizeof code);
+            memcpy(dense, src + sizeof code, sizeof dense);
+            add_dense(x, dense, MIN_CODES);
+            add_codes(x, code, grid, MIN_CODES);
+            src += sizeof code + sizeof dense;
+        } else {
+            int16_t code[MAX_CODES];
+            float dense[MOTION_BLOCK - MAX_CODES];
+
+            memcpy(code, src, sizeof code);
+            memcpy(dense, src + sizeof code, sizeof dense);
+            add_codes(x, code, grid, MAX_CODES);
+            add_dense(x, dense, MAX_CODES);
+            src += sizeof code + sizeof dense;
         }
         memcpy(dst, x, sizeof x);
         dst += sizeof x;
-        src += MOTION_BYTES;
     }
 }
 
 /* A pass can cross the end of the column once. Poll after at most 64
  * full blocks and return a count to Lisp before servicing pending work. */
 static size_t add_motion(struct thread *th, unsigned char *dst, const unsigned char *src,
-                         size_t n, size_t start, size_t count)
+                         size_t n, size_t start, size_t count, size_t codes)
 {
     size_t done = 0;
     float grid[3];
@@ -287,25 +315,25 @@ static size_t add_motion(struct thread *th, unsigned char *dst, const unsigned c
             i -= n;
         }
         size_t left = count - done < n - i ? count - done : n - i;
-        const unsigned char *p = src + i / MOTION_BLOCK * MOTION_BYTES;
+        const unsigned char *p = src + i / MOTION_BLOCK * motion_bytes(codes);
         size_t lane = i % MOTION_BLOCK;
 
         if (!lane && left >= MOTION_BLOCK) {
             size_t blocks = (left > 4096 ? 4096 : left) / MOTION_BLOCK;
 
-            add_motion_blocks(dst + i * sizeof(float), p, blocks, grid[0], grid[1], grid[2]);
+            add_motion_blocks(dst + i * sizeof(float), p, blocks, grid, codes);
             done += blocks * MOTION_BLOCK;
         } else {
             do {
                 float x, delta;
 
-                if (lane < CODES) {
+                if (lane < codes) {
                     int16_t code;
 
                     memcpy(&code, p + lane * sizeof code, sizeof code);
                     delta = unpack_delta(code, grid);
                 } else {
-                    memcpy(&delta, p + CODES * sizeof(int16_t) + (lane - CODES) * sizeof delta,
+                    memcpy(&delta, p + codes * sizeof(int16_t) + (lane - codes) * sizeof delta,
                            sizeof delta);
                 }
                 memcpy(&x, dst + i * sizeof x, sizeof x);
@@ -334,8 +362,12 @@ static int motion_kernel(struct thread *th, unsigned prim, value *args, value *r
         return prim_type_error(th, args[1], MISER_CLASS_VECTOR);
     }
     n = header_info(obj(args[0])[0]);
-    if (n % MOTION_BLOCK || header_info(obj(args[1])[0]) !=
-        MOTION_HEADER + n / MOTION_BLOCK * MOTION_BYTES) {
+    size_t length = header_info(obj(args[1])[0]);
+    size_t blocks = n / MOTION_BLOCK;
+    size_t codes = length == MOTION_HEADER + blocks * motion_bytes(MAX_CODES)
+                       ? MAX_CODES : MIN_CODES;
+
+    if (n % MOTION_BLOCK || length != MOTION_HEADER + blocks * motion_bytes(codes)) {
         return prim_index_error(th, args[1], args[2], n);
     }
     if (!is_fixnum(args[2]) || (!pack && !is_fixnum(args[3]))) {
@@ -357,11 +389,11 @@ static int motion_kernel(struct thread *th, unsigned prim, value *args, value *r
         }
         size_t end = n - start > 4096 ? start + 4096 : n;
         int ok = pack_motion(bytes, data, start, end, single_float_value(args[3]),
-                             single_float_value(args[4]), single_float_value(args[5]));
+                             single_float_value(args[4]), single_float_value(args[5]), codes);
 
         *result = ok ? make_fixnum(end) : vm.nil;
     } else {
-        *result = make_fixnum(add_motion(th, data, bytes, n, start, count));
+        *result = make_fixnum(add_motion(th, data, bytes, n, start, count, codes));
     }
     return PRIM_OK;
 }

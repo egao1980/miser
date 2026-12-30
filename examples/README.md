@@ -304,7 +304,7 @@ the number of velocity samples per unit, and `:wind-bias` for the
 offset in the second field. These hints describe the source grid.
 They never authorize rounding a velocity onto that grid.
 
-Every 64 particles occupy 176 bytes of displacement data. The first
+By default, 64 particles occupy 176 bytes of displacement data. The first
 40 use signed 16-bit codes. The other 24 keep ordinary single-float
 displacements. This saves 31.25% of the source bytes, excluding the
 16-byte column header. Coding every lane was slower on the M4 because
@@ -403,6 +403,58 @@ after in Miser, and 104 ns before and 70 ns after in C. These are
 medians across eight launches, each taking the median of 16 runs of
 65,536 barriers after 256 warm-ups. The Lisp measurement includes
 calling an empty function. The C measurement omits the update call.
+
+### Packed motion on four workers
+
+`Four packed` uses the same independent ranges and barrier. Each
+worker owns its positions and two private velocity columns. An
+off-grid sample in a coded lane makes just that column fall back to
+dense storage. The VM still checks for pending work at least every
+4,096 updates. The example prepares the wind choices and local start
+indices once for equal slices. Each call still advances one tick.
+
+For forward traversal the demo uses 40 codes per block. For wrapped
+traversal it uses 32 codes and 32 single floats, or 192 bytes per
+block. The extra 16 bytes save eight conversions. On the M4 this
+tradeoff paid off when starting closer to recently accessed data.
+In 12 paired runs of Miser, 32 codes cut the wrapped median from
+0.02403 to 0.02281 ns per particle and won 11 times. Forward times
+were within 0.01% of each other, so forward keeps the smaller layout.
+Both layouts use the same private primitives. The byte vector length
+identifies the layout for a given particle count.
+
+The table gives median ns per particle across 20 rounds with rotated
+launch order. Each launch used the median of four runs per order,
+131,072 particles, 32 warm-ups and 8,192 timed passes. C used the same
+schedule and a barrier on every tick. Wins compare Miser with C at
+the same density in each round.
+
+| Order | C, 40 codes | C, 32 codes | Miser | Miser wins |
+| --- | ---: | ---: | ---: | ---: |
+| Forward | 0.02458 | 0.02536 | 0.02435 | 12/20 |
+| Wrapped | 0.02339 | 0.02237 | 0.02240 | 11/20 |
+
+The difference against the faster C layout was under 1% either way.
+With 32,768 timed passes Miser won 10 of 12 forward rounds and 6 of
+12 wrapped. With two independent velocity fields on a 1/6143 grid
+and irregular switching it won 6 of 12 forward and 9 of 12 wrapped.
+Neither order showed a consistent lead across workloads. Timings
+exclude thread creation, joining, snapshots and preparation. Miser
+took a median 2.30 ms to split, validate and pack the columns and
+build the schedule for the 8,192-pass run.
+
+Run the longer `varying-passes` example above. For C on macOS, build
+both densities and compare the `F` and `W` lines respectively.
+
+```sh
+for codes in 40 32
+do
+    cc -std=c11 -O3 -mcpu=native -ffp-contract=off -pthread \
+        -DPARTICLE_THREADS -DPACKED_CODES=$codes tests/bench/particles-packed.c \
+        -o build/four$codes -lm
+    build/four$codes
+done
+```
 
 ### Optional Metal probe on macOS
 
