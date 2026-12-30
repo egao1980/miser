@@ -21,6 +21,7 @@ TEST(test_compact_transfers)
 TEST(test_typed_arithmetic)
 TEST(test_float_handlers)
 TEST(test_float_shortcuts)
+TEST(test_field_poll)
 TEST(test_word_map)
 #ifdef MISER_JIT
 TEST(test_jit_reduction)

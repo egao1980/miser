@@ -1733,6 +1733,47 @@ int test_cleanup_depth(void)
     return 0;
 }
 
+/* A pending stop returns a resumable prefix. No raw pointer or
+ * uncommitted store may carry over to the next call. */
+int test_field_poll(void)
+{
+    enum { n = 8201 };
+    value args[7], result;
+    size_t done;
+    int status, pending;
+
+    boot(1 << 20);
+    args[0] = keep(alloc_object(th, MISER_WIDETAG_SINGLE_FLOAT_VECTOR, n));
+    args[5] = args[0];
+    args[1] = args[6] = FIX(0);
+    args[2] = FIX(1);
+    args[3] = FIX(n);
+    args[4] = make_single_float(1.0f);
+    for (size_t i = 0; i < n; i++) {
+        CHECK(vector_set(th, args[0], FIX(i), args[4]) == PRIM_OK);
+    }
+    atomic_store(&th->pending, PENDING_STOP);
+    status = f32_kernel(th, MISER_PRIM_F32_AXPY, args, &result);
+    pending = atomic_exchange(&th->pending, 0);
+    CHECK(status == PRIM_OK && pending == PENDING_STOP);
+    CHECK(is_fixnum(result) && fixnum_value(result) < 0 && fixnum_value(result) >= -4096);
+    done = (size_t)-fixnum_value(result);
+    CHECK(vector_ref(th, args[0], FIX(done - 1), &result) == PRIM_OK);
+    CHECK(result == make_single_float(2.0f));
+    CHECK(vector_ref(th, args[0], FIX(done), &result) == PRIM_OK);
+    CHECK(result == make_single_float(1.0f));
+    args[1] = args[6] = FIX(done);
+    args[3] = FIX(n - done);
+    CHECK(f32_kernel(th, MISER_PRIM_F32_AXPY, args, &result) == PRIM_OK);
+    CHECK(result == FIX(n - done));
+    for (size_t i = 0; i < n; i++) {
+        CHECK(vector_ref(th, args[0], FIX(i), &result) == PRIM_OK);
+        CHECK(result == make_single_float(2.0f));
+    }
+    end();
+    return 0;
+}
+
 /* With no Lisp numeric handlers, only comparisons the VM can do exactly
  * return a boolean. In particular, don't round the integer to a single. */
 int test_mixed_comparisons(void)

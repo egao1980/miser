@@ -179,16 +179,16 @@
                           ((<= 8195 i 8196) 0.125)
                           (t 0.0))
                     (value-field particle a i vel x))))))
-  (let ((a (make-value-array 'particle 81 :layout layout)))
-    (dotimes (i 81) (setf (value-field particle a i vel x) 1.0))
+  (let ((a (make-value-array 'particle 8231 :layout layout)))
+    (dotimes (i 8231) (setf (value-field particle a i vel x) 1.0))
     ;; The first overflow is outside the slice. The second must commit
     ;; just the prefix, even if a SIMD block has to resume in Lisp.
-    (dolist (i '(0 72))
+    (dolist (i '(0 8216))
       (setf (value-field particle a i vel x) most-positive-single-float))
-    (assert (handler-case (progn (value-axpy! a '(pos x) 2.0 '(vel x) :start 1 :end 78) nil)
+    (assert (handler-case (progn (value-axpy! a '(pos x) 2.0 '(vel x) :start 1 :end 8222) nil)
               (floating-point-overflow () t)))
-    (dotimes (i 81)
-      (assert (= (value-field particle a i pos x) (if (<= 1 i 71) 2.0 0.0))))))
+    (dotimes (i 8231)
+      (assert (= (value-field particle a i pos x) (if (<= 1 i 8215) 2.0 0.0))))))
 
 (defun check-rounding ()
   ;; All lanes stay at the same spacing for the first cases. Start with

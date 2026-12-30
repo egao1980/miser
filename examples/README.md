@@ -36,6 +36,10 @@ The C SoA version also allocates only the three active columns.
 
 ## Preliminary measurements
 
+The nine-run tables and captured output below describe the initial
+implementation (e1a2df1). The [single-pass comparison](#single-pass-comparison)
+measures the change to polling inside the VM.
+
 Median nanoseconds per particle over nine runs on an Apple M4 with
 Apple Clang 21.0.0. Miser used the default release build (-O2).
 [Captured output](demo-output.txt) shows one run including allocation
@@ -98,6 +102,28 @@ checksums for all three inputs.
   between floats stays constant. The uniform input favors this check.
   Varying trajectories frequently cross exponent boundaries, forcing
   the VM to perform individual additions.
+
+### Single-pass comparison
+
+For 131,072 particles with varying velocities, a contiguous update used
+to make 32 calls into the VM. It now usually makes one. The VM checks
+for pending work at least every 4,096 updates and returns to Lisp to
+service it. Each single-pass block checks 32 results before storing them.
+
+These measurements rotate the same C program, Miser at e1a2df1 and
+the new build for 21 rounds. Each uses its own matching world and
+modules. Times are ns per particle for a full-column single pass.
+
+| Implementation | Median | Middle 50% |
+| --- | ---: | ---: |
+| Aligned C, -O3 | 0.08124 | 0.08063–0.08166 |
+| Miser, Lisp polling | 0.08570 | 0.08532–0.08631 |
+| Miser, VM polling | 0.08374 | 0.08333–0.08397 |
+
+The new build was faster than the original in 20 rounds and slower
+than C in all 21. The median gap to C fell from 5.5% to 3.1%.
+All 63 runs agreed on the checksums. For the moving window the medians
+were 0.08377 for Miser and 0.08136 for C with alignment handling.
 
 ### Optional Metal probe on macOS
 

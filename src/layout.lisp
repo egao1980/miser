@@ -1293,7 +1293,8 @@ that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none.")
     (f32-axpy (dst di stride count scale src si)
               "Add SCALE times SRC to DST for COUNT single floats, starting at DI and SI
 with common positive STRIDE in 32-bit lanes. Return the count completed before
-a block needing Lisp floating-point handling.")
+a block needing Lisp floating-point handling. At stride one a negative result
+means the negated number completed before returning for pending work.")
 
     (f32-sum (data start stride count initial)
              "Accumulate COUNT single floats in order. Return NIL for nonfinite sums

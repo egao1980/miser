@@ -78,7 +78,7 @@ static int constant_spacing(uint32_t *out, const float *x, const float *delta, s
 static inline int add_block(unsigned char *dst, const unsigned char *src, size_t lanes,
                             float scale, size_t steps)
 {
-    float sums[F32_LANES], delta[F32_LANES];
+    float sums[2 * F32_LANES], delta[2 * F32_LANES];
     unsigned largest = 0;
     size_t bytes = lanes * sizeof(float);
 
@@ -112,8 +112,8 @@ static inline int add_block(unsigned char *dst, const unsigned char *src, size_t
     return 1;
 }
 
-static size_t scaled_add(unsigned char *dst, const unsigned char *src, size_t step,
-                         size_t count, float scale, size_t steps)
+static int64_t scaled_add(struct thread *th, unsigned char *dst, const unsigned char *src,
+                          size_t step, size_t count, float scale, size_t steps)
 {
     size_t base = 0;
 
@@ -121,6 +121,7 @@ static size_t scaled_add(unsigned char *dst, const unsigned char *src, size_t st
         return scaled_add_scalar(dst, src, step, count, scale, steps);
     }
     if (steps == 1) {
+        size_t limit = count < 4096 ? count : 4096;
         /* Align stores after the vector header or a slice boundary. */
         size_t head = (-(uintptr_t)dst & 15) / sizeof(float);
 
@@ -130,10 +131,21 @@ static size_t scaled_add(unsigned char *dst, const unsigned char *src, size_t st
                 return base;
             }
         }
-        for (; count - base >= F32_LANES; base += F32_LANES) {
-            if (!add_block(dst + base * step, src + base * step, F32_LANES, scale, 1)) {
-                return base;
+        for (;;) {
+            for (; limit - base >= 2 * F32_LANES; base += 2 * F32_LANES) {
+                if (!add_block(dst + base * step, src + base * step, 2 * F32_LANES, scale, 1)) {
+                    return (int64_t)base;
+                }
             }
+            if (limit == count) {
+                break;
+            }
+            /* Return to the Lisp loop's safepoint with no raw pointers
+             * live. A negative count distinguishes a poll from a trap. */
+            if (atomic_load_explicit(&th->pending, memory_order_relaxed)) {
+                return -(int64_t)base;
+            }
+            limit = count - base < 4096 ? count : base + 4096;
         }
         for (; count - base >= 4; base += 4) {
             if (!add_block(dst + base * step, src + base * step, 4, scale, 1)) {
@@ -157,7 +169,7 @@ int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
     unsigned char *data[2];
     unsigned k, vectors = prim == MISER_PRIM_F32_SUM ? 1 : 2;
     float scalar;
-    size_t done, steps = 1;
+    size_t steps = 1;
 
     for (k = 2; k <= 3; k++) {
         if (!is_fixnum(args[k]) || fixnum_value(args[k]) < 0) {
@@ -170,7 +182,7 @@ int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
     scalar = single_float_value(args[4]);
     stride = (uint64_t)fixnum_value(args[2]);
     count = (uint64_t)fixnum_value(args[3]);
-    if (!stride || count > 4096) {
+    if (!stride || (count > 4096 && (prim != MISER_PRIM_F32_AXPY || stride != 1))) {
         return prim_index_error(th, args[0], stride ? args[3] : args[2], 4097);
     }
     if (prim == MISER_PRIM_F32_AXPY_STEPS) {
@@ -210,8 +222,8 @@ int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
         }
         *result = (single_bits(scalar) & 0x7fffffff) >= 0x7f800000 ? vm.nil : make_single_float(scalar);
     } else {
-        done = scaled_add(data[0], data[1], stride * sizeof(float), count, scalar, steps);
-        *result = make_fixnum((int64_t)done);
+        *result = make_fixnum(scaled_add(th, data[0], data[1], stride * sizeof(float),
+                                        (size_t)count, scalar, steps));
     }
     return PRIM_OK;
 }

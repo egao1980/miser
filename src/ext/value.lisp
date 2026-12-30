@@ -27,12 +27,11 @@
                                     (leaves type)))))
                     (fields name)))))
 
-(defun field-index (name path)
-  (let ((all (leaves name)))
-    (loop for (field type) in all
-          for index from 0
-          when (equal field path) return (values index type (length all))
-          finally (error "No scalar field ~S in ~S." path name))))
+(defun field-index (name path &optional (all (leaves name)))
+  (loop for (field type) in all
+        for index from 0
+        when (equal field path) return (values index type (length all))
+        finally (error "No scalar field ~S in ~S." path name)))
 
 (defun constructor (name)
   (intern (format nil "MAKE-~A" (symbol-name name)) (symbol-package name)))
@@ -189,6 +188,12 @@
           (if (typep dst '(simple-array single-float (*)))
               sum (prim:%primitive 'single-bits sum)))))
 
+(defun float-index (name path all)
+  (multiple-value-bind (index type) (field-index name path all)
+    (unless (eq type 'single-float)
+      (error "Expected a single-float field, got ~S." path))
+    index))
+
 (defun value-axpy! (array destination scale source &key (steps 1) (start 0) end)
   "Add SCALE times SOURCE to DESTINATION, performing STEPS updates per record in [START, END)."
   (check-type scale single-float)
@@ -197,24 +202,29 @@
     (unless end (setf end n))
     (unless (and (integerp start) (integerp end) (<= 0 start end n))
       (error "Invalid value array range ~S to ~S for length ~D." start end n)))
-  (multiple-value-bind (dst di stride dt) (value-slice array destination)
-    (multiple-value-bind (src si step st) (value-slice array source)
-      (declare (ignore step))
-      (unless (and (eq dt 'single-float) (eq st 'single-float))
-        (error "Both paths must name single floats."))
-      ;; Return to Lisp every 4096 updates. The VM stops at the first
-      ;; uncommitted block on exceptional arithmetic.
-      (cond ((zerop steps))
-            ((and (= steps 1) (= stride 1))
-             ;; Unit-stride fields share one index.
-             (loop while (< start end)
-                   do (let* ((count (min 4096 (- end start)))
-                             (done (prim:%primitive 'f32-axpy dst start 1 count scale src start)))
-                        (incf start done)
-                        (when (< done count)
-                          (update-one dst start scale src start 1)
-                          (incf start)))))
-            (t
+  (let* ((name (packed-name array))
+         (all (leaves name))
+         (data (packed-data array))
+         (columns (simple-vector-p data))
+         (di (float-index name destination all))
+         (si (float-index name source all))
+         (dst (if columns (svref data di) data))
+         (src (if columns (svref data si) data)))
+    (cond ((zerop steps))
+          ((and (= steps 1) columns)
+           ;; Poll returns the negated prefix length so the next
+           ;; loop back edge can service pending work.
+           (loop while (< start end)
+                 do (let ((done (prim:%primitive 'f32-axpy dst start 1 (- end start)
+                                                 scale src start)))
+                      (cond ((minusp done) (decf start done))
+                            (t (incf start done)
+                               (when (< start end)
+                                 (update-one dst start scale src start 1)
+                                 (incf start)))))))
+          (t
+           (let ((stride (if columns 1 (length all))))
+             (when columns (setf di 0 si 0))
              (incf di (* stride start))
              (incf si (* stride start))
              (loop with limit = (floor 4096 steps)

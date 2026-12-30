@@ -179,13 +179,18 @@ writer. A read constructs an independent, read-only structure. Copying
 between identical layouts moves the backing lanes directly.
 
 The VM receives a vector, offset and stride for each field operation.
-Contiguous updates stage 16 results so the C compiler can vectorize them.
-Single passes handle up to three leading floats to align stores, then
-use four-float blocks for short tails. A slice may start at any record.
+Contiguous updates stage 32 results for a single pass or 16 for repeated
+steps so the C compiler can vectorize them. Single passes handle up to
+three leading floats to align stores and use four-float blocks for short
+tails. A slice may start at any record.
 A nonfinite result leaves that block unwritten. Lisp resumes at its first
 element to preserve floating-point traps without replaying stores.
-Summation preserves the order of additions. Each native call handles at
-most 4096 field updates between safepoints, counting repeated steps.
+Summation preserves the order of additions. Strided updates, repeated
+steps and sums return to Lisp after at most 4096 operations. A single
+pass over contiguous columns checks the thread's pending word at least
+as often. If work is pending, the VM returns the negated length of the
+completed prefix. The Lisp loop reaches a safepoint and resumes at the
+next record. Raw pointers stay within the native call.
 
 For repeated updates with distinct columns the VM computes each scaled
 increment once. For 32 to 256 steps it also checks whether every lane

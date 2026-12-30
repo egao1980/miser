@@ -1147,7 +1147,7 @@
 #define MISER_PRIM_FIBER_CLEANUP_HOLD 185
 /* Return the index of the first byte from START to END of the string or u8-vector OBJECT that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none. */
 #define MISER_PRIM_SCAN_BYTES 186
-/* Add SCALE times SRC to DST for COUNT single floats, starting at DI and SI with common positive STRIDE in 32-bit lanes. Return the count completed before a block needing Lisp floating-point handling. */
+/* Add SCALE times SRC to DST for COUNT single floats, starting at DI and SI with common positive STRIDE in 32-bit lanes. Return the count completed before a block needing Lisp floating-point handling. At stride one a negative result means the negated number completed before returning for pending work. */
 #define MISER_PRIM_F32_AXPY 187
 /* Accumulate COUNT single floats in order. Return NIL for nonfinite sums so Lisp can retry the block with the current floating-point trap mask. */
 #define MISER_PRIM_F32_SUM 188
