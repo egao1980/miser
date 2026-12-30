@@ -689,6 +689,8 @@ static int supported_primitive(unsigned prim)
     case MISER_PRIM_SET_SYMBOL_VALUE:
     case MISER_PRIM_SYMBOL_GLOBAL_P:
     case MISER_PRIM_CURRENT_THREAD:
+    case MISER_PRIM_COMPARE_AND_SWAP:
+    case MISER_PRIM_ATOMIC_ADD:
     case MISER_PRIM_CLOS_LOOKUP_1:
     case MISER_PRIM_CLOS_LOOKUP_2:
     case MISER_PRIM_MEMORY_BARRIER:

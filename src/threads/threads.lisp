@@ -987,8 +987,11 @@ a wait of this package's or SLEEP, such as reading a stream, to return."
 
 (defun %wrap-fixnum (integer)
   "Return INTEGER wrapped around into the range of fixnums."
-  (let ((range (- most-positive-fixnum most-negative-fixnum -1)))
-    (+ (mod (- integer most-negative-fixnum) range) most-negative-fixnum)))
+  ;; Avoid bignum arithmetic on every successful atomic increment.
+  (if (typep integer 'fixnum)
+      integer
+      (let ((range (- most-positive-fixnum most-negative-fixnum -1)))
+        (+ (mod (- integer most-negative-fixnum) range) most-negative-fixnum))))
 
 (defun %cons-word (cons index)
   "Return CONS and INDEX, 0 for its car or 1 for its cdr, as an object and a word."

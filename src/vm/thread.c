@@ -550,8 +550,13 @@ static int atomic_prim(struct thread *th, unsigned prim, value *args, value *res
         *result = old + args[2];
         return PRIM_OK;
     }
-    old = prim == MISER_PRIM_CAS_SYMBOL_VALUE ? args[1] : args[2];
-    if (word_cas(word, &old, prim == MISER_PRIM_CAS_SYMBOL_VALUE ? args[2] : args[3])) {
+    value expected = prim == MISER_PRIM_CAS_SYMBOL_VALUE ? args[1] : args[2];
+
+    /* A failed compare-and-swap is a sequentially consistent load.
+     * Avoid exclusive access to a contended word on a mismatch. */
+    old = word_load_seq_cst(word);
+    if (old == expected &&
+        word_cas(word, &old, prim == MISER_PRIM_CAS_SYMBOL_VALUE ? args[2] : args[3])) {
         if (is_cons(args[0])) {
             remember_cons(word);
         } else if (prim != MISER_PRIM_CAS_SYMBOL_VALUE ||

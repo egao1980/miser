@@ -43,6 +43,11 @@ static inline value word_load_acquire(const value *p)
     return atomic_load_explicit((const _Atomic value *)p, memory_order_acquire);
 }
 
+static inline value word_load_seq_cst(const value *p)
+{
+    return atomic_load((const _Atomic value *)p);
+}
+
 static inline void word_store(value *p, value v)
 {
     atomic_store_explicit((_Atomic value *)p, v, memory_order_release);
