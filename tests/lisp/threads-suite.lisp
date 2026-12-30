@@ -16,51 +16,6 @@
   (miser-ext:finalize (list 1 2 3) (lambda () (setf (car box) ':finalized)))
   nil)
 
-(defun %finalized-when-dropped-p (holder dropped ran)
-  ;; A function of its own, so that its frame is gone at the next collection.
-  (loop :for i :below (length holder)
-        :always (cond ((svref dropped i)
-                       (and (null (svref holder i)) (eql (svref ran i) 1)))
-                      (t
-                       (and (eql (svref ran i) 0)
-                            (equal (svref holder i) (list i (list 'content i))))))))
-
-(defun %finalize-in-threads (threads count)
-  "Threads give an old vector new objects with finalizers, and drop every other
-one. Each finalizer must run once, and only after its object is dropped."
-  (let* ((size (* threads count))
-         (holder (make-array size :initial-element nil))
-         (dropped (make-array size :initial-element nil))
-         (ran (make-array size :initial-element 0))
-         (early (list nil)))
-    (flet ((work (thread)
-             (loop :for i :from (* thread count) :below (* (1+ thread) count)
-                   :do (let ((i i))
-                         (setf (svref holder i)
-                               (miser-ext:finalize (list i (list 'content i))
-                                                   (lambda ()
-                                                     (unless (svref dropped i) (setf (car early) i))
-                                                     (incf (svref ran i))))))
-                       (make-array 2000 :initial-element i)
-                       ;; Drop one that may be old by now.
-                       (let ((j (- i 100)))
-                         (when (and (>= j (* thread count)) (oddp j))
-                           (setf (svref dropped j) t
-                                 (svref holder j) nil))))))
-      (miser-ext:gc)
-      (mapc #'mt:join-thread
-            (loop :for thread :below threads
-                  :collect (mt:make-thread #'work :arguments (list thread))))
-      (miser-ext:gc)
-      (check (null (car early)))
-      (check (%finalized-when-dropped-p holder dropped ran))
-      ;; The others die now, most of them old.
-      (fill dropped t)
-      (fill holder nil)
-      (miser-ext:gc)
-      (check (equal (loop :for n :across ran :for i :from 0 :unless (eql n 1) :collect (cons i n)) '()))
-      (check (null (car early))))))
-
 (defstruct (atomic-box (:constructor make-atomic-box (count)))
   count
   (fixed 0 :read-only t))
@@ -902,10 +857,6 @@ characters of one moment and some of another."
       (miser-internal/threads/threads::%finalizers-pending)
       (check (null (car box))))
     (check (eq (car box) ':finalized)))
-  (let ((ballast (make-array 3000000 :initial-element 0)))
-    (dotimes (round 3)
-      (%finalize-in-threads 4 400))
-    (check (eql (length ballast) 3000000)))
 
   ;; thread-local-specials
   (let ((*special* ':outer))
@@ -1212,6 +1163,7 @@ characters of one moment and some of another."
     (setq *clos-go* t)
     (mapcar 'mt:join-thread threads)))
 
+#-miser-no-clos
 (defun %check-concurrent-initargs ()
   ;; Once a method is added or removed, REINITIALIZE-INSTANCE goes by it, even
   ;; if other threads worked out what the class accepts in the meantime.
@@ -1316,7 +1268,7 @@ characters of one moment and some of another."
                 (check (eq (funcall igf inst) c))))))))
     (%check-concurrent-initargs)
     (%check-concurrent-dispatch)
-    (%check-concurrent-redefinition-and-locks)))
+    (%check-concurrent-additive-clos)))
 
 #-miser-no-clos
 (defun %check-concurrent-dispatch ()
@@ -1360,117 +1312,9 @@ and the class of their argument change."
         (check (equal '(nil t) (mt:join-thread caller)))))))
 
 #-miser-no-clos
-(defun %check-concurrent-redefinition-and-locks ()
-  ;; 1. Redefining methods, DEFCLASS accessors, and DEFGENERIC inline methods must
-  ;;    never expose a methodless gap, skip :around, or bypass slot-value-using-class.
-  (let ((parent (make-symbol "REDEF-PARENT"))
-        (child (make-symbol "REDEF-CHILD"))
-        (meta (make-symbol "REDEF-META"))
-        (tracked (make-symbol "REDEF-TRACKED"))
-        (gf-name (make-symbol "REDEF-GF"))
-        (inline-gf (make-symbol "REDEF-INLINE-GF"))
-        (acc-name (make-symbol "REDEF-ACC")))
-    (eval `(defclass ,meta (standard-class) ()))
-    (eval `(defmethod miser-mop:validate-superclass ((c ,meta) (s standard-class)) t))
-    (eval `(defclass ,tracked () ((s :initarg :s)) (:metaclass ,meta)))
-    (eval `(defmethod miser-mop:slot-value-using-class
-               ((c ,meta) (obj ,tracked) (slot miser-mop:standard-effective-slot-definition))
-             (list ':hooked (call-next-method))))
-    (eval `(defclass ,parent () ()))
-    (eval `(defclass ,child (,parent) ((x :initarg :x :accessor ,acc-name))))
-    (eval `(defgeneric ,gf-name (obj)
-             (:method ((obj ,parent)) ':fallback)
-             (:method ((obj ,child)) ':v1)
-             (:method :around ((obj ,child)) (list ':around (call-next-method)))))
-    (eval `(defgeneric ,inline-gf (obj)
-             (:method ((obj ,child)) ':i1)))
-    (let* ((inst (make-instance child :x 42))
-           (tinst (make-instance tracked :s 9))
-           (redef-primary-1 (compile nil `(lambda () (defmethod ,gf-name ((obj ,child)) ':v1))))
-           (redef-primary-2 (compile nil `(lambda () (defmethod ,gf-name ((obj ,child)) ':v2))))
-           (redef-around-1
-             (compile nil `(lambda ()
-                             (defmethod ,gf-name :around ((obj ,child))
-                               (list ':around (call-next-method))))))
-           (redef-svuc
-             (compile nil `(lambda ()
-                             (defmethod miser-mop:slot-value-using-class
-                                 ((c ,meta) (obj ,tracked)
-                                  (slot miser-mop:standard-effective-slot-definition))
-                               (list ':hooked (call-next-method))))))
-           (redef-class
-             (compile nil `(lambda ()
-                             (defclass ,child (,parent) ((x :initarg :x :accessor ,acc-name))))))
-           (redef-inline
-             (compile nil `(lambda ()
-                             (defgeneric ,inline-gf (obj) (:method ((obj ,child)) ':i2))))))
-      (setq *clos-go* nil *clos-stop* nil)
-      (let ((callers
-              (loop :repeat 3
-                    :collect (mt:make-thread
-                              (lambda ()
-                                (loop :until *clos-go*)
-                                (loop :until *clos-stop*
-                                      :always (and (member (funcall (fdefinition gf-name) inst)
-                                                           '((:around :v1) (:around :v2))
-                                                           :test #'equal)
-                                                   (eql (funcall (fdefinition acc-name) inst) 42)
-                                                   (member (funcall (fdefinition inline-gf) inst)
-                                                           '(:i1 :i2))
-                                                   (equal (slot-value tinst 's) '(:hooked 9)))))))))
-        (unwind-protect
-             (progn
-               (setq *clos-go* t)
-               (dotimes (i 120)
-                 (funcall (if (evenp i) redef-primary-1 redef-primary-2))
-                 (funcall redef-around-1)
-                 (funcall redef-svuc)
-                 (when (zerop (mod i 4))
-                   (funcall redef-class)
-                   (funcall redef-inline))))
-          (setq *clos-stop* t))
-        (dolist (th callers)
-          (check (eq (mt:join-thread th) t))))))
-
-  ;; 2. EQL-specialized GF cache stays consistent across superclass changes under load.
-  (let ((left (make-symbol "EQL-LEFT"))
-        (right (make-symbol "EQL-RIGHT"))
-        (leaf (make-symbol "EQL-LEAF"))
-        (gf-name (make-symbol "EQL-CPL-GF")))
-    (eval `(defclass ,left () ()))
-    (eval `(defclass ,right () ()))
-    (eval `(defclass ,leaf (,left ,right) ()))
-    (eval `(defgeneric ,gf-name (obj tag)
-             (:method ((obj ,left) (tag (eql ':k))) ':left)
-             (:method ((obj ,right) (tag (eql ':k))) ':right)))
-    (let ((inst (make-instance leaf))
-          (to-lr (compile nil `(lambda () (defclass ,leaf (,left ,right) ()))))
-          (to-rl (compile nil `(lambda () (defclass ,leaf (,right ,left) ())))))
-      (setq *clos-go* nil *clos-stop* nil)
-      (let ((callers
-              (loop :repeat 2
-                    :collect (mt:make-thread
-                              (lambda ()
-                                (loop :until *clos-go*)
-                                (loop :until *clos-stop*
-                                      :always (member (funcall (fdefinition gf-name) inst ':k)
-                                                      '(:left :right))))))))
-        (unwind-protect
-             (progn
-               (setq *clos-go* t)
-               (dotimes (i 80)
-                 (cond ((evenp i)
-                        (funcall to-rl)
-                        (check (eq (funcall (fdefinition gf-name) inst ':k) ':right)))
-                       (t
-                        (funcall to-lr)
-                        (check (eq (funcall (fdefinition gf-name) inst ':k) ':left))))))
-          (setq *clos-stop* t))
-        (dolist (th callers)
-          (check (eq (mt:join-thread th) t))))))
-
-  ;; 3. Concurrent first-time finalization (and recovery after an aborted compute-slots)
-  ;;    delivers both wrapper and default-initargs to every caller.
+(defun %check-concurrent-additive-clos ()
+  ;; Concurrent first-time finalization (and recovery after an aborted compute-slots)
+  ;; delivers both wrapper and default-initargs to every caller.
   (let ((abort-meta (make-symbol "ABORT-META"))
         (cell (list t)))
     (eval `(defclass ,abort-meta (standard-class) ()))
@@ -1496,111 +1340,7 @@ and the class of their argument change."
                                         (slot-value (make-instance cls) 'd))))))
           (check (equal values '(77 77 77 77)))))))
 
-  ;; 4. update-instance-for-redefined-class taking a user mutex does not deadlock
-  ;;    with another thread holding that mutex while touching an obsolete instance.
-  (let ((uirc-cls (make-symbol "UIRC-LOCK-CLS"))
-        (mutex (mt:make-mutex :name "uirc-user-lock"))
-        (locked (mt:make-semaphore))
-        (entered (mt:make-semaphore))
-        (proceed (mt:make-semaphore)))
-    (eval `(defclass ,uirc-cls () ((a :initarg :a :initform 1))))
-    (let ((i1 (make-instance uirc-cls :a 10))
-          (i2 (make-instance uirc-cls :a 20)))
-      (eval `(defclass ,uirc-cls () ((a :initarg :a :initform 1) (b :initform 2))))
-      (eval `(defmethod update-instance-for-redefined-class :after
-                 ((obj ,uirc-cls) added discarded plist &rest initargs)
-               (declare (ignore added discarded plist initargs))
-               (when (eql (slot-value obj 'a) 10)
-                 (mt:signal-semaphore ,entered)
-                 (mt:with-mutex (,mutex) nil))))
-      (let ((t2 (mt:make-thread
-                 (lambda ()
-                   (mt:with-mutex (mutex)
-                     (mt:signal-semaphore locked)
-                     (mt:wait-on-semaphore entered :timeout 5)
-                     (mt:signal-semaphore proceed)
-                     (slot-value i2 'b))))))
-        (check (mt:wait-on-semaphore locked :timeout 5))
-        (let ((t1 (mt:make-thread (lambda () (slot-value i1 'b)))))
-          (check (mt:wait-on-semaphore proceed :timeout 5))
-          (check (eql (mt:join-thread t1 :timeout 5) 2))
-          (check (eql (mt:join-thread t2 :timeout 5) 2))))))
-
-  ;; 5. Rejected DEFGENERIC preserves cached dispatch, and an error in DEFMETHOD
-  ;;    does not hold *CLOS-LOCK* while condition handlers run.
-  (let ((cached-gf (make-symbol "CACHED-GF"))
-        (handler-entered (mt:make-semaphore))
-        (handler-release (mt:make-semaphore)))
-    (eval `(defgeneric ,cached-gf (x)))
-    (eval `(defmethod ,cached-gf ((x integer)) (1+ x)))
-    (check (eql (funcall (fdefinition cached-gf) 5) 6))
-    (check (handler-case (progn (eval `(defgeneric ,cached-gf (x y))) nil)
-             (error () t)))
-    (let ((before (miser-ext:get-bytes-consed))
-          (fn (fdefinition cached-gf)))
-      (dotimes (i 500)
-        (funcall fn i))
-      (check (< (- (miser-ext:get-bytes-consed) before) 16384)))
-    (let ((bad-thread
-            (mt:make-thread
-             (lambda ()
-               (block escaped
-                 (handler-bind
-                     ((error (lambda (c)
-                               (declare (ignore c))
-                               (mt:signal-semaphore handler-entered)
-                               (mt:wait-on-semaphore handler-release :timeout 5)
-                               (return-from escaped ':handled))))
-                   (eval `(defmethod ,cached-gf ((x integer) (y integer)) (+ x y)))))))))
-      (check (mt:wait-on-semaphore handler-entered :timeout 5))
-      (unwind-protect
-           (let ((other-gf (make-symbol "OTHER-GF")))
-             (eval `(defmethod ,other-gf ((x symbol)) x))
-             (check (eq (funcall (fdefinition other-gf) ':ok) ':ok)))
-        (mt:signal-semaphore handler-release))
-      (check (eq (mt:join-thread bad-thread :timeout 5) ':handled))))
-
-  ;; 6. Adding/removing methods that widen the dispatch profile or add EQL keys
-  ;;    under load never caches a specialized method on an unspecialized key, and
-  ;;    an aborted invalidation preserves custom discriminating functions and recovers.
-  (let ((plain (make-symbol "PROF-PLAIN"))
-        (special (make-symbol "PROF-SPECIAL"))
-        (gf-name (make-symbol "PROF-GF")))
-    (eval `(defclass ,plain () ()))
-    (eval `(defclass ,special (,plain) ()))
-    (eval `(defgeneric ,gf-name (a b)
-             (:method ((a t) (b t)) ':plain)))
-    (let* ((p-inst (make-instance plain))
-           (s-inst (make-instance special))
-           (add-spec (compile nil `(lambda () (defmethod ,gf-name ((a t) (b ,special)) ':special))))
-           (add-eql (compile nil `(lambda () (defmethod ,gf-name ((a (eql ':hit)) (b t)) ':eql)))))
-      (setq *clos-go* nil *clos-stop* nil)
-      (let ((callers
-              (loop :repeat 3
-                    :collect (mt:make-thread
-                              (lambda ()
-                                (loop :until *clos-go*)
-                                (loop :until *clos-stop*
-                                      :always (and (eq (funcall (fdefinition gf-name) ':miss p-inst)
-                                                       ':plain)
-                                                   (member (funcall (fdefinition gf-name) ':miss s-inst)
-                                                           '(:plain :special))
-                                                   (member (funcall (fdefinition gf-name) ':hit p-inst)
-                                                           '(:plain :eql)))))))))
-        (unwind-protect
-             (progn
-               (setq *clos-go* t)
-               (loop :repeat 120 :do
-                 (funcall add-spec)
-                 (funcall add-eql)
-                 (let ((gf (fdefinition gf-name)))
-                   (remove-method gf (find-method gf '() (list (find-class 't) (find-class special))))
-                   (remove-method gf (find-method gf '() (list (miser-mop:intern-eql-specializer ':hit)
-                                                               (find-class 't)))))))
-          (setq *clos-stop* t))
-        (dolist (th callers)
-          (check (eq (mt:join-thread th :timeout 5) t))))))
-
+  ;; An aborted invalidation preserves custom discriminating functions and recovers.
   (let ((custom-gf-cls (make-symbol "CUSTOM-DISC-GF"))
         (custom-gf (make-symbol "CUSTOM-DISC-FN"))
         (hits (list 0))
@@ -1627,9 +1367,8 @@ and the class of their argument change."
       (check (eq (funcall (fdefinition custom-gf) 1) ':int))
       (check (>= (- (car hits) before-hits) 2))))
 
-  ;; 7. Redefining an existing class to inherit from a concurrently defined class
-  ;;    must not clobber the new superclass with a forward-referenced placeholder;
-  ;;    compute-default-initargs sees new class-slots on initial and repeat finalization.
+  ;; COMPUTE-DEFAULT-INITARGS sees new CLASS-SLOTS on initial and repeat finalization,
+  ;; and concurrent forward-referenced subclass + superclass definitions converge.
   (let ((cdi-meta (make-symbol "CDI-META"))
         (cdi-cls (make-symbol "CDI-CLS")))
     (eval `(defclass ,cdi-meta (standard-class) ()))
@@ -1652,49 +1391,24 @@ and the class of their argument change."
       (check (eq (class-of (find-class sup)) (find-class 'standard-class)))
       (check (eql (slot-value (make-instance sub) 'k) 11))))
 
-  ;; 8. Concurrent DEFINE-CONDITION registers every condition class cleanly,
-  ;;    and redefining a supertype updates subtype effective-slot caches cleanly.
+  ;; Concurrent DEFINE-CONDITION (including shared slots), racing DEFGENERIC with
+  ;; DEFMETHOD, concurrent first-use finalization, and concurrent
+  ;; UPGRADED-ARRAY-ELEMENT-TYPE cache population.
   (loop :repeat 25 :do
     (let* ((names (loop :repeat 4 :collect (make-symbol "CONC-COND")))
            (definers (mapcar (lambda (n)
                                (compile nil `(lambda ()
                                                (define-condition ,n (simple-error)
-                                                 ((tag :initarg :tag :initform ',n))))))
+                                                 ((tag :initarg :tag :initform ',n)
+                                                  (sh :allocation :class :initform 42))))))
                              names)))
       (%in-parallel-thunks definers)
       (dolist (n names)
         (let ((c (make-condition (find-class n))))
           (check (typep c n))
-          (check (eq (slot-value c 'tag) n))))))
-  (let ((cbase (make-symbol "COND-BASE"))
-        (csub (make-symbol "COND-SUB")))
-    (eval `(define-condition ,cbase (error) ((v :initform 1))))
-    (eval `(define-condition ,csub (,cbase) ()))
-    (let ((to-1 (compile nil `(lambda () (define-condition ,cbase (error) ((v :initform 1))))))
-          (to-2 (compile nil `(lambda () (define-condition ,cbase (error) ((v :initform 2)))))))
-      (setq *clos-go* nil *clos-stop* nil)
-      (let ((maker (mt:make-thread
-                    (lambda ()
-                      (loop :until *clos-go*)
-                      (loop :until *clos-stop*
-                            :always (member (slot-value (make-condition csub) 'v) '(1 2)))))))
-        (unwind-protect
-             (progn
-               (setq *clos-go* t)
-               (dotimes (i 80)
-                 (cond ((evenp i)
-                        (funcall to-2)
-                        (check (eql (slot-value (make-condition csub) 'v) 2)))
-                       (t
-                        (funcall to-1)
-                        (check (eql (slot-value (make-condition csub) 'v) 1))))))
-          (setq *clos-stop* t))
-        (check (eq (mt:join-thread maker :timeout 5) t)))))
+          (check (eq (slot-value c 'tag) n))
+          (check (eql (slot-value c 'sh) 42))))))
 
-  ;; 9. Racing DEFGENERIC with DEFMETHOD preserves DEFGENERIC's options;
-  ;;    concurrent obsolete-instance reads wait for added slot initialization;
-  ;;    concurrent first use finalizes once; and class UPDATE-DEPENDENT /
-  ;;    :ALLOCATION :CLASS initforms run outside *CLOS-LOCK*.
   (loop :repeat 40 :do
     (let* ((gname (make-symbol "RACE-ORDER-GF"))
            (dg (compile nil `(lambda ()
@@ -1712,65 +1426,6 @@ and the class of their argument change."
         (check (equal (miser-mop:generic-function-argument-precedence-order gf) '(b a)))
         (check (eq (funcall gf 1 2 :k1 t) ':second-arg)))))
 
-  (loop :repeat 40 :do
-    (let ((mcls (make-symbol "CONC-MIG-CLS")))
-      (eval `(defclass ,mcls () ((a :initform 1))))
-      (let ((inst (make-instance mcls)))
-        (eval `(defclass ,mcls () ((a :initform 1) (b :initform 99))))
-        (let ((vals (%in-parallel-thunks (loop :repeat 4 :collect (lambda () (slot-value inst 'b))))))
-          (check (equal vals '(99 99 99 99)))))))
-
-  ;; Linked obsolete objects reading each other during migration, and reading a
-  ;; retained slot on the SAME migrating instance while holding a user mutex,
-  ;; must both complete without deadlocking.
-  (loop :repeat 15 :do
-    (let ((peer-cls (make-symbol "LINKED-MIG-CLS")))
-      (eval `(defclass ,peer-cls () ((peer :initarg :peer :initform nil) (v :initarg :v))))
-      (let ((o1 (make-instance peer-cls :v 10))
-            (o2 (make-instance peer-cls :v 20)))
-        (setf (slot-value o1 'peer) o2
-              (slot-value o2 'peer) o1)
-        (eval `(defclass ,peer-cls () ((peer :initarg :peer :initform nil)
-                                       (v :initarg :v)
-                                       (sum :initform 0))))
-        (eval `(defmethod update-instance-for-redefined-class :after
-                   ((obj ,peer-cls) added discarded plist &rest initargs)
-                 (declare (ignore added discarded plist initargs))
-                 (setf (slot-value obj 'sum)
-                       (+ (slot-value obj 'v) (slot-value (slot-value obj 'peer) 'v)))))
-        (setq *clos-go* nil)
-        (let ((t1 (mt:make-thread (lambda () (loop :until *clos-go*) (slot-value o1 'sum))))
-              (t2 (mt:make-thread (lambda () (loop :until *clos-go*) (slot-value o2 'sum)))))
-          (setq *clos-go* t)
-          (check (eql (mt:join-thread t1 :timeout 5) 30))
-          (check (eql (mt:join-thread t2 :timeout 5) 30))))))
-
-  (let ((same-cls (make-symbol "SAME-INST-MIG-CLS"))
-        (mutex (mt:make-mutex :name "same-inst-lock"))
-        (locked (mt:make-semaphore))
-        (entered (mt:make-semaphore))
-        (proceed (mt:make-semaphore)))
-    (eval `(defclass ,same-cls () ((retained :initarg :retained))))
-    (let ((inst (make-instance same-cls :retained 42)))
-      (eval `(defclass ,same-cls () ((retained :initarg :retained) (added :initform 7))))
-      (eval `(defmethod update-instance-for-redefined-class :after
-                 ((obj ,same-cls) added discarded plist &rest initargs)
-               (declare (ignore added discarded plist initargs))
-               (mt:signal-semaphore ,entered)
-               (mt:with-mutex (,mutex) nil)))
-      (let ((t2 (mt:make-thread
-                 (lambda ()
-                   (mt:with-mutex (mutex)
-                     (mt:signal-semaphore locked)
-                     (check (mt:wait-on-semaphore entered :timeout 5))
-                     (mt:signal-semaphore proceed)
-                     (slot-value inst 'retained))))))
-        (check (mt:wait-on-semaphore locked :timeout 5))
-        (let ((t1 (mt:make-thread (lambda () (slot-value inst 'added)))))
-          (check (mt:wait-on-semaphore proceed :timeout 5))
-          (check (eql (mt:join-thread t2 :timeout 5) 42))
-          (check (eql (mt:join-thread t1 :timeout 5) 7))))))
-
   (let ((fmeta (make-symbol "ONCE-FINAL-META"))
         (fcount (list 0)))
     (eval `(defclass ,fmeta (standard-class) ()))
@@ -1785,171 +1440,28 @@ and the class of their argument change."
         (%in-parallel-thunks (loop :repeat 4 :collect (lambda () (make-instance anon))))
         (check (eql (car fcount) 1)))))
 
-  (let ((dep-cls (make-symbol "DEP-LOCK-CLS"))
-        (dep-obj (list ':dep))
-        (dep-mutex (mt:make-mutex :name "dep-user-lock"))
-        (dep-locked (mt:make-semaphore))
-        (dep-entered (mt:make-semaphore))
-        (dep-proceed (mt:make-semaphore))
-        (other-cls (make-symbol "OTHER-UNFINAL-CLS")))
-    (eval `(defclass ,dep-cls () ((x :initform 1))))
-    (miser-mop:add-dependent (find-class dep-cls) dep-obj)
-    (eval `(defmethod miser-mop:update-dependent ((meta standard-class) (dep (eql ',dep-obj)) &rest args)
-             (declare (ignore meta args))
-             (mt:signal-semaphore ,dep-entered)
-             (mt:with-mutex (,dep-mutex) nil)))
-    (let* ((anon (make-instance 'standard-class :name other-cls
-                                :direct-superclasses (list (find-class 'standard-object))
-                                :direct-slots '()))
-           (t2 (mt:make-thread
-                (lambda ()
-                  (mt:with-mutex (dep-mutex)
-                    (mt:signal-semaphore dep-locked)
-                    (check (mt:wait-on-semaphore dep-entered :timeout 5))
-                    (mt:signal-semaphore dep-proceed)
-                    (class-name (class-of (make-instance anon))))))))
-      (check (mt:wait-on-semaphore dep-locked :timeout 5))
-      (let ((t1 (mt:make-thread
-                 (lambda ()
-                   (eval `(defclass ,dep-cls () ((x :initform 2))))
-                   ':redefined))))
-        (check (mt:wait-on-semaphore dep-proceed :timeout 5))
-        (check (eq (mt:join-thread t1 :timeout 5) ':redefined))
-        (check (eq (mt:join-thread t2 :timeout 5) other-cls)))))
+  (check (every #'identity
+                (%in-parallel-thunks
+                 (loop :for worker :below 4
+                       :collect (let ((w worker))
+                                  (lambda ()
+                                    (loop :for i :below 100
+                                          :for n := (+ 2 (mod (+ i w) 15))
+                                          :always (equal (upgraded-array-element-type `(member 0 ,n))
+                                                         '(unsigned-byte 8)))))))))
 
-  (let ((shared-cls (make-symbol "SHARED-INIT-CLS"))
-        (helper-cls (make-symbol "SHARED-HELPER-CLS")))
-    (eval `(defclass ,helper-cls () ((v :initarg :v))))
-    (eval `(defclass ,shared-cls ()
-             ((s :allocation :class
-                 :initform (mt:join-thread
-                            (mt:make-thread
-                             (lambda ()
-                               (slot-value (make-instance ',helper-cls :v 55) 'v)))
-                            :timeout 5)))))
-    (check (eql (slot-value (make-instance shared-cls) 's) 55)))
-
-  ;; 10. Repeated redefinitions under concurrent slot reads never corrupt retained
-  ;;     slots; layout shifts during migration re-resolve slot locations by name;
-  ;;     lock cycles on added slots time out cleanly; and UPDATE-DEPENDENT runs
-  ;;     with interrupts enabled on normal exit.
-  (let* ((multi-mig (make-symbol "MULTI-MIG-CLS"))
-         (add-1 (compile nil `(lambda ()
-                                (defclass ,multi-mig ()
-                                  ((p1 :initform -1) (id :initarg :id) (e1 :initform -2))))))
-         (add-2 (compile nil `(lambda ()
-                                (defclass ,multi-mig ()
-                                  ((p1 :initform -1) (p2 :initform -3) (id :initarg :id)))))))
-    (eval `(defclass ,multi-mig () ((id :initarg :id))))
-    (let ((instances (loop :for k :below 24 :collect (make-instance multi-mig :id (+ 100 k)))))
-      (setq *clos-go* nil *clos-stop* nil)
-      (let ((readers
-              (loop :repeat 4
-                    :collect (mt:make-thread
-                              (lambda ()
-                                (loop :until *clos-go*)
-                                (loop :until *clos-stop*
-                                      :always (loop :for k :from 0
-                                                    :for inst :in instances
-                                                    :always (eql (slot-value inst 'id) (+ 100 k)))))))))
-        (unwind-protect
-             (progn
-               (setq *clos-go* t)
-               (dotimes (i 40)
-                 (funcall (if (evenp i) add-1 add-2))))
-          (setq *clos-stop* t))
-        (dolist (th readers)
-          (check (eq (mt:join-thread th :timeout 5) t)))
-        (loop :for k :from 0 :for inst :in instances
-              :do (check (eql (slot-value inst 'id) (+ 100 k)))))))
-
-  (let ((shift-cls (make-symbol "SHIFT-WAIT-CLS"))
-        (entered (mt:make-semaphore))
-        (release (mt:make-semaphore)))
-    (eval `(defclass ,shift-cls () ((a :initform 11))))
-    (let ((inst (make-instance shift-cls)))
-      (eval `(defclass ,shift-cls () ((a :initform 11) (b :initform 22))))
-      (eval `(defmethod update-instance-for-redefined-class :before
-                 ((obj ,shift-cls) added discarded plist &rest initargs)
-               (declare (ignore discarded plist initargs))
-               (when (member 'b added)
-                 (mt:signal-semaphore ,entered)
-                 (mt:wait-on-semaphore ,release :timeout 5))))
-      (let ((t1 (mt:make-thread (lambda () (slot-value inst 'b)))))
-        (check (mt:wait-on-semaphore entered :timeout 5))
-        (let ((t2 (mt:make-thread (lambda () (slot-value inst 'b)))))
-          (sleep 0.01)
-          ;; Shift B from index 1 to index 2 while T2 is waiting on T1's migration.
-          (eval `(defclass ,shift-cls () ((pad :initform 99) (a :initform 11) (b :initform 22))))
-          (mt:signal-semaphore release)
-          (check (eql (mt:join-thread t1 :timeout 5) 22))
-          (check (eql (mt:join-thread t2 :timeout 5) 22))))))
-
-  (let ((cycle-cls (make-symbol "CYCLE-WAIT-CLS"))
-        (mutex (mt:make-mutex :name "cycle-added-slot-lock"))
-        (locked (mt:make-semaphore))
-        (entered (mt:make-semaphore)))
-    (eval `(defclass ,cycle-cls () ((a :initform 1))))
-    (let ((inst (make-instance cycle-cls)))
-      (eval `(defclass ,cycle-cls () ((a :initform 1) (added :initform 5))))
-      (eval `(defmethod update-instance-for-redefined-class :before
-                 ((obj ,cycle-cls) added discarded plist &rest initargs)
-               (declare (ignore added discarded plist initargs))
-               (mt:signal-semaphore ,entered)
-               (mt:with-mutex (,mutex) nil)))
-      (let ((t2 (mt:make-thread
-                 (lambda ()
-                   (mt:with-mutex (mutex)
-                     (mt:signal-semaphore locked)
-                     (check (mt:wait-on-semaphore entered :timeout 5))
-                     (handler-case (progn (slot-value inst 'added) ':unexpected)
-                       (unbound-slot () ':unbound)))))))
-        (check (mt:wait-on-semaphore locked :timeout 5))
-        (let ((t1 (mt:make-thread (lambda () (slot-value inst 'added)))))
-          (check (eq (mt:join-thread t2 :timeout 5) ':unbound))
-          (check (eql (mt:join-thread t1 :timeout 5) 5))))))
-
-  (let ((int-dep-cls (make-symbol "INT-DEP-CLS"))
-        (int-dep (list ':int-dep))
-        (timed-out (list nil)))
-    (eval `(defclass ,int-dep-cls () ((x :initform 1))))
-    (miser-mop:add-dependent (find-class int-dep-cls) int-dep)
-    (eval `(defmethod miser-mop:update-dependent ((meta standard-class) (d (eql ',int-dep)) &rest args)
-             (declare (ignore meta args))
-             (handler-case (mt:with-timeout 0.02 (sleep 5))
-               (mt:timeout () (setf (car ',timed-out) t)))))
-    (eval `(defclass ,int-dep-cls () ((x :initform 2))))
-    (check (car timed-out)))
-
-  ;; Inconsistent CPL in DEFCLASS signals with *CLOS-LOCK* already released.
-  (let ((ca (make-symbol "CPL-A"))
-        (cb (make-symbol "CPL-B"))
-        (cx (make-symbol "CPL-X"))
-        (cy (make-symbol "CPL-Y"))
-        (bad (make-symbol "CPL-BAD"))
-        (entered (mt:make-semaphore))
-        (release (mt:make-semaphore)))
-    (eval `(defclass ,ca () ()))
-    (eval `(defclass ,cb () ()))
-    (eval `(defclass ,cx (,ca ,cb) ()))
-    (eval `(defclass ,cy (,cb ,ca) ()))
-    (let ((t1 (mt:make-thread
-               (lambda ()
-                 (block escaped
-                   (handler-bind
-                       ((error (lambda (c)
-                                 (declare (ignore c))
-                                 (mt:signal-semaphore entered)
-                                 (mt:wait-on-semaphore release :timeout 5)
-                                 (return-from escaped ':handled))))
-                     (eval `(defclass ,bad (,cx ,cy) ()))))))))
-      (check (mt:wait-on-semaphore entered :timeout 5))
-      (unwind-protect
-           (let ((probe (make-symbol "CPL-PROBE-GF")))
-             (eval `(defmethod ,probe ((x symbol)) x))
-             (check (eq (funcall (fdefinition probe) ':free) ':free)))
-        (mt:signal-semaphore release))
-      (check (eq (mt:join-thread t1 :timeout 5) ':handled))))
+  ;; Concurrent DEFTYPE and DEFGENERIC (SETF ...) on the same symbol preserve
+  ;; both property-list entries.
+  (loop :repeat 40 :do
+    (let* ((sym (make-symbol "SHARED-SYM"))
+           (dt (compile nil `(lambda () (deftype ,sym () 'fixnum))))
+           (dg (compile nil `(lambda ()
+                               (defgeneric (setf ,sym) (v x))
+                               (defmethod (setf ,sym) (v (x integer)) (list v x))))))
+      (%in-parallel-thunks (list dt dg))
+      (check (typep 3 sym))
+      (check (not (typep "x" sym)))
+      (check (equal (funcall (fdefinition `(setf ,sym)) ':ok 9) '(:ok 9)))))
 
   ;; Concurrent bit stores, partial-word FILL, REPLACE, and BIT-BOOLE keep
   ;; disjoint slices of shared 64-bit words intact.

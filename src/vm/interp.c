@@ -157,15 +157,10 @@ void dx_stack_alloc_locked(struct stack *s, size_t step, struct thread *th, stru
     } else {
         return;
     }
-    base = (value *)(vm.dx_arena.base + ((size_t)idx << DX_SLOT_SHIFT));
-    if (add_cards(base, DX_SLOT_BYTES) != 0) {
-        vm.dx_arena.slots[idx].next_free = vm.dx_arena.free_head;
-        vm.dx_arena.free_head = idx;
-        return;
-    }
     vm.dx_arena.slots[idx].thread = th;
     vm.dx_arena.slots[idx].fiber = f;
     vm.dx_arena.slots[idx].next_free = -1;
+    base = (value *)(vm.dx_arena.base + ((size_t)idx << DX_SLOT_SHIFT));
     s->base = s->committed = base;
     s->end = s->limit = base + DX_SLOT_BYTES / WORD_BYTES;
     s->reserve = 0;
@@ -489,8 +484,7 @@ static int tls_commit(struct thread *th, size_t words)
     if (th->tls_words >= words) {
         return 0;
     }
-    if (os_commit(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0 ||
-        add_cards(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0) {
+    if (os_commit(th->tls + th->tls_words, (words - th->tls_words) * WORD_BYTES) != 0) {
         return -1;
     }
     for (i = th->tls_words; i < words; i++) {
@@ -615,7 +609,6 @@ void thread_free(struct thread *th)
     }
     if (*link) {
         *link = th->next;
-        count_taken(th);
         vm.running -= th->state == THREAD_RUNNING;
     }
     world_unlock();
@@ -1318,7 +1311,7 @@ static void end_exit_point(struct thread *th, value point)
 {
     if (is_type(point, MISER_WIDETAG_EXIT_POINT) &&
         obj(point)[MISER_EXIT_POINT_STATE] != vm.nil) {
-        store(&obj(point)[MISER_EXIT_POINT_STATE], vm.nil);
+        store(obj(point), MISER_EXIT_POINT_STATE, vm.nil);
         th->csp = th->ctl.base + fixnum_value(obj(point)[MISER_EXIT_POINT_ENTRY]) * ENTRY_WORDS;
     }
 }
@@ -1353,7 +1346,6 @@ static void end_exit_point(struct thread *th, value point)
 
 #ifdef MISER_JIT
 #define JIT_REUSE_BYTES 128
-#define JIT_WARMUP_LIMIT 256
 
 /* Count short loops across invocations, even when they call other loops.
  * A zero count with no code means compilation was declined. */
@@ -1371,14 +1363,13 @@ static inline int hot_site(struct thread *th, const unsigned char *pc)
     return site->countdown || site->compiled;
 }
 
-/* Short calls seldom pay for entering native code. Leave the largest
- * bodies to native callers so they don't crowd out hot loops. */
-static inline int hot_callee(struct thread *th, const unsigned char *pc, int recursive, value length)
+/* Without self recursion, only reuse a long body or finish compiling one
+ * that a native caller counted down while the cache was full. */
+static inline int hot_callee(struct thread *th, const unsigned char *pc, int recursive, int reuse)
 {
     struct jit_site *site;
-    int reuse = length >= make_fixnum(JIT_REUSE_BYTES);
 
-    if (recursive || (reuse && length < make_fixnum(JIT_WARMUP_LIMIT))) {
+    if (recursive) {
         return hot_site(th, pc);
     }
     site = jit_site(th, pc, 0);
@@ -1748,7 +1739,7 @@ static inline int store_structure_slot(value object, value name, size_t index, v
     if (!slots) {
         return 0;
     }
-    store(&slots[index], x);
+    store(obj(object), (size_t)(slots - obj(object)) + index, x);
     return 1;
 }
 
@@ -1786,7 +1777,7 @@ uintptr_t jit_exit(struct thread *th, value point)
     /* The entry stays; the code at the landing removes it. */
     for (e = entry + ENTRY_WORDS; e < th->csp; e += ENTRY_WORDS) {
         if (e[ENTRY_KIND] == make_fixnum(KIND_EXIT_POINT)) {
-            store(&obj(e[ENTRY_DATUM])[MISER_EXIT_POINT_STATE], vm.nil);
+            store(obj(e[ENTRY_DATUM]), MISER_EXIT_POINT_STATE, vm.nil);
         }
     }
     th->csp = entry + ENTRY_WORDS;
@@ -1948,7 +1939,7 @@ int jit_step(struct thread *th, const unsigned char *pc, value acc)
             return 0;
         }
         if (*pc == MISER_OP_OBJECT_SET || *pc == MISER_OP_OBJECT_SET_X) {
-            store(&obj(object)[fixnum_value(raw)], acc);
+            store(obj(object), (size_t)fixnum_value(raw), acc);
         } else {
             v = word_load_acquire(&obj(object)[fixnum_value(raw)]);
         }
@@ -2245,11 +2236,11 @@ static int run(struct thread *th, value fn)
             }
             continue;
         case MISER_OP_STA_SPECIAL:
-            store(special_cell(th, k[pc[0]]), acc);
+            set_special(th, k[pc[0]], acc);
             pc += 1;
             continue;
         case MISER_OP_STA_SPECIAL_W:
-            store(special_cell(th, k[U16(0)]), acc);
+            set_special(th, k[U16(0)], acc);
             pc += 2;
             continue;
         case MISER_OP_LDA_GLOBAL_W:
@@ -2266,11 +2257,11 @@ static int run(struct thread *th, value fn)
             }
             continue;
         case MISER_OP_STA_GLOBAL:
-            store(&obj(k[pc[0]])[MISER_SYMBOL_VALUE], acc);
+            store(obj(k[pc[0]]), MISER_SYMBOL_VALUE, acc);
             pc += 1;
             continue;
         case MISER_OP_STA_GLOBAL_W:
-            store(&obj(k[U16(0)])[MISER_SYMBOL_VALUE], acc);
+            store(obj(k[U16(0)]), MISER_SYMBOL_VALUE, acc);
             pc += 2;
             continue;
         case MISER_OP_LDA_FUNCTION_W:
@@ -2327,7 +2318,7 @@ static int run(struct thread *th, value fn)
             if (!is_type(f, MISER_WIDETAG_VALUE_CELL)) {
                 TYPE_ERROR(f, MISER_CLASS_VALUE_CELL);
             }
-            store(&obj(f)[MISER_VALUE_CELL_VALUE], acc);
+            store(obj(f), MISER_VALUE_CELL_VALUE, acc);
             continue;
         case MISER_OP_LDA_W:
             acc = fp[U16(0)];
@@ -2560,10 +2551,12 @@ static int run(struct thread *th, value fn)
             }
             POLL();
 #ifdef MISER_JIT
-            /* Keeping a site live across frame setup can make Clang
-             * spill pc on every dispatch. */
+            /* Only self calls warm up here. Other calls can reuse a long
+             * body compiled by a native caller. Keeping a site live across
+             * frame setup can make Clang spill pc on every dispatch. */
             if (jit_enabled(th) &&
-                hot_callee(th, code, recursive, tp[MISER_TEMPLATE_BYTECODE_LENGTH])) {
+                hot_callee(th, code, recursive,
+                           tp[MISER_TEMPLATE_BYTECODE_LENGTH] >= make_fixnum(JIT_REUSE_BYTES))) {
                 count = 0;
                 goto hot;
             }
@@ -2897,7 +2890,7 @@ static int run(struct thread *th, value fn)
             if (!is_cons(f)) {
                 TYPE_ERROR(f, MISER_CLASS_CONS);
             }
-            store(&obj(f)[pc[-2] == MISER_OP_SET_CDR], acc);
+            store_cons(&obj(f)[pc[-2] == MISER_OP_SET_CDR], acc);
             continue;
         case MISER_OP_EQ:
         compare_words:
@@ -3138,7 +3131,7 @@ static int run(struct thread *th, value fn)
             a = fp[pc[1]];
             pc += 2;
             CHECK_INDEX(f, a, MISER_WIDETAG_SIMPLE_VECTOR, MISER_CLASS_SIMPLE_VECTOR);
-            store(&obj(f)[1 + (a >> MISER_FIXNUM_TAG_BITS)], acc);
+            store(obj(f), 1 + (size_t)(a >> MISER_FIXNUM_TAG_BITS), acc);
             continue;
         case MISER_OP_SCHAR:
             f = fp[pc[0]];
@@ -3186,7 +3179,7 @@ static int run(struct thread *th, value fn)
                 FOLLOW(JUMP_IF_NIL, conditional_jump);
                 goto store_result;
             }
-            store(&obj(a)[slot], acc);
+            store(obj(a), slot, acc);
             continue;
         case MISER_OP_OBJECT_REF_X:
             a = fp[pc[0]];
@@ -3203,7 +3196,7 @@ static int run(struct thread *th, value fn)
             if (!is_fixnum(b) || !object_word(a, fixnum_value(b))) {
                 INDEX_ERROR(a, b, object_limit(a));
             }
-            store(&obj(a)[fixnum_value(b)], acc);
+            store(obj(a), (size_t)fixnum_value(b), acc);
             continue;
         case MISER_OP_HEADER_INFO:
             if (!is_headered(acc)) {
@@ -3439,7 +3432,7 @@ static int run(struct thread *th, value fn)
                 acc = word_load(&obj(a)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count]);
                 continue;
             }
-            store(&obj(a)[MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count], acc);
+            store(obj(a), MISER_STRUCTURE_INSTANCE_FIXED_WORDS + count, acc);
             continue;
         case MISER_OP_STLD4:
         stld4:
@@ -3706,7 +3699,7 @@ static int run(struct thread *th, value fn)
                 goto cleanup;
             }
             if (th->csp[ENTRY_KIND] == make_fixnum(KIND_EXIT_POINT)) {
-                store(&obj(th->csp[ENTRY_DATUM])[MISER_EXIT_POINT_STATE], nil);
+                store(obj(th->csp[ENTRY_DATUM]), MISER_EXIT_POINT_STATE, nil);
             }
         }
         RESUME(entry);

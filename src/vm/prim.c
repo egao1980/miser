@@ -1248,11 +1248,10 @@ static int heap_statistics(struct thread *th, value *result)
         return heap_exhausted(th, 7);
     }
     world_lock();
-    count_taken(th);
     allocated = vm.heap.allocated > unused ? vm.heap.allocated - unused : 0;
     obj(v)[1] = make_fixnum((int64_t)allocated);
     obj(v)[2] = make_fixnum((int64_t)(vm.heap.total_allocated + allocated));
-    obj(v)[3] = make_fixnum((int64_t)vm.heap.live);
+    obj(v)[3] = make_fixnum((int64_t)(vm.heap.live + vm.heap.survived));
     obj(v)[4] = make_fixnum((int64_t)vm.heap.collections);
     obj(v)[5] = make_fixnum(vm.heap.gc_time);
     obj(v)[6] = make_fixnum((int64_t)heap_committed());
@@ -1369,7 +1368,7 @@ static int frames(struct thread *th, value *args, value *result)
 static int thread_frames(struct thread *th, value *args, value *result)
 {
     struct thread *t;
-    value *buffer;
+    value *vector, *buffer;
     size_t capacity, used = 0;
     uint64_t depth;
 
@@ -1379,8 +1378,9 @@ static int thread_frames(struct thread *th, value *args, value *result)
     if (!is_fixnum(args[1]) || fixnum_value(args[1]) <= 0) {
         return prim_type_error(th, args[1], MISER_CLASS_FIXNUM);
     }
-    buffer = obj(args[0]) + 1;
-    capacity = header_length(obj(args[0])[0]);
+    vector = obj(args[0]);
+    buffer = vector + 1;
+    capacity = header_length(vector[0]);
     depth = (uint64_t)fixnum_value(args[1]);
     world_lock();
     sample_world(th);
@@ -1396,14 +1396,14 @@ static int thread_frames(struct thread *th, value *args, value *result)
             break;
         }
         buffer[used++] = make_fixnum(t->id);
-        store(&buffer[used++], t->state == THREAD_SAFE ? vm.t : vm.nil);
+        store(vector, 1 + used++, t->state == THREAD_SAFE ? vm.t : vm.nil);
         count = used++;
         fn = t->sampled_fn;
         if (fn && fn != vm.nil) {
-            store(&buffer[used++], tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG));
+            store(vector, 1 + used++, tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG));
             buffer[used++] = make_fixnum(t->sample_us);
         } else {
-            store(&buffer[used++], vm.nil);
+            store(vector, 1 + used++, vm.nil);
             buffer[used++] = make_fixnum(0);
         }
         fn = t->fn;
@@ -1413,7 +1413,7 @@ static int thread_frames(struct thread *th, value *args, value *result)
             if (capacity - used < 2) {
                 goto done;
             }
-            store(&buffer[used++], tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG));
+            store(vector, 1 + used++, tag_pointer(template_of(fn), MISER_FUNCTION_LOWTAG));
             buffer[used++] = make_fixnum(pc);
             fp = caller(t, fp, &fn, &pc);
         }
@@ -1600,7 +1600,7 @@ int prim_call(struct thread *th, unsigned prim, value *args, value *result)
             return prim_type_error(th, args[0], MISER_CLASS_SYMBOL);
         }
         if (prim == MISER_PRIM_SET_SYMBOL_VALUE) {
-            store(special_cell(th, args[0]), args[1]);
+            set_special(th, args[0], args[1]);
             *result = args[1];
         } else {
             *result = word_load(special_cell(th, args[0]));

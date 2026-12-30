@@ -223,16 +223,23 @@ dynamic heap. When `lookup` is redefined, for example, a
 collections treat the image as live and scan only dirty cards for
 such pointers. A full collection traces the image as well.
 
-Most collections are *young*. An object that has been marked keeps its
-mark and counts as old, so a young collection marks only what was
-allocated since the last one. The write barrier also marks one byte of a
-table for each line of the heap that a pointer is stored in, which shows
-where old objects may refer to new ones. The stacks of threads, with
-their dynamic-extent objects, are always traced; those of a parked fiber
-only if it has run since the last collection, or if another fiber has
-stored into its dynamic-extent objects. When less is left of the heap's
-allowance than a young collection is worth, the next one clears all
-marks and traces everything.
+Most objects die soon after they are made, so retracing the whole heap
+to free them wastes the work spent on the rest. Moving the survivors
+elsewhere would change their addresses. Instead, a mark stays set until
+a *major* collection clears them all, and a marked object counts as
+*old*. A *minor* collection treats the old objects as live, like the
+image. It marks the young objects reachable from the stacks and frees
+the others. The same barrier finds the young objects that only old ones
+refer to. Each heap block keeps cards in spare room in its header, and
+a store into an old object dirties the card where the object starts.
+Since that object's mark bit is there too, the collector finds every old
+object on a dirty card without parsing the block. After any collection
+the survivors are all old, so no heap card stays dirty.
+
+Survivors stay where allocation put them, among the lines that it can
+use again. The heap therefore grows by the lines that a minor collection
+keeps, not by the bytes that it marks, and that is what counts toward
+the next major collection.
 
 ## Building the first world
 

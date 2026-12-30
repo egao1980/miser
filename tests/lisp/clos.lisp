@@ -819,6 +819,12 @@
           (check (errorp 'program-error bad a 1))
           (check (errorp 'error one 5 1))
           (check (errorp 'error get "no")))
+        ;; A warmed writer must remember a new pointer stored into old slots.
+        (miser-ext:gc)
+        (dotimes (i 600)
+          (let ((value (list i)))
+            (check (eq value (funcall put a value)))
+            (check (eq value (funcall get a)))))
         ;; An unbound slot, and an object made obsolete by a new definition.
         (slot-makunbound a 's)
         (check (errorp 'unbound-slot get a))

@@ -598,7 +598,13 @@ static int atomic_prim(struct thread *th, unsigned prim, value *args, value *res
     }
     old = prim == MISER_PRIM_CAS_SYMBOL_VALUE ? args[1] : args[2];
     if (word_cas(word, &old, prim == MISER_PRIM_CAS_SYMBOL_VALUE ? args[2] : args[3])) {
-        mark_card(word);
+        if (is_cons(args[0])) {
+            remember_cons(word);
+        } else if (prim != MISER_PRIM_CAS_SYMBOL_VALUE ||
+                   word == &obj(args[0])[MISER_SYMBOL_VALUE]) {
+            /* Not a thread-local cell, which is a root. */
+            remember(obj(args[0]), word);
+        }
     }
     *result = old;
     return PRIM_OK;

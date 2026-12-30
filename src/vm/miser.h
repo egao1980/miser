@@ -15,10 +15,13 @@
 #define LINE_BYTES MISER_LINE_BYTES
 #define LINES_PER_BLOCK (BLOCK_BYTES / LINE_BYTES)
 #define GRANULES_PER_BLOCK (BLOCK_BYTES / WORD_BYTES)
+#define LINE_SHIFT 7
 #define CARD_SHIFT 9
+#define CARDS_PER_BLOCK (BLOCK_BYTES >> CARD_SHIFT)
 
+_Static_assert(LINE_BYTES == 1 << LINE_SHIFT, "line size");
 _Static_assert(MISER_CARD_BYTES == 1 << CARD_SHIFT, "card size");
-_Static_assert(LINE_BYTES == 1 << 7, "line size");
+_Static_assert(MISER_CARD_BYTES == 64 * WORD_BYTES, "one word of mark bits covers a card");
 _Static_assert(BLOCK_BYTES % 4096 == 0, "blocks are whole pages");
 _Static_assert(LINE_BYTES % (2 * WORD_BYTES) == 0, "a cons lies in one line");
 
@@ -78,7 +81,6 @@ struct region {
     uintptr_t limit;
     struct block *block;
     unsigned line;    /* the next line of block to look at for a hole */
-    size_t taken;     /* bytes of holes not yet counted as allocated */
 };
 
 #define THREAD_HANDLES 1024
@@ -304,9 +306,9 @@ static inline int fiber_meta_state(uint64_t meta)
 struct fiber {
     _Atomic uint64_t meta;  /* fiber_meta_pack(owner_id, state, active) */
     int main;
-    int settled;            /* parked since before the last collection */
     int own_defer;          /* deferral (0/1/2) held by this fiber while parked in a call */
     struct fiber *caller;   /* active call-stack caller on owning thread, or NULL */
+    int dirty;              /* suspended since the last collection */
     size_t stack_bytes;     /* requested register stack size for NEW, or 0 */
     size_t charged_bytes;   /* off-heap stack bytes counted in vm.heap.parked_stack_bytes */
     value fn;               /* entry function (NEW) or saved th->fn (SUSPENDED) */
@@ -315,14 +317,25 @@ struct fiber {
     struct fiber *prev, *next;
 };
 
-/* Heap memory. */
+/* Heap memory. An object is old once a collection has marked it, and young
+ * until then. Its mark stays set until a major collection clears them all,
+ * so a minor collection, which leaves old objects alone, must find the
+ * young objects that old ones refer to. The write barrier dirties a card
+ * for each store into an old object, and a minor collection traces from
+ * the old objects on dirty cards. No card is dirty after a collection,
+ * since nothing young is left. */
 
 enum { BLOCK_OBJECTS, BLOCK_CONSES };
 
 struct block {
-    struct block *next;           /* in a list of blocks with free lines */
+    /* First, in a cache line of their own, which is all that a minor
+     * collection reads of a block with no stores. */
+    atomic_uchar cards[CARDS_PER_BLOCK];         /* stores into the objects that start in each */
+    struct block *next;           /* in a list of blocks with free lines, or of recent blocks */
     unsigned char kind;
     unsigned char released;       /* pages decommitted since last used */
+    unsigned char recent;         /* allocated from since the last collection */
+    unsigned short marked;        /* lines that were marked when a collection last swept it */
     unsigned char lines[LINES_PER_BLOCK];        /* line marks */
     uint64_t marks[GRANULES_PER_BLOCK / 64];     /* a mark bit per word */
 };
@@ -331,6 +344,11 @@ _Static_assert(BLOCK_BYTES / 4096 <= 8 * sizeof(((struct block *)0)->released),
                "released page mask fits");
 
 #define FIRST_LINE ((sizeof(struct block) + LINE_BYTES - 1) / LINE_BYTES)
+
+static inline struct block *block_of(const void *p)
+{
+    return (struct block *)((uintptr_t)p & ~(uintptr_t)(BLOCK_BYTES - 1));
+}
 
 /* A contiguous run of blocks from one OS reservation, at most 64. */
 struct chunk {
@@ -342,29 +360,54 @@ struct chunk {
     uint64_t warm;      /* bit i: unused block i is still committed */
 };
 
-/* The prefix of a large object, which has its own reservation. */
+/* The prefix of a large object, which has its own reservation. Its cards
+ * come before the prefix, one for each CARD_BYTES of the object, the
+ * first of them last, so that a store finds its card without reading
+ * the prefix. */
 struct large {
     struct large *next;
-    size_t bytes;
-    uint64_t mark;
+    size_t bytes;                 /* the whole reservation */
+    size_t cards;                 /* the bytes of it before this prefix */
+    unsigned char mark;
+    atomic_uchar dirty;           /* whether any card is */
 };
 
 _Static_assert(sizeof(struct large) % WORD_BYTES == 0, "large objects start on a word boundary");
+
+static inline atomic_uchar *large_card(struct large *l, size_t word)
+{
+    return (atomic_uchar *)l - 1 - word / (MISER_CARD_BYTES / WORD_BYTES);
+}
 
 struct heap {
     struct chunk *chunks;
     struct block *partial[2];     /* blocks with free lines, by kind */
     struct block *small_partial;  /* partial object blocks skipped for medium holes */
-    struct large *large;
+    struct block *recent;         /* blocks allocated from since the last collection */
+    struct large *large;          /* the newest first */
+    struct large *old_large;      /* the newest that a collection has seen */
     size_t allocated;             /* bytes handed out since the last collection */
     uint64_t total_allocated;     /* bytes handed out before it */
     size_t threshold;             /* collect when allocated reaches this */
-    size_t live;                  /* bytes marked by the last collection */
+    size_t growth;                /* bytes the heap may grow by between major collections */
+    /* Of them, the lines and large objects that minor collections have
+     * kept since the last major one: not what they marked, since a line
+     * with one survivor is of no more use than a full one. */
+    size_t promoted;
+    size_t live;                  /* bytes marked by the last major collection */
+    size_t survived;              /* and by minor collections since */
     size_t warm_blocks;           /* unused blocks kept committed */
     unsigned long collections;
+    unsigned long minor_collections;
+    /* After a minor collection that kept most of what it looked at, none
+     * runs until minor_wait more bytes are allocated: minor_backoff growth
+     * periods, twice as many each time that happens again. */
+    size_t minor_wait;
+    unsigned minor_backoff;
     int64_t gc_time;              /* microseconds spent collecting */
-    int64_t last_gc;              /* when the last collection finished */
-    unsigned scale;               /* threshold in half-lives, 1 or 2 */
+    int64_t period_time;          /* of them, since the last major collection */
+    int64_t last_gc;              /* when the last major collection finished */
+    unsigned scale;               /* growth in half-lives, 1 or 2 */
     int verbose;                  /* print a line about each collection */
     int stress;                   /* collect at every allocation */
     /* Debugging: collect whenever this many bytes are allocated, if not
@@ -373,22 +416,7 @@ struct heap {
     int verify;
     size_t parked_stack_bytes;
     size_t parked_stack_threshold;
-    size_t old_live;              /* bytes marked by the last collection of all objects */
-    int young;                    /* whether the next collection is a young one */
 };
-
-/* One byte for each line of memory, by address: a store marks it, whatever
- * it stores into. Lines 4 GB apart share a byte. No line holds both old
- * and young objects, so stores that initialize objects cost nothing later.
- * The table is reserved, and committed where there is memory: see add_cards. */
-#define CARD_TABLE_BITS (sizeof(void *) < 8 ? 20 : 25)
-#define LINE_SHIFT 7
-extern atomic_uchar *card_table;
-
-static inline size_t card_index(const void *p)
-{
-    return (uintptr_t)p >> LINE_SHIFT & (((size_t)1 << CARD_TABLE_BITS) - 1);
-}
 
 /* The loaded image. */
 struct image {
@@ -431,6 +459,7 @@ struct dx_slot {
     struct thread *thread;  /* non-NULL when active on this thread */
     struct fiber *fiber;    /* non-NULL when suspended in this fiber */
     int next_free;          /* freelist or retired link, or -1 */
+    atomic_uchar written;   /* an object here was stored into since the last collection */
 };
 
 /* One contiguous reservation holds every DX stack for the life of the VM so
@@ -488,10 +517,11 @@ struct vm {
     struct native_code **jit;
     _Atomic(struct method_site *) method_sites;
     size_t njit, jit_capacity, jit_hand, jit_code_bytes;
-    /* The code for calls and returns, shared by all blocks. */
+    /* The code for calls, returns, and the write barrier, shared by all
+     * blocks. */
     struct {
         void *code;
-        uintptr_t call_global, call, return_one, return_values;
+        uintptr_t call_global, call, return_one, return_values, remember, remember_cons;
     } jit_shared;
     uint32_t *jit_table;        /* open-addressed pc -> index + 1 */
     size_t jit_table_mask;
@@ -510,29 +540,6 @@ void image_profile_write(const void *p);
 static inline size_t image_offset(const void *p)
 {
     return (uintptr_t)p - (uintptr_t)vm.image.base;
-}
-
-/* The write barrier: note each store of a word, so that a collection can
- * find the pointers from the image, and from old objects to young ones. */
-static inline void mark_card(const value *slot)
-{
-#ifdef MISER_PROFILE_IMAGE
-    if (image_offset(slot) < vm.image.span) {
-        image_profile_write(slot);
-    }
-#endif
-    atomic_uchar *card = &card_table[card_index(slot)];
-
-    /* Threads that store into the same objects would fight over it. */
-    if (!atomic_load_explicit(card, memory_order_relaxed)) {
-        atomic_store_explicit(card, 1, memory_order_relaxed);
-    }
-}
-
-static inline void store(value *slot, value v)
-{
-    word_store(slot, v);
-    mark_card(slot);
 }
 
 /* A symbol's thread-local index, 0 if it has none. */
@@ -571,6 +578,124 @@ static inline struct dx_slot *dx_slot_of(const void *p)
 static inline int in_dx_active(const struct stack *dx, const value *dxp, const void *p)
 {
     return (uintptr_t)p - (uintptr_t)dx->base < (uintptr_t)dxp - (uintptr_t)dx->base;
+}
+
+/* The write barrier records the stores that a collection must know of to
+ * find pointers into the heap without reading clean image pages, and young
+ * objects without tracing old ones: the stores into the image, into old
+ * objects, and into objects on DX stacks. An image card is in one of
+ * these states; a heap card is clean or dirty. */
+enum {
+    CARD_CLEAN,
+    CARD_REFERS,        /* holds pointers into the heap, all to old objects */
+    CARD_DIRTY          /* stored into since the last collection */
+};
+
+/* The card of a word of the image. */
+static inline atomic_uchar *image_card(const value *slot)
+{
+    return &vm.image.cards[image_offset(slot) >> CARD_SHIFT];
+}
+
+/* The card of an object in a block, which starts at p. */
+static inline atomic_uchar *block_card(const value *p)
+{
+    return &block_of(p)->cards[((uintptr_t)p >> CARD_SHIFT) % CARDS_PER_BLOCK];
+}
+
+/* Whether the object in a block that starts at p is old. Allocation only
+ * uses lines with no mark, and an old object's lines are all marked. */
+static inline int block_old(const value *p)
+{
+    return block_of(p)->lines[(uintptr_t)p % BLOCK_BYTES >> LINE_SHIFT] != 0;
+}
+
+/* Record a store into the object in a block that starts at p, if it is
+ * old. A young one that survives is traced whole anyway, and its stores
+ * would have a minor collection trace its old neighbors for nothing. */
+static inline void dirty_block_card(const value *p)
+{
+    if (block_old(p)) {
+        atomic_store_explicit(block_card(p), CARD_DIRTY, memory_order_relaxed);
+    }
+}
+
+static inline void dirty_image_card(const value *slot)
+{
+#ifdef MISER_PROFILE_IMAGE
+    image_profile_write(slot);
+#endif
+    atomic_store_explicit(image_card(slot), CARD_DIRTY, memory_order_relaxed);
+}
+
+/* A DX stack is a root while its thread runs. A collection otherwise
+ * traces a suspended fiber's stacks only if something has changed them. */
+static inline void dirty_dx_stack(const value *p)
+{
+    if (in_dx_arena(p)) {
+        atomic_store_explicit(&dx_slot_of(p)->written, 1, memory_order_relaxed);
+    }
+}
+
+/* After a store into the word at slot of the headered object at p. */
+static inline void remember(const value *p, const value *slot)
+{
+    value header;
+
+    if (in_image(slot)) {
+        dirty_image_card(slot);
+    } else if (!((header = word_load(p)) &
+                 (HEADER_FLAG(MISER_FLAG_LARGE) | HEADER_FLAG(MISER_FLAG_DX)))) {
+        dirty_block_card(p);
+    } else if (header & HEADER_FLAG(MISER_FLAG_DX)) {
+        dirty_dx_stack(p);
+    } else {
+        struct large *l = (struct large *)p - 1;
+
+        if (l->mark) {
+            atomic_store_explicit(large_card(l, (size_t)(slot - p)), CARD_DIRTY,
+                                  memory_order_relaxed);
+            atomic_store_explicit(&l->dirty, 1, memory_order_relaxed);
+        }
+    }
+}
+
+/* After a store into the word at slot of a cons, which has no header. */
+static inline void remember_cons(const value *slot)
+{
+    if (in_image(slot)) {
+        dirty_image_card(slot);
+    } else if (in_dx_arena(slot)) {
+        dirty_dx_stack(slot);
+    } else {
+        dirty_block_card(slot);
+    }
+}
+
+/* Store v in word i of the headered object at p. Only a new object that
+ * no collection can have seen yet may be filled without this. */
+static inline void store(value *p, size_t i, value v)
+{
+    word_store(&p[i], v);
+    remember(p, &p[i]);
+}
+
+static inline void store_cons(value *slot, value v)
+{
+    word_store(slot, v);
+    remember_cons(slot);
+}
+
+/* Set a special variable's value in thread th. A thread-local cell is a
+ * root and needs no barrier. */
+static inline void set_special(const struct thread *th, value symbol, value v)
+{
+    value *cell = special_cell(th, symbol);
+
+    word_store(cell, v);
+    if (cell == &obj(symbol)[MISER_SYMBOL_VALUE]) {
+        remember(obj(symbol), cell);
+    }
 }
 
 /* Maximum size of a single object placed on a thread's DX stack;
@@ -711,15 +836,23 @@ static inline const value *arithmetic_path(const value *handler, size_t availabl
 
 /* Lower bound on the automatic collection threshold, in bytes. */
 #define GC_MIN_THRESHOLD ((size_t)1024 * 1024)
+/* The least that the heap may grow by between major collections: twice
+ * that, so that the smallest heap has minor collections too. */
+#define GC_MIN_GROWTH (2 * GC_MIN_THRESHOLD)
 
 /* alloc.c */
 void heap_init(void);
 void heap_free(void);
+/* Give a large object's reservation back to the system. */
+void large_release(struct large *l);
 value *alloc_slow(struct thread *th, size_t bytes);
 value *alloc_cons_slow(struct thread *th);
-/* Whether bytes fit into r, or into another hole of its block, which
- * this then makes the current one. It takes no lock and never collects. */
-int region_room(struct region *r, size_t bytes);
+/* Moving to another hole updates the collector's recent block list and
+ * needs the world lock. Native fast paths can only use the current hole. */
+static inline int region_room(struct region *r, size_t bytes)
+{
+    return r->limit - r->ptr >= bytes;
+}
 /* Whether alloc_raw can take bytes without a collection. */
 int alloc_room(struct thread *th, size_t bytes);
 /* Allocate words for an object with the header, which this marks as
@@ -790,9 +923,6 @@ static inline int room_to_box(struct thread *th)
     return region_room(&th->small, MISER_COMPLEX_DOUBLE_FLOAT_FIXED_WORDS * WORD_BYTES);
 }
 
-/* Add what th took from its blocks without the world lock to the heap's count
- * of allocated bytes. The caller holds the lock. */
-void count_taken(struct thread *th);
 void heap_reset_regions(struct thread *th);
 
 /* gc.c */
@@ -820,15 +950,12 @@ size_t layout_words(unsigned widetag, uint64_t info);
  * even an info too large for a header, at most 2^60, or 0 if the widetag
  * is not valid. */
 uint64_t layout_bytes(unsigned widetag, uint64_t info);
+/* Having stopped every other thread: collect when allocation is due for
+ * it, the young objects alone unless the heap has grown as far as it may;
+ * collect the whole heap; and do that giving unused pages back as well. */
+void gc_collect_due(struct thread *th);
 void gc_collect(struct thread *th);
 void gc_collect_trim(struct thread *th);
-/* Commit the cards of the memory at base: the image, the heap, a DX stack, or
- * a thread's values of special variables. mark_card needs them. Return 0, or
- * -1 if the system has no memory. The first call must come before there are
- * threads. */
-int add_cards(const void *base, size_t bytes);
-/* Forget the stores into the memory at base. */
-void clear_cards(const char *base, size_t bytes);
 /* The bytes of the heap that are committed: the blocks in use, less the
  * pages that a trim gave back, the unused blocks kept committed, and the
  * large objects. */
@@ -1356,7 +1483,7 @@ static inline int store_element(value v, value index, value x, int simple_only)
     size_t i = (size_t)(index >> MISER_FIXNUM_TAG_BITS);
 
     if (w == MISER_WIDETAG_SIMPLE_VECTOR) {
-        store(&obj(v)[1 + i], x);
+        store(obj(v), 1 + i, x);
         return 1;
     }
     return w && !simple_only && element_store(w, (unsigned char *)(obj(v) + 1), i, x);

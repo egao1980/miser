@@ -16,6 +16,8 @@
   (:import-from #:miser-internal/arrays/storage
                 #:known-element-type-code
                 #:code-element-type)
+  (:import-from #:miser-internal/kernel/hash-tables #:published)
+  (:import-from #:miser-internal/conditions/types #:*definitions*)
   (:import-from #:miser-internal/types/deftype
                 #:*deftype-epoch*
                 #:type-expander
@@ -1510,16 +1512,52 @@ RATIONAL, REAL, FLOAT, SINGLE-FLOAT, or DOUBLE-FLOAT."
         (cons 'double-float (%ctype :double-floats (%float-full 0.0d0))))
   "Precomputed (etag . ctype) pairs for specialized array element types.")
 
-(defvar *upgraded-etag-cache* nil
-  "EQUAL hash-table cache mapping type specifiers to upgraded array element types.")
-
-(defvar *upgraded-etag-cache-epoch* -1
-  "Value of *DEFTYPE-EPOCH* when *UPGRADED-ETAG-CACHE* was last populated.")
+(defvar *upgraded-etag-cache* (make-array 64 :initial-element nil)
+  "Direct-mapped 64-slot cache of immutable (epoch typespec . result) entries.")
 
 (defun forget-type-caches ()
   "Empty the cache of upgraded array element types, which holds the type
 specifiers it was asked about, so that stripping does not keep them."
-  (setq *upgraded-etag-cache* nil))
+  (fill *upgraded-etag-cache* nil)
+  nil)
+
+(defparameter *etag-compound-heads*
+  '(or and not integer rational real float short-float single-float double-float long-float
+    signed-byte unsigned-byte mod complex cons array simple-array vector simple-vector
+    bit-vector simple-bit-vector string simple-string base-string simple-base-string)
+  "Built-in compound type heads whose meaning never depends on subform cons identity.")
+
+(defun %etag-scalar-p (x)
+  (or (symbolp x) (numberp x) (characterp x)))
+
+(defun %etag-cacheable-budget (spec budget)
+  "Return remaining cons BUDGET >= 0 if SPEC is a small tree whose EQUAL key
+uniquely determines its expansion, else NIL."
+  (cond ((%etag-scalar-p spec) budget)
+        ((or (atom spec) (<= budget 0)) nil)
+        (t
+         (let ((head (car spec))
+               (rem (1- budget)))
+           (cond ((or (not (symbolp head)) (eq head 'satisfies)) nil)
+                 ((member head '(eql member))
+                  (do ((tail (cdr spec) (cdr tail)))
+                      ((atom tail) (and (null tail) rem))
+                    (when (or (<= rem 0) (not (%etag-scalar-p (car tail))))
+                      (return nil))
+                    (decf rem)))
+                 ((member head *etag-compound-heads*)
+                  (do ((tail (cdr spec) (cdr tail)))
+                      ((atom tail) (and (null tail) rem))
+                    (when (<= rem 0) (return nil))
+                    (decf rem)
+                    (let ((arg (car tail)))
+                      (cond ((and (consp arg) (numberp (car arg)) (null (cdr arg)))
+                             (when (<= rem 0) (return nil))
+                             (decf rem))
+                            (t
+                             (setq rem (%etag-cacheable-budget arg rem))
+                             (unless rem (return nil)))))))
+                 (t nil))))))
 
 (defun upgraded-array-element-type (typespec &optional environment)
   "Return the element type of the most specialized array that can hold every
@@ -1527,33 +1565,36 @@ object of type TYPESPEC, whose type names are looked up in ENVIRONMENT."
   (let ((code (known-element-type-code typespec)))
     (cond ((not (eq code ':unknown)) (code-element-type code))
           (t
-           (when (null environment)
-             (cond ((null *upgraded-etag-cache*)
-                    (setq *upgraded-etag-cache* (make-hash-table :test 'equal))
-                    (setq *upgraded-etag-cache-epoch* *deftype-epoch*))
-                   ((not (eql *upgraded-etag-cache-epoch* *deftype-epoch*))
-                    (clrhash *upgraded-etag-cache*)
-                    (setq *upgraded-etag-cache-epoch* *deftype-epoch*)))
-             (multiple-value-bind (cached found-p)
-                 (gethash typespec *upgraded-etag-cache*)
-               (when found-p
-                 (return-from upgraded-array-element-type cached))))
-           (multiple-value-bind (lower upper)
-               (parse-type typespec environment)
-             (declare (ignore lower))
-             (let ((result
-                     (cond ((ctype-empty-p upper) 'nil)
-                           (t
-                            (let ((rest *upgraded-etag-ctypes*))
-                              (loop
-                                (when (null rest) (return 't))
-                                (let ((entry (car rest)))
-                                  (when (ctype-subtype-p upper (cdr entry))
-                                    (return (car entry))))
-                                (setq rest (cdr rest))))))))
-               (when (null environment)
-                 (setf (gethash typespec *upgraded-etag-cache*) result))
-               result))))))
+           (let* ((epoch (+ *deftype-epoch* *definitions*))
+                  (cache *upgraded-etag-cache*)
+                  (bucket (and (null environment)
+                               (%etag-cacheable-budget typespec 32)
+                               (logand (sxhash typespec) 63))))
+             (when bucket
+               (let ((entry (published (svref cache bucket))))
+                 (when (and entry (eql (car entry) epoch) (equal (cadr entry) typespec))
+                   (return-from upgraded-array-element-type (cddr entry)))))
+             (let ((*class-clause-overflow-p* nil))
+               (multiple-value-bind (lower upper)
+                   (parse-type typespec environment)
+                 (declare (ignore lower))
+                 (let ((result
+                         (cond ((ctype-empty-p upper) 'nil)
+                               (t
+                                (let ((rest *upgraded-etag-ctypes*))
+                                  (loop
+                                    (when (null rest) (return 't))
+                                    (let ((entry (car rest)))
+                                      (when (ctype-subtype-p upper (cdr entry))
+                                        (return (car entry))))
+                                    (setq rest (cdr rest))))))))
+                   (when (and bucket
+                              (not *class-clause-overflow-p*)
+                              (eql epoch (+ *deftype-epoch* *definitions*)))
+                     (let ((entry (list* epoch (copy-tree typespec) result)))
+                       (%primitive 'miser-internal/kernel/primitives::memory-barrier)
+                       (setf (svref cache bucket) entry)))
+                   result))))))))
 
 (defun %parse-dimensions-spec (dims-spec name)
   (cond ((eq dims-spec '*) '*)

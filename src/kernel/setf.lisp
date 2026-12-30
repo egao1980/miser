@@ -449,8 +449,7 @@ property SETF-FUNCTION-CELL of the symbol, which is made if needed."
         (t (let ((cell (%allocate ':function-cell 0)))
              (%object-set cell ':function-cell ':name (list 'setf (car (cdr name))))
              (%object-set cell ':function-cell ':function (vm-root undefined-function))
-             (setf (get (car (cdr name)) 'setf-function-cell) cell)
-             cell))))
+             (%set-property (car (cdr name)) 'setf-function-cell cell t)))))
 
 (defun %putf (plist indicator value)
   "Return PLIST with the property INDICATOR set to VALUE, changing it in place if

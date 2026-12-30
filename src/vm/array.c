@@ -263,15 +263,15 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
         if (past - from == n) {
             string_write_begin(s);
             if (!view.ascii) {
-                value *slot = (word_load(&p[0]) & HEADER_FLAG(MISER_FLAG_INDIRECT))
-                                  ? &obj(word_load(&p[1]))[MISER_STRING_BUFFER_INDEX]
-                                  : &p[2];
+                int indirect = (word_load(&p[0]) & HEADER_FLAG(MISER_FLAG_INDIRECT)) != 0;
+                value *holder = indirect ? obj(word_load(&p[1])) : p;
+                size_t index = indirect ? MISER_STRING_BUFFER_INDEX : 2;
 
-                store(slot, make_fixnum(-1));
+                store(holder, index, make_fixnum(-1));
                 atomic_thread_fence(memory_order_seq_cst);
                 write_splice((unsigned char *)view.bytes + from, end - start, insert, fill_char,
                              (size_t)n);
-                store(slot, layout);
+                store(holder, index, layout);
                 string_remember_layout(th, s, layout, end, past);
             } else {
                 write_splice((unsigned char *)view.bytes + from, end - start, insert, fill_char,
@@ -287,13 +287,13 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
             buffer = obj(word_load(&p[1]));
             to = (unsigned char *)(buffer + MISER_STRING_BUFFER_FIXED_WORDS);
             string_write_begin(s);
-            store(&buffer[MISER_STRING_BUFFER_INDEX], make_fixnum(-1));
+            store(buffer, MISER_STRING_BUFFER_INDEX, make_fixnum(-1));
             atomic_thread_fence(memory_order_seq_cst);
             memmove(to + from + (size_t)n, to + past, view.length - past);
             write_splice(to + from, end - start, insert, fill_char, (size_t)n);
             to[(size_t)total] = 0;
-            store(&buffer[MISER_STRING_BUFFER_BYTE_LENGTH], make_fixnum((int64_t)total));
-            store(&buffer[MISER_STRING_BUFFER_INDEX], layout);
+            store(buffer, MISER_STRING_BUFFER_BYTE_LENGTH, make_fixnum((int64_t)total));
+            store(buffer, MISER_STRING_BUFFER_INDEX, layout);
             string_remember_layout(th, s, layout, end, from + (size_t)n);
             string_write_end(s);
             os_mutex_unlock(mutex);
@@ -327,7 +327,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
         if (!(word_load(&p[0]) & HEADER_FLAG(MISER_FLAG_INDIRECT))) {
             words = object_words(p);
             word_fetch_or(&p[0], HEADER_FLAG(MISER_FLAG_ASCII) | HEADER_FLAG(MISER_FLAG_INDIRECT));
-            store(&p[1], b);
+            store(p, 1, b);
             if (words > 2) {
                 /* The rest of the string's old space becomes an unused
                  * u8-vector, so that the objects stay parseable. */
@@ -336,7 +336,7 @@ static int string_splice(struct thread *th, value s, size_t start, size_t end,
             }
             word_fetch_and(&p[0], ~HEADER_FLAG(MISER_FLAG_ASCII));
         } else {
-            store(&p[1], b);
+            store(p, 1, b);
         }
         string_write_end(s);
         string_remember_layout(th, s, layout, end, from + (size_t)n);
@@ -534,7 +534,7 @@ static int data_set(struct thread *th, value v, size_t i, value x)
 
     switch (w) {
     case MISER_WIDETAG_SIMPLE_VECTOR:
-        store(&p[1 + i], x);
+        store(p, 1 + i, x);
         return PRIM_OK;
     case MISER_WIDETAG_STRING:
         if (!is_character(x)) {

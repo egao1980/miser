@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/clos/combination
   (:use #:cl #:miser-internal/clos/metaobjects)
   (:import-from #:miser-ext #:defglobal)
-  (:import-from #:miser-internal/kernel/primitives #:%set-definition-source)
+  (:import-from #:miser-internal/kernel/hash-tables #:published)
+  (:import-from #:miser-internal/kernel/primitives #:%primitive #:%set-definition-source)
   (:import-from #:miser-internal/kernel/symbols #:function-defined-p)
   (:import-from #:miser-internal/clos/syntax #:next-method-call #:next-method-entry #:define-short
                 #:define-long #:group-methods #:effective-arguments #:effective-option-form)
@@ -79,35 +80,41 @@ documentation) lists, which a short-form one ends with its operator.")
                       (%one-call (car primary))
                       `(,op ,@(mapcar '%one-call primary))))))
 
-(defun define-long (name builder &optional documentation source-file source-position)
-  "Register BUILDER, a function of generic function, options and ordered methods."
+(defun %register-combination (name entry source-file source-position)
   (with-clos-lock
-    (let ((entry (assoc name *combinations*)))
-      (cond (entry (setf (cdr entry) (list builder documentation)))
-            (t (push (list name builder documentation) *combinations*))))
+    (let ((next (cons entry (remove name *combinations* :key #'car))))
+      (%primitive 'miser-internal/kernel/primitives::memory-barrier)
+      (setq *combinations* next))
     (%set-definition-source name ':method-combination source-file source-position)
     (flush-dispatch-caches)
     name))
 
+(defun define-long (name builder &optional documentation source-file source-position)
+  "Register BUILDER, a function of generic function, options and ordered methods."
+  (%register-combination name (list name builder documentation) source-file source-position))
+
 (defun method-combination-defined-p (name)
   "True if NAME names a defined method combination."
-  (and (symbolp name) (assoc name *combinations*) t))
+  (and (symbolp name) (assoc name (published *combinations*)) t))
 
 (defun define-short (name operator identity &optional documentation source-file source-position)
   "Register a short method combination with OPERATOR and IDENTITY-WITH-ONE-ARGUMENT."
-  (with-clos-lock
-    (define-long name (lambda (gf options methods)
-                        (%short-form name operator identity gf options methods))
-                 documentation source-file source-position)
-    (setf (cdddr (assoc name *combinations*)) (list operator))
-    name))
+  (%register-combination
+   name
+   (list name
+         (lambda (gf options methods)
+           (%short-form name operator identity gf options methods))
+         documentation
+         operator)
+   source-file
+   source-position))
 
 (defun lowers-without-compiler-p (mc)
   "True if the effective methods of the method combination MC never need the
 compiler: if it is the standard method combination, or a short-form one whose
 operator is AND, OR, PROGN, or a function. Others may build effective method
 forms that only the compiler can lower."
-  (let ((entry (assoc (mc-name mc) *combinations*)))
+  (let ((entry (assoc (mc-name mc) (published *combinations*))))
     (or (eq (mc-name mc) 'standard)
         (and (cdddr entry)
              (let ((operator (fourth entry)))
@@ -118,7 +125,7 @@ forms that only the compiler can lower."
 (defun %combination (name options)
   (let ((mc (allocate-raw (find-class 'method-combination))))
     (setf (mc-name mc) name (mc-options mc) options
-          (meta-documentation mc) (third (assoc name *combinations*)))
+          (meta-documentation mc) (third (assoc name (published *combinations*))))
     mc))
 
 (defun combination-for (gf name options)
@@ -126,10 +133,20 @@ forms that only the compiler can lower."
   (declare (ignore gf))
   (cond ((eq name 'standard)
          (when options (error "The standard method combination takes no options."))
-         (or *standard* (setf *standard* (%combination name nil))))
-        (t (unless (with-clos-lock (assoc name *combinations*))
-             (error "Unknown method combination ~S." name))
-           (%combination name options))))
+         (or (published *standard*)
+             (with-clos-lock
+               (or *standard*
+                   (let ((mc (%combination name nil)))
+                     (%primitive 'miser-internal/kernel/primitives::memory-barrier)
+                     (setf *standard* mc))))))
+        (t (let ((entry (assoc name (published *combinations*))))
+             (unless entry
+               (error "Unknown method combination ~S." name))
+             (when (and (cdddr entry)
+                        (not (member options '(() (:most-specific-first) (:most-specific-last))
+                                     :test 'equal)))
+               (error "Invalid ~S method combination options: ~S." name options))
+             (%combination name options)))))
 
 (defun clear-combination-documentation ()
   "Clear docstrings recorded on method combinations."

@@ -636,18 +636,28 @@ up to the next lambda-list keyword."
   (unless (symbolp object)
     (error 'type-error :datum object :expected-type 'symbol)))
 
-(defun %set-property (symbol indicator value)
-  "Set the property INDICATOR of SYMBOL to VALUE, and return VALUE."
+(defun %set-property (symbol indicator value &optional keep-existing)
+  "Set the property INDICATOR of SYMBOL to VALUE, and return VALUE, or the
+existing value when KEEP-EXISTING is true."
   (%check-symbol symbol)
-  #-miser (setf (get symbol indicator) value)
+  #-miser (let ((existing (get symbol indicator '%absent)))
+            (cond ((and keep-existing (not (eq existing '%absent))) existing)
+                  (t (setf (get symbol indicator) value))))
   #+miser
-  (let ((plist (%object-ref symbol ':symbol ':plist)))
-    (loop
-      (cond ((atom plist)
-             (%object-set symbol ':symbol ':plist
-                          (cons indicator (cons value (%object-ref symbol ':symbol ':plist))))
-             (return value))
-            ((eq (car plist) indicator)
-             (rplaca (cdr plist) value)
-             (return value))
-            (t (setq plist (cdr (cdr plist))))))))
+  (loop
+    (let ((head (%object-ref symbol ':symbol ':plist))
+          (prefix nil)
+          (next nil))
+      (do ((plist head (cdr (cdr plist))))
+          ((atom plist)
+           (unless (null plist)
+             (error 'type-error :datum plist :expected-type 'list))
+           (setq next (cons indicator (cons value head))))
+        (when (eq (car plist) indicator)
+          (when keep-existing
+            (return-from %set-property (car (cdr plist))))
+          (setq next (nreconc prefix (cons indicator (cons value (cdr (cdr plist))))))
+          (return))
+        (setq prefix (cons (car (cdr plist)) (cons (car plist) prefix))))
+      (when (eq (%primitive 'compare-and-swap symbol 5 head next) head)
+        (return-from %set-property value)))))

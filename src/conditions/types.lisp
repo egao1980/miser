@@ -14,6 +14,8 @@
    ;; Condition types, for the type system and CLOS.
    #:find-condition-class
    #:*condition-class-names*
+   #:*definitions*
+   #:*condition-lock-hook*
    #:install-condition-classes
    #:allocate-condition
    #:condition-class-of
@@ -122,6 +124,9 @@ the effective slots that a description caches are current.")
 
 (defvar *define-class* nil
   "When CLOS is live, the function that installs a condition type and its accessors.")
+
+(defvar *condition-lock-hook* nil
+  "When CLOS is live, serializes DEFINE-CONDITION under *CLOS-LOCK*.")
 
 (defun %description-for-class (class)
   ;; The ordinary name path needs only its property; class-object designators
@@ -333,25 +338,29 @@ WRITERP is true, while it accesses the slots of other types as before."
 supertypes SUPERS, the direct SLOTS, the DEFAULT-INITARGS, the REPORT, and the
 DOCUMENTATION that a CONDITION-CLASS holds; initialize its new shared slots;
 and install the readers and writers of its slots. Return NAME."
-  (let ((class (%make-condition-class name supers (%precedence name supers) slots
-                                      default-initargs report documentation)))
-    (setf (get name 'condition-class) class)
-    (%record-condition-name name)
-    (%next-condition-definition)
-    (%set-object-source class source-file source-position)
-    (dolist (entry (%effective-slots class))
-      (let ((slot (car entry))
-            (initfunction (car (cdr (cdr entry)))))
-        (when (and (member slot slots) (eq (condition-slot-allocation slot) ':class) initfunction)
-          (setf (condition-slot-shared slot) (funcall initfunction)))))
-    (cond (*define-class* (funcall *define-class* class nil))
-          (t (dolist (slot slots)
-               (dolist (reader (condition-slot-readers slot))
-                 (%define-accessor reader name (condition-slot-name slot) nil
-                                   source-file source-position))
-               (dolist (writer (condition-slot-writers slot))
-                 (%define-accessor writer name (condition-slot-name slot) t
-                                   source-file source-position))))))
+  (flet ((define-it ()
+           (let ((class (%make-condition-class name supers (%precedence name supers) slots
+                                               default-initargs report documentation)))
+             (%set-object-source class source-file source-position)
+             (setf (get name 'condition-class) class)
+             (%record-condition-name name)
+             (%next-condition-definition)
+             (dolist (entry (%effective-slots class))
+               (let ((slot (car entry))
+                     (initfunction (car (cdr (cdr entry)))))
+                 (when (and (member slot slots) (eq (condition-slot-allocation slot) ':class) initfunction)
+                   (setf (condition-slot-shared slot) (funcall initfunction)))))
+             (cond (*define-class* (funcall *define-class* class nil))
+                   (t (dolist (slot slots)
+                        (dolist (reader (condition-slot-readers slot))
+                          (%define-accessor reader name (condition-slot-name slot) nil
+                                            source-file source-position))
+                        (dolist (writer (condition-slot-writers slot))
+                          (%define-accessor writer name (condition-slot-name slot) t
+                                            source-file source-position))))))))
+    (if *condition-lock-hook*
+        (funcall *condition-lock-hook* #'define-it)
+        (define-it)))
   name)
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -405,13 +414,17 @@ that the standard describes."
   "Make NAME a condition type with the direct supertypes SUPERS while a file
 that defines it is compiled, unless it is one already or one of SUPERS is not,
 so that the forms after its definition can use the type."
-  (unless (or (find-condition-class name)
-              (dolist (super supers nil)
-                (unless (find-condition-class super)
-                  (return t))))
-    (setf (get name 'condition-class)
-          (%make-condition-class name supers (%precedence name supers) '() '() nil nil))
-    (%next-condition-definition))
+  (flet ((note-it ()
+           (unless (or (find-condition-class name)
+                       (dolist (super supers nil)
+                         (unless (find-condition-class super)
+                           (return t))))
+             (setf (get name 'condition-class)
+                   (%make-condition-class name supers (%precedence name supers) '() '() nil nil))
+             (%next-condition-definition))))
+    (if *condition-lock-hook*
+        (funcall *condition-lock-hook* #'note-it)
+        (note-it)))
   name)
 
 (defmacro define-condition (name parent-types slot-specs &rest options &environment env)
