@@ -2461,8 +2461,17 @@ static void emit_slot_store(struct sljit_compiler *c, int cons)
 {
     struct sljit_jump *number;
 
-    emit_release_fence(c);
+#if SLJIT_CONFIG_ARM_64
+    /* STLR Xt, [Xn] publishes the aligned slot with word_store's release
+     * ordering. The remembered-set check still follows the store. */
+    uint32_t rn = (uint32_t)sljit_get_register_index(SLJIT_GP_REGISTER, A);
+    uint32_t rt = (uint32_t)sljit_get_register_index(SLJIT_GP_REGISTER, ACC);
+    uint32_t stlr = 0xc89ffc00u | (rn << 5) | rt;
+
+    sljit_emit_op_custom(c, &stlr, sizeof stlr);
+#else
     sljit_emit_op1(c, SLJIT_MOV, SLJIT_MEM1(A), 0, ACC, 0);
+#endif
     sljit_emit_op2u(c, SLJIT_AND | SLJIT_SET_Z, ACC, 0, SLJIT_IMM, 1);
     number = sljit_emit_jump(c, SLJIT_ZERO);
     sljit_set_target(sljit_emit_jump(c, SLJIT_FAST_CALL),
