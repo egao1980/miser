@@ -162,6 +162,34 @@
     (assert (zerop (value-field particle a 133 pos x)))
     (assert (zerop (value-field particle a 134 pos x)))))
 
+(defun check-slices (layout)
+  (let* ((n 8201)
+         (a (make-value-array 'particle n :layout layout)))
+    (dotimes (i n)
+      (setf (value-field particle a i vel x) (/ (- i 4096) 13.0)))
+    (fails (value-axpy! a '(pos x) 0.5 '(vel x) :start -1))
+    (fails (value-axpy! a '(pos x) 0.5 '(vel x) :start 3 :end 2))
+    (fails (value-axpy! a '(pos x) 0.5 '(vel x) :end (1+ n)))
+    (value-axpy! a '(pos x) 0.5 '(vel x) :start n)
+    (value-axpy! a '(pos x) 0.5 '(vel x) :start 3 :end 8197)
+    (value-axpy! a '(pos x) -0.5 '(pos x) :steps 2 :start 8195)
+    (dotimes (i n)
+      (assert (= (value-field particle a i pos x)
+                 (* (cond ((<= 3 i 8194) 0.5)
+                          ((<= 8195 i 8196) 0.125)
+                          (t 0.0))
+                    (value-field particle a i vel x))))))
+  (let ((a (make-value-array 'particle 81 :layout layout)))
+    (dotimes (i 81) (setf (value-field particle a i vel x) 1.0))
+    ;; The first overflow is outside the slice. The second must commit
+    ;; just the prefix, even if a SIMD block has to resume in Lisp.
+    (dolist (i '(0 72))
+      (setf (value-field particle a i vel x) most-positive-single-float))
+    (assert (handler-case (progn (value-axpy! a '(pos x) 2.0 '(vel x) :start 1 :end 78) nil)
+              (floating-point-overflow () t)))
+    (dotimes (i 81)
+      (assert (= (value-field particle a i pos x) (if (<= 1 i 71) 2.0 0.0))))))
+
 (defun check-rounding ()
   ;; All lanes stay at the same spacing for the first cases. Start with
   ;; both even and odd low bits and add positive and negative half-ULPs.
@@ -193,5 +221,6 @@
     (exercise layout n))
   (check-reduction layout)
   (native-vectors layout)
-  (check-updates layout))
+  (check-updates layout)
+  (check-slices layout))
 (write-line "Packed value tests passed.")

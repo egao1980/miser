@@ -407,6 +407,14 @@ at each step. If the paths coincide, each step uses the previous result
 as its source. If a step signals and unwinds, that record is unchanged.
 Use separate calls when other work must observe each pass.
 
+`:start` and `:end` select a half-open range of records. The defaults
+are zero and the array length. For example,
+`(miser-ext:value-axpy! a '(pos x) 0.5 '(vel x) :start 10 :end 20)`
+updates records 10 through 19. The call runs on the current thread.
+Independent threads can update disjoint ranges. A trap in one thread
+does not stop the others. Synchronize before using the combined result,
+as in the [particle example](../examples/particles.lisp).
+
 ### Type names and specifiers
 
 `miser-ext:type-name-p` recognizes symbols that name built-in types, classes,

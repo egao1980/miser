@@ -74,54 +74,78 @@ static int constant_spacing(uint32_t *out, const float *x, const float *delta, s
     return !invalid;
 }
 
-/* Fixed trip counts let the compiler keep a block in registers. The
- * one-word vector header can leave the first payload eight bytes short
- * of alignment. Peel those lanes without changing the heap layout. */
+/* The compiler sees fixed tile sizes for full blocks and short tails. */
+static inline int add_block(unsigned char *dst, const unsigned char *src, size_t lanes,
+                            float scale, size_t steps)
+{
+    float sums[F32_LANES], delta[F32_LANES];
+    unsigned largest = 0;
+    size_t bytes = lanes * sizeof(float);
+
+    memcpy(delta, src, bytes);
+    memcpy(sums, dst, bytes);
+    for (size_t i = 0; i < lanes; i++) {
+        delta[i] *= scale;
+    }
+    if (lanes == F32_LANES && steps >= 32 && steps <= 256) {
+        uint32_t end[F32_LANES];
+
+        if (constant_spacing(end, sums, delta, steps)) {
+            memcpy(dst, end, bytes);
+            return 1;
+        }
+    }
+    for (size_t j = 0; j < steps; j++) {
+        for (size_t i = 0; i < lanes; i++) {
+            sums[i] += delta[i];
+        }
+    }
+    for (size_t i = 0; i < lanes; i++) {
+        unsigned magnitude = single_bits(sums[i]) << 1;
+
+        largest = magnitude > largest ? magnitude : largest;
+    }
+    if (largest >= 0xff000000) {
+        return 0;
+    }
+    memcpy(dst, sums, bytes);
+    return 1;
+}
+
 static size_t scaled_add(unsigned char *dst, const unsigned char *src, size_t step,
                          size_t count, float scale, size_t steps)
 {
-    size_t base = 0, i, j;
+    size_t base = 0;
 
     if (step != sizeof(float) || (steps > 1 && dst == src)) {
         return scaled_add_scalar(dst, src, step, count, scale, steps);
     }
-    if (steps == 1 && count >= F32_LANES && ((uintptr_t)dst & 15) == 8) {
-        base = scaled_add_scalar(dst, src, step, 2, scale, 1);
-        if (base != 2) {
-            return base;
-        }
-    }
-    for (; count - base >= F32_LANES; base += F32_LANES) {
-        float sums[F32_LANES], delta[F32_LANES];
-        unsigned largest = 0;
+    if (steps == 1) {
+        /* Align stores after the vector header or a slice boundary. */
+        size_t head = (-(uintptr_t)dst & 15) / sizeof(float);
 
-        memcpy(delta, src + base * sizeof(float), sizeof delta);
-        memcpy(sums, dst + base * sizeof(float), sizeof sums);
-        for (i = 0; i < F32_LANES; i++) {
-            delta[i] *= scale;
-        }
-        if (steps >= 32 && steps <= 256) {
-            uint32_t end[F32_LANES];
-
-            if (constant_spacing(end, sums, delta, steps)) {
-                memcpy(dst + base * sizeof(float), end, sizeof end);
-                continue;
+        if (head && count >= F32_LANES) {
+            base = scaled_add_scalar(dst, src, step, head, scale, 1);
+            if (base != head) {
+                return base;
             }
         }
-        for (j = 0; j < steps; j++) {
-            for (i = 0; i < F32_LANES; i++) {
-                sums[i] += delta[i];
+        for (; count - base >= F32_LANES; base += F32_LANES) {
+            if (!add_block(dst + base * step, src + base * step, F32_LANES, scale, 1)) {
+                return base;
             }
         }
-        for (i = 0; i < F32_LANES; i++) {
-            unsigned magnitude = single_bits(sums[i]) & 0x7fffffff;
-
-            largest = magnitude > largest ? magnitude : largest;
+        for (; count - base >= 4; base += 4) {
+            if (!add_block(dst + base * step, src + base * step, 4, scale, 1)) {
+                return base;
+            }
         }
-        if (largest >= 0x7f800000) {
-            return base;
+    } else {
+        for (; count - base >= F32_LANES; base += F32_LANES) {
+            if (!add_block(dst + base * step, src + base * step, F32_LANES, scale, steps)) {
+                return base;
+            }
         }
-        memcpy(dst + base * sizeof(float), sums, sizeof sums);
     }
     return base + scaled_add_scalar(dst + base * step, src + base * step, step,
                                     count - base, scale, steps);

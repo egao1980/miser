@@ -213,6 +213,8 @@ between identical layouts moves the backing lanes directly.
 
 The VM receives a vector, offset and stride for each field operation.
 Contiguous updates stage 16 results so the C compiler can vectorize them.
+Single passes handle up to three leading floats to align stores, then
+use four-float blocks for short tails. A slice may start at any record.
 A nonfinite result leaves that block unwritten. Lisp resumes at its first
 element to preserve floating-point traps without replaying stores.
 Summation preserves the order of additions. Each native call handles at

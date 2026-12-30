@@ -28,10 +28,11 @@
                     (fields name)))))
 
 (defun field-index (name path)
-  (let* ((all (leaves name))
-         (index (position path all :test #'equal :key #'first)))
-    (unless index (error "No scalar field ~S in ~S." path name))
-    (values index (second (nth index all)) (length all))))
+  (let ((all (leaves name)))
+    (loop for (field type) in all
+          for index from 0
+          when (equal field path) return (values index type (length all))
+          finally (error "No scalar field ~S in ~S." path name))))
 
 (defun constructor (name)
   (intern (format nil "MAKE-~A" (symbol-name name)) (symbol-package name)))
@@ -177,42 +178,58 @@
       (aref data index)
       (prim:%primitive 'bits-single (aref data index))))
 
-(defun value-axpy! (array destination scale source &key (steps 1))
-  "Add SCALE times SOURCE to DESTINATION, performing STEPS updates per record."
+(defun update-one (dst di scale src si steps)
+  ;; Reproduce the thread's floating-point traps before storing this record.
+  (let ((sum (float-at dst di))
+        (x (float-at src si))
+        (same (and (eq dst src) (= di si))))
+    (dotimes (j steps)
+      (incf sum (* scale (if same sum x))))
+    (setf (aref dst di)
+          (if (typep dst '(simple-array single-float (*)))
+              sum (prim:%primitive 'single-bits sum)))))
+
+(defun value-axpy! (array destination scale source &key (steps 1) (start 0) end)
+  "Add SCALE times SOURCE to DESTINATION, performing STEPS updates per record in [START, END)."
   (check-type scale single-float)
   (check-type steps (integer 0 *))
+  (let ((n (length array)))
+    (unless end (setf end n))
+    (unless (and (integerp start) (integerp end) (<= 0 start end n))
+      (error "Invalid value array range ~S to ~S for length ~D." start end n)))
   (multiple-value-bind (dst di stride dt) (value-slice array destination)
     (multiple-value-bind (src si step st) (value-slice array source)
       (declare (ignore step))
       (unless (and (eq dt 'single-float) (eq st 'single-float))
         (error "Both paths must name single floats."))
-      ;; Bound work between safepoints. The VM returns the number of
-      ;; records committed before a block with exceptional arithmetic.
-      (unless (zerop steps)
-        (let ((limit (if (= steps 1) 4096 (floor 4096 steps))))
-          (loop with remaining = (length array)
-                for count = (min remaining limit)
-                while (plusp remaining)
-                do (let ((done (cond ((= steps 1)
-                                      (prim:%primitive 'f32-axpy dst di stride count scale src si))
-                                     ((zerop count) 0)
-                                     (t (prim:%primitive 'f32-axpy-steps dst di stride count
-                                                         scale src si steps)))))
-                     (incf di (* stride done))
-                     (incf si (* stride done))
-                     (decf remaining done)
-                     (when (or (zerop count) (< done count))
-                       (let ((sum (float-at dst di))
-                             (x (float-at src si))
-                             (same (and (eq dst src) (= di si))))
-                         (dotimes (j steps)
-                           (incf sum (* scale (if same sum x))))
-                         (setf (aref dst di)
-                               (if (typep dst '(simple-array single-float (*)))
-                                   sum (prim:%primitive 'single-bits sum))))
-                       (incf di stride)
-                       (incf si stride)
-                       (decf remaining))))))))
+      ;; Return to Lisp every 4096 updates. The VM stops at the first
+      ;; uncommitted block on exceptional arithmetic.
+      (cond ((zerop steps))
+            ((and (= steps 1) (= stride 1))
+             ;; Unit-stride fields share one index.
+             (loop while (< start end)
+                   do (let* ((count (min 4096 (- end start)))
+                             (done (prim:%primitive 'f32-axpy dst start 1 count scale src start)))
+                        (incf start done)
+                        (when (< done count)
+                          (update-one dst start scale src start 1)
+                          (incf start)))))
+            (t
+             (incf di (* stride start))
+             (incf si (* stride start))
+             (loop with limit = (floor 4096 steps)
+                   while (< start end)
+                   do (let* ((count (min limit (- end start)))
+                             (done (if (zerop count) 0
+                                       (prim:%primitive 'f32-axpy-steps dst di stride count
+                                                        scale src si steps))))
+                        (when (or (zerop count) (< done count))
+                          (update-one dst (+ di (* stride done)) scale src
+                                      (+ si (* stride done)) steps)
+                          (incf done))
+                        (incf di (* stride done))
+                        (incf si (* stride done))
+                        (incf start done)))))))
   array)
 
 (defun value-sum (array path)
