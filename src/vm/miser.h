@@ -729,6 +729,13 @@ static inline int is_data_vector(value v)
            w != MISER_WIDETAG_STRING_BUFFER;
 }
 
+/* A value vector has a logical length but no inline elements. Never pass
+ * it to the byte, FFI or bulk-copy paths for raw data vectors. */
+static inline int is_vector_storage(value v)
+{
+    return is_data_vector(v) || is_type(v, MISER_WIDETAG_VALUE_VECTOR);
+}
+
 /* Handles: values held by C code across an allocation. */
 static inline void handle_push(struct thread *th, value v)
 {

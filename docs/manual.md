@@ -358,7 +358,7 @@ its uses. Choose a new name to change a layout.
   (mass single-float) (id (unsigned-byte 32)))
 
 (let ((a (miser-ext:make-value-array 'particle 1000 :layout :soa)))
-  (setf (miser-ext:value-ref particle a 0)
+  (setf (aref a 0)
         (make-particle (make-vec3 1.0 2.0 3.0) (make-vec3 2.0 0.0 0.0) 4.0 1))
   (incf (miser-ext:value-field particle a 0 mass) 1.0)
   (miser-ext:value-axpy! a '(pos x) 0.5 '(vel x))
@@ -366,12 +366,18 @@ its uses. Choose a new name to change a layout.
           (miser-ext:value-sum a '(mass))))  ; 2.0 and 5.0
 ```
 
-`make-value-array` creates fixed-length, zero-filled storage. Pass the
-literal type name to `value-ref` for an independent snapshot or to
-`value-field` for a scalar. Both are SETF places. A snapshot keeps its
-old values when the array changes. Field paths use the slot symbols
-from the definition. These operations leave CL arrays and DEFSTRUCT
-unchanged.
+`make-value-array` creates a fixed-length, zero-filled vector.
+`(make-array 1000 :element-type 'particle)` also selects packed AoS
+storage. Standard operations such as `length`, `elt`, `aref`, `replace`
+and `loop for p across a` work with these vectors. Reading an element
+materializes an independent record. It keeps its old values when the
+array changes. Set an entire element with `(setf (aref a i) p)`.
+
+For a single field, `value-field` takes the literal type name, the
+packed vector, the index and a path of slot symbols from the definition.
+It reads or writes just that field without constructing a record.
+Use the packed vector itself for the field operations below. For an
+adjustable or displaced view, use ordinary array operations.
 
 The default `:aos` interleaves complete records in declaration order,
 flattening nested fields without padding. This particle takes 32 bytes.

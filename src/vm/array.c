@@ -678,7 +678,7 @@ static int find_element(struct thread *th, value v, value index, value *data, si
     /* k is the index in w, which is offset more than index. A negative
      * index makes k greater than any size, before anything is added. */
     k = (uint64_t)fixnum_value(index);
-    while (w != vm.nil && !is_data_vector(w)) {
+    while (w != vm.nil && !is_vector_storage(w)) {
         value *p = obj(w);
         value displacement;
         uint64_t size = 1, axis;
@@ -719,6 +719,11 @@ int vector_ref(struct thread *th, value v, value index, value *result)
     if (status == PRIM_OK && data == vm.nil) {
         return element_error(th, vm.nil, vm.nil);
     }
+    if (status == PRIM_OK && is_type(data, MISER_WIDETAG_VALUE_VECTOR)) {
+        th->trap_args[0] = data;
+        th->trap_args[1] = make_fixnum((int64_t)i);
+        return MISER_TRAP_VALUE_VECTOR_REF;
+    }
     return status == PRIM_OK ? data_ref(th, data, i, result) : status;
 }
 
@@ -730,6 +735,12 @@ int vector_set(struct thread *th, value v, value index, value x)
 
     if (status == PRIM_OK && data == vm.nil) {
         return element_error(th, x, vm.nil);
+    }
+    if (status == PRIM_OK && is_type(data, MISER_WIDETAG_VALUE_VECTOR)) {
+        th->trap_args[0] = data;
+        th->trap_args[1] = make_fixnum((int64_t)i);
+        th->trap_args[2] = x;
+        return MISER_TRAP_VALUE_VECTOR_SET;
     }
     return status == PRIM_OK ? data_set(th, data, i, x) : status;
 }
@@ -752,6 +763,9 @@ int jit_vector_ref(value v, value index, struct thread *th)
             return 0;
         }
         w = widetag_of(data);
+        if (w == MISER_WIDETAG_VALUE_VECTOR) {
+            return 0;
+        }
     }
     if (w >= MISER_WIDETAG_U8_VECTOR) {
         return immediate_element(w, (const unsigned char *)(obj(data) + 1), i, &th->acc);
@@ -768,6 +782,9 @@ int jit_vector_set(value v, value index, value x, struct thread *th)
         return 1;
     }
     if (find_element(th, v, index, &data, &i) != PRIM_OK || data == vm.nil) {
+        return 0;
+    }
+    if (is_type(data, MISER_WIDETAG_VALUE_VECTOR)) {
         return 0;
     }
     if (is_type(data, MISER_WIDETAG_STRING)) {

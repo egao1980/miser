@@ -278,7 +278,7 @@ test-values: build/miser
 	MISER_JIT=0 ./build/miser tests/values.lisp
 
 # Smoke-check every example script with the release executable and modules.
-test-examples: release
+test-examples: release test-values
 	@set -e; \
 	for f in examples/*.lisp; do \
 		[ -f "$$f" ] || { echo "No examples found." >&2; exit 1; }; \

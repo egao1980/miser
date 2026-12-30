@@ -1,0 +1,66 @@
+Apple M4, Apple Clang 21.0.0, arm64 macOS
+
+Miser (JIT enabled)
+
+4096 particles, 128 measured passes after warm-up
+AOS  0.818 ns/record  56 bytes
+mass  6.931 ns/record  56 bytes
+VM mass  0.788 ns/record  56 bytes
+SOA  0.273 ns/record  56 bytes
+mass  6.905 ns/record  56 bytes
+VM mass  0.668 ns/record  56 bytes
+vectors  7.498 ns/record  56 bytes
+mass  5.238 ns/record  56 bytes
+defstruct  6.258 ns/record  56 bytes
+mass  4.534 ns/record  56 bytes
+x checksum 528384, mass checksum 4096
+131072 particles, 32 measured passes after warm-up
+AOS  0.564 ns/record  56 bytes
+mass  7.025 ns/record  56 bytes
+VM mass  0.597 ns/record  56 bytes
+SOA  0.159 ns/record  56 bytes
+mass  7.037 ns/record  56 bytes
+VM mass  0.623 ns/record  56 bytes
+vectors  7.515 ns/record  56 bytes
+mass  5.124 ns/record  56 bytes
+defstruct  6.205 ns/record  56 bytes
+mass  4.454 ns/record  56 bytes
+x checksum 4325376, mass checksum 131072
+
+Miser (MISER_JIT=0)
+
+4096 particles, 128 measured passes after warm-up
+AOS  0.843 ns/record  56 bytes
+mass  44.487 ns/record  56 bytes
+VM mass  0.883 ns/record  56 bytes
+SOA  0.456 ns/record  56 bytes
+mass  38.179 ns/record  56 bytes
+VM mass  0.839 ns/record  56 bytes
+vectors  16.956 ns/record  56 bytes
+mass  10.515 ns/record  56 bytes
+defstruct  18.612 ns/record  56 bytes
+mass  12.390 ns/record  56 bytes
+x checksum 528384, mass checksum 4096
+131072 particles, 32 measured passes after warm-up
+AOS  0.584 ns/record  56 bytes
+mass  43.378 ns/record  56 bytes
+VM mass  0.584 ns/record  56 bytes
+SOA  0.171 ns/record  56 bytes
+mass  38.390 ns/record  56 bytes
+VM mass  0.571 ns/record  56 bytes
+vectors  16.953 ns/record  56 bytes
+mass  10.549 ns/record  56 bytes
+defstruct  18.768 ns/record  56 bytes
+mass  12.181 ns/record  56 bytes
+x checksum 4325376, mass checksum 131072
+
+C (-O3 -ffp-contract=off)
+
+4096 particles, 128 passes, ns/record
+AoS 0.204 mass 0.545
+SoA 0.052 mass 0.546
+x checksum 528384, mass checksum 4096
+131072 particles, 32 passes, ns/record
+AoS 0.466 mass 0.553
+SoA 0.084 mass 0.548
+x checksum 4325376, mass checksum 131072

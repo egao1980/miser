@@ -306,7 +306,8 @@ includes, and itself.")
     foreign-pointer
     exit-point
     function-cell
-    stack)
+    stack
+    value-vector)
   "Widetags of headered objects. A widetag's number is its position plus 1,
 so that a zero word is never a header.")
 
@@ -363,7 +364,9 @@ header. Their numbers follow the widetags, starting at 200.")
     (foreign-pointer (:slots (address :raw)))
     (exit-point (:slots (entry :tagged) (state :tagged)))
     (function-cell (:slots (name :tagged) (function :tagged)))
-    (stack (:slots (context :raw))))
+    (stack (:slots (context :raw)))
+    (value-vector (:info "length in records")
+                  (:slots (name :tagged) (data :tagged))))
   "Object layouts, as (widetag option...). Options:
 
   (:info doc)              What the header's 48-bit info field holds.
@@ -819,7 +822,9 @@ return.")
     (foreign-thread (function)
                     "C called the callback of FUNCTION on a thread that it made. The call has the callback's
 arguments after FUNCTION; C gets its value, or zero if it has none. FUNCTION is NIL when such a
-thread ends."))
+thread ends.")
+    (value-vector-ref (vector index) "Materialize a packed record for AREF.")
+    (value-vector-set (vector index value) "Store a whole record and return VALUE."))
   "Traps, as (name arguments doc). A trap calls the function at the trap's
 number in the trap vector (root TRAP-VECTOR) with the arguments, as an
 ordinary Lisp call; its value becomes acc and execution continues after the

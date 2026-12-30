@@ -329,7 +329,8 @@
 #define MISER_WIDETAG_EXIT_POINT 32
 #define MISER_WIDETAG_FUNCTION_CELL 33
 #define MISER_WIDETAG_STACK 34
-#define MISER_WIDETAG_COUNT 34
+#define MISER_WIDETAG_VALUE_VECTOR 35
+#define MISER_WIDETAG_COUNT 35
 #define MISER_WIDETAG_LIST(X) \
     X(SYMBOL, "symbol") \
     X(SIMPLE_VECTOR, "simple-vector") \
@@ -364,7 +365,8 @@
     X(FOREIGN_POINTER, "foreign-pointer") \
     X(EXIT_POINT, "exit-point") \
     X(FUNCTION_CELL, "function-cell") \
-    X(STACK, "stack")
+    X(STACK, "stack") \
+    X(VALUE_VECTOR, "value-vector")
 
 /* Type codes of objects without a header. */
 #define MISER_TYPE_CODE_FIXNUM 200
@@ -566,6 +568,13 @@
 #define MISER_STACK_CONTEXT 1
 #define MISER_STACK_FIXED_WORDS 2
 
+/* value-vector: info is the length in records. */
+/* tagged word */
+#define MISER_VALUE_VECTOR_NAME 1
+/* tagged word */
+#define MISER_VALUE_VECTOR_DATA 2
+#define MISER_VALUE_VECTOR_FIXED_WORDS 3
+
 /* X(NAME, fixed words, tagged word mask, weak word mask, tail kind, tail bits): bit I of a mask is word I; tail kind 0 means no tail. */
 #define MISER_OBJECT_LIST(X) \
     X(SYMBOL, 6, 0x3E, 0x0, 0, 0) \
@@ -601,7 +610,8 @@
     X(FOREIGN_POINTER, 2, 0x0, 0x0, 0, 0) \
     X(EXIT_POINT, 3, 0x6, 0x0, 0, 0) \
     X(FUNCTION_CELL, 3, 0x6, 0x0, 0, 0) \
-    X(STACK, 2, 0x0, 0x0, 0, 0)
+    X(STACK, 2, 0x0, 0x0, 0, 0) \
+    X(VALUE_VECTOR, 3, 0x6, 0x0, 0, 0)
 
 /* Type classes. */
 /* Every object. */
@@ -729,7 +739,11 @@
 #define MISER_TRAP_GENERIC_NEGATE 33
 /* C called the callback of FUNCTION on a thread that it made. The call has the callback's arguments after FUNCTION; C gets its value, or zero if it has none. FUNCTION is NIL when such a thread ends. */
 #define MISER_TRAP_FOREIGN_THREAD 34
-#define MISER_TRAP_COUNT 35
+/* Materialize a packed record for AREF. */
+#define MISER_TRAP_VALUE_VECTOR_REF 35
+/* Store a whole record and return VALUE. */
+#define MISER_TRAP_VALUE_VECTOR_SET 36
+#define MISER_TRAP_COUNT 37
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_TRAP_LIST(X) \
@@ -767,7 +781,9 @@
     X(TOO_MANY_ARGUMENTS, "too-many-arguments", 2) \
     X(BIND_GLOBAL_VARIABLE, "bind-global-variable", 1) \
     X(GENERIC_NEGATE, "generic-negate", 1) \
-    X(FOREIGN_THREAD, "foreign-thread", 1)
+    X(FOREIGN_THREAD, "foreign-thread", 1) \
+    X(VALUE_VECTOR_REF, "value-vector-ref", 2) \
+    X(VALUE_VECTOR_SET, "value-vector-set", 3)
 
 /* Primitives. */
 /* Write bytes START to END of a string or u8-vector to descriptor FD. Return the number written. */

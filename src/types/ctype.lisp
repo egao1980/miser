@@ -1085,15 +1085,13 @@ but those of the sorts given."
 Otherwise return (values NIL NIL NIL NIL)."
   (cond ((miser-internal/arrays/storage:data-vector-p object)
          (values t
-                 (miser-internal/arrays/storage:code-element-type (%type-code object))
+                 (array-element-type object)
                  t
                  (list (%header-info object))))
         ((miser-internal/arrays/storage:header-p object)
-         (let* ((simp (miser-internal/arrays/storage:simple-array-p object))
-                (data (miser-internal/arrays/storage:array-data object))
-                (etag (cond ((null data) 'nil)
-                            (t (miser-internal/arrays/storage:code-element-type (%type-code data))))))
-           (values t etag simp (%header-dimensions object))))
+         (values t (array-element-type object)
+                 (miser-internal/arrays/storage:simple-array-p object)
+                 (%header-dimensions object)))
         (t
          (values nil nil nil nil))))
 

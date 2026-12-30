@@ -4,7 +4,6 @@
    #:value-sum
    #:defvalue
    #:make-value-array
-   #:value-ref
    #:value-field
    #:value-slice
    #:value-axpy!

@@ -202,8 +202,14 @@ The compiler expands a literal field path to a column number or an
 offset within a record. SoA columns use specialized vectors. AoS uses
 one unsigned word vector and reinterprets float bits at the point of
 access. Both keep references out of the payload. The collector sees
-ordinary vectors and frames still carry tagged values. Reading a whole
-record constructs a read-only structure at that boundary.
+the value-vector header's two references to a type name and backing
+storage. Frames still carry tagged values. The header records the logical
+length and never serves as raw storage for foreign pointers.
+
+AREF1 and SET-AREF1 resolve displacement and check bounds as for other
+vectors. For a whole record, a trap calls the type's generated reader or
+writer. A read constructs an independent, read-only structure. Copying
+between identical layouts moves the backing lanes directly.
 
 The VM receives a vector, offset and stride for each field operation
 on a batch. Contiguous updates stage a small block of results so the C

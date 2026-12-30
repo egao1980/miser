@@ -1,8 +1,9 @@
 (defpackage #:miser-internal/ext/value
   (:use #:cl)
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives))
-  (:import-from #:miser-ext #:defvalue #:make-value-array #:value-ref
-                #:value-field #:value-slice #:value-axpy! #:value-sum)
+  (:import-from #:miser-internal/arrays/storage #:value-fields #:value-vector-p)
+  (:import-from #:miser-internal/kernel/traps #:set-trap-handler)
+  (:import-from #:miser-ext #:defvalue #:make-value-array #:value-field #:value-slice #:value-axpy! #:value-sum)
   (:documentation "Fixed-layout values and packed arrays of 32-bit lanes."))
 
 (in-package #:miser-internal/ext/value)
@@ -51,30 +52,51 @@
          (error "The layout of ~S is already fixed." ',name))
        (setf (get ',name 'value-fields) ',fields))
      (defstruct (,name (:constructor ,(constructor name) ,(mapcar #'first fields))
-                       (:copier nil))
+                 (:copier nil))
        ,@(loop for (slot type) in fields
-               collect `(,slot (error "Missing field.") :type ,type :read-only t)))))
+               collect `(,slot (error "Missing field.") :type ,type :read-only t)))
+     (setf (get ',name 'read-value)
+           (lambda (a i) (record-access ,name a i))
+           (get ',name 'write-value)
+           (lambda (a i x) (record-access ,name a i x)))
+     ',name))
 
-(defstruct (packed (:constructor packed (name count data))
-                   (:copier nil) (:predicate nil))
-  (name nil :read-only t)
-  (count 0 :read-only t)
-  (data nil :read-only t))
+(declaim (inline packed-name packed-data checked-data))
+
+(defun packed-name (array)
+  (unless (value-vector-p array)
+    (error 'type-error :datum array :expected-type 'vector))
+  (prim:%object-ref array ':value-vector ':name))
+
+(defun packed-data (array)
+  (prim:%object-ref array ':value-vector ':data))
+
+(defun read-value (array index)
+  (funcall (get (packed-name array) 'read-value) array index))
+
+(defun write-value (array index new)
+  (funcall (get (packed-name array) 'write-value) array index new))
+
+(set-trap-handler 'value-vector-ref 'read-value)
+(set-trap-handler 'value-vector-set 'write-value)
 
 (defun make-value-array (name count &key (layout ':aos))
   "Allocate COUNT zeroed records of value type NAME."
   (check-type count (integer 0 *))
-  (let ((leaves (leaves name)))
-    (packed name count
-            (ecase layout
-              (:aos (make-array (* count (length leaves))
-                                :element-type '(unsigned-byte 32) :initial-element 0))
-              (:soa (map 'vector
-                         (lambda (leaf)
-                           (let ((type (second leaf)))
-                             (make-array count :element-type type
-                                         :initial-element (if (eq type 'single-float) 0.0 0))))
-                         leaves))))))
+  (let ((leaves (leaves name))
+        (v (prim:%allocate ':value-vector count)))
+    (prim:%object-set v ':value-vector ':name name)
+    (prim:%object-set v ':value-vector ':data
+                      (ecase layout
+                        (:aos (make-array (* count (length leaves))
+                                          :element-type '(unsigned-byte 32) :initial-element 0))
+                        (:soa (map 'vector
+                                   (lambda (leaf)
+                                     (let ((type (second leaf)))
+                                       (make-array count :element-type type
+                                                         :initial-element (if (eq type 'single-float) 0.0 0))))
+                                   leaves))))
+    v))
 
 (defun value-slice (array path)
   "Return backing vector, offset, stride in lanes and scalar type for PATH."
@@ -117,33 +139,38 @@
             (access-form name a i path new)
             (access-form name a i path nil))))
 
-(defun record-form (name a i type path new)
-  (cond ((scalar-p type)
-         (if new
-             `(setf (value-field ,name ,a ,i ,@path) ,new)
-             `(value-field ,name ,a ,i ,@path)))
-        (t
-         (cons (if new 'progn (constructor type))
-               (loop for (slot field-type) in (fields type)
-                     for accessor = (intern (format nil "~A-~A" (symbol-name type)
-                                                    (symbol-name slot))
-                                            (symbol-package type))
-                     collect (record-form name a i field-type (append path (list slot))
-                                          (when new `(,accessor ,new))))))))
-
-(defmacro value-ref (name array index)
-  "Read an independent record or replace it with SETF."
-  (let ((a (gensym)) (i (gensym)))
-    `(let ((,a ,array) (,i ,index))
-       ,(record-form name a i name nil nil))))
-
-(define-setf-expander value-ref (name array index)
-  (let ((a (gensym)) (i (gensym)) (new (gensym)))
-    (values (list a i) (list array index) (list new)
-            `(progn (check-type ,new ,name)
-                    ,(record-form name a i name nil new)
-                    ,new)
-            (record-form name a i name nil nil))))
+(defmacro record-access (name array index &optional new)
+  ;; The VM has checked the logical index and resolved displacement. Load
+  ;; the payload once and select one layout for the entire record.
+  (let ((data (gensym)) (base (gensym)))
+    (labels ((expand (type path value columnp)
+               (cond ((scalar-p type)
+                      (let* ((offset (field-index name path))
+                             (place (if columnp
+                                        `(aref (svref ,data ,offset) ,index)
+                                        `(aref ,data (+ ,base ,offset))))
+                             (bits (and (not columnp) (eq type 'single-float))))
+                        (cond (value
+                               `(setf ,place ,(if bits
+                                                  `(prim:%primitive 'single-bits ,value)
+                                                  value)))
+                              (bits `(prim:%primitive 'bits-single ,place))
+                              (t place))))
+                     (t
+                      (cons (if value 'progn (constructor type))
+                            (loop for (slot field-type) in (fields type)
+                                  for accessor = (intern (format nil "~A-~A" (symbol-name type)
+                                                                 (symbol-name slot))
+                                                         (symbol-package type))
+                                  collect (expand field-type (append path (list slot))
+                                                  (when value `(,accessor ,value)) columnp)))))))
+      `(let ((,data (packed-data ,array)))
+         ,@(when new `((check-type ,new ,name)))
+         (if (simple-vector-p ,data)
+             ,(expand name nil new t)
+             (let ((,base (* ,index ,(length (leaves name)))))
+               ,(expand name nil new nil)))
+         ,@(when new (list new))))))
 
 (defun float-at (data index)
   (if (typep data '(simple-array single-float (*)))
@@ -160,7 +187,7 @@
         (error "Both paths must name single floats."))
       ;; Bound time between safepoints. Resume exceptional arithmetic in
       ;; Lisp to honor the thread's float traps and restarts.
-      (loop with remaining = (packed-count array)
+      (loop with remaining = (length array)
             for count = (min remaining 4096)
             while (plusp count)
             do (let ((done (prim:%primitive 'f32-axpy dst di stride count scale src si)))
@@ -182,8 +209,8 @@
   (multiple-value-bind (data offset stride type) (value-slice array path)
     (unless (eq type 'single-float) (error "Expected a single-float field."))
     (loop with sum = 0.0
-          for start from 0 below (packed-count array) by 4096
-          for count = (min 4096 (- (packed-count array) start))
+          for start from 0 below (length array) by 4096
+          for count = (min 4096 (- (length array) start))
           for result = (prim:%primitive 'f32-sum data offset stride count sum)
           do (cond (result (setf sum result))
                    (t (dotimes (i count)
