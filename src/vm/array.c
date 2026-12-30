@@ -119,10 +119,15 @@ static inline int add_block(unsigned char *dst, const unsigned char *src, size_t
         if (width == lanes) {
             return 0;
         }
+        /* Keep the recheck a reduction. Early exits here can make
+         * the compiler spill the common path's vector results. */
+        unsigned invalid = 0;
+
         for (size_t i = 0; i < lanes; i++) {
-            if ((single_bits(sums[i]) << 1) >= 0xff000000) {
-                return 0;
-            }
+            invalid |= (single_bits(sums[i]) << 1) >= 0xff000000;
+        }
+        if (invalid) {
+            return 0;
         }
     }
     memcpy(dst, sums, bytes);
