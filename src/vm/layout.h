@@ -1152,7 +1152,11 @@
 #define MISER_PRIM_SCAN_BYTES 189
 /* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. An end can be NIL for the end of a string. */
 #define MISER_PRIM_COMPARE_BYTES 190
-#define MISER_PRIM_COUNT 191
+/* Add SCALE times SRC to DST for COUNT single floats, starting at DI and SI with common positive STRIDE in 32-bit lanes. Return the count completed before a block needing Lisp floating-point handling. */
+#define MISER_PRIM_F32_AXPY 191
+/* Accumulate COUNT single floats in order. Return NIL for nonfinite sums so Lisp can retry the block with the current floating-point trap mask. */
+#define MISER_PRIM_F32_SUM 192
+#define MISER_PRIM_COUNT 193
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1346,7 +1350,9 @@
     X(SEARCH_STRING, "search-string", 7) \
     X(CHANGE_CASE, "change-case", 4) \
     X(SCAN_BYTES, "scan-bytes", 5) \
-    X(COMPARE_BYTES, "compare-bytes", 6)
+    X(COMPARE_BYTES, "compare-bytes", 6) \
+    X(F32_AXPY, "f32-axpy", 7) \
+    X(F32_SUM, "f32-sum", 5)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

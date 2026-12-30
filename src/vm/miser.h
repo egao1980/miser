@@ -1496,6 +1496,7 @@ int vector_set(struct thread *th, value v, value index, value x);
 int change_case(struct thread *th, value *args, value *result);
 /* The primitives FILL-VECTOR and REPLACE-VECTOR. */
 int fill_vector(struct thread *th, value *args, value *result);
+int f32_kernel(struct thread *th, unsigned prim, value *args, value *result);
 int replace_vector(struct thread *th, value *args, value *result);
 int compare_strings(struct thread *th, value *args, value *result);
 int search_string(struct thread *th, value *args, value *result);

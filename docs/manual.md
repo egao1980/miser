@@ -345,6 +345,54 @@ for deviations from the standard and known issues.
 
 These packages and `COMMON-LISP` are locked.
 
+### Packed values
+
+`miser-ext:defvalue` defines a record with a positional constructor and
+read-only accessors. A field is a `single-float`, an `(unsigned-byte 32)`
+or a previously defined value type. Define each type before compiling
+its uses. Choose a new name to change a layout.
+
+```lisp
+(miser-ext:defvalue vec3 (x single-float) (y single-float) (z single-float))
+(miser-ext:defvalue particle (pos vec3) (vel vec3)
+  (mass single-float) (id (unsigned-byte 32)))
+
+(let ((a (miser-ext:make-value-array 'particle 1000 :layout :soa)))
+  (setf (miser-ext:value-ref particle a 0)
+        (make-particle (make-vec3 1.0 2.0 3.0) (make-vec3 2.0 0.0 0.0) 4.0 1))
+  (incf (miser-ext:value-field particle a 0 mass) 1.0)
+  (miser-ext:value-axpy! a '(pos x) 0.5 '(vel x))
+  (values (miser-ext:value-field particle a 0 pos x)
+          (miser-ext:value-sum a '(mass))))  ; 2.0 and 5.0
+```
+
+`make-value-array` creates fixed-length, zero-filled storage. Pass the
+literal type name to `value-ref` for an independent snapshot or to
+`value-field` for a scalar. Both are SETF places. A snapshot keeps its
+old values when the array changes. Field paths use the slot symbols
+from the definition. These operations leave CL arrays and DEFSTRUCT
+unchanged.
+
+The default `:aos` interleaves complete records in declaration order,
+flattening nested fields without padding. This particle takes 32 bytes.
+`:soa` gives each scalar its own contiguous, specialized vector, useful
+when a loop needs only a few fields.
+
+`(miser-ext:value-slice a '(mass))` returns the live backing vector,
+offset, stride and field type. Offset and stride count 32-bit lanes.
+For AoS this example gives an unsigned word vector, 6, 8 and SINGLE-FLOAT.
+Float lanes hold their IEEE bits. For SoA it gives a single-float vector,
+0, 1 and SINGLE-FLOAT. Writes to the vector change the array. Use the
+usual [vector lifetime rules](#foreign-function-interface) when passing it
+to native code. Check the receiving API's padding and alignment requirements.
+
+`value-axpy!` adds a single-float scale times a source field to a
+destination field in each record and returns the array. Both paths
+must name single floats and may be identical. `value-sum` accumulates
+one such field in index order from 0.0. Both use VM kernels. Exceptional
+arithmetic resumes in Lisp with the thread's float traps. Earlier updates
+remain visible if a later operation signals.
+
 ### Type names and specifiers
 
 `miser-ext:type-name-p` recognizes symbols that name built-in types, classes,

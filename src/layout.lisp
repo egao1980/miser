@@ -1313,7 +1313,14 @@ that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none.")
                    "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
 string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B
 at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. An end can be NIL for
-the end of a string."))
+the end of a string.")
+    (f32-axpy (dst di stride count scale src si)
+              "Add SCALE times SRC to DST for COUNT single floats, starting at DI and SI
+with common positive STRIDE in 32-bit lanes. Return the count completed before
+a block needing Lisp floating-point handling.")
+    (f32-sum (data start stride count initial)
+             "Accumulate COUNT single floats in order. Return NIL for nonfinite sums
+so Lisp can retry the block with the current floating-point trap mask."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

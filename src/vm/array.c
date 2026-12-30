@@ -18,6 +18,111 @@ _Static_assert(MISER_WIDETAG_S8_VECTOR == MISER_WIDETAG_U8_VECTOR + 1 &&
                MISER_WIDETAG_S64_VECTOR == MISER_WIDETAG_U8_VECTOR + 7,
                "integer vectors: u8, s8, u16, s16, u32, s32, u64, s64");
 
+/* Stage one block so an exceptional operation can resume in Lisp without
+ * repeating any store. Separate the product from the addition, as in Lisp.
+ * Use memcpy for both float columns and raw words of interleaved records. */
+static inline unsigned scaled_sum(const unsigned char *dst, const unsigned char *src,
+                                  float scale, float *sum)
+{
+    float x, y, product;
+
+    memcpy(&x, src, sizeof x);
+    memcpy(&y, dst, sizeof y);
+    product = scale * x;
+    *sum = y + product;
+    return (unsigned)((single_bits(product) & 0x7fffffff) >= 0x7f800000) |
+           (unsigned)((single_bits(*sum) & 0x7fffffff) >= 0x7f800000);
+}
+
+static size_t scaled_add(unsigned char *dst, const unsigned char *src,
+                         size_t step, size_t count, float scale)
+{
+    float sums[64];
+    size_t base, i, n;
+
+    if (step != sizeof(float)) {
+        for (i = 0; i < count; i++) {
+            float sum;
+
+            if (scaled_sum(dst + i * step, src + i * step, scale, &sum)) {
+                return i;
+            }
+            memcpy(dst + i * step, &sum, sizeof sum);
+        }
+        return count;
+    }
+    for (base = 0; base < count; base += n) {
+        unsigned exceptional = 0;
+
+        n = count - base < 64 ? count - base : 64;
+        for (i = 0; i < n; i++) {
+            size_t offset = (base + i) * sizeof(float);
+
+            exceptional |= scaled_sum(dst + offset, src + offset, scale, &sums[i]);
+        }
+        if (exceptional) {
+            return base;
+        }
+        memcpy(dst + base * sizeof(float), sums, n * sizeof(float));
+    }
+    return count;
+}
+
+int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
+{
+    uint64_t count, stride, start, length;
+    unsigned char *data[2];
+    unsigned k, vectors = prim == MISER_PRIM_F32_SUM ? 1 : 2;
+    float scalar;
+    size_t done;
+
+    for (k = 2; k <= 3; k++) {
+        if (!is_fixnum(args[k]) || fixnum_value(args[k]) < 0) {
+            return prim_type_error(th, args[k], MISER_CLASS_U32);
+        }
+    }
+    if (!is_single_float(args[4])) {
+        return prim_type_error(th, args[4], MISER_CLASS_SINGLE_FLOAT);
+    }
+    scalar = single_float_value(args[4]);
+    stride = (uint64_t)fixnum_value(args[2]);
+    count = (uint64_t)fixnum_value(args[3]);
+    if (!stride || count > 4096) {
+        return prim_index_error(th, args[0], stride ? args[3] : args[2], 4097);
+    }
+    for (k = 0; k < vectors; k++) {
+        value v = args[k * 5], index = args[k * 5 + 1];
+
+        if (!is_type(v, MISER_WIDETAG_SINGLE_FLOAT_VECTOR) &&
+            !is_type(v, MISER_WIDETAG_U32_VECTOR)) {
+            return prim_type_error(th, v, MISER_CLASS_VECTOR);
+        }
+        length = header_info(obj(v)[0]);
+        if (!is_fixnum(index)) {
+            return prim_type_error(th, index, MISER_CLASS_FIXNUM);
+        }
+        start = (uint64_t)fixnum_value(index);
+        if (start > length || (count && (start == length ||
+                                         count - 1 > (length - 1 - start) / stride))) {
+            return prim_index_error(th, v, index, length);
+        }
+        data[k] = (unsigned char *)(obj(v) + 1) + start * sizeof(float);
+    }
+    if (prim == MISER_PRIM_F32_SUM) {
+        for (k = 0; k < count; k++) {
+            float x;
+
+            memcpy(&x, data[0] + k * stride * sizeof(float), sizeof x);
+            scalar += x;
+        }
+        *result = (single_bits(scalar) & 0x7fffffff) >= 0x7f800000 ? vm.nil : make_single_float(scalar);
+    } else {
+        done = scaled_add(data[0], data[1], stride * sizeof(float), count, scalar);
+        *result = make_fixnum((int64_t)done);
+    }
+    return PRIM_OK;
+}
+
 static int element_error(struct thread *th, value datum, value array)
 {
     th->trap_args[0] = datum;

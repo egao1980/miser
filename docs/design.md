@@ -196,6 +196,23 @@ keeping `lookup`'s package would keep its definition even if nothing
 called it. The [executable writer](../src/ext/executables.lisp) embeds
 the new world in a copy of the running VM without invoking a linker.
 
+## Packed value arrays
+
+The compiler expands a literal field path to a column number or an
+offset within a record. SoA columns use specialized vectors. AoS uses
+one unsigned word vector and reinterprets float bits at the point of
+access. Both keep references out of the payload. The collector sees
+ordinary vectors and frames still carry tagged values. Reading a whole
+record constructs a read-only structure at that boundary.
+
+The VM receives a vector, offset and stride for each field operation
+on a batch. Contiguous updates stage a small block of results so the C
+compiler can vectorize them. A nonfinite result leaves that block
+unwritten. Lisp resumes at its first element to preserve floating-point
+traps without replaying stores. Summation preserves the order of additions.
+The Lisp caller limits batches to 4096 records to bound the work between
+safepoints.
+
 ## The mapped heap
 
 Sharing a world across platforms requires more than portable bytecode.

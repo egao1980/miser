@@ -147,6 +147,7 @@ worlds of every subset, so their image headers must not change."
     ("kernel/stepping.lisp" :host nil :target t)
     ("kernel/tools.lisp" :host nil :target t :feature :development-tools)
     ("ext/float.lisp" :host nil :target t)
+    ("ext/value.lisp" :host nil :target t)
     ("ext/jit.lisp" :host nil :target t)
     ("ext/executables.lisp" :host nil :target t)
     ("ext/stripping.lisp" :host nil :target t)

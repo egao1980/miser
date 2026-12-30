@@ -224,6 +224,9 @@ runs the Lisp tests, `make test-examples` runs the example scripts,
 `make test-xc` the cross-compiler tests, and
 `make test-subsets` the subset builds and delivery checks.
 `make self-host` checks that Miser rebuilds itself byte for byte.
+`make test-values` tests [packed values](docs/manual.md#packed-values) with
+the JIT enabled and disabled. The [particle example](examples/README.md)
+compares both layouts with specialized vectors, structures and C.
 
 On Windows, run the VM, Lisp, cross-compiler, and subset tests with:
 

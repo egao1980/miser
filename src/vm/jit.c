@@ -4221,6 +4221,23 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         }
         break;
     case MISER_OP_CALL_PRIM:
+        /* Packed records carry single floats in unsigned 32-bit lanes.
+         * Reinterpret their bits in registers, including NaN payloads. */
+        if (p[2] == 1 && p[0] == MISER_PRIM_BITS_SINGLE) {
+            sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[1]));
+            check_fixnum(b, A);
+            sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, A, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+            guard(b, sljit_emit_cmp(c, SLJIT_GREATER, TMP, 0, SLJIT_IMM, UINT32_MAX));
+            pack_single(c);
+            break;
+        }
+        if (p[2] == 1 && p[0] == MISER_PRIM_SINGLE_BITS) {
+            sljit_emit_op1(c, SLJIT_MOV, A, 0, SLOT(p[1]));
+            check_tag(b, A, MISER_IMMEDIATE_SUBTAG_MASK, MISER_SINGLE_FLOAT_SUBTAG);
+            sljit_emit_op2(c, SLJIT_LSHR, TMP, 0, A, 0, SLJIT_IMM, MISER_IMMEDIATE_PAYLOAD_SHIFT);
+            sljit_emit_op2(c, SLJIT_SHL, ACC, 0, TMP, 0, SLJIT_IMM, MISER_FIXNUM_TAG_BITS);
+            break;
+        }
         if (!supported_primitive(p[0]) || prim_arg_counts[p[0]] != p[2]) {
             return 0;
         }
