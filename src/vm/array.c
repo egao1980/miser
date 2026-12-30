@@ -123,7 +123,7 @@ static int64_t scaled_add(struct thread *th, unsigned char *dst, const unsigned 
     if (steps == 1) {
         size_t limit = count < 4096 ? count : 4096;
         /* Align stores after the vector header or a slice boundary. */
-        size_t head = (-(uintptr_t)dst & 15) / sizeof(float);
+        size_t head = ((0 - (uintptr_t)dst) & 15) / sizeof(float);
 
         if (head && count >= F32_LANES) {
             base = scaled_add_scalar(dst, src, step, head, scale, 1);
