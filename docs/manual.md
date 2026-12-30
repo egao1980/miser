@@ -394,6 +394,25 @@ one such field in index order from 0.0. Both use VM kernels. Exceptional
 arithmetic resumes in Lisp with the thread's float traps. Earlier updates
 remain visible if a later operation signals.
 
+For repeated single passes over SoA fields, resolve the columns once
+outside the loop. Here the first particle moves one unit per tick.
+
+```lisp
+(let* ((a (miser-ext:make-value-array 'particle 1000 :layout ':soa))
+       (x (miser-ext:value-slice a '(pos x)))
+       (vx (miser-ext:value-slice a '(vel x))))
+  (setf (aref vx 0) 2.0)
+  (dotimes (tick 60)
+    (miser-ext:single-float-axpy! x 0.5 vx))
+  (aref x 0))  ; 60.0
+```
+
+`single-float-axpy!` accepts two simple single-float vectors of the same
+length and a single-float scale. It returns the destination vector. Both
+arguments may refer to the same vector. It uses the same single-pass
+kernel and arithmetic traps as `value-axpy!`. AoS fields need the offset
+and stride, so use `value-axpy!` for those.
+
 For a fixed time step and velocity, use
 `(miser-ext:value-axpy! a '(pos x) 0.5 '(vel x) :steps 32)`.
 The default is one step. Zero leaves the array unchanged. Each record

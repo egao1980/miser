@@ -207,8 +207,8 @@ int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
             return prim_type_error(th, index, MISER_CLASS_FIXNUM);
         }
         start = (uint64_t)fixnum_value(index);
-        if (start > length || (count && (start == length ||
-                                         count - 1 > (length - 1 - start) / stride))) {
+        if (start > length || count > length - start ||
+            (stride != 1 && count && count - 1 > (length - 1 - start) / stride)) {
             return prim_index_error(th, v, index, length);
         }
         data[k] = (unsigned char *)(obj(v) + 1) + start * sizeof(float);

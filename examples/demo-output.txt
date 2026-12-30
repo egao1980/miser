@@ -117,3 +117,20 @@ SOA tick 192  caught 197  missed 1351
 SOA tick 256  caught 262  missed 1796
 SOA tick 320  caught 329  missed 2238
 SOA tick 384  caught 396  missed 2674
+
+Resolved columns, varying velocities (first round, single pass)
+
+C
+Varying single 0.08248 ns/record
+Varying checksum 12579322.245244
+
+Miser (JIT enabled)
+Varying single  0.08444 ns/record  56 bytes
+Varying columns  0.08205 ns/record  56 bytes
+Varying checksum 12579322.245244
+
+SBCL 2.6.11
+SBCL SCALAR 0.35669 ns/record
+SBCL SIMD 0.18414 ns/record
+SBCL SIMD-DIRECT 0.08098 ns/record
+Varying checksum 12579322.245244

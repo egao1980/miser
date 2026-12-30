@@ -3446,8 +3446,17 @@ static int instruction(struct builder *b, unsigned op, const unsigned *p, const 
         sljit_emit_op1(c, SLJIT_MOV_P, A, 0, TH, 0);
         sljit_emit_op1(c, SLJIT_MOV32, B, 0, SLJIT_IMM, p[0]);
         sljit_emit_op2(c, SLJIT_ADD, TMP, 0, FP, 0, SLJIT_IMM, p[1] * WORD_BYTES);
-        CALL(c, SLJIT_ARGS3(32, P, 32, P), native_primitive);
-        guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+        if (p[0] == MISER_PRIM_F32_AXPY || p[0] == MISER_PRIM_F32_SUM ||
+            p[0] == MISER_PRIM_F32_AXPY_STEPS) {
+            /* These kernels never allocate. Only argument errors can
+             * deoptimize, before any destination has been changed. */
+            sljit_emit_op2(c, SLJIT_ADD, HEADER, 0, TH, 0, SLJIT_IMM, offsetof(struct thread, acc));
+            CALL(c, SLJIT_ARGS4(32, P, 32, P, P), f32_kernel);
+            guard(b, sljit_emit_cmp(c, SLJIT_NOT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, PRIM_OK));
+        } else {
+            CALL(c, SLJIT_ARGS3(32, P, 32, P), native_primitive);
+            guard(b, sljit_emit_cmp(c, SLJIT_EQUAL | SLJIT_32, A, 0, SLJIT_IMM, 0));
+        }
         sljit_emit_op1(c, SLJIT_MOV, ACC, 0, FIELD(acc));
         break;
     default:

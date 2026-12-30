@@ -111,7 +111,7 @@ for pending work at least every 4,096 updates and returns to Lisp to
 service it. Each single-pass block checks 32 results before storing them.
 
 These measurements rotate the same C program, Miser at e1a2df1 and
-the new build for 21 rounds. Each uses its own matching world and
+Miser at fb0ca67 for 21 rounds. Each uses its own matching world and
 modules. Times are ns per particle for a full-column single pass.
 
 | Implementation | Median | Middle 50% |
@@ -124,6 +124,41 @@ The new build was faster than the original in 20 rounds and slower
 than C in all 21. The median gap to C fell from 5.5% to 3.1%.
 All 63 runs agreed on the checksums. For the moving window the medians
 were 0.08377 for Miser and 0.08136 for C with alignment handling.
+
+### Reusing columns
+
+The `Varying columns` run resolves the SoA fields once with `value-slice`.
+Each pass selects a velocity vector and calls
+`(miser-ext:single-float-axpy! x 0.5 vx)`. It checks every final position
+against the named-field result. The JIT calls the same checked VM kernel
+directly. The interpreter uses the ordinary primitive dispatcher.
+
+Run the C and Miser commands above and
+`sbcl --script tests/bench/particles-sbcl.lisp` for the
+[SBCL comparison](../tests/bench/particles-sbcl.lisp). All three programs
+use the same initial positions, velocities and wind changes. The SBCL
+script uses typed simple vectors with speed 3 and safety 0. On ARM64
+it also runs two four-way unrolled NEON loops. The second uses internal
+SB-SIMD loads and stores specific to the tested SBCL version. It checks
+the lengths and block size once before timing.
+
+On the M4, 21 rounds rotated the order of the three programs. Times are
+ns per particle for one pass over 131,072 particles on one thread,
+averaged over 1,024 passes after 32 warm-ups. All 63 runs gave the
+same checksum of 12579322.245244.
+
+| Varying velocity | Median | Middle 50% |
+| --- | ---: | ---: |
+| Aligned C, Clang -O3 | 0.08126 | 0.08083–0.08174 |
+| Miser, named fields | 0.08386 | 0.08361–0.08415 |
+| Miser, resolved columns | 0.08257 | 0.08199–0.08284 |
+| SBCL 2.6.11, scalar | 0.35730 | 0.35657–0.36351 |
+| SBCL, public SB-SIMD | 0.18569 | 0.18508–0.18784 |
+| SBCL, direct NEON loads and stores | 0.08151 | 0.08126–0.08208 |
+
+Resolved columns beat named fields in 19 rounds and aligned C in two.
+The median took 1.6% longer than C. At this size removing field lookup
+saves about 0.17 µs from an 11 µs pass.
 
 ### Optional Metal probe on macOS
 

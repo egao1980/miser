@@ -3,7 +3,8 @@
   (:local-nicknames (#:prim #:miser-internal/kernel/primitives))
   (:import-from #:miser-internal/arrays/storage #:value-fields #:value-vector-p)
   (:import-from #:miser-internal/kernel/traps #:set-trap-handler)
-  (:import-from #:miser-ext #:defvalue #:make-value-array #:value-field #:value-slice #:value-axpy! #:value-sum)
+  (:import-from #:miser-ext #:defvalue #:make-value-array #:value-field #:value-slice #:value-axpy!
+                #:single-float-axpy! #:value-sum)
   (:documentation "Fixed-layout values and packed arrays of 32-bit lanes."))
 
 (in-package #:miser-internal/ext/value)
@@ -194,6 +195,30 @@
       (error "Expected a single-float field, got ~S." path))
     index))
 
+(declaim (inline axpy-column single-float-axpy!))
+
+(defun axpy-column (dst scale src start end)
+  ;; A negative count returns to the Lisp loop's safepoint for pending
+  ;; work. A short nonnegative count needs scalar arithmetic with traps.
+  (loop while (< start end)
+        do (let ((done (prim:%primitive 'f32-axpy dst start 1 (- end start) scale src start)))
+             (cond ((minusp done) (decf start done))
+                   (t (incf start done)
+                      (when (< start end)
+                        (update-one dst start scale src start 1)
+                        (incf start))))))
+  dst)
+
+(defun single-float-axpy! (dst scale src)
+  "Add SCALE times SRC to DST in index order and return DST."
+  (check-type dst (simple-array single-float (*)))
+  (check-type scale single-float)
+  (check-type src (simple-array single-float (*)))
+  (let ((n (length dst)))
+    (unless (= n (length src))
+      (error "Both vectors must have the same length."))
+    (axpy-column dst scale src 0 n)))
+
 (defun value-axpy! (array destination scale source &key (steps 1) (start 0) end)
   "Add SCALE times SOURCE to DESTINATION, performing STEPS updates per record in [START, END)."
   (check-type scale single-float)
@@ -212,16 +237,7 @@
          (src (if columns (svref data si) data)))
     (cond ((zerop steps))
           ((and (= steps 1) columns)
-           ;; Poll returns the negated prefix length so the next
-           ;; loop back edge can service pending work.
-           (loop while (< start end)
-                 do (let ((done (prim:%primitive 'f32-axpy dst start 1 (- end start)
-                                                 scale src start)))
-                      (cond ((minusp done) (decf start done))
-                            (t (incf start done)
-                               (when (< start end)
-                                 (update-one dst start scale src start 1)
-                                 (incf start)))))))
+           (axpy-column dst scale src start end))
           (t
            (let ((stride (if columns 1 (length all))))
              (when columns (setf di 0 si 0))

@@ -7,6 +7,7 @@
    #:value-field
    #:value-slice
    #:value-axpy!
+   #:single-float-axpy!
    #:single-float-positive-infinity
    #:single-float-negative-infinity
    #:double-float-positive-infinity
