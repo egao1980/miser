@@ -100,13 +100,30 @@ static inline int add_block(unsigned char *dst, const unsigned char *src, size_t
             sums[i] += delta[i];
         }
     }
-    for (size_t i = 0; i < lanes; i++) {
-        unsigned magnitude = single_bits(sums[i]) << 1;
+    /* For a full single-pass block, test four results at a time.
+     * A nonfinite lane makes its group sum nonfinite. Finite lanes
+     * can also overflow the sum, so recheck them before signalling. */
+    size_t width = lanes == 2 * F32_LANES ? lanes / 4 : lanes;
+
+    for (size_t i = 0; i < width; i++) {
+        float probe = sums[i];
+        if (width < lanes) {
+            probe += sums[i + width];
+            probe += sums[i + 2 * width] + sums[i + 3 * width];
+        }
+        unsigned magnitude = single_bits(probe) << 1;
 
         largest = magnitude > largest ? magnitude : largest;
     }
     if (largest >= 0xff000000) {
-        return 0;
+        if (width == lanes) {
+            return 0;
+        }
+        for (size_t i = 0; i < lanes; i++) {
+            if ((single_bits(sums[i]) << 1) >= 0xff000000) {
+                return 0;
+            }
+        }
     }
     memcpy(dst, sums, bytes);
     return 1;

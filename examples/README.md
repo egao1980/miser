@@ -142,7 +142,7 @@ it also runs two four-way unrolled NEON loops. The second uses internal
 SB-SIMD loads and stores specific to the tested SBCL version. It checks
 the lengths and block size once before timing.
 
-On the M4, 21 rounds rotated the order of the three programs. Times are
+On the M4, 21 rounds rotated the three programs with Miser at 8927409. Times are
 ns per particle for one pass over 131,072 particles on one thread,
 averaged over 1,024 passes after 32 warm-ups. All 63 runs gave the
 same checksum of 12579322.245244.
@@ -159,6 +159,44 @@ same checksum of 12579322.245244.
 Resolved columns beat named fields in 19 rounds and aligned C in two.
 The median took 1.6% longer than C. At this size removing field lookup
 saves about 0.17 µs from an 11 µs pass.
+
+### Effect of column size
+
+The VM checks a full block of 32 results in eight groups of four.
+A nonfinite result makes its group sum nonfinite. Since the sum itself
+can overflow, the VM checks individual results in a suspect block before
+deciding to retry in Lisp. The sums never enter the output.
+
+On the M4, grouping helped when both active columns fit in the L1 data
+cache. Each row shows median ns per particle for 15 paired runs of the
+resolved-column loop. Each run measured 134,217,728 updates after 32
+warm-up passes, changing wind every 32 passes.
+
+| Particles | Active columns | Individual checks (d5ca8c6) | Grouped checks |
+| ---: | ---: | ---: | ---: |
+| 4,096 | 32 KiB | 0.07128 | 0.06013 |
+| 8,192 | 64 KiB | 0.06799 | 0.05695 |
+| 16,384 | 128 KiB | 0.06990 | 0.06128 |
+| 32,768 | 256 KiB | 0.08338 | 0.08295 |
+| 65,536 | 512 KiB | 0.08234 | 0.08192 |
+| 131,072 | 1 MiB | 0.08181 | 0.08220 |
+| 262,144 | 2 MiB | 0.08156 | 0.08121 |
+
+To exercise the same sizes in the full example, read the
+`Varying columns` line after each size.
+
+```sh
+build/miser -l examples/particles.lisp -e '
+  (loop for n = 4096 then (* 2 n) while (<= n 262144)
+        do (print n)
+           (miser-internal/examples/particles::varying-passes n (/ 134217728 n) 32))'
+```
+
+At 131,072 particles a separate 32-round comparison rotated aligned C,
+SBCL, and both Miser builds. Medians were 0.08211 for C, 0.08273 for
+direct NEON, 0.08273 for d5ca8c6 and 0.08280 for grouped checks.
+Grouped checks beat both references in four rounds. All 128 runs
+agreed on the varying-velocity checksum.
 
 ### Optional Metal probe on macOS
 
