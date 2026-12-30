@@ -14,6 +14,15 @@
 
 #include "miser.h"
 
+#if (defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC) && \
+    (defined(__GNUC__) || defined(__clang__) || defined(_MSC_VER))
+#define MOTION_AVX2 1
+#include <immintrin.h>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+#endif
+
 _Static_assert(MISER_WIDETAG_S8_VECTOR == MISER_WIDETAG_U8_VECTOR + 1 &&
                MISER_WIDETAG_U16_VECTOR == MISER_WIDETAG_U8_VECTOR + 2 &&
                MISER_WIDETAG_S64_VECTOR == MISER_WIDETAG_U8_VECTOR + 7,
@@ -193,6 +202,29 @@ static int64_t scaled_add(struct thread *th, unsigned char *dst, const unsigned 
  * of 32 or 40 signed codes and the remaining deltas in single floats. */
 enum { MOTION_BLOCK = 64, MOTION_HEADER = 16, MIN_CODES = 32, MAX_CODES = 40 };
 
+int motion_avx2_available(void)
+{
+#if defined(MOTION_AVX2) && defined(_MSC_VER)
+    int regs[4];
+    const int required = (1 << 12) | (1 << 27) | (1 << 28); /* FMA, OSXSAVE, AVX */
+
+    __cpuid(regs, 0);
+    if (regs[0] < 7) {
+        return 0;
+    }
+    __cpuid(regs, 1);
+    if ((regs[2] & required) != required || (_xgetbv(0) & 6) != 6) {
+        return 0; /* the OS must save both XMM and YMM state */
+    }
+    __cpuidex(regs, 7, 0);
+    return (regs[1] & (1 << 5)) != 0;
+#elif defined(MOTION_AVX2)
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+#else
+    return 0;
+#endif
+}
+
 static size_t motion_bytes(size_t codes)
 {
     return codes * sizeof(int16_t) + (MOTION_BLOCK - codes) * sizeof(float);
@@ -298,6 +330,55 @@ static void add_motion_blocks(unsigned char *dst, const unsigned char *src, size
     }
 }
 
+#ifdef MOTION_AVX2
+/* Keep the rest of the VM at the baseline ISA. Decode with the same
+ * rounded low product, fused high term and separate bias as unpack_delta.
+ * Neither vector payload requires alignment beyond a VM word. */
+#if defined(__clang__) || defined(__GNUC__)
+__attribute__((target("avx2,fma"), noinline))
+#else
+#pragma warning(push)
+#pragma warning(disable : 4752)
+__declspec(noinline)
+#endif
+static void add_motion_avx2(unsigned char *dst, const unsigned char *src, size_t blocks,
+                            const float *grid, size_t codes)
+{
+    __m256 hi = _mm256_set1_ps(grid[0]);
+    __m256 lo = _mm256_set1_ps(grid[1]);
+    __m256 bias = _mm256_set1_ps(grid[2]);
+
+    for (size_t k = 0; k < blocks; k++) {
+        for (size_t j = 0; j < codes; j += 8) {
+            __m128i packed;
+            __m256 x, q, delta;
+
+            memcpy(&packed, src, sizeof packed);
+            memcpy(&x, dst, sizeof x);
+            q = _mm256_cvtepi32_ps(_mm256_cvtepi16_epi32(packed));
+            delta = _mm256_fmadd_ps(q, hi, _mm256_mul_ps(q, lo));
+            x = _mm256_add_ps(x, _mm256_add_ps(delta, bias));
+            memcpy(dst, &x, sizeof x);
+            src += sizeof packed;
+            dst += sizeof x;
+        }
+        for (size_t j = codes; j < MOTION_BLOCK; j += 8) {
+            __m256 x, delta;
+
+            memcpy(&x, dst, sizeof x);
+            memcpy(&delta, src, sizeof delta);
+            x = _mm256_add_ps(x, delta);
+            memcpy(dst, &x, sizeof x);
+            src += sizeof delta;
+            dst += sizeof x;
+        }
+    }
+}
+#if defined(_MSC_VER) && !defined(__clang__)
+#pragma warning(pop)
+#endif
+#endif
+
 /* A pass can cross the end of the column once. Poll after at most 64
  * full blocks and return a count to Lisp before servicing pending work. */
 static size_t add_motion(struct thread *th, unsigned char *dst, const unsigned char *src,
@@ -321,7 +402,14 @@ static size_t add_motion(struct thread *th, unsigned char *dst, const unsigned c
         if (!lane && left >= MOTION_BLOCK) {
             size_t blocks = (left > 4096 ? 4096 : left) / MOTION_BLOCK;
 
-            add_motion_blocks(dst + i * sizeof(float), p, blocks, grid, codes);
+#ifdef MOTION_AVX2
+            if (vm.motion_avx2) {
+                add_motion_avx2(dst + i * sizeof(float), p, blocks, grid, codes);
+            } else
+#endif
+            {
+                add_motion_blocks(dst + i * sizeof(float), p, blocks, grid, codes);
+            }
             done += blocks * MOTION_BLOCK;
         } else {
             do {

@@ -66,6 +66,70 @@ static int string_is(value s, const char *expected)
     return 1;
 }
 
+/* Compare the selected kernel and the portable path with ordinary float
+ * updates, including both edges of a wrapped, partially filled range. */
+int test_packed_motion(void)
+{
+    enum { n = 4096 + 128 };
+    float velocity[n], expected[n];
+    value args[6], result;
+
+    test_vm_init(&th, 1 << 20);
+    int detected = vm.motion_avx2;
+    value v = make(MISER_WIDETAG_SINGLE_FLOAT_VECTOR, n);
+    value x = make(MISER_WIDETAG_SINGLE_FLOAT_VECTOR, n);
+
+    for (int i = 0; i < n; i++) {
+        int q = (i * 40503 % 65536) - 32768;
+
+        velocity[i] = q / 6143.0f + 0.375f;
+    }
+    for (int codes = 32; codes <= 40; codes += 8) {
+        args[0] = v;
+        args[1] = make(MISER_WIDETAG_U8_VECTOR, 16 + n / 64 * (256 - 2 * codes));
+        args[3] = make_single_float(0.5f);
+        args[4] = make_single_float(6143.0f);
+        args[5] = make_single_float(0.375f);
+        memcpy(obj(v) + 1, velocity, sizeof velocity);
+        for (int start = 0; start < n; start += 4096) {
+            args[2] = FIX(start);
+            CHECK(prim_call(&th, MISER_PRIM_F32_PACK, args, &result) == PRIM_OK);
+            CHECK(result == FIX(start ? n : 4096));
+        }
+        args[0] = x;
+        for (int pass = 0; pass < 2; pass++) {
+            vm.motion_avx2 = pass ? 0 : detected;
+            for (int i = 0; i < n; i++) {
+                expected[i] = (i % 17 - 8) / 127.0f;
+            }
+            memcpy(obj(x) + 1, expected, sizeof expected);
+            args[2] = FIX(0);
+            args[3] = FIX(n);
+            atomic_store(&th.pending, PENDING_INTERRUPT);
+            CHECK(prim_call(&th, MISER_PRIM_F32_ADD_PACKED, args, &result) == PRIM_OK);
+            atomic_store(&th.pending, 0);
+            CHECK(result == FIX(4096));
+            for (int i = 0; i < 4096; i++) {
+                expected[i] += velocity[i] * 0.5f;
+            }
+            CHECK(memcmp(obj(x) + 1, expected, sizeof expected) == 0);
+
+            args[2] = FIX(n - 67);
+            args[3] = FIX(n - 9);
+            CHECK(prim_call(&th, MISER_PRIM_F32_ADD_PACKED, args, &result) == PRIM_OK);
+            CHECK(result == FIX(n - 9));
+            for (int i = 0; i < n - 9; i++) {
+                int j = (n - 67 + i) % n;
+
+                expected[j] += velocity[j] * 0.5f;
+            }
+            CHECK(memcmp(obj(x) + 1, expected, sizeof expected) == 0);
+        }
+    }
+    test_vm_free(&th);
+    return 0;
+}
+
 int test_array_elements(void)
 {
     static const struct {

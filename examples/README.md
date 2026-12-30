@@ -413,6 +413,13 @@ dense storage. The VM still checks for pending work at least every
 4,096 updates. The example prepares the wind choices and local start
 indices once for equal slices. Each call still advances one tick.
 
+At startup the x86-64 VM checks for AVX2, FMA and operating system
+support for saving the vector registers. When available, it updates
+complete packed blocks eight positions at a time. Other hosts use the
+portable loop. Both paths use the same packed data and rounding steps,
+including a separately rounded bias addition. Partial blocks use the
+scalar loop. The choice is independent of the Lisp JIT.
+
 For forward traversal the demo uses 40 codes per block. For wrapped
 traversal it uses 32 codes and 32 single floats, or 192 bytes per
 block. The extra 16 bytes save eight conversions. On the M4 this
