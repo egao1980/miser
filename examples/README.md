@@ -1,0 +1,132 @@
+# Packed particles
+
+[particles.lisp](particles.lisp) updates the x coordinate and sums mass
+for an array of structures (AoS) and a structure of arrays (SoA). The
+[manual](../docs/manual.md#packed-values) shows whole-record and field
+access. Run from the root of the repository.
+
+## Game loop
+
+[Meteor Net](meteor-net.lisp) replays six seconds of a game at 64 Hz.
+A moving net catches falling meteors. Each tick advances 1,024 records
+with two field updates, then runs collision detection, scoring and
+recycling in Lisp. The same inputs produce 396 catches and 2,674 misses
+with either layout. Each tick needs the intermediate positions, so it
+uses single passes. After building Miser, run the headless replay with
+`build/miser examples/meteor-net.lisp`.
+
+## Particle benchmark
+
+```sh
+make release test-values
+build/miser examples/particles.lisp
+MISER_JIT=0 build/miser examples/particles.lisp
+cc -std=c11 -O3 -ffp-contract=off -DPARTICLE_THREADS -pthread tests/bench/particles.c -o build/particles-c
+build/particles-c
+```
+
+Omit `-DPARTICLE_THREADS -pthread` for a serial C build.
+The update is `x += 0.5 * vx`. Each program runs one warm-up pass and
+then 128 passes over 4,096 particles or 32 passes over 131,072. The
+particle payload is 128 KiB or 4 MiB. The SoA update touches just two
+columns, 32 KiB or 1 MiB. The scan adds mass in index order. Both
+programs check the sums of x and mass outside the timed regions.
+The Lisp DEFSTRUCT comparison stores only the three fields used.
+The C SoA version also allocates only the three active columns.
+
+## Preliminary measurements
+
+Median nanoseconds per particle over nine runs on an Apple M4 with
+Apple Clang 21.0.0. Miser used the default release build (-O2).
+[Captured output](demo-output.txt) shows one run including allocation
+counts and scalar field access. Short runs are sensitive to clock speed.
+
+| 131,072 particles | Update | Ordered mass sum |
+| --- | ---: | ---: |
+| Miser AoS, VM kernels | 0.514 | 0.597 |
+| Miser SoA, VM kernels | 0.088 | 0.585 |
+| Miser AoS, JIT off | 0.541 | 0.571 |
+| Miser SoA, JIT off | 0.098 | 0.591 |
+| Miser specialized vectors, Lisp loop | 6.009 | 5.277 |
+| Miser DEFSTRUCT, Lisp loop | 6.191 | 4.455 |
+| C AoS | 0.418 | 0.485 |
+| C SoA | 0.077 | 0.486 |
+
+`value-axpy!` explicitly selects a VM operation. Clang vectorized the
+portable C loop into four-wide ARM multiplies and adds. An isolated
+16-float loop took 0.0807 ns per update with auto-vectorization, 0.0809
+with explicit NEON and 0.242 with both loop and SLP vectorization disabled.
+The VM checks for nonfinite results before each store block. The C
+reference assumes finite inputs. These kernel timings apply to field
+updates. A Lisp LOOP reading whole records with AREF creates snapshots.
+
+### Longer SoA runs
+
+The longer tests measure 1,024 passes after 32 warm-up passes. Each
+program runs nine times, rotating the order of C, Miser and Miser with
+the JIT off. Entries are median ns per particle per logical step.
+All tests use 131,072 particles. The moving window updates 131,069.
+
+| Update | Miser | JIT off | C -O3 |
+| --- | ---: | ---: | ---: |
+| Constant velocity, single pass | 0.08536 | 0.09821 | 0.08063 |
+| Varying velocity, single pass | 0.08571 | 0.09923 | 0.08130 |
+| Varying velocity, moving window | 0.08654 | 0.09939 | 0.09957 |
+| Constant velocity, two threads | 0.05346 | 0.06218 | 0.04320 |
+| Varying velocity, two threads | 0.05358 | 0.06310 | 0.04300 |
+| Constant velocity, 32 steps | 0.01319 | 0.02117 | 0.01669 |
+| Varying velocity, 32 steps | 0.03248 | 0.04051 | 0.01713 |
+
+The varying case models a wind change every 32 passes. Positions span
+about ±258 and horizontal velocities span about ±8, with 0.375 added
+under the second wind condition. The two velocity samples occupy the
+x and y velocity columns. Single, batched and threaded runs check every
+final position against the single-pass result. The moving window cycles
+through starting indices 0, 1, 2 and 3. All 27 CPU runs agreed on the
+checksums for all three inputs.
+
+- Full-column single passes took 5–6% longer than C. For the moving
+  window, Miser aligned its stores after a short scalar prefix and took
+  13% less time than plain C. Adding the same alignment step to C brought
+  C down to **0.08146** ns, ahead of Miser.
+- The threaded examples split the column in half with a barrier after
+  every pass. Thread creation and joining are outside the timed region.
+  Miser uses `:start` and `:end` with one existing thread and one worker.
+  The VM never starts threads on behalf of an update.
+- The C batch holds 32 particles locally for 32 additions. Miser can
+  predict the exact final result from two additions when the spacing
+  between floats stays constant. The uniform input favors this check.
+  Varying trajectories frequently cross exponent boundaries, forcing
+  the VM to perform individual additions.
+
+### Optional Metal probe on macOS
+
+```sh
+cc -O3 -ffp-contract=off -fobjc-arc -framework Foundation -framework Metal tests/bench/particles-metal.m -o build/particles-metal
+build/particles-metal
+```
+
+This standalone probe uses preallocated shared buffers outside Miser.
+It dispatches a separate kernel for every varying-velocity pass and
+compares each final position with a CPU reference. One M4 run measured
+253 µs per pass waiting after every dispatch, 17.5 µs waiting every 32,
+and 7.0 µs waiting once after 1,024 dispatches. Wall time includes command
+encoding, submission and completion. It excludes buffer initialization,
+shader compilation and any transfer from Lisp. The last result measures
+queued throughput. A synchronous Miser CPU pass took about 11.2 µs.
+
+## Layout references
+
+- [Unity Entities](https://docs.unity.cn/Packages/com.unity.entities%401.0/manual/concepts-archetypes.html)
+  keeps related component arrays dense. [Cabana](https://kokkos.org/kokkos-core-wiki/usecases/SoA-and-AoSoA-with-Cabana.html)
+  also groups columns into fixed-size blocks. Here, the batch size bounds
+  time between safepoints and does not dictate the stored layout.
+- [ISPC](https://ispc.github.io/perfguide.html) describes the cost of
+  gathers and scatters. The contiguous kernel gives the C compiler
+  adjacent loads and stores. [LLVM](https://llvm.org/docs/Vectorizers.html)
+  explains the ordering constraint on floating-point reductions.
+- [CUDA memory access](https://docs.nvidia.com/cuda/archive/13.1.1/cuda-programming-guide/02-basics/writing-cuda-kernels.html)
+  favors neighboring threads reading neighboring elements. A SoA column
+  has that layout. A shader reading packed records must also satisfy its
+  [alignment rules](https://docs.vulkan.org/guide/latest/shader_memory_layout.html).
+  This example runs on the CPU.

@@ -1,0 +1,119 @@
+Apple M4, Apple Clang 21.0.0, arm64 macOS
+
+Miser (JIT enabled)
+
+4096 particles, 128 measured passes after warm-up
+AOS  0.72098 ns/record  56 bytes
+mass  5.89180 ns/record  56 bytes
+VM mass  0.83923 ns/record  56 bytes
+SOA  0.26703 ns/record  64 bytes
+mass  6.76155 ns/record  56 bytes
+VM mass  0.71716 ns/record  56 bytes
+vectors  5.65910 ns/record  56 bytes
+mass  5.12886 ns/record  56 bytes
+defstruct  6.43158 ns/record  56 bytes
+mass  4.61578 ns/record  56 bytes
+x checksum 528384, mass checksum 4096
+131072 particles, 32 measured passes after warm-up
+AOS  0.51069 ns/record  56 bytes
+mass  5.45788 ns/record  56 bytes
+VM mass  0.59748 ns/record  56 bytes
+SOA  0.08774 ns/record  56 bytes
+mass  6.77419 ns/record  96 bytes
+VM mass  0.53573 ns/record  56 bytes
+vectors  6.11806 ns/record  56 bytes
+mass  5.13268 ns/record  56 bytes
+defstruct  6.24084 ns/record  56 bytes
+mass  4.41456 ns/record  56 bytes
+x checksum 4325376, mass checksum 131072
+SoA single  0.08545 ns/record  56 bytes
+SoA batch  0.01324 ns/record  56 bytes
+1024 passes in groups of 32, checksum 138412032
+Parallel  0.05280 ns/record
+Varying single  0.08570 ns/record  56 bytes
+Varying batch  0.03248 ns/record  56 bytes
+Parallel  0.05211 ns/record
+Varying checksum 12579322.245244
+Sliding single  0.08654 ns/record  56 bytes
+Sliding checksum 12580745.117376
+
+Miser (MISER_JIT=0)
+
+4096 particles, 128 measured passes after warm-up
+AOS  0.82588 ns/record  56 bytes
+mass  55.01175 ns/record  56 bytes
+VM mass  0.85640 ns/record  56 bytes
+SOA  0.34714 ns/record  64 bytes
+mass  40.80963 ns/record  56 bytes
+VM mass  0.86403 ns/record  56 bytes
+vectors  19.76013 ns/record  56 bytes
+mass  19.25659 ns/record  56 bytes
+defstruct  21.05141 ns/record  56 bytes
+mass  21.34132 ns/record  56 bytes
+x checksum 528384, mass checksum 4096
+131072 particles, 32 measured passes after warm-up
+AOS  0.52023 ns/record  56 bytes
+mass  54.10194 ns/record  56 bytes
+VM mass  0.55742 ns/record  56 bytes
+SOA  0.10133 ns/record  56 bytes
+mass  36.91673 ns/record  56 bytes
+VM mass  0.57960 ns/record  56 bytes
+vectors  19.80209 ns/record  56 bytes
+mass  17.83776 ns/record  56 bytes
+defstruct  21.08693 ns/record  56 bytes
+mass  17.82942 ns/record  56 bytes
+x checksum 4325376, mass checksum 131072
+SoA single  0.09810 ns/record  56 bytes
+SoA batch  0.02071 ns/record  56 bytes
+1024 passes in groups of 32, checksum 138412032
+Parallel  0.06177 ns/record
+Varying single  0.09835 ns/record  56 bytes
+Varying batch  0.04071 ns/record  56 bytes
+Parallel  0.06259 ns/record
+Varying checksum 12579322.245244
+Sliding single  0.09904 ns/record  56 bytes
+Sliding checksum 12580745.117376
+
+C (-O3 -ffp-contract=off -DPARTICLE_THREADS -pthread)
+
+4096 particles, 128 passes, ns/record
+AoS 0.275 mass 0.713
+SoA 0.069 mass 0.715
+x checksum 528384, mass checksum 4096
+131072 particles, 32 passes, ns/record
+AoS 0.565 mass 0.691
+SoA 0.100 mass 0.648
+x checksum 4325376, mass checksum 131072
+SoA single 0.09447 ns/record
+SoA batch 0.01850 ns/record
+1024 passes in groups of 32, checksum 138412032
+Parallel 0.04540 ns/record
+Varying single 0.08189 ns/record
+Varying batch 0.01690 ns/record
+Parallel 0.04300 ns/record
+Varying checksum 12579322.245244
+Sliding single 0.09784 ns/record
+Sliding aligned 0.08146 ns/record
+Sliding checksum 12580745.117376
+
+Metal (standalone probe)
+
+Apple M4
+1 dispatches per wait, 252.787 us/pass wall, 15.446 us/pass GPU, 12579322.245244 sum
+32 dispatches per wait, 17.490 us/pass wall, 6.757 us/pass GPU, 12579322.245244 sum
+1024 dispatches per wait, 6.998 us/pass wall, 6.295 us/pass GPU, 12579322.245244 sum
+
+Meteor Net (MISER_JIT=0)
+
+AOS tick 64  caught 67  missed 446
+AOS tick 128  caught 131  missed 898
+AOS tick 192  caught 197  missed 1351
+AOS tick 256  caught 262  missed 1796
+AOS tick 320  caught 329  missed 2238
+AOS tick 384  caught 396  missed 2674
+SOA tick 64  caught 67  missed 446
+SOA tick 128  caught 131  missed 898
+SOA tick 192  caught 197  missed 1351
+SOA tick 256  caught 262  missed 1796
+SOA tick 320  caught 329  missed 2238
+SOA tick 384  caught 396  missed 2674

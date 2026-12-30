@@ -281,8 +281,13 @@ test-lisp: build/miser-vm
 	$(SBCL) --script tests/lisp/build.lisp
 	./build/miser-vm --control-stack-size 16 build/test.mir
 
+.PHONY: test-values
+test-values: build/miser
+	./build/miser tests/values.lisp
+	MISER_JIT=0 ./build/miser tests/values.lisp
+
 # Smoke-check every example script with the release executable and modules.
-test-examples: release
+test-examples: release test-values
 	@set -e; \
 	for f in examples/*.lisp; do \
 		[ -f "$$f" ] || { echo "No examples found." >&2; exit 1; }; \

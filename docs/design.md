@@ -163,6 +163,38 @@ keeping `lookup`'s package would keep its definition even if nothing
 called it. The [executable writer](../src/ext/executables.lisp) embeds
 the new world in a copy of the running VM without invoking a linker.
 
+## Packed value arrays
+
+The compiler expands a literal field path to a column number or an
+offset within a record. SoA columns use specialized vectors. AoS uses
+one unsigned word vector and reinterprets float bits at the point of
+access. Both keep references out of the payload. The collector sees
+the value-vector header's two references to a type name and backing
+storage. Frames still carry tagged values. The header records the logical
+length and never serves as raw storage for foreign pointers.
+
+AREF1 and SET-AREF1 resolve displacement and check bounds as for other
+vectors. For a whole record, a trap calls the type's generated reader or
+writer. A read constructs an independent, read-only structure. Copying
+between identical layouts moves the backing lanes directly.
+
+The VM receives a vector, offset and stride for each field operation.
+Contiguous updates stage 16 results so the C compiler can vectorize them.
+Single passes handle up to three leading floats to align stores, then
+use four-float blocks for short tails. A slice may start at any record.
+A nonfinite result leaves that block unwritten. Lisp resumes at its first
+element to preserve floating-point traps without replaying stores.
+Summation preserves the order of additions. Each native call handles at
+most 4096 field updates between safepoints, counting repeated steps.
+
+For repeated updates with distinct columns the VM computes each scaled
+increment once. For 32 to 256 steps it also checks whether every lane
+stays within one sign and exponent. There the spacing between floats is
+constant. After the first rounded addition the next change in units of
+that spacing repeats, even for ties. The VM checks the predicted endpoint
+and falls back to individual additions for a boundary or a failed check.
+Aliased updates recompute the increment after every step.
+
 ## The mapped heap
 
 Sharing a world across platforms requires more than portable bytecode.

@@ -18,6 +18,204 @@ _Static_assert(MISER_WIDETAG_S8_VECTOR == MISER_WIDETAG_U8_VECTOR + 1 &&
                MISER_WIDETAG_S64_VECTOR == MISER_WIDETAG_U8_VECTOR + 7,
                "integer vectors: u8, s8, u16, s16, u32, s32, u64, s64");
 
+/* A nonfinite product stays nonfinite through addition. Stage the result
+ * until checked so Lisp can resume at the first uncommitted record. */
+static size_t scaled_add_scalar(unsigned char *dst, const unsigned char *src, size_t step,
+                                size_t count, float scale, size_t steps)
+{
+    size_t i, j;
+
+    for (i = 0; i < count; i++) {
+        float x, y, product;
+
+        memcpy(&x, src + i * step, sizeof x);
+        memcpy(&y, dst + i * step, sizeof y);
+        product = scale * x;
+        y += product;
+        for (j = 1; j < steps; j++) {
+            if (dst == src) {
+                product = scale * y;
+            }
+            y += product;
+        }
+        if ((single_bits(y) & 0x7fffffff) >= 0x7f800000) {
+            return i;
+        }
+        memcpy(dst + i * step, &y, sizeof y);
+    }
+    return count;
+}
+
+enum { F32_LANES = 16 };
+
+/* Repeated addition on a uniform grid. Within one sign and exponent the
+ * spacing is constant. After one addition even a halfway case has rounded
+ * to an even significand, so the next increment repeats exactly. Check
+ * the endpoint before using that increment. At the lower boundary the
+ * spacing can halve, so leave exact powers of two to the ordinary loop.
+ * With at most 256 steps of less than 2^23 units, unsigned wraparound
+ * cannot land back in the same exponent by accident. */
+static int constant_spacing(uint32_t *out, const float *x, const float *delta, size_t steps)
+{
+    unsigned invalid = 0;
+
+    for (size_t i = 0; i < F32_LANES; i++) {
+        float first = x[i] + delta[i];
+        float second = first + delta[i];
+        uint32_t a = single_bits(x[i]), b = single_bits(first), c = single_bits(second);
+        uint32_t end = b + (uint32_t)(steps - 1) * (c - b);
+        unsigned changed = ((a ^ b) | (b ^ c) | (b ^ end)) >> 23;
+        unsigned boundary = !(end & 0x7fffff);
+        unsigned nonfinite = (a & 0x7fffffff) >= 0x7f800000;
+
+        invalid |= changed | boundary | nonfinite;
+        out[i] = end;
+    }
+    return !invalid;
+}
+
+/* The compiler sees fixed tile sizes for full blocks and short tails. */
+static inline int add_block(unsigned char *dst, const unsigned char *src, size_t lanes,
+                            float scale, size_t steps)
+{
+    float sums[F32_LANES], delta[F32_LANES];
+    unsigned largest = 0;
+    size_t bytes = lanes * sizeof(float);
+
+    memcpy(delta, src, bytes);
+    memcpy(sums, dst, bytes);
+    for (size_t i = 0; i < lanes; i++) {
+        delta[i] *= scale;
+    }
+    if (lanes == F32_LANES && steps >= 32 && steps <= 256) {
+        uint32_t end[F32_LANES];
+
+        if (constant_spacing(end, sums, delta, steps)) {
+            memcpy(dst, end, bytes);
+            return 1;
+        }
+    }
+    for (size_t j = 0; j < steps; j++) {
+        for (size_t i = 0; i < lanes; i++) {
+            sums[i] += delta[i];
+        }
+    }
+    for (size_t i = 0; i < lanes; i++) {
+        unsigned magnitude = single_bits(sums[i]) << 1;
+
+        largest = magnitude > largest ? magnitude : largest;
+    }
+    if (largest >= 0xff000000) {
+        return 0;
+    }
+    memcpy(dst, sums, bytes);
+    return 1;
+}
+
+static size_t scaled_add(unsigned char *dst, const unsigned char *src, size_t step,
+                         size_t count, float scale, size_t steps)
+{
+    size_t base = 0;
+
+    if (step != sizeof(float) || (steps > 1 && dst == src)) {
+        return scaled_add_scalar(dst, src, step, count, scale, steps);
+    }
+    if (steps == 1) {
+        /* Align stores after the vector header or a slice boundary. */
+        size_t head = (-(uintptr_t)dst & 15) / sizeof(float);
+
+        if (head && count >= F32_LANES) {
+            base = scaled_add_scalar(dst, src, step, head, scale, 1);
+            if (base != head) {
+                return base;
+            }
+        }
+        for (; count - base >= F32_LANES; base += F32_LANES) {
+            if (!add_block(dst + base * step, src + base * step, F32_LANES, scale, 1)) {
+                return base;
+            }
+        }
+        for (; count - base >= 4; base += 4) {
+            if (!add_block(dst + base * step, src + base * step, 4, scale, 1)) {
+                return base;
+            }
+        }
+    } else {
+        for (; count - base >= F32_LANES; base += F32_LANES) {
+            if (!add_block(dst + base * step, src + base * step, F32_LANES, scale, steps)) {
+                return base;
+            }
+        }
+    }
+    return base + scaled_add_scalar(dst + base * step, src + base * step, step,
+                                    count - base, scale, steps);
+}
+
+int f32_kernel(struct thread *th, unsigned prim, value *args, value *result)
+{
+    uint64_t count, stride, start, length;
+    unsigned char *data[2];
+    unsigned k, vectors = prim == MISER_PRIM_F32_SUM ? 1 : 2;
+    float scalar;
+    size_t done, steps = 1;
+
+    for (k = 2; k <= 3; k++) {
+        if (!is_fixnum(args[k]) || fixnum_value(args[k]) < 0) {
+            return prim_type_error(th, args[k], MISER_CLASS_U32);
+        }
+    }
+    if (!is_single_float(args[4])) {
+        return prim_type_error(th, args[4], MISER_CLASS_SINGLE_FLOAT);
+    }
+    scalar = single_float_value(args[4]);
+    stride = (uint64_t)fixnum_value(args[2]);
+    count = (uint64_t)fixnum_value(args[3]);
+    if (!stride || count > 4096) {
+        return prim_index_error(th, args[0], stride ? args[3] : args[2], 4097);
+    }
+    if (prim == MISER_PRIM_F32_AXPY_STEPS) {
+        if (!is_fixnum(args[7]) || fixnum_value(args[7]) <= 0 ||
+            fixnum_value(args[7]) > 4096) {
+            return prim_type_error(th, args[7], MISER_CLASS_U32);
+        }
+        steps = (size_t)fixnum_value(args[7]);
+        if (steps * count > 4096) {
+            return prim_index_error(th, args[0], args[3], 4096 / steps + 1);
+        }
+    }
+    for (k = 0; k < vectors; k++) {
+        value v = args[k * 5], index = args[k * 5 + 1];
+
+        if (!is_type(v, MISER_WIDETAG_SINGLE_FLOAT_VECTOR) &&
+            !is_type(v, MISER_WIDETAG_U32_VECTOR)) {
+            return prim_type_error(th, v, MISER_CLASS_VECTOR);
+        }
+        length = header_info(obj(v)[0]);
+        if (!is_fixnum(index)) {
+            return prim_type_error(th, index, MISER_CLASS_FIXNUM);
+        }
+        start = (uint64_t)fixnum_value(index);
+        if (start > length || (count && (start == length ||
+                                         count - 1 > (length - 1 - start) / stride))) {
+            return prim_index_error(th, v, index, length);
+        }
+        data[k] = (unsigned char *)(obj(v) + 1) + start * sizeof(float);
+    }
+    if (prim == MISER_PRIM_F32_SUM) {
+        for (k = 0; k < count; k++) {
+            float x;
+
+            memcpy(&x, data[0] + k * stride * sizeof(float), sizeof x);
+            scalar += x;
+        }
+        *result = (single_bits(scalar) & 0x7fffffff) >= 0x7f800000 ? vm.nil : make_single_float(scalar);
+    } else {
+        done = scaled_add(data[0], data[1], stride * sizeof(float), count, scalar, steps);
+        *result = make_fixnum((int64_t)done);
+    }
+    return PRIM_OK;
+}
+
 static int element_error(struct thread *th, value datum, value array)
 {
     th->trap_args[0] = datum;
@@ -513,7 +711,7 @@ static int find_element(struct thread *th, value v, value index, value *data, si
     /* k is the index in w, which is offset more than index. A negative
      * index makes k greater than any size, before anything is added. */
     k = (uint64_t)fixnum_value(index);
-    while (w != vm.nil && !is_data_vector(w)) {
+    while (w != vm.nil && !is_vector_storage(w)) {
         value *p = obj(w);
         value displacement;
         uint64_t size = 1, axis;
@@ -554,6 +752,11 @@ int vector_ref(struct thread *th, value v, value index, value *result)
     if (status == PRIM_OK && data == vm.nil) {
         return element_error(th, vm.nil, vm.nil);
     }
+    if (status == PRIM_OK && is_type(data, MISER_WIDETAG_VALUE_VECTOR)) {
+        th->trap_args[0] = data;
+        th->trap_args[1] = make_fixnum((int64_t)i);
+        return MISER_TRAP_VALUE_VECTOR_REF;
+    }
     return status == PRIM_OK ? data_ref(th, data, i, result) : status;
 }
 
@@ -565,6 +768,12 @@ int vector_set(struct thread *th, value v, value index, value x)
 
     if (status == PRIM_OK && data == vm.nil) {
         return element_error(th, x, vm.nil);
+    }
+    if (status == PRIM_OK && is_type(data, MISER_WIDETAG_VALUE_VECTOR)) {
+        th->trap_args[0] = data;
+        th->trap_args[1] = make_fixnum((int64_t)i);
+        th->trap_args[2] = x;
+        return MISER_TRAP_VALUE_VECTOR_SET;
     }
     return status == PRIM_OK ? data_set(th, data, i, x) : status;
 }
@@ -587,6 +796,9 @@ int jit_vector_ref(value v, value index, struct thread *th)
             return 0;
         }
         w = widetag_of(data);
+        if (w == MISER_WIDETAG_VALUE_VECTOR) {
+            return 0;
+        }
     }
     if (w >= MISER_WIDETAG_U8_VECTOR) {
         return immediate_element(w, (const unsigned char *)(obj(data) + 1), i, &th->acc);
@@ -603,6 +815,7 @@ int jit_vector_set(value v, value index, value x, struct thread *th)
         return 1;
     }
     return find_element(th, v, index, &data, &i) == PRIM_OK && data != vm.nil &&
+           !is_type(data, MISER_WIDETAG_VALUE_VECTOR) &&
            !is_type(data, MISER_WIDETAG_STRING) && data_set(th, data, i, x) == PRIM_OK;
 }
 #endif

@@ -1,6 +1,12 @@
 (defpackage #:miser-ext
   (:use)
   (:export
+   #:value-sum
+   #:defvalue
+   #:make-value-array
+   #:value-field
+   #:value-slice
+   #:value-axpy!
    #:single-float-positive-infinity
    #:single-float-negative-infinity
    #:double-float-positive-infinity

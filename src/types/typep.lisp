@@ -402,7 +402,7 @@ itself if OBJECT is a simple vector and CODE is that of one."
                                             (%allocate-vector ':string count))
                                            (t (allocate-data code count)))))
                         (when (> count 0)
-                          (%primitive 'replace-vector vector 0 elements 0 count))
+                          (miser-internal/arrays/storage:replace-data vector 0 elements 0 count))
                         vector)))))
           ((simple-string-p object)
            (let ((index (%header-info object)))

@@ -247,6 +247,7 @@ dispatch changes. MAKE-INSTANCE and TYPEP both cache class bindings.")
       #.+widetag-u16-vector+ #.+widetag-s16-vector+ #.+widetag-u32-vector+ #.+widetag-s32-vector+
       #.+widetag-u64-vector+ #.+widetag-s64-vector+ #.+widetag-single-float-vector+
       #.+widetag-double-float-vector+) 'vector)
+    ((#.+widetag-value-vector+) 'vector)
     ((#.+widetag-array-header+)
      (cond ((/= (prim:%header-info object) 1) 'array)
            ((stringp object) 'string) ((bit-vector-p object) 'bit-vector) (t 'vector)))

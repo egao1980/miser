@@ -159,8 +159,8 @@ from TARGET-START, as REPLACE does."
   (when (plusp count)
     (multiple-value-bind (to to-offset) (array-data target)
       (multiple-value-bind (from from-offset) (array-data source)
-        (%primitive 'replace-vector to (+ to-offset target-start)
-                         from (+ from-offset source-start) (+ from-offset source-start count)))))
+        (replace-data to (+ to-offset target-start) from (+ from-offset source-start)
+                      (+ from-offset source-start count)))))
   target)
 
 (defun vector-elements (vector start end)

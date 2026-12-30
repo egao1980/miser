@@ -20,7 +20,11 @@
    #:array-data-code
    #:bit-array-p
    #:vector-length
-   #:total-size)
+   #:total-size
+   #:value-fields
+   #:value-vector-p
+   #:fill-data
+   #:replace-data)
   (:documentation
    "How arrays are stored.
 
@@ -60,13 +64,17 @@ ELEMENT-TYPE-ERROR."))
      (,+widetag-u32-vector+ nil 32) (,+widetag-s32-vector+ t 32)
      (,+widetag-u64-vector+ nil 64) (,+widetag-s64-vector+ t 64)))
 
+(declaim (inline value-vector-p))
+
+(defun value-vector-p (object)
+  (eq (%type-code object) +widetag-value-vector+))
+
 (defun data-vector-p (object)
-  "True if OBJECT is a data vector: a simple vector, a string, or a specialized
-vector. The widetags of data vectors run from simple-vector to
-double-float-vector; string-buffer, the one among them that is not an array,
-is never a Lisp value."
+  "True for raw data vectors and value vectors. The string buffer inside
+the raw vector range is never a Lisp value."
   (let ((code (%type-code object)))
-    (and (<= +widetag-simple-vector+ code) (<= code +widetag-double-float-vector+))))
+    (or (eq code +widetag-value-vector+)
+        (and (<= +widetag-simple-vector+ code) (<= code +widetag-double-float-vector+)))))
 
 ;;; This, HEADER-DATA, HEADER-DISPLACEMENT, and HEADER-DIMENSION are inline, so
 ;;; that AREF with two subscripts reads an array header without calling a function.
@@ -92,7 +100,7 @@ is NIL, for the empty element type."
     ((#.+widetag-u64-vector+) '(unsigned-byte 64))
     ((#.+widetag-s64-vector+) '(signed-byte 64))
     ((#.+widetag-single-float-vector+) 'single-float)
-    (otherwise 'double-float)))
+    (otherwise (if (symbolp code) code 'double-float))))
 
 (defun allocate-data (code length)
   "Return a new data vector with widetag CODE and LENGTH elements, each zero, NIL,
@@ -111,12 +119,15 @@ or the character with code zero. If CODE is NIL, return NIL."
     ((#.+widetag-u64-vector+) (%allocate-vector ':u64-vector length))
     ((#.+widetag-s64-vector+) (%allocate-vector ':s64-vector length))
     ((#.+widetag-single-float-vector+) (%allocate-vector ':single-float-vector length))
-    (otherwise (%allocate-vector ':double-float-vector length))))
+    (otherwise (if (symbolp code)
+                   (miser-ext:make-value-array code length)
+                   (%allocate-vector ':double-float-vector length)))))
 
 (defun check-element (code object)
   "Signal an error unless OBJECT can be an element of a data vector with widetag
 CODE, or of an array of element type NIL if CODE is NIL."
   (cond ((null code) (error 'type-error :datum object :expected-type 'nil))
+        ((symbolp code) (unless (typep object code) (error 'type-error :datum object :expected-type code)))
         (t (%primitive 'fill-vector (allocate-data code 1) object 0 1))))
 
 ;;;; Upgrading element types
@@ -178,7 +189,7 @@ quick rules, which agree with the type system, recognize."
                          ((fixnum) +widetag-s64-vector+)
                          ((single-float short-float) +widetag-single-float-vector+)
                          ((double-float long-float) +widetag-double-float-vector+)
-                         (otherwise ':unknown))))))
+                         (otherwise (if (and (symbolp type) (get type 'value-fields)) type ':unknown)))))))
     (cond ((eq code t) +widetag-simple-vector+)
           (t code))))
 
@@ -259,9 +270,36 @@ ARRAY's first element. The data vector is NIL if the element type is NIL."
       (setq array (header-data array)))))
 
 (defun array-data-code (array)
-  "Return the widetag of ARRAY's data, or NIL for the empty element type."
+  "Return a raw vector widetag, a value type name, or NIL for the empty type."
   (let ((data (array-data array)))
-    (and data (%type-code data))))
+    (cond ((value-vector-p data) (%object-ref data ':value-vector ':name))
+          (data (%type-code data)))))
+
+(defun fill-data (data item start end)
+  (cond ((value-vector-p data)
+         (loop for i from start below end do (%set-aref1 data i item)))
+        (t (%primitive 'fill-vector data item start end)))
+  data)
+
+(defun replace-data (to at from start end)
+  (cond ((and (value-vector-p to) (value-vector-p from)
+              (eq (array-data-code to) (array-data-code from)))
+         (let ((a (%object-ref to ':value-vector ':data))
+               (b (%object-ref from ':value-vector ':data)))
+           (cond ((and (simple-vector-p a) (simple-vector-p b))
+                  (dotimes (i (length a))
+                    (%primitive 'replace-vector (svref a i) at (svref b i) start end)))
+                 ((or (simple-vector-p a) (simple-vector-p b))
+                  (loop for i from start below end for j from at
+                        do (%set-aref1 to j (%aref1 from i))))
+                 ((< start end)
+                  (let ((width (truncate (length b) (length from))))
+                    (%primitive 'replace-vector a (* width at) b (* width start) (* width end)))))))
+        ((or (value-vector-p to) (value-vector-p from))
+         (loop for i from start below end for j from at
+               do (%set-aref1 to j (%aref1 from i))))
+        (t (%primitive 'replace-vector to at from start end)))
+  to)
 
 (defun bit-array-p (object)
   (and (arrayp object) (eql (array-data-code object) +widetag-bit-vector+)))

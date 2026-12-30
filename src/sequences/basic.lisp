@@ -58,7 +58,7 @@ index of an element of SEQUENCE, an active one if SEQUENCE is a vector."
         ((vectorp sequence)
          (let* ((end (vector-bounds sequence start end))
                 (count (- end start)))
-           (cond ((header-p sequence)
+           (cond ((or (header-p sequence) (value-vector-p sequence))
                   (replace-elements (make-vector (array-data-code sequence) count)
                                     0 sequence start count))
                  (t (%primitive 'replace-vector (allocate-data (%type-code sequence) count)
@@ -84,7 +84,7 @@ as REPLACE does, and return NEW-SUBSEQUENCE."
          (let ((end (vector-bounds sequence start end)))
            (multiple-value-bind (data offset) (array-data sequence)
              (when (< start end)
-               (%primitive 'fill-vector data item (+ offset start) (+ offset end))))))
+               (fill-data data item (+ offset start) (+ offset end))))))
         (t (sequence-error sequence)))
   sequence)
 

@@ -701,6 +701,13 @@ static inline int is_data_vector(value v)
            w != MISER_WIDETAG_STRING_BUFFER;
 }
 
+/* A value vector has a logical length but no inline elements. Never pass
+ * it to the byte, FFI or bulk-copy paths for raw data vectors. */
+static inline int is_vector_storage(value v)
+{
+    return is_data_vector(v) || is_type(v, MISER_WIDETAG_VALUE_VECTOR);
+}
+
 /* Handles: values held by C code across an allocation. */
 static inline void handle_push(struct thread *th, value v)
 {
@@ -1422,6 +1429,7 @@ int vector_ref(struct thread *th, value v, value index, value *result);
 int vector_set(struct thread *th, value v, value index, value x);
 /* The primitives FILL-VECTOR and REPLACE-VECTOR. */
 int fill_vector(struct thread *th, value *args, value *result);
+int f32_kernel(struct thread *th, unsigned prim, value *args, value *result);
 int replace_vector(struct thread *th, value *args, value *result);
 int bit_boole(struct thread *th, value *args, value *result);
 /* A new string of the n bytes of text from the system, such as a file

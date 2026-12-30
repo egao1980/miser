@@ -819,9 +819,9 @@ static int typep_class(value v, unsigned class)
     case MISER_CLASS_INTEGER:
         return is_fixnum(v) || is_type(v, MISER_WIDETAG_BIGNUM);
     case MISER_CLASS_ARRAY:
-        return is_data_vector(v) || is_type(v, MISER_WIDETAG_ARRAY_HEADER);
+        return is_vector_storage(v) || is_type(v, MISER_WIDETAG_ARRAY_HEADER);
     case MISER_CLASS_VECTOR:
-        return is_data_vector(v) ||
+        return is_vector_storage(v) ||
                (is_type(v, MISER_WIDETAG_ARRAY_HEADER) && header_info(obj(v)[0]) == 1);
     case MISER_CLASS_HEADERED:
         return is_headered(v);
@@ -3036,7 +3036,7 @@ static int run(struct thread *th, value fn)
             acc = make_character(string_char(th, f, (size_t)(acc >> MISER_FIXNUM_TAG_BITS)));
             continue;
         case MISER_OP_VECTOR_LENGTH:
-            if (!is_data_vector(acc)) {
+            if (!is_vector_storage(acc)) {
                 TYPE_ERROR(acc, MISER_CLASS_SIMPLE_VECTOR);
             }
             acc = make_fixnum((int64_t)header_info(obj(acc)[0]));
