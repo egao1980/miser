@@ -596,8 +596,8 @@ int numeric_map(struct thread *th, value *args, value *result)
         size_t off = done * width, n;
 
         if (w <= MISER_WIDETAG_S64_VECTOR) {
-            n = map_integers(data[0] + off, data[1] + off, data[2] + off, block, width,
-                             (w - MISER_WIDETAG_U8_VECTOR) & 1, op);
+            n = map_integers(data[0] + off, data[1] + off, data[2] + off, block,
+                             count - done, width, (w - MISER_WIDETAG_U8_VECTOR) & 1, op);
         } else {
             n = map_floats(data[0] + off, data[1] + off, data[2] + off, block, width, op);
         }

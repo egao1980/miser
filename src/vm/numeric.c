@@ -199,34 +199,35 @@ static inline int integer_result(uint64_t x, uint64_t y, uint64_t mask, int sign
 /* Process signed 32-bit columns in groups of four vectors. Test the
  * combined overflow flags before writing any result in a group. */
 static inline size_t map_s32(unsigned char *dst, const unsigned char *a, const unsigned char *b,
-                             size_t count, unsigned op)
+                             size_t count, size_t available, unsigned op)
 {
     size_t i = 0;
     enum { vectors = 4, lanes = vectors * 4 };
 
+    (void)available;
     for (; count - i >= lanes; i += lanes) {
         int32x4_t x[vectors], y[vectors], z[vectors];
         uint32x4_t bad = vdupq_n_u32(0);
 
 #if defined(__APPLE__) && defined(__clang__)
-        /* Stream both input columns. On the M4, 512 bytes of lookahead
-         * hid more latency than prefetching the destination. */
-        if (count - i > 128) {
-            __builtin_prefetch(a + 4 * (i + 128), 0, 0);
-            __builtin_prefetch(b + 4 * (i + 128), 0, 0);
+        /* Stagger the streams by 1 KiB. Prefetch into the next block
+         * only within the validated slice, even at a poll boundary. */
+        if (available - i > 512) {
+            __builtin_prefetch(a + 4 * (i + 256), 0, 0);
+            __builtin_prefetch(b + 4 * (i + 512), 0, 0);
         }
 #endif
         memcpy(x, a + i * 4, sizeof x);
         memcpy(y, b + i * 4, sizeof y);
         for (int j = 0; j < vectors; j++) {
             if (op == 2) {
-                /* A product fits if its high word plus the sign bit of
-                 * its low word is zero modulo 2^32. */
-                int32x4_t p = vreinterpretq_s32_s64(
-                    vmull_s32(vget_low_s32(x[j]), vget_low_s32(y[j])));
-                int32x4_t q = vreinterpretq_s32_s64(vmull_high_s32(x[j], y[j]));
-                z[j] = vuzp1q_s32(p, q);
-                uint32x4_t hi = vreinterpretq_u32_s32(vuzp2q_s32(p, q));
+                /* A product fits if bits 63..31 all equal bit 31.
+                 * Avoid setting FPSR.QC for INT32_MIN squared by adding
+                 * one to INT32_MIN in the high part only. Only 0 and 1
+                 * fit as multipliers, and -1 still fails on the low sign. */
+                z[j] = vmulq_s32(x[j], y[j]);
+                int32x4_t u = vmaxq_s32(x[j], vdupq_n_s32(INT32_MIN + 1));
+                uint32x4_t hi = vreinterpretq_u32_s32(vqdmulhq_s32(u, y[j]));
                 bad = vorrq_u32(bad, vsraq_n_u32(hi, vreinterpretq_u32_s32(z[j]), 31));
             } else {
                 /* Without overflow x+y < x and x-y > x are both
@@ -305,10 +306,11 @@ static size_t scalar_integers(unsigned char *dst, const unsigned char *a, const 
 }
 
 size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned char *b,
-                    size_t count, size_t width, int sign, unsigned op)
+                    size_t count, size_t available, size_t width, int sign, unsigned op)
 {
     size_t i = 0;
 
+    (void)available;
 #ifdef MISER_X86_SIMD
     if (vm.avx2 && count * width >= 32) {
         /* Align long runs of stores so a vector never spans two cache
@@ -330,9 +332,9 @@ size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned c
     if (width == 4 && sign) {
         /* Keep the operation choice out of the vector loop. */
         switch (op) {
-        case 0: i = map_s32(dst, a, b, count, 0); break;
-        case 1: i = map_s32(dst, a, b, count, 1); break;
-        case 2: i = map_s32(dst, a, b, count, 2); break;
+        case 0: i = map_s32(dst, a, b, count, available, 0); break;
+        case 1: i = map_s32(dst, a, b, count, available, 1); break;
+        case 2: i = map_s32(dst, a, b, count, available, 2); break;
         }
     } else if (op != 2) {
         switch (width) {

@@ -1372,7 +1372,7 @@ int numeric_map(struct thread *th, value *args, value *result);
 
 /* numeric.c */
 size_t map_integers(unsigned char *dst, const unsigned char *a, const unsigned char *b,
-                    size_t count, size_t width, int sign, unsigned op);
+                    size_t count, size_t available, size_t width, int sign, unsigned op);
 size_t map_floats(unsigned char *dst, const unsigned char *a, const unsigned char *b,
                   size_t count, size_t width, unsigned op);
 

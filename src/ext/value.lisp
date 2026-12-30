@@ -13,11 +13,13 @@
   (or (and (symbolp name) (get name 'value-fields))
       (error "~S is not a value type." name)))
 
-(defun scalar-p (type)
-  (member type '(single-float double-float (complex single-float) (complex double-float)
-                 (unsigned-byte 8) (signed-byte 8) (unsigned-byte 16) (signed-byte 16)
-                 (unsigned-byte 32) (signed-byte 32) (unsigned-byte 64) (signed-byte 64))
-          :test #'equal))
+(defun scalar-type (type)
+  ;; Return a canonical specifier so that bindings in a table can compare
+  ;; field types with EQ even when DEFVALUE received distinct lists.
+  (first (member type '(single-float double-float (complex single-float) (complex double-float)
+                        (unsigned-byte 8) (signed-byte 8) (unsigned-byte 16) (signed-byte 16)
+                        (unsigned-byte 32) (signed-byte 32) (unsigned-byte 64) (signed-byte 64))
+                 :test #'equal)))
 
 (defun complex-field-p (type)
   (and (consp type) (eq (first type) 'complex)))
@@ -53,7 +55,7 @@
       (setf (get name 'value-leaves)
             (mapcan (lambda (field)
                       (destructuring-bind (slot type) field
-                        (if (scalar-p type)
+                        (if (scalar-type type)
                             (list (list (list slot) type))
                             (mapcar (lambda (child)
                                       (list (cons slot (first child)) (second child)))
@@ -76,7 +78,7 @@
   (dolist (field fields)
     (destructuring-bind (slot type) field
       (unless (and slot (symbolp slot) (= 1 (count slot fields :key #'first))
-                   (or (scalar-p type) (and (not (eq name type)) (fields type))))
+                   (or (scalar-type type) (and (not (eq name type)) (fields type))))
         (error "Invalid field ~S of ~S." slot name))))
   `(progn
      (eval-when (:compile-toplevel :load-toplevel :execute)
@@ -234,7 +236,7 @@
   ;; The VM has checked the index and resolved displacement.
   (let ((data (gensym)))
     (labels ((expand (type path value columnp)
-               (if (scalar-p type)
+               (if (scalar-type type)
                    (lane-form name path data index columnp value)
                    (cons (if value 'progn (constructor type))
                          (loop for (slot field-type) in (fields type)
@@ -386,7 +388,7 @@ Visit START through the end, then the elements before START in order."
   (let* ((all (leaves name))
          (table (make-array (+ 3 (length all)) :initial-element nil)))
     (loop for (path type) in all for index from 0
-          do (setf (svref table (+ 3 index)) (make-binding path index type)))
+          do (setf (svref table (+ 3 index)) (make-binding path index (scalar-type type))))
     table))
 
 (defun find-binding (table slot path)
@@ -401,8 +403,11 @@ Visit START through the end, then the elements before START in order."
 (defun cached-binding (table slot path)
   ;; Use the same snapshot for the comparison and return. A concurrent
   ;; map can replace the hint without changing any binding.
-  (let ((entry (svref table slot)))
-    (if (and entry (equal path (binding-path entry)))
+  (let* ((entry (svref table slot))
+         (key (and entry (binding-path entry))))
+    (if (and key (consp path)
+             (eq (car path) (car key))
+             (equal (cdr path) (cdr key)))
         entry
         (find-binding table slot path))))
 
@@ -423,7 +428,7 @@ Visit START through the end, then the elements before START in order."
            (a (cached-binding table 1 left))
            (b (cached-binding table 2 right))
            (type (binding-type d)))
-      (unless (and (equal type (binding-type a)) (equal type (binding-type b)))
+      (unless (and (eq type (binding-type a)) (eq type (binding-type b)))
         (error "Incompatible field types for ~S." op))
       (when (complex-field-p type)
         (return-from miser-ext:value-map! (map-strided array destination op left right)))

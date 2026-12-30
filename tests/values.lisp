@@ -501,6 +501,7 @@
                         (if (minusp lo) (list 0 lo -1 5) (list 0 1 hi 5))
                         (if (minusp lo) (list 1 hi -1 1) (list 1 0 hi 1))
                         (list 2 hi 2 6)
+                        (if (minusp lo) (list 2 lo lo 6) (list 2 hi 3 6))
                         (if (minusp lo) (list 2 lo -1 6) (list 2 hi hi 6))))
       (destructuring-bind (op x y good) case
         (dolist (i '(0 1 7 15 16 17 31 32 33 63 64 67))
