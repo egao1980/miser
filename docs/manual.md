@@ -1131,6 +1131,12 @@ loaded, and two more stacks of the same size, up to 16 MB each. The default
 size is 4 MB, for about 23 MB in all with the default world. Save the world with `:control-stack-size 1`
 for about 13 MB, or with a larger size for deeper recursion.
 
+**A slow start.** V8, the engine of Chrome, Edge, and Node.js, first compiles the
+VM quickly and later replaces it with faster code, but not in a call or a
+thread that is already running. So a long first call takes about twice the time,
+and a thread started right after `boot` can stay 8 times slower than one started
+later. Before starting threads that run for long, make a short call that
+computes, and wait a second.
 **Limits.** There are no foreign functions, processes, or sockets, and code
 is interpreted. Files are in memory; `miser.FS` is Emscripten's file system.
 This VM has no threads: `MISER-THREAD:MAKE-THREAD` signals an error.
