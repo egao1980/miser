@@ -668,6 +668,41 @@ cleanup:
     return problem ? string_result(th, problem, result) : status;
 }
 
+/* HOST-CALL: (name argument). JavaScript reads the strings where they lie: it
+ * cannot call Lisp back, so nothing moves meanwhile. */
+static int call_host(struct thread *th, value *args, value *result)
+{
+    int status = check(th, args, "ss");
+#ifdef MISER_WORKER
+    const unsigned char *name, *argument;
+    size_t name_bytes, argument_bytes, bytes = 0;
+    int failed = 0;
+    char *answer;
+    value v;
+
+    if (status != PRIM_OK) {
+        return status;
+    }
+    name = string_bytes(args[0], &name_bytes);
+    argument = string_bytes(args[1], &argument_bytes);
+    answer = host_call(name, name_bytes, argument, argument_bytes, &bytes, &failed);
+    v = answer ? make_string(th, answer, bytes) : 0;
+    free(answer);
+    if (v && failed) {
+        handle_push(th, v);
+        v = make_cons(th, v, vm.nil);
+        handle_pop(th, 1);
+    }
+    if (!v) {
+        return prim_heap_error(th, 3 * bytes + 32);
+    }
+    *result = v;
+#else
+    *result = vm.nil;
+#endif
+    return status;
+}
+
 int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
 {
     const char *types = signature(prim);
@@ -682,6 +717,9 @@ int sys_prim(struct thread *th, unsigned prim, value *args, value *result)
 
     if (prim == MISER_PRIM_RUN_WORLD) {
         return run_world(th, args, result);
+    }
+    if (prim == MISER_PRIM_HOST_CALL) {
+        return call_host(th, args, result);
     }
     if (!types) {
         return prim_type_error(th, make_fixnum(prim), MISER_CLASS_FIXNUM);

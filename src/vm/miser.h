@@ -1599,6 +1599,14 @@ void ffi_free(void);
 /* sys.c */
 /* Run one of the primitives for the operating system, as prim_call. */
 int sys_prim(struct thread *th, unsigned prim, value *args, value *result);
+#ifdef MISER_WORKER
+/* Call the function of JavaScript's registry with this UTF-8 name, passing it
+ * the UTF-8 argument. Return what it returned as new UTF-8, which the caller
+ * frees, and its size in *bytes; or with *failed set, why there is none.
+ * Return 0 if memory runs out. src/worker/library.js defines it. */
+char *host_call(const unsigned char *name, size_t name_bytes, const unsigned char *argument,
+                size_t argument_bytes, size_t *bytes, int *failed);
+#endif
 
 /* image.c */
 /* Return the world file name as a new string, or 0 if memory runs out.

@@ -7,8 +7,10 @@
                 #:lock-system-packages #:call-with-packed-package-tables)
   (:import-from #:miser-internal/kernel/system
                 #:reinitialize #:with-exit-catch #:*platform-features* #:*program-arguments*)
-  (:import-from #:miser-ext #:gc #:disable-debugger #:enable-debugger)
+  (:import-from #:miser-ext #:gc #:disable-debugger #:enable-debugger #:*invoke-debugger-hook*)
   (:import-from #:miser-exe #:run-world)
+  (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
+  (:import-from #:miser-internal/conditions/debugger #:*abandon-callback*)
   (:import-from #:miser-sys #:exit #:*command-line* #:getenv #:*exit-hooks*)
   (:export
    #:toplevel
@@ -140,6 +142,60 @@ leave the program. Within another %RUN, just call FUNCTION."
                (finish-output *error-output*)
                (flush-standard-streams)
                (%primitive 'exit code))))))
+
+(defun %named-function (name)
+  "Return the symbol that the string NAME names, as PACKAGE:SYMBOL, or
+PACKAGE::SYMBOL if it is not external, in either case, if it names a function."
+  (let* ((colon (position #\: name))
+         (start (and colon (+ colon 1)))
+         (internal (and start (< start (length name)) (char= (char name start) #\:)))
+         (package (and colon (find-package (string-upcase (subseq name 0 colon))))))
+    (multiple-value-bind (symbol status)
+        (and package
+             (find-symbol (string-upcase (subseq name (if internal (+ start 1) start))) package))
+      (cond ((and (if internal status (eq status ':external)) (fboundp symbol)) symbol)
+            (t (error "~S names no function in this world." name))))))
+
+(defun %serve (name &optional argument)
+  "Answer a call from a VM that keeps the world loaded between calls, as in a web
+worker. With NAME NIL, which comes first, set up the process as %RUN does, and
+return an empty string. Else call the function that the string NAME names with
+the string ARGUMENT, and return the string it returns. If an error is not
+handled or EXIT is called, return a cons of the exit status and a string that
+describes the error, or NIL. Either way the call is unwound and its output
+written, and the world can answer more calls. The debugger is off, since nobody
+can answer it."
+  (unless *invoke-debugger-hook*
+    (disable-debugger))
+  (let* ((message nil)
+         (answer
+           (with-exit-catch
+             (let* ((*running* t)
+                    (*abandon-callback* (lambda () (exit :code 1)))
+                    (report *invoke-debugger-hook*)
+                    (*invoke-debugger-hook*
+                      (lambda (condition hook)
+                        (setq message (format nil "~S" (type-of condition)))
+                        (ignore-errors (setq message (format nil "~A: ~A" message condition)))
+                        (funcall report condition hook))))
+               (restart-case
+                   (cond ((null name)
+                          (reinitialize)
+                          (lock-system-packages)
+                          "")
+                         (t
+                          (let ((answer (funcall (%named-function name) argument)))
+                            (unless (stringp answer)
+                              (error "~A returned ~S, which is not a string." name answer))
+                            (ensure-simple-string answer))))
+                 (exit ()
+                   :report "End the call."
+                   (exit)))))))
+    (finish-output *standard-output*)
+    (finish-output *error-output*)
+    (flush-standard-streams)
+    (cond ((stringp answer) answer)
+          (t (cons answer message)))))
 
 (defun %startup-error (control &rest arguments)
   "Report a mistake on the command line, and exit with status 1."
@@ -335,9 +391,12 @@ sets these values in the new process."
         (mapc #'put symbols saved)))))
 
 (defun program-entry (toplevel)
-  "Return the initial function of a world whose program sets up the process and
-calls TOPLEVEL, a function designator, and exits when it returns."
-  (lambda () (%run toplevel)))
+  "Return the initial function of a world. With no arguments, its program sets up
+the process and calls TOPLEVEL, a function designator, and exits when it
+returns. A VM that keeps the world loaded calls it with those of %SERVE."
+  (lambda (&rest call)
+    (cond (call (apply '%serve call))
+          (t (%run toplevel)))))
 
 (defun write-world-image (name toplevel markers &optional control-stack-size)
   "Write an image to the file whose native namestring is NAME, whose program

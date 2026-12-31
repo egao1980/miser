@@ -1313,7 +1313,11 @@ that is the fixnum STOP-1 or STOP-2 or is above 127, or END if there is none.")
                    "Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of
 string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B
 at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. An end can be NIL for
-the end of a string."))
+the end of a string.")
+    (host-call (name argument)
+               "Call the function named by the string NAME of the VM's host, the JavaScript that embeds a VM built
+for a web worker, with the string ARGUMENT, and return the string it returns; or a cons of a string
+that says why it gave none and NIL; or NIL if the VM has no host."))
   "C primitives called by CALL-PRIM, as (name arguments doc). A primitive's
 number is its position. Primitives never call Lisp, except that a function
 that FOREIGN-CALL calls can call back into it.")

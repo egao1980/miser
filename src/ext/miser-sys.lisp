@@ -32,6 +32,9 @@
    #:process-error
    #:process-close
    #:program-not-found
+   #:host-call
+   #:host-call-error
+   #:host-call-error-name
    #:exit
    #:*init-hooks*
    #:*exit-hooks*
@@ -41,5 +44,6 @@
    "Miser's interface to the operating system: the command line and the
 program's arguments, environment variables, the process and its current
 directory, native file names, deleting directories, running other programs,
-cryptographic random bytes, exiting, the hooks of starting and exiting, and
-the conditions of an interrupt and of exhausting the control stack."))
+calling the host of a VM in a web worker, cryptographic random bytes, exiting,
+the hooks of starting and exiting, and the conditions of an interrupt and of
+exhausting the control stack."))

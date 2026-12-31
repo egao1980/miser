@@ -215,6 +215,12 @@ the world name. WebAssembly allocates the entire stack reservation up
 front and cannot return individual pages to the host. Both builds are
 single-threaded and use Node's filesystem directly, not a browser's.
 
+For a page, `make wasm-worker` builds `build/miser-worker.js` and
+`build/miser-worker.wasm`, a wasm32 module for a web worker that keeps a
+world loaded and calls its functions. See
+[Running in a web worker](docs/manual.md#running-in-a-web-worker).
+`make test-wasm-worker` tests it under Node.js.
+
 ## Testing
 
 `make test` runs the C VM tests, including native loops, calls and exits

@@ -151,6 +151,7 @@ worlds of every subset, so their image headers must not change."
     ("ext/executables.lisp" :host nil :target t)
     ("ext/stripping.lisp" :host nil :target t)
     ("ext/worlds.lisp" :host nil :target t)
+    ("ext/host-calls.lisp" :host nil :target t)
     ("ext/processes.lisp" :host nil :target t :feature :processes))
   "The build stages, in order. :EXCEPT excludes the named files from a
 directory for a separate stage. :FEATURE gates only the target. A :BOOTSTRAP
