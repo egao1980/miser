@@ -37,27 +37,6 @@ static char *arguments[] = {program, 0};
 static const char *result_text = "";
 static size_t result_bytes;
 
-struct call {
-    const char *text[2];
-    size_t bytes[2];
-};
-
-static int call_argument(struct thread *th, unsigned i, value *x, void *data)
-{
-    const struct call *call = data;
-
-    *x = make_string(th, call->text[i], call->bytes[i]);
-    return *x ? PRIM_OK : prim_heap_error(th, 3 * call->bytes[i] + 32);
-}
-
-static int no_name(struct thread *th, unsigned i, value *x, void *data)
-{
-    (void)th;
-    (void)i;
-    (void)data;
-    *x = vm.nil;
-    return PRIM_OK;
-}
 
 static void set_result(value v)
 {
@@ -69,14 +48,13 @@ static void set_result(value v)
 }
 
 /* Call the initial function, which answers with a string, or with a cons of
- * an exit status and a string or NIL. Counted as a callback, the call makes
- * RUN-WORLD refuse, since nothing here could run another world. */
-static int serve(unsigned nargs, struct call *call)
+ * an exit status and a string or NIL. No Lisp frame is below the call, which
+ * is no callback, so a fiber can stay suspended from one call to a later. */
+static int serve(unsigned nargs, const value *args)
 {
     static char ended[64];
     value answer;
-    int status = vm_callback(&main_thread, vm.roots[MISER_ROOT_INITIAL_FUNCTION], nargs,
-                             call ? call_argument : no_name, call, &answer);
+    int status = vm_call(&main_thread, vm.roots[MISER_ROOT_INITIAL_FUNCTION], nargs, args);
 
     if (status != VM_RETURNED) {
         result_bytes = (size_t)snprintf(ended, sizeof ended,
@@ -84,6 +62,7 @@ static int serve(unsigned nargs, struct call *call)
         result_text = ended;
         return CALL_ENDED;
     }
+    answer = main_thread.acc;
     if (!is_cons(answer)) {
         set_result(answer);
         return CALL_ANSWERED;
@@ -133,16 +112,29 @@ int miser_boot(const char *world)
         fputs("miser: cannot reserve the stacks\n", stderr);
         return CALL_ENDED;
     }
-    return serve(1, 0);
+    return serve(1, &vm.nil);
 }
 
 /* Call the function that the UTF-8 name names with the UTF-8 argument, and
  * leave its string, or why there is none, for miser_result. */
 int miser_call(const char *name, size_t name_bytes, const char *argument, size_t argument_bytes)
 {
-    struct call call = {{name, argument}, {name_bytes, argument_bytes}};
+    struct thread *th = &main_thread;
+    value args[2];
 
-    return serve(2, &call);
+    args[0] = make_string(th, name, name_bytes);
+    if (args[0]) {
+        handle_push(th, args[0]);
+        args[1] = make_string(th, argument, argument_bytes);
+        args[0] = th->handles[th->nhandles - 1]; /* it may have moved */
+        handle_pop(th, 1);
+        if (args[1]) {
+            return serve(2, args);
+        }
+    }
+    result_text = "the heap has no room for the argument";
+    result_bytes = strlen(result_text);
+    return CALL_FAILED;
 }
 
 const char *miser_result(void)

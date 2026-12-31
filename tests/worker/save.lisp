@@ -2,10 +2,12 @@
 ;;;;
 ;;;; Run as: build/miser-vm build/miser.mir tests/worker/save.lisp WORLD LEVEL
 
+(require "miser-fiber")
+
 (defpackage #:worker-test
   (:use #:cl)
   (:export #:echo #:count #:events #:say #:fail #:depth #:recurse #:leave #:abort #:number
-           #:host #:host-error #:through-host)
+           #:host #:host-error #:through-host #:park #:unpark #:other-world)
   (:shadow #:count #:abort #:number))
 
 (in-package #:worker-test)
@@ -74,6 +76,28 @@
 
 (defun through-host (text)
   (miser-sys:host-call "identity" text))
+
+(defvar *parked* '()
+  "The suspended fibers, latest first.")
+
+(defun park (text)
+  "Start a fiber that suspends itself until UNPARK."
+  (unless (miser-fiber:current-fiber)
+    (miser-fiber:make-main-fiber :name "main"))
+  (let ((fiber (miser-fiber:make-fiber
+                (lambda ()
+                  (let ((answer (miser-fiber:yield-fiber (format nil "parked ~A" text))))
+                    (when (string= text "fail")
+                      (error "Failed: ~A" answer))
+                    (format nil "done ~A ~A" text answer))))))
+    (push fiber *parked*)
+    (miser-fiber:resume-fiber fiber)))
+
+(defun unpark (text)
+  (miser-fiber:resume-fiber (pop *parked*) text))
+
+(defun other-world (file)
+  (miser-exe:run-world file))
 
 (push (lambda () (push ':init *events*)) miser-sys:*init-hooks*)
 (push (lambda () (push ':exit *events*)) miser-sys:*exit-hooks*)

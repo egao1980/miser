@@ -1122,6 +1122,10 @@ if it returns anything else, such as a promise. A host function can't call
 Lisp: an asynchronous result has to arrive in a later `call`. On other VMs,
 `host-call` always signals the error.
 
+**Waiting.** A fiber (`MISER-FIBER`) that a call suspends can be resumed in a later
+call. So Lisp can start a request, return, and go on when JavaScript calls it
+with the answer.
+
 **Memory.** WebAssembly allocates the control stack when the world is
 loaded, and two more stacks of the same size, up to 16 MB each. The default
 size is 4 MB, for about 23 MB in all with the default world. Save the world with `:control-stack-size 1`

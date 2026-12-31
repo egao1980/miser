@@ -626,6 +626,9 @@ static int run_world(struct thread *th, value *args, value *result)
     if (th->callbacks > 0) {
         return string_result(th, "a foreign function that called Lisp has not returned", result);
     }
+#ifdef MISER_WORKER
+    return string_result(th, "a web worker keeps the world it has", result);
+#endif
     problem = world_problem(args[0], descriptor, &file, &fd, why, sizeof why);
     if (problem) {
         goto cleanup;

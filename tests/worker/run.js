@@ -126,6 +126,31 @@ const tests = {
     assert.equal(miser.call('worker-test:echo', 'fine'), 'fine');
   },
 
+  async 'a fiber stays suspended between calls'(world) {
+    const { miser } = await load(world);
+    assert.equal(miser.call('worker-test:park', 'a'), 'parked a');
+    assert.equal(miser.call('worker-test:park', 'b'), 'parked b');
+    assert.equal(miser.call('worker-test:echo', 'between'), 'between');
+    assert.throws(() => miser.call('worker-test:fail'), { ended: false });
+    assert.equal(miser.call('worker-test:unpark', '1'), 'done b 1');
+    assert.equal(miser.call('worker-test:unpark', '2'), 'done a 2');
+    // An error in a fiber that an earlier call started ends the later call.
+    assert.equal(miser.call('worker-test:park', 'fail'), 'parked fail');
+    assert.throws(() => miser.call('worker-test:unpark', '3'),
+                  { message: 'SIMPLE-ERROR: Failed: 3', ended: false });
+    assert.equal(miser.call('worker-test:echo', 'after'), 'after');
+    assert.equal(miser.call('worker-test:park', 'c'), 'parked c');
+    assert.equal(miser.call('worker-test:unpark', '4'), 'done c 4');
+  },
+
+  async 'no other world replaces the one loaded'(world) {
+    const { miser } = await load(world);
+    miser.FS.writeFile('/other.mir', fs.readFileSync(world));
+    assert.throws(() => miser.call('worker-test:other-world', '/other.mir'),
+                  { message: /keeps the world it has|RUN-WORLD was removed/, ended: false });
+    assert.equal(miser.call('worker-test:echo', 'x'), 'x');
+  },
+
   async 'boot comes first, once'(world) {
     const { miser } = await load(null);
     assert.throws(() => miser.call('worker-test:echo', ''), /call boot first/);
