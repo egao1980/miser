@@ -1,16 +1,18 @@
 // run.js -- Tests of the VM for a web worker, under Node.js.
 //
-//   node tests/worker/run.js VM.js WORLD.mir...
+//   node tests/worker/run.js [--threads] VM.js WORLD.mir...
 //
 // tests/worker/save.lisp saves the worlds, whose functions these tests call.
-// make test-wasm-worker runs both.
+// make test-wasm-worker runs both, and make test-wasm-worker-threads the same
+// tests and more, with --threads, on the VM with threads.
 'use strict';
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 
-const [vm, ...worlds] = process.argv.slice(2);
+const threads = process.argv[2] === '--threads';
+const [vm, ...worlds] = process.argv.slice(threads ? 3 : 2);
 const createMiser = require(path.resolve(vm));
 
 async function load(world, options = {}) {
@@ -174,7 +176,173 @@ const tests = {
     console.log(`     ${mebibytes.toFixed(1)} MiB for a world of ${size.toFixed(1)} MiB`);
     assert.ok(mebibytes < 2 * size + 24, `${mebibytes} MiB`);
   },
+
+  async 'miser.HEAPU8 is the whole memory'(world) {
+    const { miser } = await load(world, {
+      hostFunctions: { memory: () => String(miser.HEAPU8.length) },
+    });
+    const before = miser.HEAPU8.length;
+    assert.ok(miser.call('worker-test:echo', 'x'.repeat(before)).length === before);
+    const after = Number(miser.call('worker-test:host', 'memory'));
+    assert.ok(after > before);
+    assert.equal(miser.HEAPU8.length, after);
+  },
 };
+
+const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+
+async function until(probe) {
+  for (let i = 0; i < 200; i++) {
+    const answer = probe();
+    if (answer) {
+      return answer;
+    }
+    await sleep(25);
+  }
+  throw new Error('nothing happened within 5 s');
+}
+
+const withoutThreads = {
+  async 'a thread cannot be made'(world) {
+    const { miser } = await load(world);
+    assert.match(miser.call('worker-test:one-thread', 'x'), /A thread cannot be made/);
+  },
+};
+
+const withThreads = {
+  async 'threads share the heap, and wait for each other'(world) {
+    const { miser } = await load(world);
+    assert.equal(miser.call('worker-test:one-thread', 'text'), 'text');
+    assert.equal(miser.call('worker-test:share'), '40000 40000 500 500');
+    assert.equal(miser.call('worker-test:time-out'), 'timed out');
+  },
+
+  async 'the memory grows while threads allocate'(world) {
+    const { miser } = await load(world);
+    const before = miser.HEAPU8.length;
+    assert.equal(miser.call('worker-test:hold', '24'), '0 0 0 0');
+    assert.ok(miser.HEAPU8.length > before + 96 * 1048576);
+    assert.equal(miser.HEAPU8.buffer.byteLength, miser.HEAPU8.length);
+    const text = 'π'.repeat(700_000);
+    assert.ok(miser.call('worker-test:echo', text) === text);
+    // And between calls, when nothing on this thread looks at the memory.
+    const { miser: other } = await load(world);
+    const length = other.HEAPU8.length;
+    other.call('worker-test:late-hold', '16');
+    await until(() => other.HEAPU8.length > length + 64 * 1048576);
+    await until(() => other.call('worker-test:late-answer') === '0 0 0 0');
+  },
+
+  async 'a call makes more threads than run at once'(world) {
+    const { miser } = await load(world);
+    assert.equal(miser.call('worker-test:in-turn', '100'), '100');
+  },
+
+  async 'a thread goes on between calls, and collects'(world) {
+    const { miser } = await load(world);
+    const beats = () => Number(miser.call('worker-test:background'));
+    const long = 'x'.repeat(100_000);
+    let last = beats();
+    for (let i = 0; i < 5; i++) {
+      await sleep(400); // without a call, whose safepoints would let it collect
+      assert.ok(miser.call('worker-test:echo', long) === long);
+      const next = beats();
+      assert.ok(next > last + 50, `${last} to ${next}`);
+      last = next;
+    }
+    assert.ok(Number(miser.call('worker-test:stop-background')) >= last);
+  },
+
+  async 'an unhandled error ends its thread only'(world) {
+    const { miser, err } = await load(world);
+    assert.equal(miser.call('worker-test:failing-thread', 'why'), ':ABORT finished');
+    assert.match(err.join('\n'), /Unhandled SIMPLE-ERROR: Failed: why/);
+    assert.equal(miser.call('worker-test:events'), '(:CLEANUP :INIT)');
+    assert.equal(miser.call('worker-test:one-thread', 'after'), 'after');
+  },
+
+  async 'EXIT ends its thread only, and an aborting EXIT the world'(world) {
+    const { miser } = await load(world);
+    assert.equal(miser.call('worker-test:leaving-thread', '3'), ':ABORT');
+    assert.equal(miser.call('worker-test:events'), '(:INIT)'); // no exit hook
+    assert.throws(() => miser.call('worker-test:aborting-thread', 'now'), { ended: true });
+    assert.throws(() => miser.call('worker-test:echo', ''), /has ended/);
+    const { miser: other } = await load(world);
+    assert.equal(other.call('worker-test:aborting-thread', 'later'), 'started');
+    await sleep(500);
+    assert.throws(() => other.call('worker-test:echo', ''), /has ended/);
+  },
+
+  async 'a host function runs where the VM was made'(world) {
+    let calls = 0;
+    const { miser } = await load(world, {
+      hostFunctions: {
+        identity: (text) => text,
+        count: () => { calls++; return '1'; },
+        throws: () => { throw new Error('boom'); },
+        reenter: () => miser.call('worker-test:echo', 'nested'),
+      },
+    });
+    assert.equal(miser.call('worker-test:thread-host', 'identity π\0🙂'), 'π\0🙂');
+    assert.match(miser.call('worker-test:thread-host', 'throws'), /failed: Error: boom/);
+    assert.match(miser.call('worker-test:thread-host', 'missing'), /no host function has this name/);
+    assert.match(miser.call('worker-test:thread-host', 'reenter'), /Lisp is running a call/);
+    assert.equal(miser.call('worker-test:thread-hosts'), '1000');
+    assert.equal(calls, 1000);
+  },
+
+  async 'a thread calls the host between calls'(world) {
+    const { miser } = await load(world, {
+      hostFunctions: {
+        identity: (text) => text,
+        reenter: () => miser.call('worker-test:echo', 'nested'),
+      },
+    });
+    miser.call('worker-test:late-host', 'identity late');
+    assert.equal(await until(() => miser.call('worker-test:late-answer')), 'late');
+    miser.call('worker-test:late-host', 'reenter');
+    assert.match(await until(() => miser.call('worker-test:late-answer')), /Lisp is running a call/);
+    assert.equal(miser.call('worker-test:echo', 'fine'), 'fine');
+  },
+
+  async 'a thread writes to the same output'(world) {
+    const { miser, out } = await load(world);
+    miser.call('worker-test:thread-say', 'from a thread');
+    assert.deepEqual(out, ['from a thread']);
+  },
+
+  async 'fibers and threads together'(world) {
+    const { miser } = await load(world);
+    assert.equal(miser.call('worker-test:park', 'a'), 'parked a');
+    assert.equal(miser.call('worker-test:park-in-thread', 'b'), 'parked');
+    assert.equal(miser.call('worker-test:share'), '40000 40000 500 500');
+    assert.equal(miser.call('worker-test:unpark-in-thread'), 'b resumed');
+    assert.equal(miser.call('worker-test:unpark', '1'), 'done a 1');
+  },
+
+  async 'a page that is not isolated gets an error at once'() {
+    // What such a page's worker has: neither the flag nor the constructor.
+    const shared = globalThis.SharedArrayBuffer;
+    try {
+      globalThis.crossOriginIsolated = false;
+      await assert.rejects(createMiser(), /Cross-Origin-Opener-Policy: same-origin/);
+      delete globalThis.crossOriginIsolated;
+      delete globalThis.SharedArrayBuffer;
+      await assert.rejects(createMiser(), /Cross-Origin-Embedder-Policy: require-corp/);
+    } finally {
+      delete globalThis.crossOriginIsolated;
+      globalThis.SharedArrayBuffer = shared;
+    }
+  },
+
+  async 'threads whose script cannot be loaded are an error'() {
+    const lines = [];
+    await assert.rejects(createMiser({ mainScriptUrlOrBlob: '/no-such-script.js', printErr: (line) => lines.push(line) }),
+      /a thread of the VM failed: .*no-such-script/);
+    assert.match(lines[0], /^miser: a thread of the VM failed/);
+  },};
+
+Object.assign(tests, threads ? withThreads : withoutThreads);
 
 (async () => {
   let failed = 0;

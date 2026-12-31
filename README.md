@@ -219,7 +219,9 @@ For a page, `make wasm-worker` builds `build/miser-worker.js` and
 `build/miser-worker.wasm`, a wasm32 module for a web worker that keeps a
 world loaded and calls its functions. See
 [Running in a web worker](docs/manual.md#running-in-a-web-worker).
-`make test-wasm-worker` tests it under Node.js.
+`make test-wasm-worker` tests it under Node.js. `make wasm-worker-threads`
+and `make test-wasm-worker-threads` do the same with threads, for a page that
+is [cross-origin isolated](docs/manual.md#threads-in-a-web-worker).
 
 ## Testing
 

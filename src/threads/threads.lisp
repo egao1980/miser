@@ -1,7 +1,8 @@
 (defpackage #:miser-internal/threads/threads
   (:use #:cl #:miser-internal/kernel/primitives)
   (:import-from #:miser-internal/kernel/traps #:trap-handler #:set-trap-handler)
-  (:import-from #:miser-internal/kernel/system #:*other-threads-hook* #:*system-init-functions*)
+  (:import-from #:miser-internal/kernel/system
+                #:*other-threads-hook* #:*system-init-functions* #:with-exit-catch #:*serving*)
   (:import-from #:miser-internal/conditions/debugger #:*abandon-callback*)
   (:import-from #:miser-internal/kernel/setf #:vm-root)
   (:import-from #:miser-internal/kernel/defstruct
@@ -192,24 +193,36 @@ release yet for the next time."
         (unless (%join thread)
           (%push-atomically thread *ended*))))))
 
+(defun %call-in-thread (thread function arguments)
+  "Call FUNCTION on ARGUMENTS as the body of THREAD, and return true, or NIL if
+THREAD is aborted."
+  (catch '%abort-thread
+    (with-simple-restart (abort "Terminate ~S." thread)
+      (setf (thread-ready thread) t)
+      (%run-interrupts thread)
+      (%run-due-finalizers)
+      (setf (thread-values thread) (multiple-value-list (apply function arguments)))
+      t)))
+
 (defun %run (thread function arguments)
   "Call FUNCTION on ARGUMENTS as the body of THREAD, and record how it ended.
 THREAD is among the threads that ended before it leaves *ALL-THREADS*, and
 before it stops being alive, so that a thread that is not alive can always be
-joined."
+joined. In a VM that serves calls, an unhandled error or EXIT aborts THREAD
+rather than ending the program."
   ;; THREAD records its VM thread before it can end, which MAKE-THREAD might
   ;; not have done yet.
   (setf (thread-id thread) (%primitive 'current-thread))
   (let ((*current-thread* thread)
         (state ':aborted))
     (unwind-protect
-         (catch '%abort-thread
-           (with-simple-restart (abort "Terminate ~S." thread)
-             (setf (thread-ready thread) t)
-             (%run-interrupts thread)
-             (%run-due-finalizers)
-             (setf (thread-values thread) (multiple-value-list (apply function arguments)))
-             (setq state ':finished)))
+         (cond (*serving*
+                (with-exit-catch
+                    (let ((*abandon-callback* (lambda () (exit :code 1))))
+                      (when (%call-in-thread thread function arguments)
+                        (setq state ':finished)))))
+               ((%call-in-thread thread function arguments)
+                (setq state ':finished)))
       (%push-atomically thread *ended*)
       (%remove-thread thread)
       (%primitive 'compare-and-swap thread +thread-state+ ':running state)

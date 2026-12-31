@@ -13,30 +13,38 @@
 Module['hostFunctions'] ??= {};
 
 {
-  let state = 'new'; // then ready, running during a call, and ended
+  // lisp.state is new, then ready, running during a call, and ended.
+  const threads = typeof PThread === 'undefined' ? null : PThread;
+
+  const end = () => {
+    lisp.state = 'ended';
+    threads?.terminateAllThreads();
+  };
 
   const enter = (expected, action) => {
-    if (state !== expected) {
+    if (lisp.state !== expected) {
       throw new Error({
         new: 'no world is loaded; call boot first',
         ready: 'a world is already loaded',
         running: 'Lisp is running a call, which has to return first',
         ended: 'the Lisp program has ended',
-      }[state]);
+      }[lisp.state]);
     }
-    state = 'running';
+    lisp.state = 'running';
     let status = 2;
     let message;
     try {
       status = action();
-      const start = _miser_result();
-      const bytes = HEAPU8.subarray(start, start + _miser_result_bytes());
-      message = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+      message = decodeText(_miser_result(), _miser_result_bytes());
     } catch (error) { // the VM trapped, aborted, or exited
       status = 2;
-      message = String(error);
+      message = error === 'unwind' ? 'a thread of the VM trapped' : String(error);
     }
-    state = status === 2 ? 'ended' : 'ready';
+    if (status === 2) {
+      end();
+    } else {
+      lisp.state = 'ready';
+    }
     if (status !== 0) {
       const error = new Error(message);
       error.ended = status === 2;
@@ -78,4 +86,21 @@ Module['hostFunctions'] ??= {};
         _free(start);
       }
     });
+
+  if (threads) {
+    // A thread can end the program, or trap, while no call runs.
+    const quit = quit_;
+    quit_ = (status, error) => {
+      end();
+      quit(status, error);
+    };
+    for (const worker of threads.unusedWorkers) {
+      worker.onerror = (event) => {
+        const message = `a thread of the VM failed: ${event.message ?? 'its script cannot be loaded'}`;
+        err(`miser: ${message}`);
+        end();
+        readyPromiseReject(new Error(message));
+      };
+    }
+  }
 }

@@ -21,7 +21,8 @@
    #:*system-init-functions*
    #:*system-save-functions*
    #:reinitialize
-   #:with-exit-catch)
+   #:with-exit-catch
+   #:*serving*)
   (:documentation
    "The environment (chapter 25 of the standard) on the system interface: time
 and SLEEP, the identification of the machine and the software, the process's
@@ -471,6 +472,10 @@ here, and return the exit code."
   `(catch '%exit
      (let ((*exit-catch* t))
        ,@body)))
+
+(defvar *serving* nil
+  "True in a VM that keeps the world loaded between calls, as in a web worker.
+There an unhandled error or EXIT ends the call, or the thread, not the process.")
 
 (defun exit (&key (code 0) abort timeout)
   "Exit the process with the status CODE. Unless ABORT, unwind to the innermost
