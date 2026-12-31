@@ -6,7 +6,8 @@
   (:import-from #:miser-internal/kernel/packages
                 #:lock-system-packages #:call-with-packed-package-tables)
   (:import-from #:miser-internal/kernel/system
-                #:reinitialize #:with-exit-catch #:*platform-features* #:*program-arguments*)
+                #:reinitialize #:with-exit-catch #:*serving* #:*platform-features*
+                #:*program-arguments*)
   (:import-from #:miser-ext #:gc #:disable-debugger #:enable-debugger #:*invoke-debugger-hook*)
   (:import-from #:miser-exe #:run-world)
   (:import-from #:miser-internal/kernel/strings #:ensure-simple-string)
@@ -128,6 +129,7 @@ restart, the outermost, which exits too, so that the debugger offers a way to
 leave the program. Within another %RUN, just call FUNCTION."
   (cond (*running* (funcall function))
         (t (let ((*running* t))
+             (setq *serving* nil)
              (reinitialize)
              (lock-system-packages)
              (let ((code (with-exit-catch
@@ -180,6 +182,7 @@ can answer it."
                         (funcall report condition hook))))
                (restart-case
                    (cond ((null name)
+                          (setq *serving* t)
                           (reinitialize)
                           (lock-system-packages)
                           "")

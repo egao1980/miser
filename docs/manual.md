@@ -1131,9 +1131,72 @@ loaded, and two more stacks of the same size, up to 16 MB each. The default
 size is 4 MB, for about 23 MB in all with the default world. Save the world with `:control-stack-size 1`
 for about 13 MB, or with a larger size for deeper recursion.
 
-**Limits.** There are no threads, foreign functions, processes, or
-sockets, and code is interpreted. Files are in memory; `miser.FS` is
-Emscripten's file system.
+**Limits.** There are no foreign functions, processes, or sockets, and code
+is interpreted. Files are in memory; `miser.FS` is Emscripten's file system.
+This VM has no threads: `MISER-THREAD:MAKE-THREAD` signals an error.
+
+#### Threads in a web worker
+
+`make wasm-worker-threads` builds the same module with threads,
+`build/miser-worker-threads.js` and `.wasm`. The two VMs run the same worlds,
+and `boot`, `call`, and `host-call` are the same. Each Lisp thread is a web
+worker of its own that shares the memory of the VM's worker.
+
+**Hosting.** Browsers share memory only on a page that is cross-origin
+isolated: one from HTTPS or `localhost`, sent with two headers. The scripts
+of its workers need the second one too.
+
+```
+Cross-Origin-Opener-Policy: same-origin
+Cross-Origin-Embedder-Policy: require-corp
+```
+
+What such a page takes from other origins must allow it, with
+`Cross-Origin-Resource-Policy` or CORS. On a page that isn't isolated,
+`createMiser` fails at once with an error that names the headers. A page
+that has to run anywhere picks its VM:
+
+```js
+const vm = self.crossOriginIsolated ? 'miser-worker-threads.js' : 'miser-worker.js';
+importScripts(vm);
+const miser = await createMiser({ threads: 4 });
+```
+
+**How many.** The workers have to be running before Lisp is called, so
+`createMiser` starts as many as its option `threads` says, 8 by default.
+Making one more thread than that at once signals an error. (Node.js has no such
+limit.) A thread that ends leaves its worker and its memory to the next one.
+The memory is mostly the thread's stacks, about 15 MB with the default size and
+less with a smaller `:control-stack-size`. The workers
+load the module's script again, from beside the worker's own script. If it is
+elsewhere or has another name, pass its URL as `mainScriptUrlOrBlob`.
+
+**Between calls.** Threads go on when a call returns, and can collect
+garbage and grow the memory. `call` itself always runs in Lisp's main
+thread. While it waits, for a thread or a lock, no message reaches the
+worker, so a call that has to wait for an event can't get it.
+
+**Errors.** An unhandled error in a thread writes its backtrace to
+`printErr` and ends that thread only, after its cleanups. So does calling
+`exit` there, without a backtrace. `join-thread` then signals a
+`join-thread-error`, as for an aborted thread. Other threads and later calls
+go on. `(miser-sys:exit :abort t)` in a thread ends the VM: the call that is
+running throws an `Error` whose `ended` is true, or the next one an `Error`
+that the program has ended.
+
+**Calling JavaScript.** Host functions always run in the VM's worker, where
+the objects they use are. When another thread calls `host-call`, it waits
+until that worker is idle or its Lisp thread waits. If that thread computes
+for a second, so does the wait. The same is true of writing output and of
+files. A thread can call a host function when no `call` is running; the
+function can't call Lisp then either.
+
+**The memory in JavaScript.** Memory grows as needed. `miser.HEAPU8` is
+the whole memory at the time you read it, so read it for each use: a view
+kept from before a call, or while threads run, can be too short. It is
+shared memory, which `TextDecoder`, `Blob`, `WebSocket`, and most other
+functions of a browser refuse. Pass them a copy: `miser.HEAPU8.slice(start,
+end)`. Another thread can also change the octets while you read them.
 
 ## Implementation subsets
 

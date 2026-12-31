@@ -1813,6 +1813,90 @@ long os_shutdown(long fd, int how)
 
 /* Threads. */
 
+#ifdef __EMSCRIPTEN_PTHREADS__
+
+/* A thread is a web worker, and there are only as many as were started with
+ * the VM. One whose pthread ends is free again only once the VM's worker is
+ * back in its event loop, not during a call of Lisp. So a pthread never ends:
+ * done with a function, it waits for another to run. */
+struct job {
+    void (*run)(void *);
+    void *arg;
+    int done;
+    struct job *next;
+};
+
+static pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t job_added = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t job_done = PTHREAD_COND_INITIALIZER;
+static struct job *jobs;    /* those that an idle pthread is to take */
+static int idle_pthreads;   /* those that have no job to take */
+
+static void *run_jobs(void *p)
+{
+    struct job *job = p;
+
+    for (;;) {
+        job->run(job->arg);
+        pthread_mutex_lock(&job_lock);
+        job->done = 1;
+        idle_pthreads++;
+        pthread_cond_broadcast(&job_done);
+        while (!jobs) {
+            pthread_cond_wait(&job_added, &job_lock);
+        }
+        job = jobs;
+        jobs = job->next;
+        pthread_mutex_unlock(&job_lock);
+    }
+    return 0;
+}
+
+long os_thread_start(void (*run)(void *), void *arg, void **thread)
+{
+    struct job *job = calloc(1, sizeof *job);
+    pthread_t t;
+    int idle, e = 0;
+
+    if (!job) {
+        return -ENOMEM;
+    }
+    job->run = run;
+    job->arg = arg;
+    pthread_mutex_lock(&job_lock);
+    idle = idle_pthreads > 0;
+    if (idle) {
+        idle_pthreads--;
+        job->next = jobs;
+        jobs = job;
+        pthread_cond_signal(&job_added);
+    }
+    pthread_mutex_unlock(&job_lock);
+    if (!idle) {
+        e = pthread_create(&t, 0, run_jobs, job);
+    }
+    if (e) {
+        free(job);
+        return -(long)e;
+    }
+    *thread = job;
+    return 0;
+}
+
+void os_thread_join(void *thread)
+{
+    struct job *job = thread;
+
+    pthread_mutex_lock(&job_lock);
+    while (!job->done) {
+        pthread_cond_wait(&job_done, &job_lock);
+    }
+    pthread_mutex_unlock(&job_lock);
+    free(job);
+}
+
+#else
+
 struct start {
     void (*run)(void *);
     void *arg;
@@ -1859,6 +1943,8 @@ void os_thread_join(void *thread)
     pthread_join(*(pthread_t *)thread, 0);
     free(thread);
 }
+
+#endif
 
 void os_thread_yield(void)
 {

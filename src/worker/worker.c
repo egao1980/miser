@@ -5,6 +5,9 @@
  * miser_call calls one of its functions, by name, as often as wanted, with
  * the same heap. src/worker/api.js makes them the methods boot and call of
  * the module, and sees that they are called in order.
+ *
+ * All calls come on the thread that loaded the world, Lisp's main thread.
+ * The threads that Lisp made go on between the calls.
  */
 
 #include <stdio.h>
@@ -32,11 +35,11 @@ static struct thread main_thread;
 static char program[] = "miser";
 static char *arguments[] = {program, 0};
 
-/* The text that the last call left, in the Lisp heap or static, which is
- * valid until the next one. */
+/* The text that the last call left, which is valid until the next one: in
+ * the Lisp heap or static, or with threads, which can collect after the call,
+ * a copy. */
 static const char *result_text = "";
 static size_t result_bytes;
-
 
 static void set_result(value v)
 {
@@ -76,6 +79,35 @@ static int serve(unsigned nargs, const value *args)
     return CALL_FAILED;
 }
 
+/* Return status, having made the main thread safe until wake, so that the
+ * others need not wait for it to collect. */
+static int rest(int status)
+{
+#ifdef __EMSCRIPTEN_PTHREADS__
+    static char *copy;
+
+    free(copy);
+    copy = malloc(result_bytes + 1);
+    if (copy) {
+        memcpy(copy, result_text, result_bytes);
+        result_text = copy;
+    } else {
+        result_text = "there is no memory for the result";
+        result_bytes = strlen(result_text);
+        status = status == CALL_ENDED ? CALL_ENDED : CALL_FAILED;
+    }
+    enter_safe(&main_thread);
+#endif
+    return status;
+}
+
+static void wake(void)
+{
+#ifdef __EMSCRIPTEN_PTHREADS__
+    leave_safe(&main_thread);
+#endif
+}
+
 /* Load the world in the file named world and set up its process. Return a
  * CALL_ code, CALL_ENDED if the world cannot be loaded, having said why on
  * the standard error stream. */
@@ -112,7 +144,7 @@ int miser_boot(const char *world)
         fputs("miser: cannot reserve the stacks\n", stderr);
         return CALL_ENDED;
     }
-    return serve(1, &vm.nil);
+    return rest(serve(1, &vm.nil));
 }
 
 /* Call the function that the UTF-8 name names with the UTF-8 argument, and
@@ -122,6 +154,7 @@ int miser_call(const char *name, size_t name_bytes, const char *argument, size_t
     struct thread *th = &main_thread;
     value args[2];
 
+    wake();
     args[0] = make_string(th, name, name_bytes);
     if (args[0]) {
         handle_push(th, args[0]);
@@ -129,12 +162,12 @@ int miser_call(const char *name, size_t name_bytes, const char *argument, size_t
         args[0] = th->handles[th->nhandles - 1]; /* it may have moved */
         handle_pop(th, 1);
         if (args[1]) {
-            return serve(2, args);
+            return rest(serve(2, args));
         }
     }
     result_text = "the heap has no room for the argument";
     result_bytes = strlen(result_text);
-    return CALL_FAILED;
+    return rest(CALL_FAILED);
 }
 
 const char *miser_result(void)

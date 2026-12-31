@@ -31,6 +31,10 @@ WORKER_FLAGS := $(STRICT) -DMISER_NO_FFI -DMISER_WORKER -Isrc/vm --no-entry \
                 -sEXPORTED_FUNCTIONS=_miser_boot,_miser_call,_miser_result,_miser_result_bytes,_malloc,_free \
                 -sALLOW_MEMORY_GROWTH -sINITIAL_MEMORY=4MB -sSTACK_SIZE=2MB \
                 --js-library src/worker/library.js --post-js src/worker/api.js
+# Threads are web workers, which start before the VM does. The warning is that
+# JavaScript looks for a grown memory at each access, which little of it makes.
+WORKER_THREADS_FLAGS := -pthread -Wno-pthreads-mem-growth -sPTHREAD_POOL_SIZE_STRICT=2 \
+                        '-sPTHREAD_POOL_SIZE=Module["threads"]??8' --pre-js src/worker/threads.js
 
 # GCC 14 and later put a chain of bit tests in front of the interpreter's
 # dispatch switch unless told not to, which costs every instruction.
@@ -74,7 +78,7 @@ LIB_SRC  := $(filter-out src/vm/main.c,$(VM_SRC))
 TEST_SRC := $(wildcard tests/vm/*.c)
 TEST_HDR := $(wildcard tests/vm/*.h) tests/vm/tests.def
 
-.PHONY: all wasm wasm-worker test-wasm-worker test bench headers check-headers rss-baseline clean
+.PHONY: all wasm wasm-worker wasm-worker-threads worker-worlds test-wasm-worker test-wasm-worker-threads test bench headers check-headers rss-baseline clean
 
 # The bare VM, build/miser-vm, which runs the world that its command line
 # names. The miser executable, build/miser, is the bare VM with the release
@@ -146,14 +150,26 @@ wasm-worker: | build
 	$(EMCC) $(WORKER_FLAGS) $(CFLAGS) $(LIB_SRC) src/worker/worker.c $(LDFLAGS) \
 	    -o build/miser-worker.js
 
-# Run the worker VM under Node.js, on worlds that the native VM saves. The
+# The same with threads, build/miser-worker-threads.js and .wasm, for a page
+# that is cross-origin isolated.
+wasm-worker-threads: | build
+	$(EMCC) $(WORKER_FLAGS) $(WORKER_THREADS_FLAGS) $(CFLAGS) $(LIB_SRC) src/worker/worker.c \
+	    $(LDFLAGS) -o build/miser-worker-threads.js
+
+# Run the worker VMs under Node.js, on worlds that the native VM saves. The
 # quotes have make leave finding node to the shell, since the directory of
 # Emscripten's SDK, which is on PATH, has a subdirectory of that name.
 NODE ?= node
-test-wasm-worker: wasm-worker build/miser-vm
+WORKER_WORLDS := build/worker-0.mir build/worker-3.mir
+worker-worlds: build/miser-vm
 	./build/miser-vm build/miser.mir tests/worker/save.lisp build/worker-0.mir 0
 	./build/miser-vm build/miser.mir tests/worker/save.lisp build/worker-3.mir 3
-	"$(NODE)" tests/worker/run.js build/miser-worker.js build/worker-0.mir build/worker-3.mir
+
+test-wasm-worker: wasm-worker worker-worlds
+	"$(NODE)" tests/worker/run.js build/miser-worker.js $(WORKER_WORLDS)
+
+test-wasm-worker-threads: wasm-worker-threads worker-worlds
+	"$(NODE)" tests/worker/run.js --threads build/miser-worker-threads.js $(WORKER_WORLDS)
 
 # The profiling VMs deliberately interpret every instruction.
 build/miser-profile-vm: $(VM_SRC) $(VM_HDR) $(PLACEHOLDER) build/vm-config | build

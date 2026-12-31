@@ -8,6 +8,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __EMSCRIPTEN_PTHREADS__
+#include <emscripten/threading.h>
+#endif
+
 #include "miser.h"
 
 /* Seconds from 1900, where universal time starts, to 1970. */
@@ -671,6 +675,30 @@ cleanup:
     return problem ? string_result(th, problem, result) : status;
 }
 
+#ifdef __EMSCRIPTEN_PTHREADS__
+/* host_call on a thread other than the VM's worker, which runs the function
+ * when it next waits or is in its event loop. The thread is safe until then,
+ * so that others can collect, and JavaScript reads copies of the strings. */
+static char *host_call_from_thread(struct thread *th, const unsigned char *name, size_t name_bytes,
+                                   const unsigned char *argument, size_t argument_bytes,
+                                   size_t *bytes, int *failed)
+{
+    unsigned char *copy = malloc(name_bytes + argument_bytes + 1);
+    char *answer;
+
+    if (!copy) {
+        return 0;
+    }
+    memcpy(copy, name, name_bytes);
+    memcpy(copy + name_bytes, argument, argument_bytes);
+    enter_safe(th);
+    answer = host_call(copy, name_bytes, copy + name_bytes, argument_bytes, bytes, failed);
+    leave_safe(th);
+    free(copy);
+    return answer;
+}
+#endif
+
 /* HOST-CALL: (name argument). JavaScript reads the strings where they lie: it
  * cannot call Lisp back, so nothing moves meanwhile. */
 static int call_host(struct thread *th, value *args, value *result)
@@ -688,7 +716,15 @@ static int call_host(struct thread *th, value *args, value *result)
     }
     name = string_bytes(args[0], &name_bytes);
     argument = string_bytes(args[1], &argument_bytes);
-    answer = host_call(name, name_bytes, argument, argument_bytes, &bytes, &failed);
+#ifdef __EMSCRIPTEN_PTHREADS__
+    if (!emscripten_is_main_runtime_thread()) {
+        answer = host_call_from_thread(th, name, name_bytes, argument, argument_bytes, &bytes,
+                                       &failed);
+    } else
+#endif
+    {
+        answer = host_call(name, name_bytes, argument, argument_bytes, &bytes, &failed);
+    }
     v = answer ? make_string(th, answer, bytes) : 0;
     free(answer);
     if (v && failed) {
