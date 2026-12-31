@@ -190,6 +190,14 @@ jobs:
           build/miser-vm build/wasm.mir \
             -e "(assert (= 8 (miser-ffi:foreign-type-size ':pointer)))" \
             -e '(assert (equal *pair* (cons most-positive-fixnum (ash 1 100))))'
+      - name: Keep a world loaded in the VM for a web worker
+        run: |
+          build/miser-vm build/miser.mir tools/build-module.lisp \
+            build/modules/miser-thread.tape src/ext/miser-thread.lisp src/threads/threads.lisp
+          build/miser-vm build/miser.mir tools/build-module.lisp \
+            build/modules/miser-fiber.tape src/ext/miser-fiber.lisp src/threads/fibers.lisp
+          . build/emsdk/emsdk_env.sh
+          make FFI=0 test-wasm-worker
       - uses: actions/setup-node@v6
         with:
           node-version: '26'
