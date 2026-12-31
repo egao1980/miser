@@ -1152,7 +1152,9 @@
 #define MISER_PRIM_SCAN_BYTES 189
 /* Compare bytes A-START to A-END of string or u8-vector A against bytes B-START to B-END of string or u8-vector B lexicographically as unsigned bytes. Return 0 if equal, -(k + 1) if A < B at relative byte offset k, or +(k + 1) if A > B at relative byte offset k. An end can be NIL for the end of a string. */
 #define MISER_PRIM_COMPARE_BYTES 190
-#define MISER_PRIM_COUNT 191
+/* Call the function named by the string NAME of the VM's host, the JavaScript that embeds a VM built for a web worker, with the string ARGUMENT, and return the string it returns; or a cons of a string that says why it gave none and NIL; or NIL if the VM has no host. */
+#define MISER_PRIM_HOST_CALL 191
+#define MISER_PRIM_COUNT 192
 
 /* X(NAME, "name", number of arguments) */
 #define MISER_PRIMITIVE_LIST(X) \
@@ -1346,7 +1348,8 @@
     X(SEARCH_STRING, "search-string", 7) \
     X(CHANGE_CASE, "change-case", 4) \
     X(SCAN_BYTES, "scan-bytes", 5) \
-    X(COMPARE_BYTES, "compare-bytes", 6)
+    X(COMPARE_BYTES, "compare-bytes", 6) \
+    X(HOST_CALL, "host-call", 2)
 
 /* What SWITCH-STACK returns when it makes no switch. */
 /* There is no memory for new stacks. */

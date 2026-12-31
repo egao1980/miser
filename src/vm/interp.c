@@ -313,6 +313,19 @@ _Noreturn void vm_fatal(const char *message)
 #define STACK_STEP ((size_t)64 * 1024)
 #define SMALL_STACK ((size_t)16 * 1024 * 1024)
 
+/* The size of the binding and control stacks of a thread. Where reserving
+ * memory uses it, as in WebAssembly, they are no larger than its register
+ * stack. */
+static size_t small_stack(size_t stack_bytes)
+{
+#ifdef __EMSCRIPTEN__
+    return stack_bytes < SMALL_STACK ? stack_bytes : SMALL_STACK;
+#else
+    (void)stack_bytes;
+    return SMALL_STACK;
+#endif
+}
+
 static void stack_update(struct stack *s)
 {
     s->fast = s->committed < s->limit ? s->committed : s->limit;
@@ -558,8 +571,8 @@ int thread_setup(struct thread *th, size_t stack_bytes, int state)
 #endif
     if (failed || !th->mv_buf || !th->tls ||
         stack_init(&th->regs, stack_bytes, REGISTER_RESERVE) != 0 ||
-        stack_init(&th->binds, SMALL_STACK, SMALL_RESERVE) != 0 ||
-        stack_init(&th->ctl, SMALL_STACK, SMALL_RESERVE) != 0) {
+        stack_init(&th->binds, small_stack(stack_bytes), SMALL_RESERVE) != 0 ||
+        stack_init(&th->ctl, small_stack(stack_bytes), SMALL_RESERVE) != 0) {
         thread_release(th);
         return -1;
     }

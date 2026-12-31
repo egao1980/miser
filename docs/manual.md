@@ -328,7 +328,7 @@ for deviations from the standard and known issues.
 | Package | Availability | Facilities |
 |---|---|---|
 | `MISER-EXE` | Built in | Saving, stripping, and running worlds and executables |
-| `MISER-SYS` | Built in | Processes, arguments, environment, native file names, cryptographic random bytes, interrupts, and hooks |
+| `MISER-SYS` | Built in | Processes, arguments, environment, native file names, cryptographic random bytes, interrupts, hooks, and [calls to JavaScript](#running-in-a-web-worker) |
 | `MISER-EXT` | Built in | Global variables (`defglobal`), package locks and local nicknames, [type names and specifiers](#type-names-and-specifiers), weak objects, finalizers, hash tables, string/octet encoding, readtable iteration, float modes, [callers and callees](#callers-and-callees), compiler source locations, debugging, GC, tapes, and modules |
 | `MISER-DEBUG` | Built in | [Debugging](#debugging) and stack inspection |
 | `MISER-JIT` | Built in | [Just-in-time compilation](#just-in-time-compilation) controls and diagnostics |
@@ -1080,6 +1080,56 @@ the listed packages and their definitions.
 - A trailing `*` matches a prefix, as in `"ASDF/*"`.
 - Locked packages, `KEYWORD`, and `COMMON-LISP-USER` are exempt.
 - Check the `:report` file for references to dropped definitions.
+
+### Running in a web worker
+
+`make wasm-worker` builds the VM as a JavaScript module for a page's web
+worker. The world stays loaded between calls, and so does its heap.
+
+```js
+importScripts('miser-worker.js');
+
+const miser = await createMiser({
+  print: (line) => console.log(line),        // standard output, by lines
+  printErr: (line) => console.error(line),
+  hostFunctions: { 'page.url': () => self.location.href },
+});
+miser.boot(new Uint8Array(world));           // the bytes of a .mir file, once
+miser.call('my-app:answer', 'some text');    // the string that MY-APP:ANSWER returns
+```
+
+**Calling Lisp.** `call` takes the name of a function, `package:symbol`, or
+`package::symbol` if it isn't exported, in either case, and one string. The
+function gets the string and must return a string. Strings can hold any
+Unicode text; a lone surrogate becomes U+FFFD.
+
+- `boot` runs `miser-sys:*init-hooks*`. The world's toplevel isn't called,
+  and since the program doesn't end, neither are the exit hooks.
+- Buffered output is written when a call returns.
+- An unhandled error writes its backtrace to the standard error stream,
+  unwinds, and makes `call` throw an `Error` with the condition's type and
+  text. So does calling `exit`. The world can be called again.
+- If the VM itself ends, as with `(miser-sys:exit :abort t)`, the `Error`'s
+  `ended` property is true, and the module can't be used again.
+- Stripping at level 3 or 4 needs `:keep-functions` for the functions
+  that JavaScript names.
+
+**Calling JavaScript.** `(miser-sys:host-call "page.url" "")` calls the
+function of that name in `miser.hostFunctions`, which can change at any
+time, with one string, and returns the string it returns. It signals
+`miser-sys:host-call-error` if there's no such function, if it throws, or
+if it returns anything else, such as a promise. A host function can't call
+Lisp: an asynchronous result has to arrive in a later `call`. On other VMs,
+`host-call` always signals the error.
+
+**Memory.** WebAssembly allocates the control stack when the world is
+loaded, and two more stacks of the same size, up to 16 MB each. The default
+size is 4 MB, for about 23 MB in all with the default world. Save the world with `:control-stack-size 1`
+for about 13 MB, or with a larger size for deeper recursion.
+
+**Limits.** There are no threads, foreign functions, processes, or
+sockets, and code is interpreted. Files are in memory; `miser.FS` is
+Emscripten's file system.
 
 ## Implementation subsets
 
