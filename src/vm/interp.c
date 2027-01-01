@@ -1349,10 +1349,19 @@ static void end_exit_point(struct thread *th, value point)
 #define SAVE() (th->acc = acc, atomic_store_explicit(&th->fn, fn, memory_order_relaxed), \
                 th->fp = fp, th->pc = pc)
 
+/* Whether run() is to return to vm_call, which calls it again. V8 replaces
+ * the code of a WebAssembly function that runs often with better code, but
+ * only calls find it: a thread would stay in the slow code that it entered. */
+#ifdef __EMSCRIPTEN__
+#define REENTER() ((++th->polls & 0xffff) == 0)
+#else
+#define REENTER() 0
+#endif
+
 /* A safepoint: backward jumps and function entries. */
 #define POLL()                                                            \
     do {                                                                  \
-        if (atomic_load_explicit(&th->pending, memory_order_relaxed)) {   \
+        if (atomic_load_explicit(&th->pending, memory_order_relaxed) || REENTER()) { \
             goto poll;                                                    \
         }                                                                 \
     } while (0)
@@ -3826,7 +3835,11 @@ static int run(struct thread *th, value fn)
         }
         if (interrupts_deferred(th) ||
             !(atomic_load(&th->pending) & (PENDING_INTERRUPT | PENDING_FINALIZERS))) {
+#ifdef __EMSCRIPTEN__
+            return VM_SWITCH;
+#else
             continue;
+#endif
         }
         handle_push(th, nil);
         if (make_safepoint(th) != 0 || values_to_list(th, &th->handles[th->nhandles - 1]) != 0) {
