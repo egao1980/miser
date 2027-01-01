@@ -206,7 +206,9 @@ async function until(probe) {
 const withoutThreads = {
   async 'a thread cannot be made'(world) {
     const { miser } = await load(world);
+    const before = miser.HEAPU8.length;
     assert.match(miser.call('worker-test:one-thread', 'x'), /A thread cannot be made/);
+    assert.equal(miser.HEAPU8.length, before, 'its stacks are not made');
   },
 };
 

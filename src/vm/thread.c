@@ -9,6 +9,7 @@
  * threads, blocked in the system, already touch no Lisp object.
  */
 
+#include <errno.h>
 #include <stdlib.h>
 
 #include "miser.h"
@@ -286,6 +287,12 @@ static int make_thread(struct thread *th, value function, value *result)
     if (!is_function(function) && !is_type(function, MISER_WIDETAG_SYMBOL)) {
         return prim_type_error(th, function, MISER_CLASS_FUNCTION);
     }
+#if defined(__EMSCRIPTEN__) && !defined(__EMSCRIPTEN_PTHREADS__)
+    /* The thread could not start. Its stacks would be paid for at once, and
+     * linear memory never shrinks. */
+    *result = make_fixnum(-EAGAIN);
+    return PRIM_OK;
+#endif
     if (make_safepoint(th) != 0) {
         return prim_heap_error(th, 64 * WORD_BYTES);
     }
