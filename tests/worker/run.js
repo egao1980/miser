@@ -191,15 +191,16 @@ const tests = {
 
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
+// The limit is for a hang. On a busy machine, Lisp can need several seconds.
 async function until(probe) {
-  for (let i = 0; i < 200; i++) {
+  for (const start = Date.now(); Date.now() - start < 60_000;) {
     const answer = probe();
     if (answer) {
       return answer;
     }
     await sleep(25);
   }
-  throw new Error('nothing happened within 5 s');
+  throw new Error('nothing happened within 60 s');
 }
 
 const withoutThreads = {

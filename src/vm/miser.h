@@ -203,6 +203,9 @@ struct thread {
      * and finalizers pending. */
     size_t cleanup_depth;
     int exit_code;
+#ifdef __EMSCRIPTEN__
+    unsigned polls;         /* safepoints passed, for REENTER in interp.c */
+#endif
     int interrupt_hold;     /* resumer holds interrupt deferral across a fiber switch */
     /* Per-frame SO_RCVTIMEO deadlines carried across interrupted socket reads
      * that resume without unwinding past their calling frame. */
