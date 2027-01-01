@@ -197,7 +197,7 @@ jobs:
           build/miser-vm build/miser.mir tools/build-module.lisp \
             build/modules/miser-fiber.tape src/ext/miser-fiber.lisp src/threads/fibers.lisp
           . build/emsdk/emsdk_env.sh
-          make FFI=0 test-wasm-worker
+          make FFI=0 test-wasm-worker test-wasm-worker-threads
       - uses: actions/setup-node@v6
         with:
           node-version: '26'
